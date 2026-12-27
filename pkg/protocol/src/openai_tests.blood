@@ -1110,7 +1110,7 @@ test "OpenAI Responses rejects top-level error envelopes, missing status, and in
         gw.core.GatewayError.UpstreamError {
             provider: "openai",
             status: 502u16,
-            message: "server_error: upstream generation failed",
+            message: "[server_error] upstream generation failed",
             ..
         },
     )
@@ -1200,7 +1200,7 @@ test "OpenAI Responses validates output item statuses across incomplete/complete
     {
         assert provider == "openai"
         assert status == 502u16
-        assert message == "overloaded: busy"
+        assert message == "[overloaded] busy"
         assert message.contains("overloaded") && message.contains("busy")
     } else {
         assert false
@@ -1210,7 +1210,7 @@ test "OpenAI Responses validates output item statuses across incomplete/complete
     {
         assert provider == "openai"
         assert status == 502u16
-        assert message == "overloaded: busy"
+        assert message == "[overloaded] busy"
         assert message.contains("overloaded") && message.contains("busy")
     } else {
         assert false
@@ -1467,4 +1467,116 @@ test "Chat finish_reason error/cancelled latches immediately, Responses checks e
     let rr_doc = std.json.Doc.parse(rr_frames[0].data)?
     assert rr_doc.root().get("code") is .Some(rc) && rc.as_str() == .Some("quota_exceeded")
     assert rr_doc.root().get("message") is .Some(rm) && rm.as_str() == .Some("balance exhausted")
+}
+
+test "OpenAI Responses and Chat streams preserve same-frame UsageUpdate before terminal error and cancellation" {
+    // 1. Responses SSE response.failed carrying 100 input + 50 output = 150 tokens + trailing response.completed
+    let resp_failed_usage = "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"id\":\"r_u\",\"status\":\"failed\",\"error\":{\"code\":\"quota_exceeded\",\"message\":\"balance exhausted\"},\"usage\":{\"input_tokens\":100,\"output_tokens\":50,\"total_tokens\":150}}}\n\nevent: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r_u\",\"status\":\"completed\",\"output\":[]}}\n\n"
+    let rdec = OpenAiResponsesStreamDecoder.new("openai")
+    let rev = rdec.feed(resp_failed_usage)?
+    assert rev.len() == 2u64
+    if rev[0] is .UsageUpdate { usage } {
+        assert usage.prompt_tokens == 100u64
+        assert usage.completion_tokens == 50u64
+        assert usage.total_tokens()? == 150u64
+    } else {
+        assert false
+    }
+    assert rev[1] is .ErrorEvent { .. }
+    assert rdec.finish()?.is_empty()
+
+    // Downstream encoders retain last_usage (150 total tokens) cleanly without emitting text or completion
+    for fmt in [DownstreamStreamFormat.OpenAiResponsesSse, .OpenAiChatSse, .AnthropicSse] {
+        let pdec = ProviderStreamDecoder.openai_responses("openai")
+        let penc = DownstreamSseEncoder.new(fmt, 1_700_000_000u64, true)
+        let out = "${translate_stream_chunk(mut pdec, mut penc, resp_failed_usage)?}${finish_stream_translation(mut pdec, mut penc)?}"
+        assert penc.last_usage() is .Some(u) && u.prompt_tokens == 100u64 && u.completion_tokens == 50u64 && u.total_tokens()? == 150u64
+        assert out.contains("quota_exceeded")
+        assert out.contains("balance exhausted")
+        assert !out.contains("response.completed")
+        assert !out.contains("\"finish_reason\":\"stop\"")
+        assert !out.contains("[DONE]")
+        assert !out.contains("message_stop")
+    }
+
+    // 2. Chat SSE finish_reason:"error" and "cancelled" carrying 100 prompt + 50 completion tokens
+    let chat_err_usage = "data: {\"id\":\"c_u1\",\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ghost\"},\"finish_reason\":\"error\"}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":50,\"total_tokens\":150}}\n\ndata: {\"id\":\"c_u1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"after\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+    let cdec1 = OpenAiStreamDecoder.new("openai")
+    let cev1 = cdec1.feed(chat_err_usage)?
+    assert cev1.len() == 2u64
+    if cev1[0] is .UsageUpdate { usage } {
+        assert usage.prompt_tokens == 100u64
+        assert usage.completion_tokens == 50u64
+        assert usage.total_tokens()? == 150u64
+    } else {
+        assert false
+    }
+    assert cev1[1] is .ErrorEvent { error: gw.core.GatewayError.UpstreamError { status: 502u16, .. } }
+    assert cdec1.finish()?.is_empty()
+
+    let chat_can_usage = "data: {\"id\":\"c_u2\",\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ghost\"},\"finish_reason\":\"cancelled\"}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":50,\"total_tokens\":150}}\n\ndata: [DONE]\n\n"
+    let cdec2 = OpenAiStreamDecoder.new("openai")
+    let cev2 = cdec2.feed(chat_can_usage)?
+    assert cev2.len() == 2u64
+    assert cev2[0] is .UsageUpdate { usage: gw.core.TokenUsage { prompt_tokens: 100u64, completion_tokens: 50u64, .. } }
+    assert cev2[1] is .ErrorEvent { error: gw.core.GatewayError.UpstreamError { status: 499u16, .. } }
+    assert cdec2.finish()?.is_empty()
+
+    let pc = ProviderStreamDecoder.new(.OpenAi, "gpt-4o", .None)?
+    let ec = DownstreamSseEncoder.new(.OpenAiChatSse, 1_700_000_000u64, true)
+    let out_c = "${translate_stream_chunk(mut pc, mut ec, chat_err_usage)?}${finish_stream_translation(mut pc, mut ec)?}"
+    assert ec.last_usage() is .Some(u) && u.total_tokens()? == 150u64
+    assert out_c.contains("\"error\"")
+    assert !out_c.contains("ghost")
+    assert !out_c.contains("\"finish_reason\":\"stop\"")
+    assert !out_c.contains("[DONE]")
+}
+
+test "Structured error.code survives Responses->Responses translation even when message mentions code or contains colons" {
+    let cases: Vec<(str, str, str)> = [
+        (
+            r#"{"code":"quota_exceeded","message":"request failed with quota_exceeded"}"#,
+            "quota_exceeded",
+            "request failed with quota_exceeded",
+        ),
+        (
+            r#"{"code":"quota_exceeded","message":"quota_exceeded"}"#,
+            "quota_exceeded",
+            "quota_exceeded",
+        ),
+        (
+            r#"{"code":"quota_exceeded","message":"balance exhausted"}"#,
+            "quota_exceeded",
+            "balance exhausted",
+        ),
+        (
+            r#"{"message":"plain failure: retry later"}"#,
+            "upstream_error",
+            "plain failure: retry later",
+        ),
+    ]
+
+    for (err_json, expected_code, expected_msg) in cases {
+        let sse_in = "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"id\":\"r_code\",\"status\":\"failed\",\"error\":$err_json}}\n\n"
+        let pdec = ProviderStreamDecoder.openai_responses("openai")
+        let penc = DownstreamSseEncoder.new(.OpenAiResponsesSse, 1_700_000_000u64, true)
+        let sse_out = "${translate_stream_chunk(mut pdec, mut penc, sse_in)?}${finish_stream_translation(mut pdec, mut penc)?}"
+
+        let fr = SseFramer.new()
+        let frames = fr.feed(sse_out)?
+        fr.finish()?
+        assert frames.len() == 1u64
+        assert frames[0].event == .Some("error")
+        let doc = std.json.Doc.parse(frames[0].data)?
+        assert doc.root().get("code") is .Some(cv) && cv.as_str() == .Some(expected_code.clone())
+        assert doc.root().get("message") is .Some(mv) && mv.as_str() == .Some(expected_msg.clone())
+    }
+
+    // Direct non-streaming decode_openai_error unconditionally formats [code] message
+    let d1 = decode_openai_error("openai", 502u16, r#"{"error":{"code":"quota_exceeded","message":"request failed with quota_exceeded"}}"#)
+    assert d1 is gw.core.GatewayError.UpstreamError { message: "[quota_exceeded] request failed with quota_exceeded", .. }
+    let d2 = decode_openai_error("openai", 502u16, r#"{"error":{"code":"quota_exceeded"}}"#)
+    assert d2 is gw.core.GatewayError.UpstreamError { message: "[quota_exceeded]", .. }
+    let d3 = decode_openai_error("openai", 502u16, r#"{"error":{"message":"plain failure: retry later"}}"#)
+    assert d3 is gw.core.GatewayError.UpstreamError { message: "plain failure: retry later", .. }
 }
