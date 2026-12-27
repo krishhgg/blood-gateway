@@ -540,8 +540,10 @@ pub fn estimate_embedding_usage(
 @derive(Eq, Show)
 pub enum ReservationBoundError {
     UnboundedMultimodalInput { modality: str, message: str }
+    UnboundedTokenizerContent { message: str }
     UnboundedPromptFraming { message: str }
     UnboundedToolFraming { message: str }
+    UnboundedResponseFormatFraming { message: str }
     TokenBoundOverflow { message: str }
 }
 
@@ -580,29 +582,145 @@ pub struct HardCapReservationOptions {
     pub default_max_audio_output_tokens: Option<u64> = .Some(0)
     /// Explicit verified upper bounds for multimodal inputs.
     pub multimodal: MultimodalUpperBounds = MultimodalUpperBounds {}
-    /// Optional explicit total upper bound on chat-template / prompt framing overhead.
-    /// Required for any provider/model not in `verified_prompt_framing_upper_bound` (including Ollama,
-    /// Gemini, OpenAiCompatible, Custom, and unverified OpenAI/Anthropic models).
+    /// Optional explicit total upper bound on all text/prompt/tool/response-format input tokens
+    /// (for example from a provider's `count_tokens` API or caller-verified tokenizer).
+    /// Required for all unverified or Unicode-normalizing tokenizers (`Ollama`, `Gemini`,
+    /// `OpenAiCompatible`, `Custom`, unknown models, and non-ASCII Anthropic requests).
+    /// Multimodal bounds (`multimodal.max_image_tokens` / verified OpenAI vision cap,
+    /// `max_audio_input_tokens`, `max_document_tokens`) are still enforced separately.
+    pub max_input_tokens: Option<u64> = .None
+    /// Optional explicit total upper bound on all embedding text + framing tokens.
+    /// Required for all embedding providers/models outside the verified raw-input OpenAI
+    /// `tiktoken` allowlist (`text-embedding-3-small`, `text-embedding-3-large`).
+    pub max_embedding_tokens: Option<u64> = .None
+    /// Optional explicit upper bound on chat-template / prompt framing overhead for verified tokenizers.
+    /// Does NOT bypass content-tokenizer verification on unverified/Unicode-normalizing models
+    /// (supply `max_input_tokens` for those models).
     pub max_prompt_framing_tokens: Option<u64> = .None
     /// Optional explicit upper bound on provider-injected tool-use system prompt framing overhead.
-    /// Required when tools are attached on any provider/model without a published closed-form tool-use
-    /// ceiling (including OpenAI, Gemini, Ollama, OpenAiCompatible, Custom, and unverified Anthropic models).
+    /// Required when tools are attached on verified tokenizers without a published closed-form
+    /// tool-use ceiling (e.g. OpenAI `gpt-4o`), unless `max_input_tokens` is supplied.
     pub max_tool_framing_tokens: Option<u64> = .None
-    /// Optional explicit total upper bound on embedding template/prefix framing overhead across inputs.
-    /// Required for any embedding provider/model not in `verified_embedding_framing_upper_bound`.
+    /// Optional explicit upper bound on embedding template/prefix framing overhead for verified
+    /// `tiktoken` embedding models. Does NOT bypass content-tokenizer verification on unverified
+    /// models (supply `max_embedding_tokens` for those models).
     pub max_embedding_framing_tokens: Option<u64> = .None
-    /// Optional explicit upper bound on provider-injected structured-output (`ResponseFormat.JsonSchema`)
-    /// prompt framing overhead. Required whenever `req.response_format` is `.JsonSchema` because
-    /// providers inject undocumented schema instructions beyond raw schema JSON bytes.
+    /// Optional explicit upper bound on provider-injected structured-output (`ResponseFormat.JsonObject`
+    /// or `ResponseFormat.JsonSchema`) framing overhead. Required whenever `req.response_format` is
+    /// `.JsonObject` or `.JsonSchema` unless total `max_input_tokens` is supplied.
     pub max_response_format_framing_tokens: Option<u64> = .None
     /// Optional additional headroom in basis points (`0` by default because UTF-8 byte length is
-    /// already a mathematical upper bound for byte-level BPE tokenizers).
+    /// already a mathematical upper bound for verified non-normalizing BPE tokenizers).
     pub extra_margin_bps: u64 = 0
 }
 
-/// Provable upper bound on byte-level BPE/SentencePiece tokens for any UTF-8 text: 1 token per UTF-8 byte.
+/// Provable upper bound on non-normalizing byte-level BPE tokens for any UTF-8 text: 1 token per UTF-8 byte.
 pub fn upper_bound_utf8_tokens(text: str) -> u64 {
     text.len()
+}
+
+/// Returns true iff every byte in `text` is pure 7-bit ASCII (`<= 0x7F`), where Unicode
+/// normalization forms (NFC/NFD/NFKC/NFKD) are mathematically the identity function.
+priv fn is_pure_ascii_str(text: str) -> bool {
+    for i in 0..text.len() {
+        if text.byte(i) >= 0x80u8 {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns true iff every tokenized text/name/tool/schema/filename string in `req` is pure ASCII (`<= 0x7F`).
+priv fn chat_request_text_is_pure_ascii(req: gw.core.CanonicalChatRequest) -> bool {
+    for msg in req.messages {
+        if msg.name is .Some(name) && !is_pure_ascii_str(name) {
+            return false
+        }
+        for part in msg.content {
+            match part {
+                .Text { text } => {
+                    if !is_pure_ascii_str(text) { return false }
+                }
+                .DocumentBase64 { filename, .. } => {
+                    if filename is .Some(fname) && !is_pure_ascii_str(fname) {
+                        return false
+                    }
+                }
+                .ToolCall { id, name, arguments_json } => {
+                    if !is_pure_ascii_str(id)
+                        || !is_pure_ascii_str(name)
+                        || !is_pure_ascii_str(arguments_json)
+                    {
+                        return false
+                    }
+                }
+                .ToolResult { tool_call_id, content, .. } => {
+                    if !is_pure_ascii_str(tool_call_id) || !is_pure_ascii_str(content) {
+                        return false
+                    }
+                }
+                .Reasoning { text, .. } => {
+                    if !is_pure_ascii_str(text) { return false }
+                }
+                .ImageUrl { .. } | .ImageBase64 { .. } | .AudioBase64 { .. } => ()
+            }
+        }
+    }
+    for tool in req.tools {
+        if !is_pure_ascii_str(tool.name) || !is_pure_ascii_str(tool.parameters_schema_json) {
+            return false
+        }
+        if tool.description is .Some(desc) && !is_pure_ascii_str(desc) {
+            return false
+        }
+    }
+    if req.tool_choice is .Some(.Function { name }) && !is_pure_ascii_str(name) {
+        return false
+    }
+    if req.response_format is .JsonSchema { name, schema_json, .. } {
+        if !is_pure_ascii_str(name) || !is_pure_ascii_str(schema_json) {
+            return false
+        }
+    }
+    true
+}
+
+/// Verification class for automatic `utf8_bytes` content bounding.
+@derive(Copy, Eq, Show)
+priv enum ContentTokenizerVerification {
+    /// Open-source `tiktoken` (`o200k_base` / `cl100k_base`) performs zero Unicode normalization,
+    /// so `utf8_bytes` is a strict mathematical upper bound for all valid UTF-8.
+    VerifiedNonNormalizingUtf8
+    /// Proprietary server-side tokenizer (Anthropic Claude): `utf8_bytes` is provably non-expanding
+    /// ONLY when all content bytes are pure ASCII (`<= 0x7F`).
+    VerifiedAsciiOnly
+    /// Unverified or Unicode-normalizing tokenizer (e.g. SentencePiece NFKC where `10x U+FDFA`
+    /// expands 30 UTF-8 bytes to 180 tokens): must fail closed without explicit `max_input_tokens`.
+    Unverified
+}
+
+priv fn classify_chat_content_tokenizer(
+    kind: gw.core.ProviderKind,
+    model: str,
+) -> ContentTokenizerVerification {
+    let m = std.text.ascii_lower_str(model.trim())
+    match kind {
+        .OpenAi => {
+            if is_verified_openai_chatml_model(m) {
+                .VerifiedNonNormalizingUtf8
+            } else {
+                .Unverified
+            }
+        }
+        .Anthropic => {
+            if is_verified_anthropic_claude4_model(m) || is_verified_anthropic_claude3_model(m) {
+                .VerifiedAsciiOnly
+            } else {
+                .Unverified
+            }
+        }
+        .Gemini | .Ollama | .OpenAiCompatible | .Custom { .. } => .Unverified
+    }
 }
 
 priv fn checked_add_bound(a: u64, b: u64) -> u64 fails { ReservationBoundError } {
@@ -805,14 +923,21 @@ pub fn verified_image_upper_bound(
 
 /// Builds mathematically conservative hard-cap `gw.core.ReservationBounds` for a `CanonicalChatRequest`.
 ///
-/// - Every text/JSON/tool/schema string is bounded by its UTF-8 byte length using checked `u64` math.
-/// - Automatic prompt framing applies ONLY to verified OpenAI ChatML and Anthropic Claude models
-///   (`verified_prompt_framing_upper_bound`); all other providers/models (Ollama, Gemini, OpenAiCompatible,
-///   Custom, unverified models) fail closed with `UnboundedPromptFraming` unless `options.max_prompt_framing_tokens`
-///   is supplied.
+/// - When `options.max_input_tokens` is `.Some(cap)`, `cap` is used as the explicit total upper bound
+///   covering all text, prompt framing, tool framing, and response-format tokens, while multimodal
+///   bounds (images, audio, documents) are still enforced separately and added with checked math.
+/// - When `options.max_input_tokens` is `.None`, automatic `utf8_bytes` content bounding applies ONLY
+///   to verified non-normalizing OpenAI `tiktoken` models (all UTF-8) and verified Anthropic Claude
+///   models on pure ASCII (`<= 0x7F`) requests. All unverified or Unicode-normalizing providers/models
+///   (`Ollama`, `Gemini`, `OpenAiCompatible`, `Custom`, unknown models, and non-ASCII Anthropic inputs)
+///   fail closed with `UnboundedTokenizerContent` even if `max_prompt_framing_tokens` is supplied.
 /// - Automatic tool-use framing applies ONLY to verified Anthropic models with published closed-form ceilings
-///   (`verified_tool_framing_upper_bound`); OpenAI, Gemini, Ollama, OpenAiCompatible, Custom, and unverified
-///   models with tools fail closed with `UnboundedToolFraming` unless `options.max_tool_framing_tokens` is supplied.
+///   (`verified_tool_framing_upper_bound`); OpenAI and all other models with tools, `tool_choice`, or
+///   `ToolCall`/`ToolResult` history fail closed with `UnboundedToolFraming` unless `max_tool_framing_tokens`
+///   or `max_input_tokens` is supplied.
+/// - Structured outputs (`ResponseFormat.JsonObject` and `ResponseFormat.JsonSchema`) fail closed with
+///   `UnboundedResponseFormatFraming` unless `options.max_response_format_framing_tokens` or
+///   `options.max_input_tokens` is supplied.
 /// - Automatic image caps apply ONLY to the explicit verified OpenAI vision snapshot allowlist
 ///   (`verified_image_upper_bound`), failing closed with `UnboundedMultimodalInput` otherwise.
 /// - Audio and document payloads ALWAYS require explicit `MultimodalUpperBounds` and fail closed when omitted.
@@ -821,99 +946,221 @@ pub fn build_hard_cap_reservation_bounds(
     kind: gw.core.ProviderKind,
     options: HardCapReservationOptions = HardCapReservationOptions {},
 ) -> gw.core.ReservationBounds fails { ReservationBoundError } {
-    let explicit_prompt_framing = options.max_prompt_framing_tokens
-    let auto_prompt_framing: Option<PromptFramingBounds> = match explicit_prompt_framing {
-        .Some(_) => .None
-        .None => {
-            let .Some(pf) = verified_prompt_framing_upper_bound(kind, req.model) else {
-                fail ReservationBoundError.UnboundedPromptFraming {
-                    message: "provider/model is not in the verified prompt-framing allowlist; supply options.max_prompt_framing_tokens",
-                }
-            }
-            .Some(pf)
-        }
-    }
-
-    let input_bound: u64 = match explicit_prompt_framing {
-        .Some(cap) => cap
-        .None => match auto_prompt_framing {
-            .Some(pf) => pf.request_overhead
-            .None => 0
-        }
-    }
     let image_units: u64 = 0
     let auto_image_tokens: u64 = 0
     let has_audio: bool = false
     let has_document: bool = false
     let has_tool_parts: bool = false
 
-    for msg in req.messages {
-        if auto_prompt_framing is .Some(pf) {
-            input_bound = checked_add_bound(input_bound, pf.per_message_overhead)?
-        }
-        if msg.name is .Some(name) {
-            if auto_prompt_framing is .Some(pf) {
-                input_bound = checked_add_bound(input_bound, pf.per_name_overhead)?
-            }
-            input_bound = checked_add_bound(input_bound, upper_bound_utf8_tokens(name))?
-        }
-        for part in msg.content {
-            match part {
-                .Text { text } => {
-                    input_bound = checked_add_bound(input_bound, upper_bound_utf8_tokens(text))?
-                }
-                .ImageUrl { detail, .. } => {
-                    image_units = checked_add_bound(image_units, 1)?
-                    if options.multimodal.max_image_tokens is .None {
-                        let .Some(img_cap) = verified_image_upper_bound(kind, req.model, detail) else {
-                            fail ReservationBoundError.UnboundedMultimodalInput {
-                                modality: "image",
-                                message: "provider/model is not in the verified vision upper-bound allowlist; supply multimodal.max_image_tokens",
+    let input_bound: u64 = match options.max_input_tokens {
+        .Some(explicit_total_text_in) => {
+            // Caller supplied verified total bound for all text/prompt/tool/response-format tokens;
+            // still inspect every content part to enforce multimodal bounds separately.
+            for msg in req.messages {
+                for part in msg.content {
+                    match part {
+                        .ImageUrl { detail, .. } => {
+                            image_units = checked_add_bound(image_units, 1)?
+                            if options.multimodal.max_image_tokens is .None {
+                                let .Some(img_cap) = verified_image_upper_bound(kind, req.model, detail) else {
+                                    fail ReservationBoundError.UnboundedMultimodalInput {
+                                        modality: "image",
+                                        message: "provider/model is not in the verified vision upper-bound allowlist; supply multimodal.max_image_tokens",
+                                    }
+                                }
+                                auto_image_tokens = checked_add_bound(auto_image_tokens, img_cap)?
                             }
                         }
-                        auto_image_tokens = checked_add_bound(auto_image_tokens, img_cap)?
-                    }
-                }
-                .ImageBase64 { .. } => {
-                    image_units = checked_add_bound(image_units, 1)?
-                    if options.multimodal.max_image_tokens is .None {
-                        let .Some(img_cap) = verified_image_upper_bound(kind, req.model, .High) else {
-                            fail ReservationBoundError.UnboundedMultimodalInput {
-                                modality: "image",
-                                message: "provider/model is not in the verified vision upper-bound allowlist; supply multimodal.max_image_tokens",
+                        .ImageBase64 { .. } => {
+                            image_units = checked_add_bound(image_units, 1)?
+                            if options.multimodal.max_image_tokens is .None {
+                                let .Some(img_cap) = verified_image_upper_bound(kind, req.model, .High) else {
+                                    fail ReservationBoundError.UnboundedMultimodalInput {
+                                        modality: "image",
+                                        message: "provider/model is not in the verified vision upper-bound allowlist; supply multimodal.max_image_tokens",
+                                    }
+                                }
+                                auto_image_tokens = checked_add_bound(auto_image_tokens, img_cap)?
                             }
                         }
-                        auto_image_tokens = checked_add_bound(auto_image_tokens, img_cap)?
+                        .AudioBase64 { .. } => {
+                            has_audio = true
+                        }
+                        .DocumentBase64 { .. } => {
+                            has_document = true
+                        }
+                        .Text { .. } | .ToolCall { .. } | .ToolResult { .. } | .Reasoning { .. } => ()
                     }
-                }
-                .AudioBase64 { .. } => {
-                    has_audio = true
-                }
-                .DocumentBase64 { filename, .. } => {
-                    has_document = true
-                    if filename is .Some(fname) {
-                        input_bound = checked_add_bound(input_bound, 4)?
-                        input_bound = checked_add_bound(input_bound, upper_bound_utf8_tokens(fname))?
-                    }
-                }
-                .ToolCall { id, name, arguments_json } => {
-                    has_tool_parts = true
-                    input_bound = checked_add_bound(input_bound, 16)?
-                    input_bound = checked_add_bound(input_bound, upper_bound_utf8_tokens(id))?
-                    input_bound = checked_add_bound(input_bound, upper_bound_utf8_tokens(name))?
-                    input_bound = checked_add_bound(input_bound, upper_bound_utf8_tokens(arguments_json))?
-                }
-                .ToolResult { tool_call_id, content, .. } => {
-                    has_tool_parts = true
-                    input_bound = checked_add_bound(input_bound, 12)?
-                    input_bound = checked_add_bound(input_bound, upper_bound_utf8_tokens(tool_call_id))?
-                    input_bound = checked_add_bound(input_bound, upper_bound_utf8_tokens(content))?
-                }
-                .Reasoning { text, .. } => {
-                    input_bound = checked_add_bound(input_bound, 4)?
-                    input_bound = checked_add_bound(input_bound, upper_bound_utf8_tokens(text))?
                 }
             }
+            explicit_total_text_in
+        }
+        .None => {
+            // Restrict automatic utf8_bytes content bounding strictly to verified non-expanding tokenizers.
+            match classify_chat_content_tokenizer(kind, req.model) {
+                .VerifiedNonNormalizingUtf8 => ()
+                .VerifiedAsciiOnly => {
+                    if !chat_request_text_is_pure_ascii(req) {
+                        fail ReservationBoundError.UnboundedTokenizerContent {
+                            message: "non-ASCII input on a proprietary tokenizer cannot be bounded by UTF-8 byte length; supply options.max_input_tokens",
+                        }
+                    }
+                }
+                .Unverified => {
+                    fail ReservationBoundError.UnboundedTokenizerContent {
+                        message: "provider/model tokenizer normalization is unverified (UTF-8 bytes are not a safe upper bound); supply options.max_input_tokens",
+                    }
+                }
+            }
+
+            let explicit_prompt_framing = options.max_prompt_framing_tokens
+            let auto_prompt_framing: Option<PromptFramingBounds> = match explicit_prompt_framing {
+                .Some(_) => .None
+                .None => {
+                    let .Some(pf) = verified_prompt_framing_upper_bound(kind, req.model) else {
+                        fail ReservationBoundError.UnboundedPromptFraming {
+                            message: "provider/model is not in the verified prompt-framing allowlist; supply options.max_input_tokens",
+                        }
+                    }
+                    .Some(pf)
+                }
+            }
+
+            let acc: u64 = match explicit_prompt_framing {
+                .Some(cap) => cap
+                .None => match auto_prompt_framing {
+                    .Some(pf) => pf.request_overhead
+                    .None => 0
+                }
+            }
+
+            for msg in req.messages {
+                if auto_prompt_framing is .Some(pf) {
+                    acc = checked_add_bound(acc, pf.per_message_overhead)?
+                }
+                if msg.name is .Some(name) {
+                    if auto_prompt_framing is .Some(pf) {
+                        acc = checked_add_bound(acc, pf.per_name_overhead)?
+                    }
+                    acc = checked_add_bound(acc, upper_bound_utf8_tokens(name))?
+                }
+                for part in msg.content {
+                    match part {
+                        .Text { text } => {
+                            acc = checked_add_bound(acc, upper_bound_utf8_tokens(text))?
+                        }
+                        .ImageUrl { detail, .. } => {
+                            image_units = checked_add_bound(image_units, 1)?
+                            if options.multimodal.max_image_tokens is .None {
+                                let .Some(img_cap) = verified_image_upper_bound(kind, req.model, detail) else {
+                                    fail ReservationBoundError.UnboundedMultimodalInput {
+                                        modality: "image",
+                                        message: "provider/model is not in the verified vision upper-bound allowlist; supply multimodal.max_image_tokens",
+                                    }
+                                }
+                                auto_image_tokens = checked_add_bound(auto_image_tokens, img_cap)?
+                            }
+                        }
+                        .ImageBase64 { .. } => {
+                            image_units = checked_add_bound(image_units, 1)?
+                            if options.multimodal.max_image_tokens is .None {
+                                let .Some(img_cap) = verified_image_upper_bound(kind, req.model, .High) else {
+                                    fail ReservationBoundError.UnboundedMultimodalInput {
+                                        modality: "image",
+                                        message: "provider/model is not in the verified vision upper-bound allowlist; supply multimodal.max_image_tokens",
+                                    }
+                                }
+                                auto_image_tokens = checked_add_bound(auto_image_tokens, img_cap)?
+                            }
+                        }
+                        .AudioBase64 { .. } => {
+                            has_audio = true
+                        }
+                        .DocumentBase64 { filename, .. } => {
+                            has_document = true
+                            if filename is .Some(fname) {
+                                acc = checked_add_bound(acc, 4)?
+                                acc = checked_add_bound(acc, upper_bound_utf8_tokens(fname))?
+                            }
+                        }
+                        .ToolCall { id, name, arguments_json } => {
+                            has_tool_parts = true
+                            acc = checked_add_bound(acc, 16)?
+                            acc = checked_add_bound(acc, upper_bound_utf8_tokens(id))?
+                            acc = checked_add_bound(acc, upper_bound_utf8_tokens(name))?
+                            acc = checked_add_bound(acc, upper_bound_utf8_tokens(arguments_json))?
+                        }
+                        .ToolResult { tool_call_id, content, .. } => {
+                            has_tool_parts = true
+                            acc = checked_add_bound(acc, 12)?
+                            acc = checked_add_bound(acc, upper_bound_utf8_tokens(tool_call_id))?
+                            acc = checked_add_bound(acc, upper_bound_utf8_tokens(content))?
+                        }
+                        .Reasoning { text, .. } => {
+                            acc = checked_add_bound(acc, 4)?
+                            acc = checked_add_bound(acc, upper_bound_utf8_tokens(text))?
+                        }
+                    }
+                }
+            }
+
+            if !req.tools.is_empty() || req.tool_choice.is_some() || has_tool_parts {
+                let base_tool_framing: u64 = match options.max_tool_framing_tokens {
+                    .Some(explicit) => explicit
+                    .None => {
+                        let .Some(verified) = verified_tool_framing_upper_bound(kind, req.model, req.tool_choice) else {
+                            fail ReservationBoundError.UnboundedToolFraming {
+                                message: "provider/model has no published closed-form tool-use framing ceiling; supply options.max_tool_framing_tokens or options.max_input_tokens",
+                            }
+                        }
+                        verified
+                    }
+                }
+                acc = checked_add_bound(acc, base_tool_framing)?
+                for tool in req.tools {
+                    acc = checked_add_bound(acc, 24)?
+                    acc = checked_add_bound(acc, upper_bound_utf8_tokens(tool.name))?
+                    if tool.description is .Some(desc) {
+                        acc = checked_add_bound(acc, upper_bound_utf8_tokens(desc))?
+                    }
+                    acc = checked_add_bound(acc, upper_bound_utf8_tokens(tool.parameters_schema_json))?
+                }
+            }
+
+            match req.tool_choice {
+                .Some(.Function { name }) => {
+                    acc = checked_add_bound(acc, 12)?
+                    acc = checked_add_bound(acc, upper_bound_utf8_tokens(name))?
+                }
+                .Some(.Required) | .Some(.Auto) | .Some(.None) => {
+                    acc = checked_add_bound(acc, 8)?
+                }
+                .None => ()
+            }
+
+            match req.response_format {
+                .Text => ()
+                .JsonObject => {
+                    let .Some(rf_framing) = options.max_response_format_framing_tokens else {
+                        fail ReservationBoundError.UnboundedResponseFormatFraming {
+                            message: "ResponseFormat.JsonObject injects provider-dependent framing; supply options.max_response_format_framing_tokens or options.max_input_tokens",
+                        }
+                    }
+                    acc = checked_add_bound(acc, rf_framing)?
+                }
+                .JsonSchema { name, schema_json, .. } => {
+                    let .Some(schema_framing) = options.max_response_format_framing_tokens else {
+                        fail ReservationBoundError.UnboundedResponseFormatFraming {
+                            message: "ResponseFormat.JsonSchema injects provider-dependent schema framing; supply options.max_response_format_framing_tokens or options.max_input_tokens",
+                        }
+                    }
+                    acc = checked_add_bound(acc, schema_framing)?
+                    acc = checked_add_bound(acc, upper_bound_utf8_tokens(name))?
+                    acc = checked_add_bound(acc, upper_bound_utf8_tokens(schema_json))?
+                }
+            }
+
+            acc
         }
     }
 
@@ -944,57 +1191,6 @@ pub fn build_hard_cap_reservation_bounds(
         input_bound = checked_add_bound(input_bound, doc_cap)?
     }
 
-    if !req.tools.is_empty() || req.tool_choice.is_some() || has_tool_parts {
-        let base_tool_framing: u64 = match options.max_tool_framing_tokens {
-            .Some(explicit) => explicit
-            .None => {
-                let .Some(verified) = verified_tool_framing_upper_bound(kind, req.model, req.tool_choice) else {
-                    fail ReservationBoundError.UnboundedToolFraming {
-                        message: "provider/model has no published closed-form tool-use framing ceiling; supply options.max_tool_framing_tokens",
-                    }
-                }
-                verified
-            }
-        }
-        input_bound = checked_add_bound(input_bound, base_tool_framing)?
-        for tool in req.tools {
-            input_bound = checked_add_bound(input_bound, 24)?
-            input_bound = checked_add_bound(input_bound, upper_bound_utf8_tokens(tool.name))?
-            if tool.description is .Some(desc) {
-                input_bound = checked_add_bound(input_bound, upper_bound_utf8_tokens(desc))?
-            }
-            input_bound = checked_add_bound(input_bound, upper_bound_utf8_tokens(tool.parameters_schema_json))?
-        }
-    }
-
-    match req.tool_choice {
-        .Some(.Function { name }) => {
-            input_bound = checked_add_bound(input_bound, 12)?
-            input_bound = checked_add_bound(input_bound, upper_bound_utf8_tokens(name))?
-        }
-        .Some(.Required) | .Some(.Auto) | .Some(.None) => {
-            input_bound = checked_add_bound(input_bound, 8)?
-        }
-        .None => ()
-    }
-
-    match req.response_format {
-        .Text => ()
-        .JsonObject => {
-            input_bound = checked_add_bound(input_bound, 16)?
-        }
-        .JsonSchema { name, schema_json, .. } => {
-            let .Some(schema_framing) = options.max_response_format_framing_tokens else {
-                fail ReservationBoundError.UnboundedPromptFraming {
-                    message: "ResponseFormat.JsonSchema injects provider-dependent schema framing; supply options.max_response_format_framing_tokens",
-                }
-            }
-            input_bound = checked_add_bound(input_bound, schema_framing)?
-            input_bound = checked_add_bound(input_bound, upper_bound_utf8_tokens(name))?
-            input_bound = checked_add_bound(input_bound, upper_bound_utf8_tokens(schema_json))?
-        }
-    }
-
     let final_in = apply_extra_margin_checked(input_bound, options.extra_margin_bps)?
     let final_audio_in = apply_extra_margin_checked(audio_in_bound, options.extra_margin_bps)?
     let max_out: Option<u64> = match req.max_output_tokens {
@@ -1018,35 +1214,42 @@ pub fn build_hard_cap_reservation_bounds(
 
 /// Builds mathematically conservative hard-cap `gw.core.ReservationBounds` for a `CanonicalEmbeddingRequest`.
 ///
-/// Uses the provable byte-level BPE upper bound (`utf8_bytes` + verified per-item framing) ONLY for
-/// verified raw-input OpenAI `text-embedding-3-*` models (`verified_embedding_framing_upper_bound`).
-/// Fails closed with `ReservationBoundError.UnboundedPromptFraming` for all other embedding providers
-/// and models unless `options.max_embedding_framing_tokens` is explicitly supplied.
+/// - When `options.max_embedding_tokens` is `.Some(cap)`, uses `cap` directly as the caller-verified
+///   total upper bound covering both embedding content and framing tokens.
+/// - When `options.max_embedding_tokens` is `.None`, allows automatic `utf8_bytes` bounding ONLY for
+///   verified non-normalizing OpenAI `tiktoken` (`cl100k_base`) embedding models (`text-embedding-3-small`,
+///   `text-embedding-3-large`). All other embedding providers/models fail closed with
+///   `ReservationBoundError.UnboundedTokenizerContent` even if `max_embedding_framing_tokens` is supplied.
 pub fn build_hard_cap_embedding_reservation_bounds(
     req: gw.core.CanonicalEmbeddingRequest,
     kind: gw.core.ProviderKind,
     options: HardCapReservationOptions = HardCapReservationOptions {},
 ) -> gw.core.ReservationBounds fails { ReservationBoundError } {
-    let total: u64 = match options.max_embedding_framing_tokens {
-        .Some(explicit) => {
-            let acc: u64 = explicit
-            for text in req.inputs {
-                acc = checked_add_bound(acc, upper_bound_utf8_tokens(text))?
-            }
-            acc
-        }
+    let total: u64 = match options.max_embedding_tokens {
+        .Some(explicit_total) => explicit_total
         .None => {
             let .Some(per_item_overhead) = verified_embedding_framing_upper_bound(kind, req.model) else {
-                fail ReservationBoundError.UnboundedPromptFraming {
-                    message: "embedding provider/model is not in the verified raw-input allowlist; supply options.max_embedding_framing_tokens",
+                fail ReservationBoundError.UnboundedTokenizerContent {
+                    message: "embedding provider/model tokenizer normalization is unverified (UTF-8 bytes are not a safe upper bound); supply options.max_embedding_tokens",
                 }
             }
-            let acc: u64 = 0
-            for text in req.inputs {
-                let item_bound = checked_add_bound(upper_bound_utf8_tokens(text), per_item_overhead)?
-                acc = checked_add_bound(acc, item_bound)?
+            match options.max_embedding_framing_tokens {
+                .Some(explicit_framing) => {
+                    let acc: u64 = explicit_framing
+                    for text in req.inputs {
+                        acc = checked_add_bound(acc, upper_bound_utf8_tokens(text))?
+                    }
+                    acc
+                }
+                .None => {
+                    let acc: u64 = 0
+                    for text in req.inputs {
+                        let item_bound = checked_add_bound(upper_bound_utf8_tokens(text), per_item_overhead)?
+                        acc = checked_add_bound(acc, item_bound)?
+                    }
+                    acc
+                }
             }
-            acc
         }
     }
     let final_emb = apply_extra_margin_checked(total, options.extra_margin_bps)?
