@@ -57,11 +57,11 @@ client = OpenAI(
 
 ## Security note
 
-Blood `0.0.23` is pre-alpha, and its built-in TLS and cryptography stacks (`std.crypto`, `pkg/tls`, `pkg/tls/io`, `pkg/http/tls`) are unaudited. This affects three boundaries:
+Blood `0.0.23` is pre-alpha. Its built-in TLS and cryptography stacks (`std.crypto`, `std.hash` BLAKE3, `pkg/tls`, `pkg/tls/io`, `pkg/http/tls`) are unaudited and are **not for production use**. Until audited Blood releases ship, production deployments must not depend on Blood's TLS or cryptography across any of these boundaries:
 
-1. **Inbound TLS.** Do not expose Blood's TLS listener directly to the public internet. Terminate inbound HTTPS behind a hardened reverse proxy such as Caddy, Nginx, or Envoy.
-2. **Outbound HTTPS upstreams.** Outbound TLS connections to provider APIs use Blood's unaudited TLS implementation. For production traffic requiring an audited TLS stack, route egress through a hardened forward proxy or service mesh sidecar.
-3. **PostgreSQL authentication and transport.** Connections made via `sql.pg` use Blood's unaudited cryptography for SCRAM-SHA-256 authentication and optional TLS. Isolate PostgreSQL on a trusted private network or tunnel it through an audited TLS proxy such as stunnel, Envoy, or a service mesh.
+1. **Inbound TLS.** Do not expose Blood's TLS listener directly to the public internet. Terminate inbound HTTPS at an audited reverse proxy (such as Caddy, Nginx, or Envoy) and forward to Blood Gateway over loopback or a trusted private link.
+2. **Outbound HTTPS upstreams.** Outbound HTTPS requests from Blood use Blood's unaudited TLS stack. A conventional HTTP `CONNECT` proxy only tunnels ciphertext and still runs Blood's client-side TLS. Replacing Blood's TLS for production egress requires terminating and originating TLS at an audited local egress gateway or service mesh sidecar (with Blood speaking plain HTTP over loopback to that sidecar), or waiting for audited Blood releases.
+3. **PostgreSQL authentication and transport.** Connections made via `sql.pg` run Blood's unaudited cryptography for SCRAM-SHA-256 authentication and optional TLS. Tunneling TCP through stunnel, Envoy, or a service mesh protects transport but still executes Blood's SCRAM implementation during authentication. For production deployments before an audited Blood release, isolate PostgreSQL on a trusted private network with non-SCRAM authentication boundaries enforced outside Blood's crypto (for example mutual-TLS proxy authentication or trusted local peer boundaries), use embedded SQLite, or wait for audited Blood releases.
 
 ## License
 
