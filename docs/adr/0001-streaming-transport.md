@@ -62,7 +62,7 @@ Auditing the locked Blood `0.0.23` `pkg/http` source revealed three concrete arc
 
 ## 4. Experimental Evidence
 
-All unit/integration tests (`53/53` passed, `0` lint findings) and live benchmarks were executed inside the locked Blood `0.0.23` Linux ARM64 container (`--ulimit nofile=65536:65536`, zero paid APIs, local controlled synthetic HTTP/SSE and TLS 1.3 upstreams). Every SSE stream validates `stream=<id>` ownership on every chunk, sequential `0..N-1` numbering, per-chunk FNV-1a payload checksums, and exactly one terminal `data: [DONE]` frame strictly after the final data chunk; benchmark and correctness runs propagate all worker, proxy, and upstream shard task errors and fail non-zero if `complete != true`.
+All workspace unit/integration tests (`87/87` passed, `0` lint findings) and live benchmarks were executed inside the locked Blood `0.0.23` Linux ARM64 container (`--ulimit nofile=65536:65536`, zero paid APIs, local controlled synthetic HTTP/SSE and TLS 1.3 upstreams). Every SSE stream validates `stream=<id>` ownership on every chunk, sequential `0..N-1` numbering, per-chunk FNV-1a payload checksums, and exactly one terminal `data: [DONE]` frame strictly after the final data chunk; benchmark and correctness runs propagate all worker, proxy, and upstream shard task errors and fail non-zero if `complete != true`.
 
 ### 4.1 Live 15-Point Correctness Matrix
 
