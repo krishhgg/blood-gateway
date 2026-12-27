@@ -2366,6 +2366,29 @@ pub fn OpenAiResponsesStreamDecoder.feed(
         }
         let doc = parse_upstream_doc(dec.provider, trimmed)?
         let root = doc.root()
+
+        // Unconditionally prioritize top-level non-null "error" and nested response.error
+        // BEFORE event-type dispatch so malformed/mixed terminal frames never decode as success.
+        if root.get("error") is .Some(err_v) && !err_v.is_null() {
+            let err_status = openai_error_status_from_node(err_v)
+            dec.finished = true
+            out.push(.ErrorEvent {
+                error: decode_openai_error(dec.provider, err_status, trimmed),
+            })
+            break
+        }
+        if root.get("response") is .Some(resp_v) && resp_v.is_object() {
+            if resp_v.get("error") is .Some(rerr_v) && !rerr_v.is_null() {
+                let err_status = openai_error_status_from_node(rerr_v)
+                let err_raw = doc_node_raw_str(resp_v)
+                dec.finished = true
+                out.push(.ErrorEvent {
+                    error: decode_openai_error(dec.provider, err_status, err_raw),
+                })
+                break
+            }
+        }
+
         let ev_type = match frame.event {
             .Some(ev) => ev
             .None => match root.get("type") {
@@ -2374,7 +2397,14 @@ pub fn OpenAiResponsesStreamDecoder.feed(
             }
         }
 
-        if ev_type == "response.created" {
+        if ev_type == "error" {
+            let err_status = openai_error_status_from_node(root)
+            dec.finished = true
+            out.push(.ErrorEvent {
+                error: decode_openai_error(dec.provider, err_status, trimmed),
+            })
+            break
+        } else if ev_type == "response.created" {
             if !dec.started {
                 let resp = match root.get("response") {
                     .Some(r) => r
@@ -2470,16 +2500,6 @@ pub fn OpenAiResponsesStreamDecoder.feed(
             }
             dec.finished = true
             out.push(.ResponseDone { finish_reason, usage: usage_opt })
-            break
-        } else if ev_type == "error" || (root.get("error") is .Some(ev_err) && !ev_err.is_null()) {
-            let err_status = match root.get("error") {
-                .Some(ev) => openai_error_status_from_node(ev)
-                .None => openai_error_status_from_node(root)
-            }
-            dec.finished = true
-            out.push(.ErrorEvent {
-                error: decode_openai_error(dec.provider, err_status, trimmed),
-            })
             break
         }
     }
@@ -3168,13 +3188,19 @@ pub fn OpenAiResponsesSseEncoder.encode_event(
         }
         .ErrorEvent { error } => {
             let mapped = error.to_openai_mapping()
+            let (err_code, err_message) = match error {
+                .UpstreamError { message: raw_msg, .. } => {
+                    openai_split_upstream_code_and_message(raw_msg, mapped.code)
+                }
+                _ => (mapped.code, mapped.message)
+            }
             let seq = responses_next_seq(mut enc)
             let w = std.json.Writer.with_capacity(256u64)
             w.begin_object()
             w.field_str("type", "error")
             w.field_u64("sequence_number", seq)
-            w.field_str("code", mapped.code)
-            w.field_str("message", mapped.message)
+            w.field_str("code", err_code)
+            w.field_str("message", err_message)
             match mapped.param {
                 .Some(p) => w.field_str("param", p)
                 .None => w.field_null("param")
@@ -3185,6 +3211,50 @@ pub fn OpenAiResponsesSseEncoder.encode_event(
         }
     }
     out.into_str_lossy()
+}
+
+priv fn openai_is_error_code_token(token: str) -> bool {
+    if token.is_empty() || token.len() > 64u64 {
+        return false
+    }
+    for i in 0..token.len() {
+        let b = token.byte(i)
+        let ok = (b >= 97u8 && b <= 122u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b >= 48u8 && b <= 57u8)
+            || b == 95u8
+            || b == 45u8
+            || b == 46u8
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn openai_split_upstream_code_and_message(raw_msg: str, default_code: str) -> (str, str) {
+    let owned = std.bytes.of_str(raw_msg)
+    let bytes = owned.view_of()
+    let sep_pos: Option<u64> = .None
+    if bytes.len >= 3u64 {
+        for i in 0..(bytes.len - 1u64) {
+            if bytes[i] == 58u8 && bytes[i + 1u64] == 32u8 {
+                sep_pos = .Some(i)
+                break
+            }
+        }
+    }
+    if sep_pos is .Some(pos) && pos > 0u64 {
+        let prefix = std.text.from_utf8_lossy(bytes[0..pos])
+        let rest = std.text.from_utf8_lossy(bytes[(pos + 2u64)..bytes.len])
+        if openai_is_error_code_token(prefix) && !rest.is_empty() {
+            return (prefix, rest)
+        }
+    }
+    if openai_is_error_code_token(raw_msg) {
+        return (raw_msg.clone(), raw_msg.clone())
+    }
+    (default_code.clone(), raw_msg.clone())
 }
 
 // ============================================================================
@@ -3620,6 +3690,55 @@ pub fn OpenAiStreamDecoder.feed(
             break
         }
 
+        // Pre-scan choice 0 for immediate terminal failure/cancellation finish_reason
+        // BEFORE emitting ResponseStart or any delta text/tool calls from this frame.
+        let choice0_pos: Option<u64> = .None
+        if root.get("choices") is .Some(choices) && choices.is_array() {
+            let cit = choices.elems()
+            let cpos: u64 = 0u64
+            while true {
+                let .Some(cand) = cit.next(choices) else { break }
+                let cidx: u64 = match cand.get("index") {
+                    .Some(iv) => iv.as_u64() ?? cpos
+                    .None => cpos
+                }
+                if cidx == 0u64 {
+                    choice0_pos = .Some(cpos)
+                    break
+                }
+                cpos += 1u64
+            }
+            if choice0_pos is .Some(p) && choices.at(p) is .Some(choice) {
+                if choice.get("finish_reason") is .Some(fr) && fr.as_str() is .Some(s) && !s.is_empty() {
+                    let mapped_fr = parse_openai_finish_reason(s)
+                    if mapped_fr is .Error {
+                        dec.emitted_done = true
+                        out.push(.ErrorEvent {
+                            error: gw.core.GatewayError.UpstreamError {
+                                provider: dec.provider.clone(),
+                                status: 502u16,
+                                message: "upstream stream failed with finish_reason '$s'",
+                                retryable: false,
+                            },
+                        })
+                        break
+                    }
+                    if mapped_fr is .Cancelled {
+                        dec.emitted_done = true
+                        out.push(.ErrorEvent {
+                            error: gw.core.GatewayError.UpstreamError {
+                                provider: dec.provider.clone(),
+                                status: 499u16,
+                                message: "upstream stream terminated with finish_reason '$s'",
+                                retryable: false,
+                            },
+                        })
+                        break
+                    }
+                }
+            }
+        }
+
         if !dec.started {
             let id = match root.get("id") {
                 .Some(v) => v.as_str() ?? "chatcmpl-stream"
@@ -3634,22 +3753,7 @@ pub fn OpenAiStreamDecoder.feed(
         }
 
         if root.get("choices") is .Some(choices) && choices.is_array() {
-            let cit = choices.elems()
-            let cpos: u64 = 0u64
-            let choice_pos: Option<u64> = .None
-            while true {
-                let .Some(cand) = cit.next(choices) else { break }
-                let cidx: u64 = match cand.get("index") {
-                    .Some(iv) => iv.as_u64() ?? cpos
-                    .None => cpos
-                }
-                if cidx == 0u64 {
-                    choice_pos = .Some(cpos)
-                    break
-                }
-                cpos += 1u64
-            }
-            if choice_pos is .Some(p) && choices.at(p) is .Some(choice) {
+            if choice0_pos is .Some(p) && choices.at(p) is .Some(choice) {
                 if choice.get("delta") is .Some(delta) && delta.is_object() {
                     let reasoning_opt: Option<str> = match delta.get("reasoning_content") {
                         .Some(v) => v.as_str()
