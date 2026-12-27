@@ -1,0 +1,301 @@
+namespace gw.core
+
+test "commit state enforces monotonic advancement and never retries after commit" {
+    assert CommitState.PreCommit.can_retry()
+    assert !CommitState.PreCommit.is_committed()
+    assert !CommitState.HeadersCommitted.can_retry()
+    assert CommitState.HeadersCommitted.is_committed()
+    assert !CommitState.BodyCommitted.can_retry()
+    assert CommitState.BodyCommitted.is_committed()
+
+    let h = CommitState.PreCommit.advance(.HeadersCommitted)?
+    assert h == .HeadersCommitted
+    let b = h.advance(.BodyCommitted)?
+    assert b == .BodyCommitted
+    assert CommitState.PreCommit.advance(.BodyCommitted)? == .BodyCommitted
+
+    // Backwards and idempotent re-transitions are rejected
+    assert (try CommitState.HeadersCommitted.advance(.PreCommit)).is_err()
+    assert (try CommitState.BodyCommitted.advance(.HeadersCommitted)).is_err()
+    assert (try CommitState.BodyCommitted.advance(.PreCommit)).is_err()
+    assert (try CommitState.PreCommit.advance(.PreCommit)).is_err()
+}
+
+test "attempt record tracks latencies, commit retry guard, and ambiguous billing" {
+    let rec = AttemptRecord {
+        attempt_id: AttemptId.from_str("att-1")?,
+        request_id: RequestId.from_str("req-1")?,
+        attempt_index: 0u32,
+        provider_id: ProviderId.from_str("openai")?,
+        deployment_id: "dep-us-east",
+        model: "gpt-4o",
+        started_ns: 1_000_000,
+        ttft_ns: .Some(1_450_000),
+        finished_ns: .Some(2_500_000),
+        http_status: .Some(200u16),
+        commit_state: .HeadersCommitted,
+        outcome: .Some(.Succeeded),
+        ambiguous_billing: false,
+    }
+    assert !rec.is_pre_commit()
+    assert !rec.can_retry()
+    assert rec.ttft_latency_ns() == .Some(450_000)
+    assert rec.duration_ns() == .Some(1_500_000)
+
+    // PreCommit with failed/in-flight outcome and clear billing may retry
+    let pre_err = AttemptRecord {
+        commit_state: .PreCommit,
+        ttft_ns: .Some(500),
+        finished_ns: .None,
+        outcome: .Some(.ProviderError),
+        ambiguous_billing: false,
+        ..rec.clone()
+    }
+    assert pre_err.is_pre_commit()
+    assert pre_err.can_retry()
+    assert pre_err.ttft_latency_ns() is .None
+    assert pre_err.duration_ns() is .None
+
+    let pre_inflight = AttemptRecord { outcome: .None, ..pre_err.clone() }
+    assert pre_inflight.can_retry()
+
+    // PreCommit with ambiguous billing, succeeded, disconnected, or cancelled must NOT retry
+    let pre_ambig = AttemptRecord { ambiguous_billing: true, ..pre_err.clone() }
+    assert pre_ambig.is_pre_commit()
+    assert !pre_ambig.can_retry()
+
+    let pre_succeeded = AttemptRecord { outcome: .Some(.Succeeded), ..pre_err.clone() }
+    assert pre_succeeded.is_pre_commit()
+    assert !pre_succeeded.can_retry()
+
+    let pre_disc = AttemptRecord { outcome: .Some(.ClientDisconnected), ..pre_err.clone() }
+    assert !pre_disc.can_retry()
+
+    let pre_cancel = AttemptRecord { outcome: .Some(.Cancelled), ..pre_err }
+    assert !pre_cancel.can_retry()
+}
+
+test "deadline policy validates positive ordered budgets" {
+    let def = DeadlinePolicy.default()
+    def.validate()?
+
+    assert (try DeadlinePolicy { connect_ms: 0, ..def }.validate()).is_err()
+    assert (try DeadlinePolicy { connect_ms: 40_000, ..def }.validate()).is_err()
+    assert (try DeadlinePolicy { ttft_ms: 400_000, ..def }.validate()).is_err()
+    assert (try DeadlinePolicy { idle_ms: 400_000, ..def }.validate()).is_err()
+}
+
+test "budget scope isolates tenants across identical project, user, and colon-delimited ids" {
+    let org_a = OrgId.from_str("org-a")?
+    let org_b = OrgId.from_str("org-b")?
+    let shared_proj = ProjectId.from_str("proj-default")?
+    let shared_user = UserId.from_str("user-1")?
+
+    let proj_a = BudgetScope.Project { org_id: org_a.clone(), project_id: shared_proj.clone() }
+    let proj_b = BudgetScope.Project { org_id: org_b.clone(), project_id: shared_proj.clone() }
+    assert proj_a != proj_b
+    assert proj_a.canonical_key() == "project/org-a/proj-default"
+    assert proj_b.canonical_key() == "project/org-b/proj-default"
+    assert proj_a.canonical_key() != proj_b.canonical_key()
+    assert proj_a.org_id().value() == "org-a"
+    assert proj_b.org_id().value() == "org-b"
+
+    let user_a = BudgetScope.User { org_id: org_a.clone(), user_id: shared_user.clone() }
+    let user_b = BudgetScope.User { org_id: org_b.clone(), user_id: shared_user.clone() }
+    assert user_a != user_b
+    assert user_a.canonical_key() == "user/org-a/user-1"
+    assert user_b.canonical_key() == "user/org-b/user-1"
+    assert user_a.canonical_key() != user_b.canonical_key()
+
+    let proj_user_a = BudgetScope.User {
+        org_id: org_a,
+        project_id: .Some(shared_proj),
+        user_id: shared_user,
+    }
+    assert proj_user_a != user_a
+    assert proj_user_a.canonical_key() == "project_user/org-a/proj-default/user-1"
+    assert proj_user_a.canonical_key() != user_a.canonical_key()
+
+    // IDs containing colons must still produce distinct canonical keys
+    let split_left = BudgetScope.Project {
+        org_id: OrgId.from_str("a:b")?,
+        project_id: ProjectId.from_str("c")?,
+    }
+    let split_right = BudgetScope.Project {
+        org_id: OrgId.from_str("a")?,
+        project_id: ProjectId.from_str("b:c")?,
+    }
+    assert split_left != split_right
+    assert split_left.canonical_key() == "project/a:b/c"
+    assert split_right.canonical_key() == "project/a/b:c"
+    assert split_left.canonical_key() != split_right.canonical_key()
+
+    // Distinct orgs with identical project IDs occupy distinct map slots
+    let ledger: Map<BudgetScope, i64> = Map.new()
+    ledger.insert(proj_a.clone(), 100)
+    ledger.insert(proj_b.clone(), 200)
+    assert ledger.get(proj_a)? == 100
+    assert ledger.get(proj_b)? == 200
+}
+
+test "budget account enforces hard caps, soft limits, and reservation state transitions" {
+    let org = OrgId.from_str("org-acme")?
+    let scope = BudgetScope.Org { org_id: org }
+    assert scope.kind_name() == "org"
+    assert scope.canonical_key() == "org/org-acme"
+
+    let acct = BudgetAccount {
+        scope: scope.clone(),
+        window: .Daily,
+        mode: .StrictTx,
+        period_key: "2026-12-26",
+        hard_limit: NanoUsd.from_dollars(10)?,
+        soft_limit: .Some(NanoUsd.from_dollars(8)?),
+        spent: NanoUsd.from_dollars(6)?,
+        reserved: NanoUsd.from_dollars(2)?,
+    }
+    acct.validate()?
+    assert acct.available()?.amount == 2_000_000_000
+    assert acct.can_reserve(NanoUsd.from_dollars(2)?)?
+    assert !acct.can_reserve(NanoUsd.from_nanos(2_000_000_001))?
+    assert acct.is_soft_limit_reached()?
+
+    let bad_soft = BudgetAccount { soft_limit: .Some(NanoUsd.from_dollars(11)?), ..acct.clone() }
+    let bad_soft_field = try {
+        bad_soft.validate()?
+        ""
+    } catch {
+        InvalidPolicyError { field, .. } => field
+        NegativeAmount { .. } => "negative"
+    }
+    assert bad_soft_field == "soft_limit"
+
+    let neg_spent = BudgetAccount { spent: NanoUsd.from_nanos(-5), ..acct }
+    let neg_spent_amt = try {
+        neg_spent.validate()?
+        0i64
+    } catch {
+        NegativeAmount { amount } => amount
+        InvalidPolicyError { .. } => 0i64
+    }
+    assert neg_spent_amt == -5
+
+    assert !ReservationState.Reserved.is_terminal()
+    assert ReservationState.Settled.is_terminal()
+    assert ReservationState.Released.is_terminal()
+    assert ReservationState.Expired.is_terminal()
+
+    assert ReservationState.Reserved.transition(.Settled)? == .Settled
+    assert ReservationState.Reserved.transition(.Released)? == .Released
+    assert ReservationState.Reserved.transition(.Expired)? == .Expired
+    assert (try ReservationState.Settled.transition(.Released)).is_err()
+    assert (try ReservationState.Released.transition(.Settled)).is_err()
+    assert (try ReservationState.Expired.transition(.Settled)).is_err()
+}
+
+test "budget lease, settlement, config snapshot checksum, and telemetry records" {
+    let org = OrgId.from_str("org-acme")?
+    let proj = ProjectId.from_str("proj-core")?
+    let scope = BudgetScope.Project { org_id: org.clone(), project_id: proj.clone() }
+    let lease = BudgetLease {
+        lease_id: LeaseId.from_str("lease-1")?,
+        scope: scope.clone(),
+        owner_shard: "worker-0",
+        generation: 3,
+        allocated: NanoUsd.from_dollars(5)?,
+        settled: NanoUsd.from_dollars(1)?,
+        expires_at_ms: 10_000,
+        period_key: "2026-12",
+    }
+    assert lease.remaining()?.amount == 4_000_000_000
+    assert !lease.is_expired(9_999)
+    assert lease.is_expired(10_000)
+    assert !lease.is_stale_generation(3)
+    assert lease.is_stale_generation(4)
+
+    let resv = BudgetReservation {
+        reservation_id: ReservationId.from_str("res-1")?,
+        request_id: RequestId.from_str("req-1")?,
+        scope,
+        period_key: "2026-12",
+        estimated_max: NanoUsd.from_cents(50)?,
+        state: .Reserved,
+        created_at_ms: 1_000,
+        expires_at_ms: 61_000,
+    }
+    let settlement = BudgetSettlement {
+        settlement_id: SettlementId.from_str("set-1")?,
+        reservation_id: resv.reservation_id.clone(),
+        actual: NanoUsd.from_cents(12)?,
+        conservative_charge: false,
+        settled_at_ms: 2_000,
+    }
+    assert settlement.reservation_id == resv.reservation_id
+
+    let good_meta = ConfigSnapshotMeta {
+        version: 1,
+        checksum_sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        loaded_at_ms: 1_000,
+    }
+    assert good_meta.is_valid_checksum()
+    let bad_meta = ConfigSnapshotMeta { checksum_sha256: "not-a-sha256", ..good_meta }
+    assert !bad_meta.is_valid_checksum()
+
+    let trace_id = TraceId.from_w3c_hex("4bf92f3577b34da6a3ce929d0e0e4736")?
+    let span_id = SpanId.from_w3c_hex("00f067aa0ba902b7")?
+    let tenant = TenantContext.virtual_key(
+        org,
+        .Some(proj),
+        .None,
+        VirtualKeyId.from_str("vk-1")?,
+        .None,
+    )
+    let trace = TraceRecord {
+        trace_id: trace_id.clone(),
+        request_id: RequestId.from_str("req-1")?,
+        tenant: tenant.clone(),
+        route_id: .Some(RouteId.from_str("route-chat")?),
+        provider_id: .Some(ProviderId.from_str("openai")?),
+        model: "gpt-4o",
+        started_at_ms: 1_000,
+        finished_at_ms: .Some(1_200),
+        ttft_ns: .Some(45_000_000),
+        latency_ns: .Some(200_000_000),
+        outcome: .Succeeded,
+        http_status: 200u16,
+        usage: TokenUsage { prompt_tokens: 100, completion_tokens: 50 },
+        cost: NanoUsd.from_nanos(750_000),
+        retention_class: .HotTelemetry,
+        redacted: true,
+    }
+    let span = SpanRecord {
+        span_id: span_id.clone(),
+        trace_id: trace_id.clone(),
+        tenant: tenant.clone(),
+        name: "upstream.attempt",
+        started_at_ms: 1_000,
+        finished_at_ms: .Some(1_200),
+        duration_ns: .Some(200_000_000),
+        outcome: .Some(.Succeeded),
+        retention_class: .AuditLedger,
+        redacted: true,
+    }
+    let tool = ToolCallRecord {
+        trace_id,
+        span_id,
+        tenant,
+        tool_call_id: "call_1",
+        tool_name: "search",
+        arguments_json: r#"{"query":"[REDACTED]"}"#,
+        result_content: .Some("ok"),
+        is_error: false,
+        started_at_ms: 1_050,
+        finished_at_ms: .Some(1_100),
+        retention_class: .RedactedPayload,
+        redacted: true,
+    }
+    assert trace.redacted && span.redacted && tool.redacted
+    assert trace.retention_class == .HotTelemetry
+    assert span.retention_class == .AuditLedger
+    assert tool.retention_class == .RedactedPayload
+}

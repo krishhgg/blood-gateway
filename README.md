@@ -2,22 +2,33 @@
 
 **One native binary for AI routing, observability, and evaluations.**
 
-Written in [Blood](https://blood-lang.org). Change one line (`base_url`) in your OpenAI, Anthropic, or Gemini SDK to get sub-millisecond proxying, multi-provider failover, streaming SSE at thousands of concurrent requests, live trace inspection, cost budgets, exact and semantic caching, and parallel evaluations with zero Python or Node runtime overhead.
+Written in [Blood](https://blood-lang.org). Today this repository contains the Blood `0.0.23` workspace baseline, the `gw.*` package graph, pure domain contracts in `gw.core` (typed IDs, exact checked nanoUSD money and pricing math, canonical AI request/response/stream/error models, and commit/budget/telemetry lifecycle records), locked Phase 1 dependencies, and reproducible offline and PostgreSQL 16 CI. The full v1.0 release is being built across phased PRs to deliver sub-millisecond proxying, multi-provider failover, streaming SSE at thousands of concurrent requests, live trace inspection, cost budgets, exact and semantic caching, and parallel evaluations with zero Python or Node runtime overhead.
 
-> **Status:** Active build-out toward v1.0. Baseline workspace and CLI are live; gateway, observability, evaluations, embedded dashboard, MCP server, SDKs, and public benchmarks are shipping in small reviewed PRs.
+> **Status:** Active build-out toward v1.0. Baseline workspace, CLI, domain contracts, and offline/PostgreSQL CI are live; config loading, persistence, provider protocol adapters, HTTP streaming proxy, observability, evaluations, embedded dashboard, MCP server, SDKs, and public benchmarks are shipping in small reviewed PRs.
 
 ## Quickstart
 
-Build the native binary with Blood `0.0.23`:
+Fetch locked dependencies, verify the workspace offline, and build the native binary with Blood `0.0.23`:
 
 ```sh
-blood check
-blood test
-blood build gateway.main -o ./bin/blood-gateway
+blood pkg fetch
+BLOOD_OFFLINE=1 blood pkg fetch --offline
+BLOOD_OFFLINE=1 blood check
+BLOOD_OFFLINE=1 blood test --frozen
+BLOOD_OFFLINE=1 blood lint --frozen
+BLOOD_OFFLINE=1 blood build gateway.main -o ./bin/blood-gateway --frozen
 ./bin/blood-gateway version
 ```
 
-Once the proxy server lands in Phase 3, switch any OpenAI-compatible client with one line:
+Once the proxy server lands in Phase 3, route any OpenAI-compatible client through Blood Gateway in passthrough mode by changing only `base_url` while keeping your existing `OPENAI_API_KEY` unchanged:
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://127.0.0.1:8787/v1")
+```
+
+To enforce gateway-issued virtual keys, tenant budgets, and RBAC instead of credential passthrough, pass a virtual key as `api_key`:
 
 ```python
 from openai import OpenAI
@@ -28,7 +39,7 @@ client = OpenAI(
 )
 ```
 
-## What Blood Gateway replaces
+## Planned v1.0 scope
 
 | Category | Capabilities |
 | --- | --- |
@@ -46,7 +57,11 @@ client = OpenAI(
 
 ## Security note
 
-Blood `0.0.23` is pre-alpha and its built-in TLS stack is unaudited. For public internet deployments, terminate inbound TLS behind a hardened reverse proxy (such as Caddy, Nginx, or Envoy) in front of Blood Gateway.
+Blood `0.0.23` is pre-alpha. Its built-in TLS and cryptography stacks (`std.crypto`, `std.hash` BLAKE3, `pkg/tls`, `pkg/tls/io`, `pkg/http/tls`) are unaudited and are **not for production use**. Until audited Blood releases ship, production deployments must not depend on Blood's TLS or cryptography across any of these boundaries:
+
+1. **Inbound TLS.** Do not expose Blood's TLS listener directly to the public internet. Terminate inbound HTTPS at an audited reverse proxy (such as Caddy, Nginx, or Envoy) and forward to Blood Gateway over loopback or a trusted private link.
+2. **Outbound HTTPS upstreams.** Outbound HTTPS requests from Blood use Blood's unaudited TLS stack. A conventional HTTP `CONNECT` proxy only tunnels ciphertext and still runs Blood's client-side TLS. Replacing Blood's TLS for production egress requires terminating and originating TLS at an audited local egress gateway or service mesh sidecar (with Blood speaking plain HTTP over loopback to that sidecar), or waiting for audited Blood releases.
+3. **PostgreSQL authentication and transport.** Connections made via `sql.pg` run Blood's unaudited cryptography for SCRAM-SHA-256 authentication and optional TLS. Tunneling TCP through stunnel, Envoy, or a service mesh protects transport but still executes Blood's SCRAM implementation during authentication. For production deployments before an audited Blood release, isolate PostgreSQL on a trusted private network with non-SCRAM authentication boundaries enforced outside Blood's crypto (for example mutual-TLS proxy authentication or trusted local peer boundaries), use embedded SQLite, or wait for audited Blood releases.
 
 ## License
 
