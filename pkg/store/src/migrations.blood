@@ -1,0 +1,1049 @@
+/// Dialect-safe versioned migrations for Blood Gateway state and telemetry schemas.
+///
+/// Uses Blood's first-party `sql.migrate` with explicit SQLite and PostgreSQL DDL scripts
+/// (never regex-rewriting DDL across dialects). State migrations occupy version 1 and
+/// telemetry migrations occupy version 2 so:
+/// - Two-file SQLite runs state v1 on `gateway-state.db` and telemetry v2 on `gateway-telemetry.db`.
+/// - Single-database PostgreSQL runs `migrate_all()` (v1 then v2) or `migrate_state()` then
+///   `migrate_telemetry()` against the same `schema_migrations` table with zero version collision.
+namespace gw.store
+
+/// Authoritative state schema DDL for embedded `bsqlite` (`gateway-state.db`).
+priv const SQLITE_STATE_V1_DDL: str = """
+CREATE TABLE IF NOT EXISTS orgs (
+    org_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS projects (
+    org_id TEXT NOT NULL,
+    project_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (org_id, project_id),
+    FOREIGN KEY (org_id) REFERENCES orgs(org_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS users (
+    org_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    email TEXT,
+    display_name TEXT NOT NULL,
+    role TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (org_id, user_id),
+    FOREIGN KEY (org_id) REFERENCES orgs(org_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS virtual_keys (
+    key_id TEXT PRIMARY KEY,
+    org_id TEXT NOT NULL,
+    project_id TEXT,
+    user_id TEXT,
+    name TEXT NOT NULL,
+    key_prefix TEXT NOT NULL,
+    key_hash_sha256 TEXT NOT NULL UNIQUE,
+    role TEXT NOT NULL,
+    rate_limit_rpm INTEGER,
+    rate_limit_tpm INTEGER,
+    max_concurrency INTEGER,
+    allowed_models_json TEXT NOT NULL DEFAULT '[]',
+    expires_at_ms INTEGER,
+    revoked_at_ms INTEGER,
+    created_at_ms INTEGER NOT NULL,
+    last_used_at_ms INTEGER,
+    FOREIGN KEY (org_id) REFERENCES orgs(org_id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_virtual_keys_prefix_hash
+    ON virtual_keys (key_prefix, key_hash_sha256);
+
+CREATE INDEX IF NOT EXISTS idx_virtual_keys_org
+    ON virtual_keys (org_id, revoked_at_ms);
+
+CREATE TABLE IF NOT EXISTS providers (
+    provider_id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    display_name TEXT NOT NULL,
+    base_url TEXT NOT NULL,
+    capabilities_json TEXT NOT NULL DEFAULT '{}',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    timeout_connect_ms INTEGER NOT NULL DEFAULT 5000,
+    timeout_ttft_ms INTEGER NOT NULL DEFAULT 30000,
+    timeout_idle_ms INTEGER NOT NULL DEFAULT 30000,
+    timeout_total_ms INTEGER NOT NULL DEFAULT 300000,
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS routes (
+    route_id TEXT PRIMARY KEY,
+    org_id TEXT,
+    project_id TEXT,
+    model_alias TEXT NOT NULL,
+    primary_provider_id TEXT NOT NULL,
+    primary_model TEXT NOT NULL,
+    fallback_targets_json TEXT NOT NULL DEFAULT '[]',
+    strategy TEXT NOT NULL DEFAULT 'priority',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL,
+    FOREIGN KEY (primary_provider_id) REFERENCES providers(provider_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_routes_org_alias
+    ON routes (org_id, model_alias, enabled);
+
+CREATE TABLE IF NOT EXISTS pricing_revisions (
+    revision_id TEXT PRIMARY KEY,
+    provider TEXT NOT NULL,
+    model TEXT NOT NULL,
+    effective_from_ms INTEGER NOT NULL,
+    input_per_million_nano INTEGER NOT NULL DEFAULT 0,
+    output_per_million_nano INTEGER NOT NULL DEFAULT 0,
+    cached_input_per_million_nano INTEGER NOT NULL DEFAULT 0,
+    reasoning_per_million_nano INTEGER NOT NULL DEFAULT 0,
+    image_per_unit_nano INTEGER NOT NULL DEFAULT 0,
+    audio_in_per_million_nano INTEGER NOT NULL DEFAULT 0,
+    audio_out_per_million_nano INTEGER NOT NULL DEFAULT 0,
+    embedding_per_million_nano INTEGER NOT NULL DEFAULT 0,
+    created_at_ms INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_pricing_provider_model_eff
+    ON pricing_revisions (provider, model, effective_from_ms);
+
+CREATE TABLE IF NOT EXISTS budget_accounts (
+    scope_key TEXT NOT NULL,
+    period_key TEXT NOT NULL,
+    org_id TEXT NOT NULL,
+    project_id TEXT,
+    user_id TEXT,
+    scope_kind TEXT NOT NULL,
+    budget_window TEXT NOT NULL,
+    budget_mode TEXT NOT NULL,
+    hard_cap_nano INTEGER NOT NULL CHECK (hard_cap_nano >= 0),
+    soft_cap_nano INTEGER CHECK (soft_cap_nano IS NULL OR (soft_cap_nano >= 0 AND soft_cap_nano <= hard_cap_nano)),
+    spent_nano INTEGER NOT NULL DEFAULT 0 CHECK (spent_nano >= 0),
+    reserved_nano INTEGER NOT NULL DEFAULT 0 CHECK (reserved_nano >= 0),
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (scope_key, period_key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_budget_accounts_org_period
+    ON budget_accounts (org_id, period_key);
+
+CREATE TABLE IF NOT EXISTS budget_reservations (
+    reservation_id TEXT PRIMARY KEY,
+    request_id TEXT NOT NULL,
+    org_id TEXT NOT NULL,
+    scope_keys TEXT NOT NULL,
+    period_key TEXT NOT NULL,
+    reserved_nano INTEGER NOT NULL CHECK (reserved_nano >= 0),
+    state TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL,
+    expires_at_ms INTEGER NOT NULL,
+    settled_at_ms INTEGER
+);
+
+CREATE INDEX IF NOT EXISTS idx_budget_reservations_request
+    ON budget_reservations (request_id);
+
+CREATE INDEX IF NOT EXISTS idx_budget_reservations_state_exp
+    ON budget_reservations (state, expires_at_ms);
+
+CREATE TABLE IF NOT EXISTS budget_reservation_scopes (
+    reservation_id TEXT NOT NULL,
+    scope_key TEXT NOT NULL,
+    period_key TEXT NOT NULL,
+    sort_order INTEGER NOT NULL,
+    PRIMARY KEY (reservation_id, scope_key, period_key),
+    FOREIGN KEY (reservation_id) REFERENCES budget_reservations(reservation_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS budget_leases (
+    lease_id TEXT PRIMARY KEY,
+    scope_key TEXT NOT NULL,
+    org_id TEXT NOT NULL,
+    owner_shard TEXT NOT NULL,
+    generation INTEGER NOT NULL CHECK (generation > 0),
+    allocated_nano INTEGER NOT NULL CHECK (allocated_nano >= 0),
+    settled_nano INTEGER NOT NULL DEFAULT 0 CHECK (settled_nano >= 0),
+    expires_at_ms INTEGER NOT NULL,
+    period_key TEXT NOT NULL,
+    state TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_budget_leases_scope_shard_gen
+    ON budget_leases (scope_key, period_key, owner_shard, generation);
+
+CREATE INDEX IF NOT EXISTS idx_budget_leases_state_exp
+    ON budget_leases (state, expires_at_ms);
+
+CREATE TABLE IF NOT EXISTS budget_settlements (
+    settlement_id TEXT PRIMARY KEY,
+    reservation_id TEXT NOT NULL,
+    actual_nano INTEGER NOT NULL CHECK (actual_nano >= 0),
+    reserved_nano INTEGER NOT NULL CHECK (reserved_nano >= 0),
+    overrun_nano INTEGER NOT NULL DEFAULT 0 CHECK (overrun_nano >= 0),
+    conservative_charge INTEGER NOT NULL DEFAULT 0,
+    created_at_ms INTEGER NOT NULL,
+    FOREIGN KEY (reservation_id) REFERENCES budget_reservations(reservation_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_budget_settlements_reservation
+    ON budget_settlements (reservation_id);
+
+CREATE TABLE IF NOT EXISTS cache_entries (
+    cache_key TEXT PRIMARY KEY,
+    org_id TEXT NOT NULL,
+    project_id TEXT NOT NULL DEFAULT '',
+    model TEXT NOT NULL,
+    cache_kind TEXT NOT NULL,
+    request_hash TEXT NOT NULL,
+    embedding_blob BLOB,
+    embedding_dims INTEGER NOT NULL DEFAULT 0,
+    response_body TEXT NOT NULL,
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    hit_count INTEGER NOT NULL DEFAULT 0,
+    created_at_ms INTEGER NOT NULL,
+    expires_at_ms INTEGER NOT NULL,
+    last_hit_at_ms INTEGER
+);
+
+CREATE INDEX IF NOT EXISTS idx_cache_entries_exact
+    ON cache_entries (org_id, project_id, model, cache_kind, request_hash);
+
+CREATE INDEX IF NOT EXISTS idx_cache_entries_expires
+    ON cache_entries (expires_at_ms);
+
+CREATE TABLE IF NOT EXISTS datasets (
+    dataset_id TEXT PRIMARY KEY,
+    org_id TEXT NOT NULL,
+    project_id TEXT,
+    name TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    version INTEGER NOT NULL DEFAULT 1,
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS dataset_items (
+    item_id TEXT PRIMARY KEY,
+    dataset_id TEXT NOT NULL,
+    org_id TEXT NOT NULL,
+    item_index INTEGER NOT NULL,
+    input_json TEXT NOT NULL,
+    expected_json TEXT,
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    created_at_ms INTEGER NOT NULL,
+    FOREIGN KEY (dataset_id) REFERENCES datasets(dataset_id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_dataset_items_dataset_idx
+    ON dataset_items (dataset_id, item_index);
+
+CREATE INDEX IF NOT EXISTS idx_dataset_items_org
+    ON dataset_items (org_id, dataset_id);
+
+CREATE TABLE IF NOT EXISTS prompts (
+    prompt_id TEXT PRIMARY KEY,
+    org_id TEXT NOT NULL,
+    project_id TEXT,
+    name TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS prompt_versions (
+    prompt_id TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    template_text TEXT NOT NULL,
+    variables_json TEXT NOT NULL DEFAULT '[]',
+    checksum_sha256 TEXT NOT NULL,
+    created_by TEXT,
+    created_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (prompt_id, version),
+    FOREIGN KEY (prompt_id) REFERENCES prompts(prompt_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS eval_runs (
+    eval_run_id TEXT PRIMARY KEY,
+    org_id TEXT NOT NULL,
+    project_id TEXT,
+    dataset_id TEXT NOT NULL,
+    prompt_id TEXT,
+    prompt_version INTEGER,
+    model TEXT NOT NULL,
+    status TEXT NOT NULL,
+    total_items INTEGER NOT NULL DEFAULT 0,
+    passed_items INTEGER NOT NULL DEFAULT 0,
+    failed_items INTEGER NOT NULL DEFAULT 0,
+    total_cost_nano INTEGER NOT NULL DEFAULT 0,
+    started_at_ms INTEGER NOT NULL,
+    finished_at_ms INTEGER,
+    metadata_json TEXT NOT NULL DEFAULT '{}'
+);
+
+CREATE INDEX IF NOT EXISTS idx_eval_runs_org_started
+    ON eval_runs (org_id, started_at_ms);
+
+CREATE TABLE IF NOT EXISTS eval_results (
+    result_id TEXT PRIMARY KEY,
+    eval_run_id TEXT NOT NULL,
+    item_id TEXT NOT NULL,
+    trace_id TEXT,
+    passed INTEGER NOT NULL DEFAULT 0,
+    score REAL NOT NULL DEFAULT 0.0,
+    output_json TEXT NOT NULL,
+    error_message TEXT,
+    latency_ns INTEGER NOT NULL DEFAULT 0,
+    cost_nano INTEGER NOT NULL DEFAULT 0,
+    created_at_ms INTEGER NOT NULL,
+    FOREIGN KEY (eval_run_id) REFERENCES eval_runs(eval_run_id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_eval_results_run
+    ON eval_results (eval_run_id, created_at_ms);
+
+CREATE TABLE IF NOT EXISTS fixtures (
+    fixture_id TEXT PRIMARY KEY,
+    org_id TEXT NOT NULL,
+    project_id TEXT,
+    name TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    model TEXT NOT NULL,
+    request_match_json TEXT NOT NULL,
+    response_payload TEXT NOT NULL,
+    is_sse INTEGER NOT NULL DEFAULT 0,
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_fixtures_org_provider_model
+    ON fixtures (org_id, provider, model);
+"""
+
+/// Authoritative state schema DDL for PostgreSQL 16.
+priv const POSTGRES_STATE_V1_DDL: str = """
+CREATE TABLE IF NOT EXISTS orgs (
+    org_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    created_at_ms BIGINT NOT NULL,
+    updated_at_ms BIGINT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS projects (
+    org_id TEXT NOT NULL REFERENCES orgs(org_id) ON DELETE CASCADE,
+    project_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    created_at_ms BIGINT NOT NULL,
+    updated_at_ms BIGINT NOT NULL,
+    PRIMARY KEY (org_id, project_id)
+);
+
+CREATE TABLE IF NOT EXISTS users (
+    org_id TEXT NOT NULL REFERENCES orgs(org_id) ON DELETE CASCADE,
+    user_id TEXT NOT NULL,
+    email TEXT,
+    display_name TEXT NOT NULL,
+    role TEXT NOT NULL,
+    created_at_ms BIGINT NOT NULL,
+    updated_at_ms BIGINT NOT NULL,
+    PRIMARY KEY (org_id, user_id)
+);
+
+CREATE TABLE IF NOT EXISTS virtual_keys (
+    key_id TEXT PRIMARY KEY,
+    org_id TEXT NOT NULL REFERENCES orgs(org_id) ON DELETE CASCADE,
+    project_id TEXT,
+    user_id TEXT,
+    name TEXT NOT NULL,
+    key_prefix TEXT NOT NULL,
+    key_hash_sha256 TEXT NOT NULL UNIQUE,
+    role TEXT NOT NULL,
+    rate_limit_rpm BIGINT,
+    rate_limit_tpm BIGINT,
+    max_concurrency BIGINT,
+    allowed_models_json TEXT NOT NULL DEFAULT '[]',
+    expires_at_ms BIGINT,
+    revoked_at_ms BIGINT,
+    created_at_ms BIGINT NOT NULL,
+    last_used_at_ms BIGINT
+);
+
+CREATE INDEX IF NOT EXISTS idx_virtual_keys_prefix_hash
+    ON virtual_keys (key_prefix, key_hash_sha256);
+
+CREATE INDEX IF NOT EXISTS idx_virtual_keys_org
+    ON virtual_keys (org_id, revoked_at_ms);
+
+CREATE TABLE IF NOT EXISTS providers (
+    provider_id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    display_name TEXT NOT NULL,
+    base_url TEXT NOT NULL,
+    capabilities_json TEXT NOT NULL DEFAULT '{}',
+    enabled BOOLEAN NOT NULL DEFAULT TRUE,
+    timeout_connect_ms BIGINT NOT NULL DEFAULT 5000,
+    timeout_ttft_ms BIGINT NOT NULL DEFAULT 30000,
+    timeout_idle_ms BIGINT NOT NULL DEFAULT 30000,
+    timeout_total_ms BIGINT NOT NULL DEFAULT 300000,
+    created_at_ms BIGINT NOT NULL,
+    updated_at_ms BIGINT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS routes (
+    route_id TEXT PRIMARY KEY,
+    org_id TEXT,
+    project_id TEXT,
+    model_alias TEXT NOT NULL,
+    primary_provider_id TEXT NOT NULL REFERENCES providers(provider_id),
+    primary_model TEXT NOT NULL,
+    fallback_targets_json TEXT NOT NULL DEFAULT '[]',
+    strategy TEXT NOT NULL DEFAULT 'priority',
+    enabled BOOLEAN NOT NULL DEFAULT TRUE,
+    created_at_ms BIGINT NOT NULL,
+    updated_at_ms BIGINT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_routes_org_alias
+    ON routes (org_id, model_alias, enabled);
+
+CREATE TABLE IF NOT EXISTS pricing_revisions (
+    revision_id TEXT PRIMARY KEY,
+    provider TEXT NOT NULL,
+    model TEXT NOT NULL,
+    effective_from_ms BIGINT NOT NULL,
+    input_per_million_nano BIGINT NOT NULL DEFAULT 0,
+    output_per_million_nano BIGINT NOT NULL DEFAULT 0,
+    cached_input_per_million_nano BIGINT NOT NULL DEFAULT 0,
+    reasoning_per_million_nano BIGINT NOT NULL DEFAULT 0,
+    image_per_unit_nano BIGINT NOT NULL DEFAULT 0,
+    audio_in_per_million_nano BIGINT NOT NULL DEFAULT 0,
+    audio_out_per_million_nano BIGINT NOT NULL DEFAULT 0,
+    embedding_per_million_nano BIGINT NOT NULL DEFAULT 0,
+    created_at_ms BIGINT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_pricing_provider_model_eff
+    ON pricing_revisions (provider, model, effective_from_ms);
+
+CREATE TABLE IF NOT EXISTS budget_accounts (
+    scope_key TEXT NOT NULL,
+    period_key TEXT NOT NULL,
+    org_id TEXT NOT NULL,
+    project_id TEXT,
+    user_id TEXT,
+    scope_kind TEXT NOT NULL,
+    budget_window TEXT NOT NULL,
+    budget_mode TEXT NOT NULL,
+    hard_cap_nano BIGINT NOT NULL CHECK (hard_cap_nano >= 0),
+    soft_cap_nano BIGINT CHECK (soft_cap_nano IS NULL OR (soft_cap_nano >= 0 AND soft_cap_nano <= hard_cap_nano)),
+    spent_nano BIGINT NOT NULL DEFAULT 0 CHECK (spent_nano >= 0),
+    reserved_nano BIGINT NOT NULL DEFAULT 0 CHECK (reserved_nano >= 0),
+    created_at_ms BIGINT NOT NULL,
+    updated_at_ms BIGINT NOT NULL,
+    PRIMARY KEY (scope_key, period_key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_budget_accounts_org_period
+    ON budget_accounts (org_id, period_key);
+
+CREATE TABLE IF NOT EXISTS budget_reservations (
+    reservation_id TEXT PRIMARY KEY,
+    request_id TEXT NOT NULL,
+    org_id TEXT NOT NULL,
+    scope_keys TEXT NOT NULL,
+    period_key TEXT NOT NULL,
+    reserved_nano BIGINT NOT NULL CHECK (reserved_nano >= 0),
+    state TEXT NOT NULL,
+    created_at_ms BIGINT NOT NULL,
+    expires_at_ms BIGINT NOT NULL,
+    settled_at_ms BIGINT
+);
+
+CREATE INDEX IF NOT EXISTS idx_budget_reservations_request
+    ON budget_reservations (request_id);
+
+CREATE INDEX IF NOT EXISTS idx_budget_reservations_state_exp
+    ON budget_reservations (state, expires_at_ms);
+
+CREATE TABLE IF NOT EXISTS budget_reservation_scopes (
+    reservation_id TEXT NOT NULL REFERENCES budget_reservations(reservation_id) ON DELETE CASCADE,
+    scope_key TEXT NOT NULL,
+    period_key TEXT NOT NULL,
+    sort_order BIGINT NOT NULL,
+    PRIMARY KEY (reservation_id, scope_key, period_key)
+);
+
+CREATE TABLE IF NOT EXISTS budget_leases (
+    lease_id TEXT PRIMARY KEY,
+    scope_key TEXT NOT NULL,
+    org_id TEXT NOT NULL,
+    owner_shard TEXT NOT NULL,
+    generation BIGINT NOT NULL CHECK (generation > 0),
+    allocated_nano BIGINT NOT NULL CHECK (allocated_nano >= 0),
+    settled_nano BIGINT NOT NULL DEFAULT 0 CHECK (settled_nano >= 0),
+    expires_at_ms BIGINT NOT NULL,
+    period_key TEXT NOT NULL,
+    state TEXT NOT NULL,
+    created_at_ms BIGINT NOT NULL,
+    updated_at_ms BIGINT NOT NULL
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_budget_leases_scope_shard_gen
+    ON budget_leases (scope_key, period_key, owner_shard, generation);
+
+CREATE INDEX IF NOT EXISTS idx_budget_leases_state_exp
+    ON budget_leases (state, expires_at_ms);
+
+CREATE TABLE IF NOT EXISTS budget_settlements (
+    settlement_id TEXT PRIMARY KEY,
+    reservation_id TEXT NOT NULL REFERENCES budget_reservations(reservation_id),
+    actual_nano BIGINT NOT NULL CHECK (actual_nano >= 0),
+    reserved_nano BIGINT NOT NULL CHECK (reserved_nano >= 0),
+    overrun_nano BIGINT NOT NULL DEFAULT 0 CHECK (overrun_nano >= 0),
+    conservative_charge BOOLEAN NOT NULL DEFAULT FALSE,
+    created_at_ms BIGINT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_budget_settlements_reservation
+    ON budget_settlements (reservation_id);
+
+CREATE TABLE IF NOT EXISTS cache_entries (
+    cache_key TEXT PRIMARY KEY,
+    org_id TEXT NOT NULL,
+    project_id TEXT NOT NULL DEFAULT '',
+    model TEXT NOT NULL,
+    cache_kind TEXT NOT NULL,
+    request_hash TEXT NOT NULL,
+    embedding_blob BYTEA,
+    embedding_dims BIGINT NOT NULL DEFAULT 0,
+    response_body TEXT NOT NULL,
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    hit_count BIGINT NOT NULL DEFAULT 0,
+    created_at_ms BIGINT NOT NULL,
+    expires_at_ms BIGINT NOT NULL,
+    last_hit_at_ms BIGINT
+);
+
+CREATE INDEX IF NOT EXISTS idx_cache_entries_exact
+    ON cache_entries (org_id, project_id, model, cache_kind, request_hash);
+
+CREATE INDEX IF NOT EXISTS idx_cache_entries_expires
+    ON cache_entries (expires_at_ms);
+
+CREATE TABLE IF NOT EXISTS datasets (
+    dataset_id TEXT PRIMARY KEY,
+    org_id TEXT NOT NULL,
+    project_id TEXT,
+    name TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    version BIGINT NOT NULL DEFAULT 1,
+    created_at_ms BIGINT NOT NULL,
+    updated_at_ms BIGINT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS dataset_items (
+    item_id TEXT PRIMARY KEY,
+    dataset_id TEXT NOT NULL REFERENCES datasets(dataset_id) ON DELETE CASCADE,
+    org_id TEXT NOT NULL,
+    item_index BIGINT NOT NULL,
+    input_json TEXT NOT NULL,
+    expected_json TEXT,
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    created_at_ms BIGINT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_dataset_items_dataset_idx
+    ON dataset_items (dataset_id, item_index);
+
+CREATE INDEX IF NOT EXISTS idx_dataset_items_org
+    ON dataset_items (org_id, dataset_id);
+
+CREATE TABLE IF NOT EXISTS prompts (
+    prompt_id TEXT PRIMARY KEY,
+    org_id TEXT NOT NULL,
+    project_id TEXT,
+    name TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    created_at_ms BIGINT NOT NULL,
+    updated_at_ms BIGINT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS prompt_versions (
+    prompt_id TEXT NOT NULL REFERENCES prompts(prompt_id) ON DELETE CASCADE,
+    version BIGINT NOT NULL,
+    template_text TEXT NOT NULL,
+    variables_json TEXT NOT NULL DEFAULT '[]',
+    checksum_sha256 TEXT NOT NULL,
+    created_by TEXT,
+    created_at_ms BIGINT NOT NULL,
+    PRIMARY KEY (prompt_id, version)
+);
+
+CREATE TABLE IF NOT EXISTS eval_runs (
+    eval_run_id TEXT PRIMARY KEY,
+    org_id TEXT NOT NULL,
+    project_id TEXT,
+    dataset_id TEXT NOT NULL,
+    prompt_id TEXT,
+    prompt_version BIGINT,
+    model TEXT NOT NULL,
+    status TEXT NOT NULL,
+    total_items BIGINT NOT NULL DEFAULT 0,
+    passed_items BIGINT NOT NULL DEFAULT 0,
+    failed_items BIGINT NOT NULL DEFAULT 0,
+    total_cost_nano BIGINT NOT NULL DEFAULT 0,
+    started_at_ms BIGINT NOT NULL,
+    finished_at_ms BIGINT,
+    metadata_json TEXT NOT NULL DEFAULT '{}'
+);
+
+CREATE INDEX IF NOT EXISTS idx_eval_runs_org_started
+    ON eval_runs (org_id, started_at_ms);
+
+CREATE TABLE IF NOT EXISTS eval_results (
+    result_id TEXT PRIMARY KEY,
+    eval_run_id TEXT NOT NULL REFERENCES eval_runs(eval_run_id) ON DELETE CASCADE,
+    item_id TEXT NOT NULL,
+    trace_id TEXT,
+    passed BOOLEAN NOT NULL DEFAULT FALSE,
+    score DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+    output_json TEXT NOT NULL,
+    error_message TEXT,
+    latency_ns BIGINT NOT NULL DEFAULT 0,
+    cost_nano BIGINT NOT NULL DEFAULT 0,
+    created_at_ms BIGINT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_eval_results_run
+    ON eval_results (eval_run_id, created_at_ms);
+
+CREATE TABLE IF NOT EXISTS fixtures (
+    fixture_id TEXT PRIMARY KEY,
+    org_id TEXT NOT NULL,
+    project_id TEXT,
+    name TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    model TEXT NOT NULL,
+    request_match_json TEXT NOT NULL,
+    response_payload TEXT NOT NULL,
+    is_sse BOOLEAN NOT NULL DEFAULT FALSE,
+    created_at_ms BIGINT NOT NULL,
+    updated_at_ms BIGINT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_fixtures_org_provider_model
+    ON fixtures (org_id, provider, model);
+"""
+
+/// Telemetry schema DDL for embedded `bsqlite` (`gateway-telemetry.db`).
+priv const SQLITE_TELEMETRY_V2_DDL: str = """
+CREATE TABLE IF NOT EXISTS traces (
+    trace_id TEXT PRIMARY KEY,
+    request_id TEXT NOT NULL UNIQUE,
+    org_id TEXT,
+    project_id TEXT,
+    user_id TEXT,
+    key_id TEXT,
+    session_id TEXT,
+    auth_mode TEXT NOT NULL,
+    route_id TEXT,
+    provider_id TEXT,
+    model TEXT NOT NULL,
+    started_at_ms INTEGER NOT NULL,
+    finished_at_ms INTEGER,
+    ttft_ns INTEGER,
+    latency_ns INTEGER,
+    outcome TEXT NOT NULL,
+    status_code INTEGER NOT NULL,
+    prompt_tokens INTEGER NOT NULL DEFAULT 0,
+    completion_tokens INTEGER NOT NULL DEFAULT 0,
+    cached_prompt_tokens INTEGER NOT NULL DEFAULT 0,
+    reasoning_tokens INTEGER NOT NULL DEFAULT 0,
+    audio_input_tokens INTEGER NOT NULL DEFAULT 0,
+    audio_output_tokens INTEGER NOT NULL DEFAULT 0,
+    image_units INTEGER NOT NULL DEFAULT 0,
+    embedding_tokens INTEGER NOT NULL DEFAULT 0,
+    usage_source TEXT NOT NULL,
+    cost_nano INTEGER NOT NULL DEFAULT 0,
+    retention_class TEXT NOT NULL,
+    redacted INTEGER NOT NULL DEFAULT 0,
+    request_payload TEXT,
+    response_payload TEXT,
+    payload_scrubbed INTEGER NOT NULL DEFAULT 0,
+    created_at_ms INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_traces_org_created
+    ON traces (org_id, created_at_ms);
+
+CREATE INDEX IF NOT EXISTS idx_traces_session
+    ON traces (session_id);
+
+CREATE INDEX IF NOT EXISTS idx_traces_provider_model
+    ON traces (provider_id, model);
+
+CREATE INDEX IF NOT EXISTS idx_traces_status
+    ON traces (status_code);
+
+CREATE INDEX IF NOT EXISTS idx_traces_created
+    ON traces (created_at_ms);
+
+CREATE TABLE IF NOT EXISTS spans (
+    span_id TEXT PRIMARY KEY,
+    trace_id TEXT NOT NULL,
+    parent_span_id TEXT,
+    org_id TEXT,
+    project_id TEXT,
+    user_id TEXT,
+    key_id TEXT,
+    session_id TEXT,
+    auth_mode TEXT NOT NULL,
+    name TEXT NOT NULL,
+    started_at_ms INTEGER NOT NULL,
+    finished_at_ms INTEGER,
+    duration_ns INTEGER,
+    outcome TEXT,
+    attributes_json TEXT NOT NULL DEFAULT '{}',
+    retention_class TEXT NOT NULL,
+    redacted INTEGER NOT NULL DEFAULT 0,
+    payload_scrubbed INTEGER NOT NULL DEFAULT 0,
+    created_at_ms INTEGER NOT NULL,
+    FOREIGN KEY (trace_id) REFERENCES traces(trace_id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_spans_trace
+    ON spans (trace_id);
+
+CREATE INDEX IF NOT EXISTS idx_spans_org_created
+    ON spans (org_id, created_at_ms);
+
+CREATE TABLE IF NOT EXISTS attempts (
+    attempt_id TEXT PRIMARY KEY,
+    trace_id TEXT NOT NULL,
+    request_id TEXT NOT NULL,
+    org_id TEXT,
+    attempt_index INTEGER NOT NULL,
+    provider_id TEXT NOT NULL,
+    deployment_id TEXT NOT NULL,
+    model TEXT NOT NULL,
+    started_ns INTEGER NOT NULL,
+    ttft_ns INTEGER,
+    finished_ns INTEGER,
+    status_code INTEGER,
+    commit_state TEXT NOT NULL,
+    outcome TEXT,
+    ambiguous_billing INTEGER NOT NULL DEFAULT 0,
+    created_at_ms INTEGER NOT NULL,
+    FOREIGN KEY (trace_id) REFERENCES traces(trace_id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_attempts_trace
+    ON attempts (trace_id);
+
+CREATE INDEX IF NOT EXISTS idx_attempts_provider_model
+    ON attempts (provider_id, model);
+
+CREATE TABLE IF NOT EXISTS tool_calls (
+    trace_id TEXT NOT NULL,
+    span_id TEXT NOT NULL,
+    tool_call_id TEXT NOT NULL,
+    org_id TEXT,
+    project_id TEXT,
+    user_id TEXT,
+    key_id TEXT,
+    session_id TEXT,
+    auth_mode TEXT NOT NULL,
+    tool_name TEXT NOT NULL,
+    arguments_json TEXT NOT NULL DEFAULT '{}',
+    result_content TEXT,
+    is_error INTEGER NOT NULL DEFAULT 0,
+    started_at_ms INTEGER NOT NULL,
+    finished_at_ms INTEGER,
+    retention_class TEXT NOT NULL,
+    redacted INTEGER NOT NULL DEFAULT 0,
+    payload_scrubbed INTEGER NOT NULL DEFAULT 0,
+    created_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (trace_id, span_id, tool_call_id),
+    FOREIGN KEY (trace_id) REFERENCES traces(trace_id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_tool_calls_trace
+    ON tool_calls (trace_id);
+
+CREATE INDEX IF NOT EXISTS idx_tool_calls_org_created
+    ON tool_calls (org_id, created_at_ms);
+
+CREATE INDEX IF NOT EXISTS idx_tool_calls_session
+    ON tool_calls (session_id);
+
+CREATE TABLE IF NOT EXISTS usage_rollups (
+    bucket_start_ms INTEGER NOT NULL,
+    granularity TEXT NOT NULL,
+    org_id TEXT NOT NULL,
+    project_id TEXT NOT NULL DEFAULT '',
+    provider_id TEXT NOT NULL DEFAULT '',
+    model TEXT NOT NULL,
+    request_count INTEGER NOT NULL DEFAULT 0,
+    error_count INTEGER NOT NULL DEFAULT 0,
+    prompt_tokens INTEGER NOT NULL DEFAULT 0,
+    completion_tokens INTEGER NOT NULL DEFAULT 0,
+    cached_prompt_tokens INTEGER NOT NULL DEFAULT 0,
+    reasoning_tokens INTEGER NOT NULL DEFAULT 0,
+    total_cost_nano INTEGER NOT NULL DEFAULT 0,
+    total_latency_ns INTEGER NOT NULL DEFAULT 0,
+    updated_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (bucket_start_ms, granularity, org_id, project_id, provider_id, model)
+);
+
+CREATE INDEX IF NOT EXISTS idx_usage_rollups_org_gran_bucket
+    ON usage_rollups (org_id, granularity, bucket_start_ms);
+"""
+
+/// Telemetry schema DDL for PostgreSQL 16.
+priv const POSTGRES_TELEMETRY_V2_DDL: str = """
+CREATE TABLE IF NOT EXISTS traces (
+    trace_id TEXT PRIMARY KEY,
+    request_id TEXT NOT NULL UNIQUE,
+    org_id TEXT,
+    project_id TEXT,
+    user_id TEXT,
+    key_id TEXT,
+    session_id TEXT,
+    auth_mode TEXT NOT NULL,
+    route_id TEXT,
+    provider_id TEXT,
+    model TEXT NOT NULL,
+    started_at_ms BIGINT NOT NULL,
+    finished_at_ms BIGINT,
+    ttft_ns BIGINT,
+    latency_ns BIGINT,
+    outcome TEXT NOT NULL,
+    status_code BIGINT NOT NULL,
+    prompt_tokens BIGINT NOT NULL DEFAULT 0,
+    completion_tokens BIGINT NOT NULL DEFAULT 0,
+    cached_prompt_tokens BIGINT NOT NULL DEFAULT 0,
+    reasoning_tokens BIGINT NOT NULL DEFAULT 0,
+    audio_input_tokens BIGINT NOT NULL DEFAULT 0,
+    audio_output_tokens BIGINT NOT NULL DEFAULT 0,
+    image_units BIGINT NOT NULL DEFAULT 0,
+    embedding_tokens BIGINT NOT NULL DEFAULT 0,
+    usage_source TEXT NOT NULL,
+    cost_nano BIGINT NOT NULL DEFAULT 0,
+    retention_class TEXT NOT NULL,
+    redacted BOOLEAN NOT NULL DEFAULT FALSE,
+    request_payload TEXT,
+    response_payload TEXT,
+    payload_scrubbed BOOLEAN NOT NULL DEFAULT FALSE,
+    created_at_ms BIGINT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_traces_org_created
+    ON traces (org_id, created_at_ms);
+
+CREATE INDEX IF NOT EXISTS idx_traces_session
+    ON traces (session_id);
+
+CREATE INDEX IF NOT EXISTS idx_traces_provider_model
+    ON traces (provider_id, model);
+
+CREATE INDEX IF NOT EXISTS idx_traces_status
+    ON traces (status_code);
+
+CREATE INDEX IF NOT EXISTS idx_traces_created
+    ON traces (created_at_ms);
+
+CREATE TABLE IF NOT EXISTS spans (
+    span_id TEXT PRIMARY KEY,
+    trace_id TEXT NOT NULL REFERENCES traces(trace_id) ON DELETE CASCADE,
+    parent_span_id TEXT,
+    org_id TEXT,
+    project_id TEXT,
+    user_id TEXT,
+    key_id TEXT,
+    session_id TEXT,
+    auth_mode TEXT NOT NULL,
+    name TEXT NOT NULL,
+    started_at_ms BIGINT NOT NULL,
+    finished_at_ms BIGINT,
+    duration_ns BIGINT,
+    outcome TEXT,
+    attributes_json TEXT NOT NULL DEFAULT '{}',
+    retention_class TEXT NOT NULL,
+    redacted BOOLEAN NOT NULL DEFAULT FALSE,
+    payload_scrubbed BOOLEAN NOT NULL DEFAULT FALSE,
+    created_at_ms BIGINT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_spans_trace
+    ON spans (trace_id);
+
+CREATE INDEX IF NOT EXISTS idx_spans_org_created
+    ON spans (org_id, created_at_ms);
+
+CREATE TABLE IF NOT EXISTS attempts (
+    attempt_id TEXT PRIMARY KEY,
+    trace_id TEXT NOT NULL REFERENCES traces(trace_id) ON DELETE CASCADE,
+    request_id TEXT NOT NULL,
+    org_id TEXT,
+    attempt_index BIGINT NOT NULL,
+    provider_id TEXT NOT NULL,
+    deployment_id TEXT NOT NULL,
+    model TEXT NOT NULL,
+    started_ns BIGINT NOT NULL,
+    ttft_ns BIGINT,
+    finished_ns BIGINT,
+    status_code BIGINT,
+    commit_state TEXT NOT NULL,
+    outcome TEXT,
+    ambiguous_billing BOOLEAN NOT NULL DEFAULT FALSE,
+    created_at_ms BIGINT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_attempts_trace
+    ON attempts (trace_id);
+
+CREATE INDEX IF NOT EXISTS idx_attempts_provider_model
+    ON attempts (provider_id, model);
+
+CREATE TABLE IF NOT EXISTS tool_calls (
+    trace_id TEXT NOT NULL REFERENCES traces(trace_id) ON DELETE CASCADE,
+    span_id TEXT NOT NULL,
+    tool_call_id TEXT NOT NULL,
+    org_id TEXT,
+    project_id TEXT,
+    user_id TEXT,
+    key_id TEXT,
+    session_id TEXT,
+    auth_mode TEXT NOT NULL,
+    tool_name TEXT NOT NULL,
+    arguments_json TEXT NOT NULL DEFAULT '{}',
+    result_content TEXT,
+    is_error BOOLEAN NOT NULL DEFAULT FALSE,
+    started_at_ms BIGINT NOT NULL,
+    finished_at_ms BIGINT,
+    retention_class TEXT NOT NULL,
+    redacted BOOLEAN NOT NULL DEFAULT FALSE,
+    payload_scrubbed BOOLEAN NOT NULL DEFAULT FALSE,
+    created_at_ms BIGINT NOT NULL,
+    PRIMARY KEY (trace_id, span_id, tool_call_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_tool_calls_trace
+    ON tool_calls (trace_id);
+
+CREATE INDEX IF NOT EXISTS idx_tool_calls_org_created
+    ON tool_calls (org_id, created_at_ms);
+
+CREATE INDEX IF NOT EXISTS idx_tool_calls_session
+    ON tool_calls (session_id);
+
+CREATE TABLE IF NOT EXISTS usage_rollups (
+    bucket_start_ms BIGINT NOT NULL,
+    granularity TEXT NOT NULL,
+    org_id TEXT NOT NULL,
+    project_id TEXT NOT NULL DEFAULT '',
+    provider_id TEXT NOT NULL DEFAULT '',
+    model TEXT NOT NULL,
+    request_count BIGINT NOT NULL DEFAULT 0,
+    error_count BIGINT NOT NULL DEFAULT 0,
+    prompt_tokens BIGINT NOT NULL DEFAULT 0,
+    completion_tokens BIGINT NOT NULL DEFAULT 0,
+    cached_prompt_tokens BIGINT NOT NULL DEFAULT 0,
+    reasoning_tokens BIGINT NOT NULL DEFAULT 0,
+    total_cost_nano BIGINT NOT NULL DEFAULT 0,
+    total_latency_ns BIGINT NOT NULL DEFAULT 0,
+    updated_at_ms BIGINT NOT NULL,
+    PRIMARY KEY (bucket_start_ms, granularity, org_id, project_id, provider_id, model)
+);
+
+CREATE INDEX IF NOT EXISTS idx_usage_rollups_org_gran_bucket
+    ON usage_rollups (org_id, granularity, bucket_start_ms);
+"""
+
+/// Returns the ordered forward-only state migrations for `dialect`.
+pub fn state_migrations(dialect: sql.Dialect) -> Vec<sql.Migration> fails { Error } {
+    match dialect {
+        .Sqlite => [
+            sql.Migration {
+                version: 1i64,
+                name: "gw_state_v1_sqlite",
+                up: SQLITE_STATE_V1_DDL,
+            },
+        ]
+        .Postgres => [
+            sql.Migration {
+                version: 1i64,
+                name: "gw_state_v1_postgres",
+                up: POSTGRES_STATE_V1_DDL,
+            },
+        ]
+        other => fail Error.UnsupportedDialect { dialect: other, operation: "state_migrations" }
+    }
+}
+
+/// Returns the ordered forward-only telemetry migrations for `dialect`.
+pub fn telemetry_migrations(dialect: sql.Dialect) -> Vec<sql.Migration> fails { Error } {
+    match dialect {
+        .Sqlite => [
+            sql.Migration {
+                version: 2i64,
+                name: "gw_telemetry_v2_sqlite",
+                up: SQLITE_TELEMETRY_V2_DDL,
+            },
+        ]
+        .Postgres => [
+            sql.Migration {
+                version: 2i64,
+                name: "gw_telemetry_v2_postgres",
+                up: POSTGRES_TELEMETRY_V2_DDL,
+            },
+        ]
+        other => fail Error.UnsupportedDialect { dialect: other, operation: "telemetry_migrations" }
+    }
+}
+
+/// Returns the combined ordered state + telemetry migrations for a single shared database.
+pub fn all_migrations(dialect: sql.Dialect) -> Vec<sql.Migration> fails { Error } {
+    let out = state_migrations(dialect)?
+    let tel = telemetry_migrations(dialect)?
+    for m in move tel {
+        out.push(move m)
+    }
+    out
+}
+
+/// Applies all pending state schema migrations to the active `sql.Db`.
+pub fn migrate_state() -> u64 needs { sql.Db } fails { Error } {
+    let migs = state_migrations(sql.Db.dialect())?
+    sql.migrate(migs.view_of()) catch {
+        err => fail map_sql_error(err, "migrate_state")
+    }
+}
+
+/// Applies all pending telemetry schema migrations to the active `sql.Db`.
+pub fn migrate_telemetry() -> u64 needs { sql.Db } fails { Error } {
+    let migs = telemetry_migrations(sql.Db.dialect())?
+    sql.migrate(migs.view_of()) catch {
+        err => fail map_sql_error(err, "migrate_telemetry")
+    }
+}
+
+/// Applies all pending state and telemetry migrations to a single shared `sql.Db`.
+pub fn migrate_all() -> u64 needs { sql.Db } fails { Error } {
+    let migs = all_migrations(sql.Db.dialect())?
+    sql.migrate(migs.view_of()) catch {
+        err => fail map_sql_error(err, "migrate_all")
+    }
+}

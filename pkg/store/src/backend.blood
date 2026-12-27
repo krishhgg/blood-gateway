@@ -1,0 +1,921 @@
+/// Backend configuration, error taxonomy, two-file SQLite durability enforcement,
+/// and PostgreSQL pool lifecycle helpers for `gw.store`.
+namespace gw.store
+
+/// Default SQLite busy timeout in milliseconds.
+pub const DEFAULT_SQLITE_BUSY_MS: u64 = 5_000u64
+
+/// Default number of WAL reader connections for `gateway-telemetry.db`.
+pub const DEFAULT_TELEMETRY_READERS: u64 = 4u64
+
+/// Default per-connection prepared-statement LRU cache size.
+pub const DEFAULT_STMT_CACHE_CAP: u64 = 64u64
+
+/// SQLite `PRAGMA synchronous` value for `NORMAL` durability (telemetry DB).
+pub const SQLITE_SYNC_NORMAL: i64 = 1i64
+
+/// SQLite `PRAGMA synchronous` value for `FULL` durability (authoritative state DB).
+pub const SQLITE_SYNC_FULL: i64 = 2i64
+
+/// Structured storage error returned across all `gw.store` operations.
+@derive(Eq, Show)
+pub enum Error {
+    Sql { error: sql.Error, context: str }
+    DurabilityCheckFailed { expected: str, actual: str, path: str }
+    InvalidConfig { field: str, message: str }
+    BudgetExceeded { scope_key: str, period_key: str, requested_nano: i64 }
+    BudgetNotFound { scope_key: str, period_key: str }
+    BudgetConflict { message: str }
+    InvalidAmount { amount: i64, message: str }
+    ReservationNotFound { reservation_id: str }
+    ReservationAlreadySettled { reservation_id: str }
+    ReservationNotActive { reservation_id: str, state: str }
+    SettlementConflict { settlement_id: str, message: str }
+    LeaseNotFound { lease_id: str }
+    LeaseExpired { lease_id: str, expires_at_ms: i64, now_ms: i64 }
+    StaleGeneration { lease_id: str, expected_min: u64, actual: u64 }
+    LeaseBudgetExceeded { lease_id: str, remaining_nano: i64, requested_nano: i64 }
+    LeaseNotActive { lease_id: str, state: str }
+    NotFound { entity: str, id: str }
+    AlreadyExists { entity: str, id: str }
+    TenantConflict { entity: str, id: str }
+    ArithmeticOverflow { operation: str, scope_key: str }
+    InvalidData { field: str, message: str }
+    UnsupportedDialect { dialect: sql.Dialect, operation: str }
+}
+
+/// Converts an `Error` into the canonical `gw.core.GatewayError` taxonomy.
+pub fn Error.to_gateway_error(err: Error) -> gw.core.GatewayError {
+    match err {
+        .BudgetExceeded { scope_key, period_key, requested_nano } => {
+            gw.core.GatewayError.BudgetExceeded {
+                message: "request of ${requested_nano} nanoUSD exceeds hard cap for period '$period_key'",
+                scope: scope_key.clone(),
+            }
+        }
+        .TenantConflict { entity, id } => {
+            gw.core.GatewayError.Forbidden {
+                message: "cross-tenant ownership conflict on $entity '$id'",
+            }
+        }
+        .InvalidConfig { field, message } => {
+            gw.core.GatewayError.InvalidRequest {
+                message: "invalid storage config '$field': $message",
+                param: .Some(field.clone()),
+            }
+        }
+        .InvalidAmount { amount, message } => {
+            gw.core.GatewayError.InvalidRequest {
+                message: "invalid monetary amount ${amount}: $message",
+                param: .None,
+            }
+        }
+        .InvalidData { field, message } => {
+            gw.core.GatewayError.InvalidRequest {
+                message: "invalid data for '$field': $message",
+                param: .Some(field.clone()),
+            }
+        }
+        other => gw.core.GatewayError.StorageError { message: "$other" }
+    }
+}
+
+/// Maps a raw `sql.Error` into `Error.Sql` with an operation context label.
+pub fn map_sql_error(error: sql.Error, context: str) -> Error {
+    Error.Sql { error, context: context.clone() }
+}
+
+/// Maps a `gw.core.InvalidIdError` into `Error.InvalidData`.
+pub fn map_id_error(err: gw.core.InvalidIdError) -> Error {
+    Error.InvalidData {
+        field: err.kind.clone(),
+        message: "invalid identifier (${err.reason})",
+    }
+}
+
+/// Maps a `gw.core.InvalidPolicyError` into `Error.InvalidData`.
+pub fn map_policy_error(err: gw.core.InvalidPolicyError) -> Error {
+    Error.InvalidData {
+        field: err.field.clone(),
+        message: err.message.clone(),
+    }
+}
+
+/// Maps a `gw.core.NegativeAmount` error into `Error.InvalidAmount`.
+pub fn map_negative_amount(err: gw.core.NegativeAmount) -> Error {
+    Error.InvalidAmount {
+        amount: err.amount,
+        message: "amount must be non-negative",
+    }
+}
+
+/// Configuration for the two-file embedded `bsqlite` storage backend.
+///
+/// Authoritative state (`gateway-state.db`) runs with `WAL` + `synchronous = FULL` +
+/// `foreign_keys = ON`. Telemetry (`gateway-telemetry.db`) runs with `WAL` +
+/// `synchronous = NORMAL` + `foreign_keys = ON` and at least one WAL reader connection
+/// for non-blocking concurrent dashboard reads.
+@derive(Eq, Show)
+pub struct SqliteStoreConfig {
+    pub state_path: str
+    pub telemetry_path: str
+    pub state_readers: u64 = 0u64
+    pub telemetry_readers: u64 = DEFAULT_TELEMETRY_READERS
+    pub busy_ms: u64 = DEFAULT_SQLITE_BUSY_MS
+    pub stmt_cache: sql.StmtCache = .Lru { cap: DEFAULT_STMT_CACHE_CAP }
+}
+
+/// Validates two-file SQLite configuration invariants.
+pub fn SqliteStoreConfig.validate(config: SqliteStoreConfig) fails { Error } {
+    if config.state_path.is_empty() {
+        fail Error.InvalidConfig {
+            field: "state_path",
+            message: "must not be empty",
+        }
+    }
+    if config.telemetry_path.is_empty() {
+        fail Error.InvalidConfig {
+            field: "telemetry_path",
+            message: "must not be empty",
+        }
+    }
+    if config.state_path == config.telemetry_path {
+        fail Error.InvalidConfig {
+            field: "telemetry_path",
+            message: "telemetry_path must differ from state_path for two-file isolation",
+        }
+    }
+    if config.telemetry_readers == 0u64 {
+        fail Error.InvalidConfig {
+            field: "telemetry_readers",
+            message: "must be >= 1 for non-blocking concurrent telemetry reads",
+        }
+    }
+    let _ = config.stmt_cache.cap() catch {
+        err => fail map_sql_error(err, "sqlite stmt_cache")
+    }
+}
+
+/// Builds `sql.sqlite.OpenOptions` for the authoritative state database.
+pub fn SqliteStoreConfig.state_open_options(config: SqliteStoreConfig) -> sql.sqlite.OpenOptions {
+    sql.sqlite.OpenOptions {
+        readers: config.state_readers,
+        busy_ms: config.busy_ms,
+        stmt_cache: config.stmt_cache,
+    }
+}
+
+/// Builds `sql.sqlite.OpenOptions` for the telemetry database.
+pub fn SqliteStoreConfig.telemetry_open_options(config: SqliteStoreConfig) -> sql.sqlite.OpenOptions {
+    sql.sqlite.OpenOptions {
+        readers: config.telemetry_readers,
+        busy_ms: config.busy_ms,
+        stmt_cache: config.stmt_cache,
+    }
+}
+
+/// Configuration for the PostgreSQL 16 storage backend.
+/// When `telemetry_url` is `.None`, both state and telemetry tables share `state_url`.
+@derive(Eq, Show)
+pub struct PostgresStoreConfig {
+    pub state_url: str
+    pub telemetry_url: Option<str> = .None
+}
+
+/// Validates PostgreSQL backend configuration.
+pub fn PostgresStoreConfig.validate(config: PostgresStoreConfig) fails { Error } {
+    if config.state_url.is_empty() {
+        fail Error.InvalidConfig {
+            field: "state_url",
+            message: "must not be empty",
+        }
+    }
+    if config.telemetry_url is .Some(url) && url.is_empty() {
+        fail Error.InvalidConfig {
+            field: "telemetry_url",
+            message: "must not be empty when specified",
+        }
+    }
+}
+
+/// Top-level storage backend selector for Blood Gateway.
+@derive(Eq, Show)
+pub enum StorageBackendConfig {
+    Sqlite { config: SqliteStoreConfig }
+    Postgres { config: PostgresStoreConfig }
+}
+
+/// Validates whichever backend configuration variant is active.
+pub fn StorageBackendConfig.validate(config: StorageBackendConfig) fails { Error } {
+    match config {
+        .Sqlite { config: sqlite_config } => sqlite_config.validate()?
+        .Postgres { config: pg_config } => pg_config.validate()?
+    }
+}
+
+/// Verified SQLite runtime PRAGMA settings returned after startup enforcement.
+@derive(Eq, Show)
+pub struct SqliteDurabilityReport {
+    pub path: str
+    pub journal_mode: str
+    pub synchronous: i64
+    pub foreign_keys: i64
+}
+
+/// Enforces `PRAGMA synchronous = FULL` and `PRAGMA foreign_keys = ON` on the active
+/// `sql.sqlite.Sqlite` handle, reads back `synchronous`, `foreign_keys`, and `journal_mode`,
+/// and fails startup with `Error.DurabilityCheckFailed` if durability invariants are not met.
+///
+/// Critical Blood 0.0.23 safeguard: `sql.sqlite.Open` resets `synchronous` to `NORMAL` (1) on
+/// every open, so this check MUST execute after every open of `gateway-state.db`.
+pub fn enforce_state_sqlite_durability(
+    path: str,
+    require_wal: bool,
+) -> SqliteDurabilityReport needs { sql.sqlite.Sqlite } fails { Error } {
+    sql.sqlite.Sqlite.pragma_exec("synchronous = FULL") catch {
+        err => fail map_sql_error(err, "state sqlite pragma synchronous = FULL")
+    }
+    sql.sqlite.Sqlite.pragma_exec("foreign_keys = ON") catch {
+        err => fail map_sql_error(err, "state sqlite pragma foreign_keys = ON")
+    }
+
+    let sync_val = sql.sqlite.Sqlite.pragma_i64("synchronous") catch {
+        err => fail map_sql_error(err, "state sqlite readback synchronous")
+    }
+    if sync_val != SQLITE_SYNC_FULL {
+        fail Error.DurabilityCheckFailed {
+            expected: "synchronous = 2 (FULL)",
+            actual: "synchronous = ${sync_val}",
+            path: path.clone(),
+        }
+    }
+
+    let fk_val = sql.sqlite.Sqlite.pragma_i64("foreign_keys") catch {
+        err => fail map_sql_error(err, "state sqlite readback foreign_keys")
+    }
+    if fk_val != 1i64 {
+        fail Error.DurabilityCheckFailed {
+            expected: "foreign_keys = 1 (ON)",
+            actual: "foreign_keys = ${fk_val}",
+            path: path.clone(),
+        }
+    }
+
+    let journal_mode = sql.sqlite.Sqlite.pragma_str("journal_mode") catch {
+        err => fail map_sql_error(err, "state sqlite readback journal_mode")
+    }
+    if require_wal && !std.text.eq_ignore_ascii_case(journal_mode, "wal") {
+        fail Error.DurabilityCheckFailed {
+            expected: "journal_mode = wal",
+            actual: "journal_mode = $journal_mode",
+            path: path.clone(),
+        }
+    }
+
+    SqliteDurabilityReport {
+        path: path.clone(),
+        journal_mode,
+        synchronous: sync_val,
+        foreign_keys: fk_val,
+    }
+}
+
+/// Enforces `PRAGMA synchronous = NORMAL` and `PRAGMA foreign_keys = ON` on the active
+/// telemetry `sql.sqlite.Sqlite` handle and verifies WAL mode for file-backed databases.
+pub fn enforce_telemetry_sqlite_pragmas(
+    path: str,
+    require_wal: bool,
+) -> SqliteDurabilityReport needs { sql.sqlite.Sqlite } fails { Error } {
+    sql.sqlite.Sqlite.pragma_exec("synchronous = NORMAL") catch {
+        err => fail map_sql_error(err, "telemetry sqlite pragma synchronous = NORMAL")
+    }
+    sql.sqlite.Sqlite.pragma_exec("foreign_keys = ON") catch {
+        err => fail map_sql_error(err, "telemetry sqlite pragma foreign_keys = ON")
+    }
+
+    let sync_val = sql.sqlite.Sqlite.pragma_i64("synchronous") catch {
+        err => fail map_sql_error(err, "telemetry sqlite readback synchronous")
+    }
+    if sync_val != SQLITE_SYNC_NORMAL {
+        fail Error.DurabilityCheckFailed {
+            expected: "synchronous = 1 (NORMAL)",
+            actual: "synchronous = ${sync_val}",
+            path: path.clone(),
+        }
+    }
+
+    let fk_val = sql.sqlite.Sqlite.pragma_i64("foreign_keys") catch {
+        err => fail map_sql_error(err, "telemetry sqlite readback foreign_keys")
+    }
+    if fk_val != 1i64 {
+        fail Error.DurabilityCheckFailed {
+            expected: "foreign_keys = 1 (ON)",
+            actual: "foreign_keys = ${fk_val}",
+            path: path.clone(),
+        }
+    }
+
+    let journal_mode = sql.sqlite.Sqlite.pragma_str("journal_mode") catch {
+        err => fail map_sql_error(err, "telemetry sqlite readback journal_mode")
+    }
+    if require_wal && !std.text.eq_ignore_ascii_case(journal_mode, "wal") {
+        fail Error.DurabilityCheckFailed {
+            expected: "journal_mode = wal",
+            actual: "journal_mode = $journal_mode",
+            path: path.clone(),
+        }
+    }
+
+    SqliteDurabilityReport {
+        path: path.clone(),
+        journal_mode,
+        synchronous: sync_val,
+        foreign_keys: fk_val,
+    }
+}
+
+/// Policy controlling WAL verification and migration execution when initializing SQLite handles.
+@derive(Copy, Eq, Show)
+pub struct SqliteOpenPolicy {
+    pub require_wal: bool = true
+    pub run_migrations: bool = true
+}
+
+/// Peer service exposing verified SQLite PRAGMA durability metadata inside guarded scopes.
+pub service SqliteDurability {
+    fn report() -> SqliteDurabilityReport
+}
+
+/// Initializes an already-opened `gateway-state.db` SQLite layer by enforcing
+/// `PRAGMA synchronous = FULL` and `PRAGMA foreign_keys = ON`, reading back `synchronous`,
+/// `foreign_keys`, and `journal_mode` (failing with `Error.DurabilityCheckFailed` if
+/// `synchronous != 2`, `foreign_keys != 1`, or `journal_mode != "wal"`), and optionally
+/// applying pending state migrations.
+pub fn open_state_sqlite(
+    path: str,
+    policy: SqliteOpenPolicy = SqliteOpenPolicy {},
+) -> SqliteDurabilityReport needs { sql.Db, sql.sqlite.Sqlite } fails { Error } {
+    let report = enforce_state_sqlite_durability(path, policy.require_wal)?
+    if policy.run_migrations {
+        let _ = migrate_state()?
+    }
+    report
+}
+
+/// Initializes an already-opened `gateway-telemetry.db` SQLite layer after validating `config`
+/// (`telemetry_readers >= 1` and distinct two-file paths), enforcing `PRAGMA synchronous = NORMAL`
+/// and `PRAGMA foreign_keys = ON`, verifying WAL mode, and optionally applying telemetry migrations.
+pub fn open_telemetry_sqlite(
+    config: SqliteStoreConfig,
+    policy: SqliteOpenPolicy = SqliteOpenPolicy {},
+) -> SqliteDurabilityReport needs { sql.Db, sql.sqlite.Sqlite } fails { Error } {
+    config.validate()?
+    let report = enforce_telemetry_sqlite_pragmas(config.telemetry_path, policy.require_wal)?
+    if policy.run_migrations {
+        let _ = migrate_telemetry()?
+    }
+    report
+}
+
+priv fn init_state_sqlite_guard(
+    config: SqliteStoreConfig,
+    policy: SqliteOpenPolicy,
+) -> SqliteDurabilityReport needs { sql.Db, sql.sqlite.Sqlite } fails { Error } {
+    config.validate()?
+    open_state_sqlite(config.state_path, policy)?
+}
+
+priv fn ensure_sqlite_writer_durability_for_guard(
+    require_wal: bool,
+) needs { sql.sqlite.Sqlite } fails { sql.Error } {
+    let sync_val = sql.sqlite.Sqlite.pragma_i64("synchronous")?
+    let fk_val = sql.sqlite.Sqlite.pragma_i64("foreign_keys")?
+    let journal_mode = sql.sqlite.Sqlite.pragma_str("journal_mode")?
+    let wal_ok = !require_wal || std.text.eq_ignore_ascii_case(journal_mode, "wal")
+    if sync_val == SQLITE_SYNC_FULL && fk_val == 1i64 && wal_ok {
+        return
+    }
+    if require_wal && !wal_ok {
+        sql.sqlite.Sqlite.pragma_exec("journal_mode = WAL")?
+    }
+    sql.sqlite.Sqlite.pragma_exec("synchronous = FULL")?
+    sql.sqlite.Sqlite.pragma_exec("foreign_keys = ON")?
+    let retry_sync = sql.sqlite.Sqlite.pragma_i64("synchronous")?
+    let retry_fk = sql.sqlite.Sqlite.pragma_i64("foreign_keys")?
+    let retry_jm = sql.sqlite.Sqlite.pragma_str("journal_mode")?
+    let retry_wal_ok = !require_wal || std.text.eq_ignore_ascii_case(retry_jm, "wal")
+    if retry_sync != SQLITE_SYNC_FULL || retry_fk != 1i64 || !retry_wal_ok {
+        fail sql.Error.Transaction
+    }
+}
+
+priv fn batch_has_write(ops: [sql.BatchOp]) -> bool {
+    for i in 0u64..ops.len() {
+        if !(ops[i].kind is .Query) {
+            return true
+        }
+    }
+    false
+}
+
+/// Guard layer stacked over `sql.sqlite.Open(config.state_path, config.state_open_options())` that
+/// enforces `WAL` + `synchronous = FULL` + `foreign_keys = ON` on entry AND re-verifies/restores
+/// writer durability (`journal_mode = wal`, `synchronous = FULL`, `foreign_keys = ON`) before every
+/// transaction, auto-commit write, write batch, or script execution (defending against poisoned-writer
+/// replacement resetting `synchronous` to `NORMAL` or losing `WAL` mode).
+pub layer StateSqliteGuard(
+    config: SqliteStoreConfig,
+    policy: SqliteOpenPolicy,
+): sql.Db, sql.sqlite.Sqlite, SqliteDurability needs { sql.Db, sql.sqlite.Sqlite } fails { Error } {
+    let verified: SqliteDurabilityReport = init_state_sqlite_guard(config, policy)?
+
+    fn dialect() -> sql.Dialect { sql.Db.dialect() }
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        if tx is .Auto && !(kind is .Query) {
+            ensure_sqlite_writer_durability_for_guard(policy.require_wal)?
+        }
+        sql.Db.run(tx, kind, s, params, stmt_id)?
+    }
+    fn run_batch(tx: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } {
+        if tx is .Auto && batch_has_write(ops) {
+            ensure_sqlite_writer_durability_for_guard(policy.require_wal)?
+        }
+        sql.Db.run_batch(tx, ops)?
+    }
+    fn exec_script(s: str) fails { sql.Error } {
+        ensure_sqlite_writer_durability_for_guard(policy.require_wal)?
+        sql.Db.exec_script(s)?
+    }
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } {
+        ensure_sqlite_writer_durability_for_guard(policy.require_wal)?
+        sql.Db.begin(mode)?
+    }
+    fn commit(tx_id: u64) fails { sql.Error } { sql.Db.commit(tx_id)? }
+    fn rollback(tx_id: u64) fails { sql.Error } { sql.Db.rollback(tx_id)? }
+    fn run_savepoint(tx_id: u64, op: sql.SavepointOp, seq: u64) fails { sql.Error } { sql.Db.run_savepoint(tx_id, op, seq)? }
+    fn pragma_i64(name: str) -> i64 fails { sql.Error } { sql.sqlite.Sqlite.pragma_i64(name)? }
+    fn pragma_str(name: str) -> str fails { sql.Error } { sql.sqlite.Sqlite.pragma_str(name)? }
+    fn pragma_exec(pragma: str) fails { sql.Error } { sql.sqlite.Sqlite.pragma_exec(pragma)? }
+    fn last_insert_rowid() -> i64 fails { sql.Error } { sql.sqlite.Sqlite.last_insert_rowid()? }
+    fn changes() -> i64 fails { sql.Error } { sql.sqlite.Sqlite.changes()? }
+    fn wal_checkpoint_mode(mode: sql.sqlite.CheckpointMode) -> sql.sqlite.CheckpointStatus fails { sql.Error } { sql.sqlite.Sqlite.wal_checkpoint_mode(mode)? }
+    fn report() -> SqliteDurabilityReport { verified.clone() }
+}
+
+/// Guard layer stacked over `sql.sqlite.Open(config.telemetry_path, config.telemetry_open_options())`
+/// that enforces `WAL` + `synchronous = NORMAL` + `foreign_keys = ON` + `telemetry_readers >= 1`
+/// on entry, optionally runs telemetry migrations, and exposes `SqliteDurability.report()`.
+pub layer TelemetrySqliteGuard(
+    config: SqliteStoreConfig,
+    policy: SqliteOpenPolicy,
+): sql.Db, sql.sqlite.Sqlite, SqliteDurability needs { sql.Db, sql.sqlite.Sqlite } fails { Error } {
+    let verified: SqliteDurabilityReport = open_telemetry_sqlite(config, policy)?
+
+    fn dialect() -> sql.Dialect { sql.Db.dialect() }
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } { sql.Db.run(tx, kind, s, params, stmt_id)? }
+    fn run_batch(tx: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } { sql.Db.run_batch(tx, ops)? }
+    fn exec_script(s: str) fails { sql.Error } { sql.Db.exec_script(s)? }
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } { sql.Db.begin(mode)? }
+    fn commit(tx_id: u64) fails { sql.Error } { sql.Db.commit(tx_id)? }
+    fn rollback(tx_id: u64) fails { sql.Error } { sql.Db.rollback(tx_id)? }
+    fn run_savepoint(tx_id: u64, op: sql.SavepointOp, seq: u64) fails { sql.Error } { sql.Db.run_savepoint(tx_id, op, seq)? }
+    fn pragma_i64(name: str) -> i64 fails { sql.Error } { sql.sqlite.Sqlite.pragma_i64(name)? }
+    fn pragma_str(name: str) -> str fails { sql.Error } { sql.sqlite.Sqlite.pragma_str(name)? }
+    fn pragma_exec(pragma: str) fails { sql.Error } { sql.sqlite.Sqlite.pragma_exec(pragma)? }
+    fn last_insert_rowid() -> i64 fails { sql.Error } { sql.sqlite.Sqlite.last_insert_rowid()? }
+    fn changes() -> i64 fails { sql.Error } { sql.sqlite.Sqlite.changes()? }
+    fn wal_checkpoint_mode(mode: sql.sqlite.CheckpointMode) -> sql.sqlite.CheckpointStatus fails { sql.Error } { sql.sqlite.Sqlite.wal_checkpoint_mode(mode)? }
+    fn report() -> SqliteDurabilityReport { verified.clone() }
+}
+
+/// Owned PostgreSQL 16 storage handle wrapping one shared pool or separate state/telemetry pools.
+/// Must be closed with `PostgresStore.close(move store)`.
+pub struct PostgresStore {
+    pub state_pool: sql.pg.Pool
+    pub telemetry_pool: Option<sql.pg.Pool>
+}
+
+/// Opens lazy PostgreSQL connection pool(s) from `config` via `sql.pg.Pool.open_url`.
+pub fn PostgresStore.open(
+    config: PostgresStoreConfig,
+) -> PostgresStore needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    config.validate()?
+    let state_pool = sql.pg.Pool.open_url(config.state_url) catch {
+        err => fail map_sql_error(err, "postgres open state pool")
+    }
+    errdefer sql.pg.Pool.close(move state_pool)
+    let telemetry_pool: Option<sql.pg.Pool> = match config.telemetry_url {
+        .None => .None
+        .Some(url) => {
+            let tpool = sql.pg.Pool.open_url(url) catch {
+                err => fail map_sql_error(err, "postgres open telemetry pool")
+            }
+            .Some(move tpool)
+        }
+    }
+    PostgresStore {
+        state_pool: move state_pool,
+        telemetry_pool: move telemetry_pool,
+    }
+}
+
+/// Opens a PostgreSQL storage handle from an explicit `sql.pg.PoolConfig`.
+pub fn PostgresStore.open_config(
+    state_config: sql.pg.PoolConfig,
+    telemetry_config: Option<sql.pg.PoolConfig> = .None,
+) -> PostgresStore needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let state_pool = sql.pg.Pool.open(state_config) catch {
+        err => fail map_sql_error(err, "postgres open state config pool")
+    }
+    errdefer sql.pg.Pool.close(move state_pool)
+    let telemetry_pool: Option<sql.pg.Pool> = match telemetry_config {
+        .None => .None
+        .Some(tcfg) => {
+            let tpool = sql.pg.Pool.open(tcfg) catch {
+                err => fail map_sql_error(err, "postgres open telemetry config pool")
+            }
+            .Some(move tpool)
+        }
+    }
+    PostgresStore {
+        state_pool: move state_pool,
+        telemetry_pool: move telemetry_pool,
+    }
+}
+
+/// Returns true when state and telemetry share a single PostgreSQL pool.
+pub fn PostgresStore.shares_pool(store: PostgresStore) -> bool {
+    store.telemetry_pool is .None
+}
+
+/// Closes all underlying PostgreSQL pools cleanly.
+pub fn PostgresStore.close(move store: PostgresStore) needs { std.sys.Net, std.sys.Poll } {
+    let PostgresStore { state_pool, telemetry_pool } = move store
+    sql.pg.Pool.close(move state_pool)
+    match move telemetry_pool {
+        .Some(tpool) => sql.pg.Pool.close(move tpool)
+        .None => ()
+    }
+}
+
+/// Provides `sql.Db` backed by `store.state_pool`.
+pub layer PostgresStateDb(store: PostgresStore): sql.Db needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots
+} {
+    fn dialect() -> sql.Dialect { .Postgres }
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        provide { sql.pg.Pooled(store.state_pool) } { sql.Db.run(tx, kind, s, params, stmt_id)? }
+    }
+    fn run_batch(tx: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } {
+        provide { sql.pg.Pooled(store.state_pool) } { sql.Db.run_batch(tx, ops)? }
+    }
+    fn exec_script(s: str) fails { sql.Error } {
+        provide { sql.pg.Pooled(store.state_pool) } { sql.Db.exec_script(s)? }
+    }
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } {
+        provide { sql.pg.Pooled(store.state_pool) } { sql.Db.begin(mode)? }
+    }
+    fn commit(tx_id: u64) fails { sql.Error } {
+        provide { sql.pg.Pooled(store.state_pool) } { sql.Db.commit(tx_id)? }
+    }
+    fn rollback(tx_id: u64) fails { sql.Error } {
+        provide { sql.pg.Pooled(store.state_pool) } { sql.Db.rollback(tx_id)? }
+    }
+    fn run_savepoint(tx_id: u64, op: sql.SavepointOp, seq: u64) fails { sql.Error } {
+        provide { sql.pg.Pooled(store.state_pool) } { sql.Db.run_savepoint(tx_id, op, seq)? }
+    }
+}
+
+/// Provides `sql.Db` backed by `store.telemetry_pool` when configured, or `store.state_pool`
+/// when state and telemetry share a single PostgreSQL pool.
+pub layer PostgresTelemetryDb(store: PostgresStore): sql.Db needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots
+} {
+    fn dialect() -> sql.Dialect { .Postgres }
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        match store.telemetry_pool {
+            .Some(p) => provide { sql.pg.Pooled(p) } { sql.Db.run(tx, kind, s, params, stmt_id)? }
+            .None => provide { sql.pg.Pooled(store.state_pool) } { sql.Db.run(tx, kind, s, params, stmt_id)? }
+        }
+    }
+    fn run_batch(tx: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } {
+        match store.telemetry_pool {
+            .Some(p) => provide { sql.pg.Pooled(p) } { sql.Db.run_batch(tx, ops)? }
+            .None => provide { sql.pg.Pooled(store.state_pool) } { sql.Db.run_batch(tx, ops)? }
+        }
+    }
+    fn exec_script(s: str) fails { sql.Error } {
+        match store.telemetry_pool {
+            .Some(p) => provide { sql.pg.Pooled(p) } { sql.Db.exec_script(s)? }
+            .None => provide { sql.pg.Pooled(store.state_pool) } { sql.Db.exec_script(s)? }
+        }
+    }
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } {
+        match store.telemetry_pool {
+            .Some(p) => provide { sql.pg.Pooled(p) } { sql.Db.begin(mode)? }
+            .None => provide { sql.pg.Pooled(store.state_pool) } { sql.Db.begin(mode)? }
+        }
+    }
+    fn commit(tx_id: u64) fails { sql.Error } {
+        match store.telemetry_pool {
+            .Some(p) => provide { sql.pg.Pooled(p) } { sql.Db.commit(tx_id)? }
+            .None => provide { sql.pg.Pooled(store.state_pool) } { sql.Db.commit(tx_id)? }
+        }
+    }
+    fn rollback(tx_id: u64) fails { sql.Error } {
+        match store.telemetry_pool {
+            .Some(p) => provide { sql.pg.Pooled(p) } { sql.Db.rollback(tx_id)? }
+            .None => provide { sql.pg.Pooled(store.state_pool) } { sql.Db.rollback(tx_id)? }
+        }
+    }
+    fn run_savepoint(tx_id: u64, op: sql.SavepointOp, seq: u64) fails { sql.Error } {
+        match store.telemetry_pool {
+            .Some(p) => provide { sql.pg.Pooled(p) } { sql.Db.run_savepoint(tx_id, op, seq)? }
+            .None => provide { sql.pg.Pooled(store.state_pool) } { sql.Db.run_savepoint(tx_id, op, seq)? }
+        }
+    }
+}
+
+/// Linear write-transaction guard paired with `defer WriteTx.finish(move tx)` and
+/// `provide { sql.InTx(tx.id()) } { ... }`.
+///
+/// Opening with `begin_write_tx` starts a `TxMode.Immediate` transaction (`BEGIN IMMEDIATE` on
+/// SQLite, `BEGIN ISOLATION LEVEL READ COMMITTED` on PostgreSQL, or a managed savepoint when
+/// nested inside an enclosing `sql.InTx`). Calling `tx.commit()?` commits; any early `?` or
+/// `fail` exit runs `WriteTx.finish` and rolls back automatically.
+pub linear struct WriteTx {
+    priv id: u64
+    priv context: str
+    priv committed: bool
+}
+
+/// Begins a `TxMode.Immediate` write transaction (or nested savepoint inside `sql.InTx`).
+pub fn begin_write_tx(context: str) -> WriteTx needs { sql.Db } fails { Error } {
+    let id: u64 = sql.Db.begin(sql.TxMode.Immediate) catch {
+        err => fail map_sql_error(err, context)
+    }
+    WriteTx { id, context: context.clone(), committed: false }
+}
+
+priv fn decode_pragma_i64_out(
+    out: sql.BatchOut,
+    pragma_sql: str,
+    context: str,
+) -> i64 fails { Error } {
+    match out {
+        .Rows { rows } => {
+            if rows.items.len() == 0u64 || rows.items[0u64].vals.len() == 0u64 {
+                fail Error.DurabilityCheckFailed {
+                    expected: pragma_sql.clone(),
+                    actual: "empty PRAGMA result",
+                    path: context.clone(),
+                }
+            }
+            match rows.items[0u64].vals[0u64] {
+                .Int(v) => v
+                other => fail Error.DurabilityCheckFailed {
+                    expected: "integer PRAGMA result",
+                    actual: "$other",
+                    path: context.clone(),
+                }
+            }
+        }
+        .Exec { .. } => fail Error.DurabilityCheckFailed {
+            expected: "PRAGMA query rows",
+            actual: "exec result",
+            path: context.clone(),
+        }
+    }
+}
+
+priv fn decode_pragma_str_out(
+    out: sql.BatchOut,
+    pragma_sql: str,
+    context: str,
+) -> str fails { Error } {
+    match out {
+        .Rows { rows } => {
+            if rows.items.len() == 0u64 || rows.items[0u64].vals.len() == 0u64 {
+                fail Error.DurabilityCheckFailed {
+                    expected: pragma_sql.clone(),
+                    actual: "empty PRAGMA result",
+                    path: context.clone(),
+                }
+            }
+            match rows.items[0u64].vals[0u64] {
+                .Text(v) => v.clone()
+                other => fail Error.DurabilityCheckFailed {
+                    expected: "text PRAGMA result",
+                    actual: "$other",
+                    path: context.clone(),
+                }
+            }
+        }
+        .Exec { .. } => fail Error.DurabilityCheckFailed {
+            expected: "PRAGMA query rows",
+            actual: "exec result",
+            path: context.clone(),
+        }
+    }
+}
+
+priv fn query_pragma_i64_in_scope(
+    scope: sql.TxScope,
+    pragma_sql: str,
+    context: str,
+) -> i64 needs { sql.Db } fails { Error } {
+    let out = sql.Db.run(scope, sql.BatchKind.Query, pragma_sql, [], 0u64) catch {
+        err => fail map_sql_error(err, context)
+    }
+    decode_pragma_i64_out(out, pragma_sql, context)?
+}
+
+priv fn query_pragma_str_in_scope(
+    scope: sql.TxScope,
+    pragma_sql: str,
+    context: str,
+) -> str needs { sql.Db } fails { Error } {
+    let out = sql.Db.run(scope, sql.BatchKind.Query, pragma_sql, [], 0u64) catch {
+        err => fail map_sql_error(err, context)
+    }
+    decode_pragma_str_out(out, pragma_sql, context)?
+}
+
+priv fn probe_sqlite_begin_durability_failure(context: str) -> Error needs { sql.Db } {
+    if (try query_pragma_i64_in_scope(sql.TxScope.Auto, "PRAGMA synchronous", context)) is .Ok(sync_val) {
+        if sync_val != SQLITE_SYNC_FULL {
+            return Error.DurabilityCheckFailed {
+                expected: "synchronous = 2 (FULL)",
+                actual: "synchronous = ${sync_val}",
+                path: context.clone(),
+            }
+        }
+    }
+    if (try query_pragma_i64_in_scope(sql.TxScope.Auto, "PRAGMA foreign_keys", context)) is .Ok(fk_val) {
+        if fk_val != 1i64 {
+            return Error.DurabilityCheckFailed {
+                expected: "foreign_keys = 1 (ON)",
+                actual: "foreign_keys = ${fk_val}",
+                path: context.clone(),
+            }
+        }
+    }
+    if (try query_pragma_str_in_scope(sql.TxScope.Auto, "PRAGMA journal_mode", context)) is .Ok(jm) {
+        if !std.text.eq_ignore_ascii_case(jm, "wal") {
+            return Error.DurabilityCheckFailed {
+                expected: "journal_mode = wal",
+                actual: "journal_mode = $jm",
+                path: context.clone(),
+            }
+        }
+    }
+    map_sql_error(sql.Error.Transaction, context)
+}
+
+priv fn check_tx_sqlite_pragmas(
+    tx_id: u64,
+    context: str,
+) -> (i64, i64, str) needs { sql.Db } fails { Error } {
+    let sync_res = try query_pragma_i64_in_scope(sql.TxScope.In(tx_id), "PRAGMA synchronous", context)
+    let sync_val = match sync_res {
+        .Ok(v) => v
+        .Err(err) => {
+            let _ = (try sql.Db.rollback(tx_id)).ok()
+            fail err
+        }
+    }
+    let fk_res = try query_pragma_i64_in_scope(sql.TxScope.In(tx_id), "PRAGMA foreign_keys", context)
+    let fk_val = match fk_res {
+        .Ok(v) => v
+        .Err(err) => {
+            let _ = (try sql.Db.rollback(tx_id)).ok()
+            fail err
+        }
+    }
+    let jm_res = try query_pragma_str_in_scope(sql.TxScope.In(tx_id), "PRAGMA journal_mode", context)
+    let journal_mode = match jm_res {
+        .Ok(v) => v
+        .Err(err) => {
+            let _ = (try sql.Db.rollback(tx_id)).ok()
+            fail err
+        }
+    }
+    (sync_val, fk_val, journal_mode)
+}
+
+/// Begins an authoritative state write transaction (`TxMode.Immediate`).
+///
+/// On SQLite, verifies `PRAGMA journal_mode == "wal"`, `PRAGMA synchronous == 2 (FULL)`, and
+/// `PRAGMA foreign_keys == 1 (ON)` directly on the locked transaction writer connection before
+/// returning. If a replaced SQLite writer silently reset `synchronous` back to `NORMAL` (1) or
+/// lost `WAL` mode, this guard rolls back the fresh transaction, restores `journal_mode = WAL`,
+/// `synchronous = FULL`, and `foreign_keys = ON`, re-begins, and re-verifies on the locked
+/// writer — failing closed with `Error.DurabilityCheckFailed` if durability cannot be restored.
+///
+/// On PostgreSQL, delegates directly to `begin_write_tx` with zero extra round trips.
+pub fn begin_state_write_tx(context: str) -> WriteTx needs { sql.Db } fails { Error } {
+    if !(sql.Db.dialect() is .Sqlite) {
+        return begin_write_tx(context)?
+    }
+
+    let first_id: u64 = sql.Db.begin(sql.TxMode.Immediate) catch {
+        sql.Error.Transaction => fail probe_sqlite_begin_durability_failure(context)
+        err => fail map_sql_error(err, context)
+    }
+    let (sync_val, fk_val, journal_mode) = check_tx_sqlite_pragmas(first_id, context)?
+    let wal_ok = std.text.eq_ignore_ascii_case(journal_mode, "wal")
+    if sync_val == SQLITE_SYNC_FULL && fk_val == 1i64 && wal_ok {
+        return WriteTx { id: first_id, context: context.clone(), committed: false }
+    }
+
+    // Writer connection dropped durability (e.g., poisoned writer replaced at NORMAL or non-WAL).
+    // Roll back before changing session pragmas, re-apply WAL + FULL + foreign_keys, and re-verify.
+    let _ = (try sql.Db.rollback(first_id)).ok()
+    if !wal_ok {
+        let _ = sql.Db.run(sql.TxScope.Auto, sql.BatchKind.Exec, "PRAGMA journal_mode = WAL", [], 0u64) catch {
+            sql.Error.Transaction => fail probe_sqlite_begin_durability_failure(context)
+            err => fail map_sql_error(err, context)
+        }
+    }
+    let _ = sql.Db.run(sql.TxScope.Auto, sql.BatchKind.Exec, "PRAGMA synchronous = FULL", [], 0u64) catch {
+        sql.Error.Transaction => fail probe_sqlite_begin_durability_failure(context)
+        err => fail map_sql_error(err, context)
+    }
+    let _ = sql.Db.run(sql.TxScope.Auto, sql.BatchKind.Exec, "PRAGMA foreign_keys = ON", [], 0u64) catch {
+        sql.Error.Transaction => fail probe_sqlite_begin_durability_failure(context)
+        err => fail map_sql_error(err, context)
+    }
+
+    let retry_id: u64 = sql.Db.begin(sql.TxMode.Immediate) catch {
+        sql.Error.Transaction => fail probe_sqlite_begin_durability_failure(context)
+        err => fail map_sql_error(err, context)
+    }
+    let (retry_sync, retry_fk, retry_jm) = check_tx_sqlite_pragmas(retry_id, context)?
+    if !std.text.eq_ignore_ascii_case(retry_jm, "wal") {
+        let _ = (try sql.Db.rollback(retry_id)).ok()
+        fail Error.DurabilityCheckFailed {
+            expected: "journal_mode = wal",
+            actual: "journal_mode = $retry_jm",
+            path: context.clone(),
+        }
+    }
+    if retry_sync != SQLITE_SYNC_FULL {
+        let _ = (try sql.Db.rollback(retry_id)).ok()
+        fail Error.DurabilityCheckFailed {
+            expected: "synchronous = 2 (FULL)",
+            actual: "synchronous = ${retry_sync}",
+            path: context.clone(),
+        }
+    }
+    if retry_fk != 1i64 {
+        let _ = (try sql.Db.rollback(retry_id)).ok()
+        fail Error.DurabilityCheckFailed {
+            expected: "foreign_keys = 1 (ON)",
+            actual: "foreign_keys = ${retry_fk}",
+            path: context.clone(),
+        }
+    }
+    WriteTx { id: retry_id, context: context.clone(), committed: false }
+}
+
+/// Returns the underlying transaction handle ID for passing to `sql.InTx(tx.id())`.
+pub fn WriteTx.id(tx: WriteTx) -> u64 { tx.id }
+
+/// Commits the write transaction and marks it committed so `WriteTx.finish` is a no-op.
+pub fn WriteTx.commit(mut tx: WriteTx) needs { sql.Db } fails { Error } {
+    sql.Db.commit(tx.id) catch {
+        err => fail map_sql_error(err, tx.context)
+    }
+    tx.committed = true
+}
+
+/// Consumes `tx`, rolling back automatically if `commit()` has not succeeded.
+pub fn WriteTx.finish(move tx: WriteTx) needs { sql.Db } {
+    let WriteTx { id, committed, .. } = move tx
+    if !committed {
+        let _ = (try sql.Db.rollback(id)).ok()
+    }
+}
+
+/// Applies all state and telemetry migrations to `store` cleanly (handling both shared-DB
+/// and split-DB PostgreSQL configurations without migration version collisions).
+pub fn PostgresStore.migrate(
+    store: PostgresStore,
+) -> u64 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    match store.telemetry_pool {
+        .None => {
+            provide { sql.pg.Pooled(store.state_pool) } {
+                migrate_all()?
+            }
+        }
+        .Some(tpool) => {
+            let applied_state = provide { sql.pg.Pooled(store.state_pool) } {
+                migrate_state()?
+            }
+            let applied_tel = provide { sql.pg.Pooled(tpool) } {
+                migrate_telemetry()?
+            }
+            applied_state + applied_tel
+        }
+    }
+}

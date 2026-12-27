@@ -1,0 +1,242 @@
+/// Bounded, non-blocking asynchronous batched telemetry writer.
+///
+/// Uses a bounded `std.sync.Channel<TelemetryBatchItem>` with `try_send` so request hot paths
+/// NEVER block on telemetry storage I/O and NEVER touch authoritative budget accounting.
+/// When the queue is full (or closed), `enqueue` immediately increments the atomic `dropped`
+/// counter and returns `false`.
+namespace gw.store
+
+/// Single telemetry event buffered for batched ingestion into the telemetry DB.
+@derive(Eq, Show)
+pub enum TelemetryBatchItem {
+    Trace { item: TraceInsert }
+    Span { span: gw.core.SpanRecord, created_at_ms: i64 }
+    Attempt { item: AttemptInsert }
+    ToolCall { call: gw.core.ToolCallRecord, created_at_ms: i64 }
+}
+
+/// Configuration for `TelemetryWriter`.
+@derive(Copy, Eq, Show)
+pub struct TelemetryWriterConfig {
+    pub capacity: u64 = 1_024u64
+    pub max_batch_size: u64 = 128u64
+}
+
+/// Validates writer bounds (`capacity >= 1`, `max_batch_size >= 1`).
+pub fn TelemetryWriterConfig.validate(config: TelemetryWriterConfig) fails { Error } {
+    if config.capacity == 0u64 {
+        fail Error.InvalidConfig { field: "capacity", message: "must be >= 1" }
+    }
+    if config.max_batch_size == 0u64 {
+        fail Error.InvalidConfig { field: "max_batch_size", message: "must be >= 1" }
+    }
+}
+
+/// Point-in-time counters for observability and backpressure monitoring.
+@derive(Copy, Eq, Show)
+pub struct TelemetryWriterStats {
+    pub enqueued: u64
+    pub dropped: u64
+    pub flushed: u64
+    pub flush_batches: u64
+    pub flush_errors: u64
+    /// Number of dequeued items lost due to failed database flushes.
+    pub lost_items: u64
+}
+
+/// Non-blocking bounded telemetry queue paired with explicit transactional batch flush and
+/// leak-free shutdown draining.
+///
+/// Implicitly linear through its `std.sync.Channel`: callers MUST shut down with either
+/// `TelemetryWriter.shutdown_and_drain(move writer)` or `TelemetryWriter.close_and_discard(move writer)`.
+pub struct TelemetryWriter {
+    priv ch: std.sync.Channel<TelemetryBatchItem>
+    priv max_batch_size: u64
+    priv enqueued: std.sync.Atomic<u64>
+    priv dropped: std.sync.Atomic<u64>
+    priv flushed: std.sync.Atomic<u64>
+    priv flush_batches: std.sync.Atomic<u64>
+    priv flush_errors: std.sync.Atomic<u64>
+    priv lost_items: std.sync.Atomic<u64>
+}
+
+/// Creates a new bounded `TelemetryWriter`.
+pub fn TelemetryWriter.new(config: TelemetryWriterConfig) -> TelemetryWriter fails { Error } {
+    config.validate()?
+    TelemetryWriter {
+        ch: std.sync.Channel.new<TelemetryBatchItem>(config.capacity),
+        max_batch_size: config.max_batch_size,
+        enqueued: std.sync.Atomic.new<u64>(0u64),
+        dropped: std.sync.Atomic.new<u64>(0u64),
+        flushed: std.sync.Atomic.new<u64>(0u64),
+        flush_batches: std.sync.Atomic.new<u64>(0u64),
+        flush_errors: std.sync.Atomic.new<u64>(0u64),
+        lost_items: std.sync.Atomic.new<u64>(0u64),
+    }
+}
+
+/// Non-blockingly enqueues a telemetry event using `try_send`.
+/// Returns `true` if buffered, or immediately increments `dropped` and returns `false` if full/closed.
+/// Never blocks the request hot path and never touches budget accounting.
+pub fn TelemetryWriter.enqueue(
+    writer: TelemetryWriter,
+    move item: TelemetryBatchItem,
+) -> bool {
+    match move std.sync.Channel.try_send<TelemetryBatchItem>(writer.ch, move item) {
+        .Ok(_) => {
+            let _ = std.sync.Atomic.fetch_add(writer.enqueued, 1u64, std.sync.Ordering.Relaxed)
+            true
+        }
+        .Err(_) => {
+            let _ = std.sync.Atomic.fetch_add(writer.dropped, 1u64, std.sync.Ordering.Relaxed)
+            false
+        }
+    }
+}
+
+/// Returns current atomic enqueue/drop/flush/loss counters.
+pub fn TelemetryWriter.stats(writer: TelemetryWriter) -> TelemetryWriterStats {
+    TelemetryWriterStats {
+        enqueued: std.sync.Atomic.load(writer.enqueued, std.sync.Ordering.Acquire),
+        dropped: std.sync.Atomic.load(writer.dropped, std.sync.Ordering.Acquire),
+        flushed: std.sync.Atomic.load(writer.flushed, std.sync.Ordering.Acquire),
+        flush_batches: std.sync.Atomic.load(writer.flush_batches, std.sync.Ordering.Acquire),
+        flush_errors: std.sync.Atomic.load(writer.flush_errors, std.sync.Ordering.Acquire),
+        lost_items: std.sync.Atomic.load(writer.lost_items, std.sync.Ordering.Acquire),
+    }
+}
+
+priv fn persist_item_chunk(
+    items: [TelemetryBatchItem],
+) -> u64 needs { sql.Db } fails { Error } {
+    if items.len() == 0u64 {
+        return 0u64
+    }
+    let traces: Vec<TraceInsert> = []
+    let spans: Vec<(gw.core.SpanRecord, i64)> = []
+    let attempts: Vec<AttemptInsert> = []
+    let tool_calls: Vec<(gw.core.ToolCallRecord, i64)> = []
+
+    for i in 0u64..items.len() {
+        match items[i] {
+            .Trace { item } => traces.push(item.clone())
+            .Span { span, created_at_ms } => spans.push((span.clone(), created_at_ms))
+            .Attempt { item } => attempts.push(item.clone())
+            .ToolCall { call, created_at_ms } => tool_calls.push((call.clone(), created_at_ms))
+        }
+    }
+
+    insert_telemetry_batch(
+        traces.view_of(),
+        spans.view_of(),
+        attempts.view_of(),
+        tool_calls.view_of(),
+    )?
+}
+
+/// Drains up to `max_batch_size` currently queued telemetry items non-blockingly and persists
+/// them in a single transaction against the active telemetry `sql.Db`.
+/// Returns the number of items flushed (`0` when the queue is empty).
+pub fn TelemetryWriter.flush_batch(
+    writer: TelemetryWriter,
+) -> u64 needs { sql.Db } fails { Error } {
+    let batch: Vec<TelemetryBatchItem> = Vec.with_capacity<TelemetryBatchItem>(writer.max_batch_size)
+    while batch.len() < writer.max_batch_size {
+        match move writer.ch.try_recv() {
+            .Ok(item) => batch.push(move item)
+            .Err(_) => break
+        }
+    }
+    if batch.is_empty() {
+        return 0u64
+    }
+    let batch_len = batch.len()
+    let written = persist_item_chunk(batch.view_of()) catch {
+        err => {
+            let _ = std.sync.Atomic.fetch_add(writer.flush_errors, 1u64, std.sync.Ordering.Relaxed)
+            let _ = std.sync.Atomic.fetch_add(writer.lost_items, batch_len, std.sync.Ordering.Relaxed)
+            fail err
+        }
+    }
+    let _ = std.sync.Atomic.fetch_add(writer.flushed, written, std.sync.Ordering.Relaxed)
+    let _ = std.sync.Atomic.fetch_add(writer.flush_batches, 1u64, std.sync.Ordering.Relaxed)
+    written
+}
+
+/// Gracefully closes the channel against new producers, drains EVERY remaining buffered item,
+/// flushes them in `max_batch_size` transactional batches into the telemetry DB, and returns
+/// the final `TelemetryWriterStats`.
+pub fn TelemetryWriter.shutdown_and_drain(
+    move writer: TelemetryWriter,
+) -> TelemetryWriterStats needs { sql.Db } fails { Error } {
+    let TelemetryWriter {
+        ch,
+        max_batch_size,
+        enqueued,
+        dropped,
+        flushed,
+        flush_batches,
+        flush_errors,
+        lost_items,
+    } = move writer
+
+    let remaining: Vec<TelemetryBatchItem> = std.sync.Channel.into_vec<TelemetryBatchItem>(move ch)
+    let total = remaining.len()
+    let offset: u64 = 0u64
+    while offset < total {
+        let end = if total - offset > max_batch_size {
+            offset + max_batch_size
+        } else {
+            total
+        }
+        let chunk: Vec<TelemetryBatchItem> = Vec.with_capacity<TelemetryBatchItem>(end - offset)
+        for i in offset..end {
+            chunk.push(remaining[i].clone())
+        }
+        let written = persist_item_chunk(chunk.view_of()) catch {
+            err => {
+                let _ = std.sync.Atomic.fetch_add(flush_errors, 1u64, std.sync.Ordering.Relaxed)
+                let _ = std.sync.Atomic.fetch_add(lost_items, total - offset, std.sync.Ordering.Relaxed)
+                fail err
+            }
+        }
+        let _ = std.sync.Atomic.fetch_add(flushed, written, std.sync.Ordering.Relaxed)
+        let _ = std.sync.Atomic.fetch_add(flush_batches, 1u64, std.sync.Ordering.Relaxed)
+        offset = end
+    }
+
+    TelemetryWriterStats {
+        enqueued: std.sync.Atomic.load(enqueued, std.sync.Ordering.Acquire),
+        dropped: std.sync.Atomic.load(dropped, std.sync.Ordering.Acquire),
+        flushed: std.sync.Atomic.load(flushed, std.sync.Ordering.Acquire),
+        flush_batches: std.sync.Atomic.load(flush_batches, std.sync.Ordering.Acquire),
+        flush_errors: std.sync.Atomic.load(flush_errors, std.sync.Ordering.Acquire),
+        lost_items: std.sync.Atomic.load(lost_items, std.sync.Ordering.Acquire),
+    }
+}
+
+/// Closes the channel and discards any buffered items without touching the database.
+/// Useful for clean error teardown (`errdefer`) or unit tests inspecting drop counters.
+pub fn TelemetryWriter.close_and_discard(move writer: TelemetryWriter) -> TelemetryWriterStats {
+    let TelemetryWriter {
+        ch,
+        enqueued,
+        dropped,
+        flushed,
+        flush_batches,
+        flush_errors,
+        lost_items,
+        ..
+    } = move writer
+
+    let discarded: Vec<TelemetryBatchItem> = std.sync.Channel.into_vec<TelemetryBatchItem>(move ch)
+    let _ = discarded.len()
+    TelemetryWriterStats {
+        enqueued: std.sync.Atomic.load(enqueued, std.sync.Ordering.Acquire),
+        dropped: std.sync.Atomic.load(dropped, std.sync.Ordering.Acquire),
+        flushed: std.sync.Atomic.load(flushed, std.sync.Ordering.Acquire),
+        flush_batches: std.sync.Atomic.load(flush_batches, std.sync.Ordering.Acquire),
+        flush_errors: std.sync.Atomic.load(flush_errors, std.sync.Ordering.Acquire),
+        lost_items: std.sync.Atomic.load(lost_items, std.sync.Ordering.Acquire),
+    }
+}

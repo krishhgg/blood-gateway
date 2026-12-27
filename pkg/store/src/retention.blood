@@ -1,0 +1,1069 @@
+/// Data retention, raw payload scrubbing, size-cap pruning, and SQLite WAL checkpointing.
+///
+/// Sole owner of telemetry lifecycle maintenance:
+/// - Deletes expired telemetry rows older than `telemetry_ttl_days` (preserving `usage_rollups`).
+/// - Scrubs raw request/response payloads, span attributes, and tool call arguments/results
+///   older than `payload_ttl_days` while preserving metadata and `usage_rollups`.
+/// - Enforces `max_telemetry_mb` (or exact `max_telemetry_bytes`) via oldest-first pruning.
+/// - Executes `sql.sqlite.Sqlite.wal_checkpoint_mode` on `bsqlite` telemetry databases.
+namespace gw.store
+
+/// Retention and storage cap policy applied to the telemetry database.
+@derive(Copy, Eq, Show)
+pub struct RetentionPolicy {
+    /// Age threshold in days after which telemetry traces and child rows are deleted (`0` disables).
+    pub telemetry_ttl_days: u64 = 30u64
+    /// Age threshold in days after which raw payloads are scrubbed while keeping metadata (`0` disables).
+    pub payload_ttl_days: u64 = 7u64
+    /// Maximum telemetry storage footprint in MiB enforced via oldest-first pruning (`0` disables).
+    pub max_telemetry_mb: u64 = 0u64
+    /// Optional exact byte-size cap overriding `max_telemetry_mb` when set.
+    pub max_telemetry_bytes: Option<u64> = .None
+    /// Number of oldest traces deleted per iteration while trimming to the size cap.
+    pub prune_batch_size: u64 = 100u64
+    /// SQLite WAL checkpoint mode executed by `prune_telemetry_sqlite`.
+    pub checkpoint_mode: sql.sqlite.CheckpointMode = .Truncate
+}
+
+/// Validates retention policy invariants.
+pub fn RetentionPolicy.validate(policy: RetentionPolicy) fails { Error } {
+    if policy.prune_batch_size == 0u64 {
+        fail Error.InvalidConfig {
+            field: "prune_batch_size",
+            message: "must be >= 1",
+        }
+    }
+    if policy.telemetry_ttl_days > 0u64
+        && policy.payload_ttl_days > 0u64
+        && policy.payload_ttl_days > policy.telemetry_ttl_days
+    {
+        fail Error.InvalidConfig {
+            field: "payload_ttl_days",
+            message: "must not exceed telemetry_ttl_days",
+        }
+    }
+}
+
+/// Effective byte cap resolved from `max_telemetry_bytes` or `max_telemetry_mb` (`0` = disabled).
+pub fn RetentionPolicy.effective_max_bytes(policy: RetentionPolicy) -> u64 {
+    match policy.max_telemetry_bytes {
+        .Some(b) => b
+        .None => std.u64.saturating_mul(policy.max_telemetry_mb, 1_048_576u64)
+    }
+}
+
+/// Detailed summary of rows deleted, payloads scrubbed, byte footprint, and WAL checkpoint status.
+@derive(Eq, Show)
+pub struct PruneReport {
+    pub traces_deleted_ttl: u64
+    pub spans_deleted_ttl: u64
+    pub attempts_deleted_ttl: u64
+    pub tool_calls_deleted_ttl: u64
+    pub payloads_scrubbed_traces: u64
+    pub payloads_scrubbed_spans: u64
+    pub payloads_scrubbed_tool_calls: u64
+    pub traces_deleted_size_cap: u64
+    pub estimated_bytes_before: u64
+    pub estimated_bytes_after: u64
+    pub wal_checkpoint: Option<sql.sqlite.CheckpointStatus>
+}
+
+@derive(sql.Row)
+priv struct TraceIdRow {
+    priv trace_id: str
+}
+
+@derive(sql.Row)
+priv struct TraceCandidateRow {
+    priv trace_id: str
+    priv created_at_ms: i64
+}
+
+@derive(sql.Row)
+priv struct TraceFootprintRow {
+    priv trace_id: str
+    priv created_at_ms: i64
+    priv est_bytes: i64
+}
+
+/// Minimum page size for keyset-paginated scanning over `traces` during size-cap pruning.
+priv const MIN_SIZE_CAP_SCAN_PAGE: i64 = 256i64
+
+/// Liveness cap on consecutive vanished-candidate batches (`deleted == 0` with zero rows still
+/// present) before returning cleanly without deleting newer traces.
+priv const MAX_SIZE_CAP_VANISHED_RETRIES: u64 = 256u64
+
+/// Exact classification outcome of `delete_trace_ids_batch_checked`.
+priv struct DeleteBatchResult {
+    priv deleted: u64
+    priv still_present_ids: Vec<str>
+}
+
+/// Internal test action for verifying retention loop continuation when a candidate changes
+/// between selection and post-lock verification / batch deletion.
+priv enum RetentionTestAction {
+    None
+    RescueTtlCandidateWithSpan {
+        target_trace_id: str
+        span: gw.core.SpanRecord
+        span_created_at_ms: i64
+    }
+    ConcurrentlyDeleteSizeCapCandidate {
+        target_trace_id: str
+    }
+    InsertDelayedTraceAfterSizeCapBatch {
+        after_trace_id: str
+        delayed_trace: TraceInsert
+    }
+    ConcurrentlyDeleteAndInsertDelayedOlder {
+        delete_trace_id: str
+        delayed_trace: TraceInsert
+    }
+    /// Replays a sequence of `(delete_trace_id, delayed_replacement_trace)` pairs on successive
+    /// size-cap iterations to exercise multi-batch distinct or alternating concurrent zero-delete bursts.
+    ConcurrentZeroDeleteBurst {
+        steps: Vec<(str, TraceInsert)>
+    }
+    /// Simulates genuinely undeletable / pinned traces whose `DELETE FROM traces` skips those IDs
+    /// (leaving them present after lock-and-delete) so child rollback and `pinned_set` exclusion
+    /// are exercised identically on both `bsqlite` and PostgreSQL.
+    SimulatePinnedTraces {
+        pinned_trace_ids: Vec<str>
+    }
+}
+
+priv fn trace_keyset_after(cursor: Option<(i64, str)>) -> sql.Query {
+    match cursor {
+        .Some((ts, id)) => {
+            let ts_eq = ts
+            sql"(t.created_at_ms > $ts OR (t.created_at_ms = $ts_eq AND t.trace_id > $id))"
+        }
+        .None => sql.frag("1 = 1")
+    }
+}
+
+priv fn trace_not_in_ids(ids: [str]) -> sql.Query {
+    if ids.len() == 0u64 {
+        sql.frag("1 = 1")
+    } else {
+        let in_pred = sql.in_list(sql.ident("trace_id"), ids)
+        sql"NOT ($in_pred)"
+    }
+}
+
+priv fn map_has_str(m: Map<str, bool>, key: str) -> bool {
+    (try m.get(key)) is .Ok(_)
+}
+
+priv fn vec_contains_str(items: [str], needle: str) -> bool {
+    for i in 0u64..items.len() {
+        if items[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+/// Estimates the current telemetry payload + metadata UTF-8 byte footprint across `traces`,
+/// `spans`, `attempts`, and `tool_calls` using `OCTET_LENGTH` (dialect-neutral across both
+/// `bsqlite` and PostgreSQL without requiring `VACUUM` to reflect deleted rows immediately).
+pub fn estimate_telemetry_bytes() -> u64 needs { sql.Db } fails { Error } {
+    let trace_bytes = sql"""
+        SELECT COALESCE(SUM(
+            256
+            + OCTET_LENGTH(trace_id)
+            + OCTET_LENGTH(request_id)
+            + OCTET_LENGTH(model)
+            + COALESCE(OCTET_LENGTH(request_payload), 0)
+            + COALESCE(OCTET_LENGTH(response_payload), 0)
+        ), 0)
+        FROM traces
+        """.scalar<i64>() catch {
+        err => fail map_sql_error(err, "estimate_telemetry_bytes traces")
+    }
+    let span_bytes = sql"""
+        SELECT COALESCE(SUM(
+            128 + OCTET_LENGTH(span_id) + OCTET_LENGTH(name) + OCTET_LENGTH(attributes_json)
+        ), 0)
+        FROM spans
+        """.scalar<i64>() catch {
+        err => fail map_sql_error(err, "estimate_telemetry_bytes spans")
+    }
+    let attempt_bytes = sql"""
+        SELECT COALESCE(SUM(
+            128 + OCTET_LENGTH(attempt_id) + OCTET_LENGTH(deployment_id) + OCTET_LENGTH(model)
+        ), 0)
+        FROM attempts
+        """.scalar<i64>() catch {
+        err => fail map_sql_error(err, "estimate_telemetry_bytes attempts")
+    }
+    let tool_bytes = sql"""
+        SELECT COALESCE(SUM(
+            128
+            + OCTET_LENGTH(tool_call_id)
+            + OCTET_LENGTH(tool_name)
+            + OCTET_LENGTH(arguments_json)
+            + COALESCE(OCTET_LENGTH(result_content), 0)
+        ), 0)
+        FROM tool_calls
+        """.scalar<i64>() catch {
+        err => fail map_sql_error(err, "estimate_telemetry_bytes tool_calls")
+    }
+
+    let sum = std.u64.saturating_add(
+        req_i64_to_u64(trace_bytes, "trace_bytes")?,
+        req_i64_to_u64(span_bytes, "span_bytes")?,
+    )
+    let sum = std.u64.saturating_add(sum, req_i64_to_u64(attempt_bytes, "attempt_bytes")?)
+    std.u64.saturating_add(sum, req_i64_to_u64(tool_bytes, "tool_bytes")?)
+}
+
+priv fn cutoff_ms(now_ms: i64, days: u64) -> i64 {
+    let delta_u64 = std.u64.saturating_mul(days, MS_PER_DAY.to_u64())
+    let delta = if delta_u64 > std.i64.MAX.to_u64() {
+        std.i64.MAX
+    } else {
+        delta_u64.to_i64()
+    }
+    std.i64.saturating_sub(now_ms, delta)
+}
+
+/// Locks currently existing trace rows in `ids` (`FOR UPDATE` on PostgreSQL, `BEGIN IMMEDIATE` on
+/// SQLite), deletes their children and trace rows, and classifies any trace rows that remain
+/// present after `DELETE` (e.g. blocked by a trigger or policy) as `still_present_ids`.
+///
+/// Child integrity guarantee: if any locked trace row remains present after `DELETE`, the partial
+/// transaction is rolled back so pinned traces never lose their child `spans`/`attempts`/`tool_calls`,
+/// and any remaining deletable IDs (`locked_ids \ still_present_ids`) are deleted in a clean commit.
+priv fn delete_trace_ids_batch_checked(
+    ids: [str],
+    skip_delete_ids: [str],
+) -> DeleteBatchResult needs { sql.Db } fails { Error } {
+    if ids.len() == 0u64 {
+        return DeleteBatchResult { deleted: 0u64, still_present_ids: [] }
+    }
+    let is_pg = sql.Db.dialect() == .Postgres
+
+    // Pass 1: lock existing rows in deterministic `trace_id` order, attempt deletion, and
+    // classify any rows still present while holding locks.
+    let (pass1_locked, pass1_deleted, pass1_still_present) = {
+        let tx = begin_write_tx("delete_trace_ids_batch")?
+        defer WriteTx.finish(move tx)
+        let (locked_ids, deleted_u64, still_present) = provide { sql.InTx(tx.id()) } {
+            let pred = sql.in_list(sql.ident("trace_id"), ids)
+            let locked_rows = if is_pg {
+                sql"""
+                    SELECT trace_id
+                    FROM traces
+                    WHERE $pred
+                    ORDER BY trace_id ASC
+                    FOR UPDATE
+                    """.query_as<TraceIdRow>() catch {
+                    err => fail map_sql_error(err, "delete_trace_ids_batch lock traces")
+                }
+            } else {
+                sql"""
+                    SELECT trace_id
+                    FROM traces
+                    WHERE $pred
+                    ORDER BY trace_id ASC
+                    """.query_as<TraceIdRow>() catch {
+                    err => fail map_sql_error(err, "delete_trace_ids_batch lock traces")
+                }
+            }
+            let locked: Vec<str> = Vec.with_capacity<str>(locked_rows.len())
+            for row in locked_rows {
+                locked.push(row.trace_id.clone())
+            }
+            if locked.is_empty() {
+                (locked, 0u64, Vec.with_capacity<str>(0u64))
+            } else {
+                let locked_pred = sql.in_list(sql.ident("trace_id"), locked.view_of())
+                let _ = sql"DELETE FROM tool_calls WHERE $locked_pred".exec() catch {
+                    err => fail map_sql_error(err, "delete_trace_ids_batch tool_calls")
+                }
+                let _ = sql"DELETE FROM attempts WHERE $locked_pred".exec() catch {
+                    err => fail map_sql_error(err, "delete_trace_ids_batch attempts")
+                }
+                let _ = sql"DELETE FROM spans WHERE $locked_pred".exec() catch {
+                    err => fail map_sql_error(err, "delete_trace_ids_batch spans")
+                }
+                let skip_pred = trace_not_in_ids(skip_delete_ids)
+                let deleted = sql"DELETE FROM traces WHERE $locked_pred AND $skip_pred".exec() catch {
+                    err => fail map_sql_error(err, "delete_trace_ids_batch traces")
+                }
+                let del_u64 = req_i64_to_u64(deleted, "deleted")?
+                let present: Vec<str> = if del_u64 < locked.len() {
+                    let rem_rows = sql"""
+                        SELECT trace_id
+                        FROM traces
+                        WHERE $locked_pred
+                        ORDER BY trace_id ASC
+                        """.query_as<TraceIdRow>() catch {
+                        err => fail map_sql_error(err, "delete_trace_ids_batch check still_present")
+                    }
+                    let out: Vec<str> = Vec.with_capacity<str>(rem_rows.len())
+                    for row in rem_rows {
+                        out.push(row.trace_id.clone())
+                    }
+                    out
+                } else {
+                    Vec.with_capacity<str>(0u64)
+                }
+                (locked, del_u64, present)
+            }
+        }
+        if still_present.is_empty() {
+            // Either every candidate was already removed concurrently (`locked_ids.is_empty()`)
+            // or every locked trace and its children were cleanly deleted.
+            tx.commit()?
+        }
+        // When `still_present` is non-empty, deliberately skip `tx.commit()` so `defer WriteTx.finish`
+        // rolls back the transaction cleanly, keeping pinned traces' child rows completely intact.
+        (locked_ids, deleted_u64, still_present)
+    }
+
+    if pass1_still_present.is_empty() {
+        return DeleteBatchResult {
+            deleted: pass1_deleted,
+            still_present_ids: [],
+        }
+    }
+
+    // Build `deletable_ids = pass1_locked \ pass1_still_present` for clean deletion without
+    // touching pinned traces or their children.
+    let deletable_ids: Vec<str> = Vec.with_capacity<str>(pass1_locked.len())
+    for i in 0u64..pass1_locked.len() {
+        let tid = pass1_locked[i].clone()
+        if !vec_contains_str(pass1_still_present.view_of(), tid) {
+            deletable_ids.push(tid)
+        }
+    }
+    if deletable_ids.is_empty() {
+        return DeleteBatchResult {
+            deleted: 0u64,
+            still_present_ids: pass1_still_present,
+        }
+    }
+
+    // Pass 2: cleanly delete only `deletable_ids` (rolling back again if any of them also remain
+    // present under concurrent policy/trigger changes).
+    let tx2 = begin_write_tx("delete_trace_ids_batch_clean")?
+    defer WriteTx.finish(move tx2)
+    let (pass2_deleted, pass2_still_present) = provide { sql.InTx(tx2.id()) } {
+        let pred2 = sql.in_list(sql.ident("trace_id"), deletable_ids.view_of())
+        let locked_rows2 = if is_pg {
+            sql"""
+                SELECT trace_id
+                FROM traces
+                WHERE $pred2
+                ORDER BY trace_id ASC
+                FOR UPDATE
+                """.query_as<TraceIdRow>() catch {
+                err => fail map_sql_error(err, "delete_trace_ids_batch clean lock traces")
+            }
+        } else {
+            sql"""
+                SELECT trace_id
+                FROM traces
+                WHERE $pred2
+                ORDER BY trace_id ASC
+                """.query_as<TraceIdRow>() catch {
+                err => fail map_sql_error(err, "delete_trace_ids_batch clean lock traces")
+            }
+        }
+        let locked2: Vec<str> = Vec.with_capacity<str>(locked_rows2.len())
+        for row in locked_rows2 {
+            locked2.push(row.trace_id.clone())
+        }
+        if locked2.is_empty() {
+            (0u64, Vec.with_capacity<str>(0u64))
+        } else {
+            let lpred2 = sql.in_list(sql.ident("trace_id"), locked2.view_of())
+            let _ = sql"DELETE FROM tool_calls WHERE $lpred2".exec() catch {
+                err => fail map_sql_error(err, "delete_trace_ids_batch clean tool_calls")
+            }
+            let _ = sql"DELETE FROM attempts WHERE $lpred2".exec() catch {
+                err => fail map_sql_error(err, "delete_trace_ids_batch clean attempts")
+            }
+            let _ = sql"DELETE FROM spans WHERE $lpred2".exec() catch {
+                err => fail map_sql_error(err, "delete_trace_ids_batch clean spans")
+            }
+            let skip_pred2 = trace_not_in_ids(skip_delete_ids)
+            let deleted2 = sql"DELETE FROM traces WHERE $lpred2 AND $skip_pred2".exec() catch {
+                err => fail map_sql_error(err, "delete_trace_ids_batch clean traces")
+            }
+            let del2_u64 = req_i64_to_u64(deleted2, "deleted2")?
+            let present2: Vec<str> = if del2_u64 < locked2.len() {
+                let rem_rows2 = sql"""
+                    SELECT trace_id
+                    FROM traces
+                    WHERE $lpred2
+                    ORDER BY trace_id ASC
+                    """.query_as<TraceIdRow>() catch {
+                    err => fail map_sql_error(err, "delete_trace_ids_batch clean check still_present")
+                }
+                let out: Vec<str> = Vec.with_capacity<str>(rem_rows2.len())
+                for row in rem_rows2 {
+                    out.push(row.trace_id.clone())
+                }
+                out
+            } else {
+                Vec.with_capacity<str>(0u64)
+            }
+            (del2_u64, present2)
+        }
+    }
+    if pass2_still_present.is_empty() {
+        tx2.commit()?
+        return DeleteBatchResult {
+            deleted: pass2_deleted,
+            still_present_ids: pass1_still_present,
+        }
+    }
+    // Roll back `tx2` (preserving children of newly pinned rows) and return the combined pinned set.
+    let combined = pass1_still_present
+    for i in 0u64..pass2_still_present.len() {
+        let pid = pass2_still_present[i].clone()
+        if !vec_contains_str(combined.view_of(), pid) {
+            combined.push(pid)
+        }
+    }
+    DeleteBatchResult {
+        deleted: 0u64,
+        still_present_ids: combined,
+    }
+}
+
+priv fn delete_trace_ids_batch(ids: [str]) -> DeleteBatchResult needs { sql.Db } fails { Error } {
+    let no_skips: Vec<str> = []
+    delete_trace_ids_batch_checked(ids, no_skips.view_of())?
+}
+
+/// Applies telemetry TTL deletion, raw payload scrubbing (preserving metadata and `usage_rollups`),
+/// and oldest-first size-cap pruning on the active `sql.Db` (SQLite or PostgreSQL).
+///
+/// For SQLite deployments, prefer `prune_telemetry_sqlite` which additionally runs
+/// `sql.sqlite.Sqlite.wal_checkpoint_mode`.
+pub fn prune_telemetry(
+    now_ms: i64,
+    policy: RetentionPolicy,
+) -> PruneReport needs { sql.Db } fails { Error } {
+    prune_telemetry_with_action(now_ms, policy, .None)?
+}
+
+priv fn prune_telemetry_with_action(
+    now_ms: i64,
+    policy: RetentionPolicy,
+    action: RetentionTestAction,
+) -> PruneReport needs { sql.Db } fails { Error } {
+    policy.validate()?
+
+    let bytes_before = estimate_telemetry_bytes()?
+
+    let traces_deleted_ttl: u64 = 0u64
+    let spans_deleted_ttl: u64 = 0u64
+    let attempts_deleted_ttl: u64 = 0u64
+    let tool_calls_deleted_ttl: u64 = 0u64
+
+    // 1. Delete expired telemetry traces and ALL of their children consistently past
+    //    `telemetry_ttl_days` (preserving `usage_rollups`). A trace is eligible for TTL deletion
+    //    only when the trace AND every child span, attempt, and tool call are strictly older than
+    //    `ttl_cutoff`, so a surviving trace or tool call never loses its parent span.
+    //
+    //    Child integrity for pinned traces: if `DELETE FROM traces` deletes fewer rows than
+    //    `verified_ids`, surviving `still_present_ids` are recorded into `ttl_pinned_set`, the
+    //    partial transaction is rolled back (keeping ALL `spans`, `attempts`, and `tool_calls` of
+    //    pinned traces intact), and only the remaining deletable subset is committed in clean
+    //    follow-up transaction(s) whose exact committed counts are added to `PruneReport`.
+    if policy.telemetry_ttl_days > 0u64 {
+        let ttl_cutoff = cutoff_ms(now_ms, policy.telemetry_ttl_days)
+        let batch_lim = req_u64_to_i64(policy.prune_batch_size, "prune_batch_size")?
+        let is_pg = sql.Db.dialect() == .Postgres
+        let ttl_cursor: Option<(i64, str)> = .None
+        let ttl_pinned_set: Map<str, bool> = Map.new()
+        let ttl_action_fired: bool = false
+        while true {
+            let cursor_pred = trace_keyset_after(ttl_cursor)
+            let (next_cursor, tc_del, att_del, sp_del, tr_del, fired_now, verified_pass1, still_present_pass1) = {
+                let tx = begin_write_tx("prune_telemetry_ttl")?
+                defer WriteTx.finish(move tx)
+                let (adv_cur, d_tc_u, d_att_u, d_sp_u, d_tr_u, did_fire, ver_ids, still_ids) = provide { sql.InTx(tx.id()) } {
+                    let candidate_rows = if is_pg {
+                        sql"""
+                            SELECT t.trace_id, t.created_at_ms
+                            FROM traces t
+                            WHERE t.created_at_ms < $ttl_cutoff
+                              AND $cursor_pred
+                              AND NOT EXISTS (SELECT 1 FROM spans s WHERE s.trace_id = t.trace_id AND s.created_at_ms >= $ttl_cutoff)
+                              AND NOT EXISTS (SELECT 1 FROM attempts a WHERE a.trace_id = t.trace_id AND a.created_at_ms >= $ttl_cutoff)
+                              AND NOT EXISTS (SELECT 1 FROM tool_calls tc WHERE tc.trace_id = t.trace_id AND tc.created_at_ms >= $ttl_cutoff)
+                            ORDER BY t.created_at_ms ASC, t.trace_id ASC
+                            LIMIT $batch_lim
+                            FOR UPDATE
+                            """.query_as<TraceCandidateRow>() catch {
+                            err => fail map_sql_error(err, "prune_telemetry ttl select expired traces")
+                        }
+                    } else {
+                        sql"""
+                            SELECT t.trace_id, t.created_at_ms
+                            FROM traces t
+                            WHERE t.created_at_ms < $ttl_cutoff
+                              AND $cursor_pred
+                              AND NOT EXISTS (SELECT 1 FROM spans s WHERE s.trace_id = t.trace_id AND s.created_at_ms >= $ttl_cutoff)
+                              AND NOT EXISTS (SELECT 1 FROM attempts a WHERE a.trace_id = t.trace_id AND a.created_at_ms >= $ttl_cutoff)
+                              AND NOT EXISTS (SELECT 1 FROM tool_calls tc WHERE tc.trace_id = t.trace_id AND tc.created_at_ms >= $ttl_cutoff)
+                            ORDER BY t.created_at_ms ASC, t.trace_id ASC
+                            LIMIT $batch_lim
+                            """.query_as<TraceCandidateRow>() catch {
+                            err => fail map_sql_error(err, "prune_telemetry ttl select expired traces")
+                        }
+                    }
+                    if candidate_rows.is_empty() {
+                        let no_cursor: Option<(i64, str)> = .None
+                        (
+                            no_cursor,
+                            0u64,
+                            0u64,
+                            0u64,
+                            0u64,
+                            false,
+                            Vec.with_capacity<str>(0u64),
+                            Vec.with_capacity<str>(0u64),
+                        )
+                    } else {
+                        let locked_ids: Vec<str> = Vec.with_capacity<str>(candidate_rows.len())
+                        let last_ts: i64 = 0i64
+                        let last_id = ""
+                        for row in candidate_rows {
+                            last_ts = row.created_at_ms
+                            last_id = row.trace_id.clone()
+                            if !map_has_str(ttl_pinned_set, row.trace_id) {
+                                locked_ids.push(row.trace_id.clone())
+                            }
+                        }
+                        let advance_cursor: Option<(i64, str)> = .Some((last_ts, last_id))
+
+                        let fired_inner: bool = false
+                        if !ttl_action_fired && !locked_ids.is_empty() {
+                            if action is .RescueTtlCandidateWithSpan {
+                                target_trace_id,
+                                span,
+                                span_created_at_ms,
+                            } && vec_contains_str(locked_ids.view_of(), target_trace_id) {
+                                insert_span_body(span, span_created_at_ms)?
+                                fired_inner = true
+                            }
+                        }
+
+                        // On PostgreSQL READ COMMITTED (or when a test hook mutates a candidate),
+                        // re-verify after locking the parent trace rows so any newly committed fresh
+                        // child rescues its trace cleanly.
+                        let verified_ids: Vec<str> = if locked_ids.is_empty() {
+                            Vec.with_capacity<str>(0u64)
+                        } else if is_pg || fired_inner {
+                            let cand_pred = sql.in_list(sql.ident("trace_id"), locked_ids.view_of())
+                            let verified_rows = sql"""
+                                SELECT trace_id
+                                FROM traces
+                                WHERE $cand_pred
+                                  AND created_at_ms < $ttl_cutoff
+                                  AND NOT EXISTS (SELECT 1 FROM spans s WHERE s.trace_id = traces.trace_id AND s.created_at_ms >= $ttl_cutoff)
+                                  AND NOT EXISTS (SELECT 1 FROM attempts a WHERE a.trace_id = traces.trace_id AND a.created_at_ms >= $ttl_cutoff)
+                                  AND NOT EXISTS (SELECT 1 FROM tool_calls tc WHERE tc.trace_id = traces.trace_id AND tc.created_at_ms >= $ttl_cutoff)
+                                """.query_as<TraceIdRow>() catch {
+                                err => fail map_sql_error(err, "prune_telemetry ttl verify locked traces")
+                            }
+                            let out: Vec<str> = Vec.with_capacity<str>(verified_rows.len())
+                            for row in verified_rows {
+                                out.push(row.trace_id.clone())
+                            }
+                            out
+                        } else {
+                            move locked_ids
+                        }
+                        if verified_ids.is_empty() {
+                            (
+                                advance_cursor,
+                                0u64,
+                                0u64,
+                                0u64,
+                                0u64,
+                                fired_inner,
+                                verified_ids,
+                                Vec.with_capacity<str>(0u64),
+                            )
+                        } else {
+                            let pred = sql.in_list(sql.ident("trace_id"), verified_ids.view_of())
+                            let d_tc = sql"DELETE FROM tool_calls WHERE $pred".exec() catch {
+                                err => fail map_sql_error(err, "prune_telemetry ttl tool_calls")
+                            }
+                            let d_att = sql"DELETE FROM attempts WHERE $pred".exec() catch {
+                                err => fail map_sql_error(err, "prune_telemetry ttl attempts")
+                            }
+                            let d_sp = sql"DELETE FROM spans WHERE $pred".exec() catch {
+                                err => fail map_sql_error(err, "prune_telemetry ttl spans")
+                            }
+                            let d_tr = sql"DELETE FROM traces WHERE $pred".exec() catch {
+                                err => fail map_sql_error(err, "prune_telemetry ttl traces")
+                            }
+                            let d_tr_u64 = req_i64_to_u64(d_tr, "d_tr")?
+                            let present: Vec<str> = if d_tr_u64 < verified_ids.len() {
+                                let rem_rows = sql"""
+                                    SELECT trace_id
+                                    FROM traces
+                                    WHERE $pred
+                                    ORDER BY trace_id ASC
+                                    """.query_as<TraceIdRow>() catch {
+                                    err => fail map_sql_error(err, "prune_telemetry ttl check still_present")
+                                }
+                                let out: Vec<str> = Vec.with_capacity<str>(rem_rows.len())
+                                for row in rem_rows {
+                                    out.push(row.trace_id.clone())
+                                }
+                                out
+                            } else {
+                                Vec.with_capacity<str>(0u64)
+                            }
+                            (
+                                advance_cursor,
+                                req_i64_to_u64(d_tc, "d_tc")?,
+                                req_i64_to_u64(d_att, "d_att")?,
+                                req_i64_to_u64(d_sp, "d_sp")?,
+                                d_tr_u64,
+                                fired_inner,
+                                verified_ids,
+                                present,
+                            )
+                        }
+                    }
+                }
+                if still_ids.is_empty() {
+                    tx.commit()?
+                    (adv_cur, d_tc_u, d_att_u, d_sp_u, d_tr_u, did_fire, ver_ids, still_ids)
+                } else {
+                    // Roll back `tx` via `defer WriteTx.finish` so pinned traces keep ALL of their
+                    // child `spans`, `attempts`, and `tool_calls` intact; report 0 committed rows
+                    // from this rolled-back pass.
+                    (adv_cur, 0u64, 0u64, 0u64, 0u64, did_fire, ver_ids, still_ids)
+                }
+            }
+
+            if fired_now {
+                ttl_action_fired = true
+            }
+            tool_calls_deleted_ttl += tc_del
+            attempts_deleted_ttl += att_del
+            spans_deleted_ttl += sp_del
+            traces_deleted_ttl += tr_del
+
+            // If pass 1 encountered any pinned traces, record them in `ttl_pinned_set` and cleanly
+            // delete only the remaining deletable subset (`verified_pass1 \ still_present_pass1`)
+            // in dedicated transaction(s), re-verifying TTL eligibility under lock.
+            if !still_present_pass1.is_empty() {
+                for i in 0u64..still_present_pass1.len() {
+                    ttl_pinned_set.insert(still_present_pass1[i].clone(), true)
+                }
+                let retry_ids: Vec<str> = Vec.with_capacity<str>(verified_pass1.len())
+                for i in 0u64..verified_pass1.len() {
+                    let tid = verified_pass1[i].clone()
+                    if !map_has_str(ttl_pinned_set, tid) {
+                        retry_ids.push(tid)
+                    }
+                }
+                while !retry_ids.is_empty() {
+                    let (r_tc, r_att, r_sp, r_tr, r_still) = {
+                        let tx2 = begin_write_tx("prune_telemetry_ttl_clean")?
+                        defer WriteTx.finish(move tx2)
+                        let (c_tc, c_att, c_sp, c_tr, c_still) = provide { sql.InTx(tx2.id()) } {
+                            let rpred = sql.in_list(sql.ident("trace_id"), retry_ids.view_of())
+                            let locked_rows2 = if is_pg {
+                                sql"""
+                                    SELECT trace_id
+                                    FROM traces
+                                    WHERE $rpred
+                                      AND created_at_ms < $ttl_cutoff
+                                      AND NOT EXISTS (SELECT 1 FROM spans s WHERE s.trace_id = traces.trace_id AND s.created_at_ms >= $ttl_cutoff)
+                                      AND NOT EXISTS (SELECT 1 FROM attempts a WHERE a.trace_id = traces.trace_id AND a.created_at_ms >= $ttl_cutoff)
+                                      AND NOT EXISTS (SELECT 1 FROM tool_calls tc WHERE tc.trace_id = traces.trace_id AND tc.created_at_ms >= $ttl_cutoff)
+                                    ORDER BY trace_id ASC
+                                    FOR UPDATE
+                                    """.query_as<TraceIdRow>() catch {
+                                    err => fail map_sql_error(err, "prune_telemetry ttl clean lock")
+                                }
+                            } else {
+                                sql"""
+                                    SELECT trace_id
+                                    FROM traces
+                                    WHERE $rpred
+                                      AND created_at_ms < $ttl_cutoff
+                                      AND NOT EXISTS (SELECT 1 FROM spans s WHERE s.trace_id = traces.trace_id AND s.created_at_ms >= $ttl_cutoff)
+                                      AND NOT EXISTS (SELECT 1 FROM attempts a WHERE a.trace_id = traces.trace_id AND a.created_at_ms >= $ttl_cutoff)
+                                      AND NOT EXISTS (SELECT 1 FROM tool_calls tc WHERE tc.trace_id = traces.trace_id AND tc.created_at_ms >= $ttl_cutoff)
+                                    ORDER BY trace_id ASC
+                                    """.query_as<TraceIdRow>() catch {
+                                    err => fail map_sql_error(err, "prune_telemetry ttl clean lock")
+                                }
+                            }
+                            let locked2: Vec<str> = Vec.with_capacity<str>(locked_rows2.len())
+                            for row in locked_rows2 {
+                                locked2.push(row.trace_id.clone())
+                            }
+                            let verified2: Vec<str> = if locked2.is_empty() {
+                                Vec.with_capacity<str>(0u64)
+                            } else if is_pg {
+                                let lpred2 = sql.in_list(sql.ident("trace_id"), locked2.view_of())
+                                let vrows2 = sql"""
+                                    SELECT trace_id
+                                    FROM traces
+                                    WHERE $lpred2
+                                      AND created_at_ms < $ttl_cutoff
+                                      AND NOT EXISTS (SELECT 1 FROM spans s WHERE s.trace_id = traces.trace_id AND s.created_at_ms >= $ttl_cutoff)
+                                      AND NOT EXISTS (SELECT 1 FROM attempts a WHERE a.trace_id = traces.trace_id AND a.created_at_ms >= $ttl_cutoff)
+                                      AND NOT EXISTS (SELECT 1 FROM tool_calls tc WHERE tc.trace_id = traces.trace_id AND tc.created_at_ms >= $ttl_cutoff)
+                                    ORDER BY trace_id ASC
+                                    """.query_as<TraceIdRow>() catch {
+                                    err => fail map_sql_error(err, "prune_telemetry ttl clean verify")
+                                }
+                                let out: Vec<str> = Vec.with_capacity<str>(vrows2.len())
+                                for row in vrows2 {
+                                    out.push(row.trace_id.clone())
+                                }
+                                out
+                            } else {
+                                move locked2
+                            }
+                            if verified2.is_empty() {
+                                (0u64, 0u64, 0u64, 0u64, Vec.with_capacity<str>(0u64))
+                            } else {
+                                let vpred2 = sql.in_list(sql.ident("trace_id"), verified2.view_of())
+                                let d_tc2 = sql"DELETE FROM tool_calls WHERE $vpred2".exec() catch {
+                                    err => fail map_sql_error(err, "prune_telemetry ttl clean tool_calls")
+                                }
+                                let d_att2 = sql"DELETE FROM attempts WHERE $vpred2".exec() catch {
+                                    err => fail map_sql_error(err, "prune_telemetry ttl clean attempts")
+                                }
+                                let d_sp2 = sql"DELETE FROM spans WHERE $vpred2".exec() catch {
+                                    err => fail map_sql_error(err, "prune_telemetry ttl clean spans")
+                                }
+                                let d_tr2 = sql"DELETE FROM traces WHERE $vpred2".exec() catch {
+                                    err => fail map_sql_error(err, "prune_telemetry ttl clean traces")
+                                }
+                                let d_tr2_u64 = req_i64_to_u64(d_tr2, "d_tr2")?
+                                let present2: Vec<str> = if d_tr2_u64 < verified2.len() {
+                                    let rem2 = sql"""
+                                        SELECT trace_id
+                                        FROM traces
+                                        WHERE $vpred2
+                                        ORDER BY trace_id ASC
+                                        """.query_as<TraceIdRow>() catch {
+                                        err => fail map_sql_error(err, "prune_telemetry ttl clean still_present")
+                                    }
+                                    let out: Vec<str> = Vec.with_capacity<str>(rem2.len())
+                                    for row in rem2 {
+                                        out.push(row.trace_id.clone())
+                                    }
+                                    out
+                                } else {
+                                    Vec.with_capacity<str>(0u64)
+                                }
+                                (
+                                    req_i64_to_u64(d_tc2, "d_tc2")?,
+                                    req_i64_to_u64(d_att2, "d_att2")?,
+                                    req_i64_to_u64(d_sp2, "d_sp2")?,
+                                    d_tr2_u64,
+                                    present2,
+                                )
+                            }
+                        }
+                        if c_still.is_empty() {
+                            tx2.commit()?
+                            (c_tc, c_att, c_sp, c_tr, c_still)
+                        } else {
+                            (0u64, 0u64, 0u64, 0u64, c_still)
+                        }
+                    }
+                    if r_still.is_empty() {
+                        tool_calls_deleted_ttl += r_tc
+                        attempts_deleted_ttl += r_att
+                        spans_deleted_ttl += r_sp
+                        traces_deleted_ttl += r_tr
+                        break
+                    }
+                    let added_new_pin: bool = false
+                    for i in 0u64..r_still.len() {
+                        let pid = r_still[i].clone()
+                        if !map_has_str(ttl_pinned_set, pid) {
+                            ttl_pinned_set.insert(pid, true)
+                            added_new_pin = true
+                        }
+                    }
+                    if !added_new_pin {
+                        break
+                    }
+                    let next_retry: Vec<str> = Vec.with_capacity<str>(retry_ids.len())
+                    for i in 0u64..retry_ids.len() {
+                        let tid = retry_ids[i].clone()
+                        if !map_has_str(ttl_pinned_set, tid) {
+                            next_retry.push(tid)
+                        }
+                    }
+                    retry_ids = move next_retry
+                }
+            }
+
+            match next_cursor {
+                .Some(c) => {
+                    ttl_cursor = .Some(c)
+                }
+                .None => break
+            }
+        }
+    }
+
+    // 2. Scrub raw request/response payloads past `payload_ttl_days`, preserving metadata & rollups.
+    let payloads_scrubbed_traces: u64 = 0u64
+    let payloads_scrubbed_spans: u64 = 0u64
+    let payloads_scrubbed_tool_calls: u64 = 0u64
+    if policy.payload_ttl_days > 0u64 {
+        let payload_cutoff = cutoff_ms(now_ms, policy.payload_ttl_days)
+        let t_flag = true
+        let f_flag = false
+        let tx = begin_write_tx("prune_telemetry_scrub")?
+        defer WriteTx.finish(move tx)
+        let (s_tr, s_sp, s_tc) = provide { sql.InTx(tx.id()) } {
+            let u_tr = sql"""
+                UPDATE traces
+                SET request_payload = NULL,
+                    response_payload = NULL,
+                    payload_scrubbed = $t_flag,
+                    redacted = $t_flag
+                WHERE created_at_ms < $payload_cutoff
+                  AND payload_scrubbed = $f_flag
+                """.exec() catch {
+                err => fail map_sql_error(err, "prune_telemetry scrub traces")
+            }
+            let u_sp = sql"""
+                UPDATE spans
+                SET attributes_json = '{}',
+                    payload_scrubbed = $t_flag,
+                    redacted = $t_flag
+                WHERE created_at_ms < $payload_cutoff
+                  AND payload_scrubbed = $f_flag
+                """.exec() catch {
+                err => fail map_sql_error(err, "prune_telemetry scrub spans")
+            }
+            let u_tc = sql"""
+                UPDATE tool_calls
+                SET arguments_json = '{}',
+                    result_content = NULL,
+                    payload_scrubbed = $t_flag,
+                    redacted = $t_flag
+                WHERE created_at_ms < $payload_cutoff
+                  AND payload_scrubbed = $f_flag
+                """.exec() catch {
+                err => fail map_sql_error(err, "prune_telemetry scrub tool_calls")
+            }
+            (
+                req_i64_to_u64(u_tr, "u_tr")?,
+                req_i64_to_u64(u_sp, "u_sp")?,
+                req_i64_to_u64(u_tc, "u_tc")?,
+            )
+        }
+        tx.commit()?
+        payloads_scrubbed_traces = s_tr
+        payloads_scrubbed_spans = s_sp
+        payloads_scrubbed_tool_calls = s_tc
+    }
+
+    // 3. Enforce size cap (`max_telemetry_mb` / `max_telemetry_bytes`) via oldest-first pruning.
+    // Selects only enough unpinned oldest traces per batch to cover `current_bytes - cap_bytes`,
+    // avoiding unnecessary batch overshoot when `prune_batch_size` exceeds the excess footprint.
+    // Maintains confirmed undeletable/pinned trace IDs in an unbounded in-memory `pinned_set` and
+    // scans fresh from the globally oldest trace (`scan_cursor = .None`) on EVERY iteration via
+    // keyset-paginated pages (no SQL parameter limit, no cross-iteration `size_cursor` carry-over):
+    // - Delayed older replacement traces are ALWAYS discovered before newer traces regardless of
+    //   how many traces are pinned (500, 501, or more) or how many candidates vanish concurrently.
+    // - When a full scan from `.None` yields zero unpinned candidates, exits cleanly in bounded time.
+    // - Non-stopping external deletion churn is bounded by `MAX_SIZE_CAP_VANISHED_RETRIES`,
+    //   exiting cleanly without advancing a cursor or deleting newer traces.
+    let traces_deleted_size_cap: u64 = 0u64
+    let cap_bytes = policy.effective_max_bytes()
+    let current_bytes = estimate_telemetry_bytes()?
+    if cap_bytes > 0u64 && current_bytes > cap_bytes {
+        let batch_lim = req_u64_to_i64(policy.prune_batch_size, "prune_batch_size")?
+        let page_lim = if batch_lim > MIN_SIZE_CAP_SCAN_PAGE {
+            batch_lim
+        } else {
+            MIN_SIZE_CAP_SCAN_PAGE
+        }
+        let pinned_set: Map<str, bool> = Map.new()
+        let vanished_retries: u64 = 0u64
+        let size_action_fired: bool = false
+        let burst_step_idx: u64 = 0u64
+        let skip_delete_ids: Vec<str> = match action {
+            .SimulatePinnedTraces { pinned_trace_ids } => pinned_trace_ids.clone()
+            _ => []
+        }
+        while current_bytes > cap_bytes {
+            let excess_bytes = current_bytes - cap_bytes
+            let ids: Vec<str> = Vec.with_capacity<str>(policy.prune_batch_size)
+            let planned_reclaim: u64 = 0u64
+            let scan_cursor: Option<(i64, str)> = .None
+            while ids.len() < policy.prune_batch_size && planned_reclaim < excess_bytes {
+                let scan_pred = trace_keyset_after(scan_cursor)
+                let page = sql"""
+                    SELECT
+                        t.trace_id,
+                        t.created_at_ms,
+                        (
+                            256
+                            + OCTET_LENGTH(t.trace_id)
+                            + OCTET_LENGTH(t.request_id)
+                            + OCTET_LENGTH(t.model)
+                            + COALESCE(OCTET_LENGTH(t.request_payload), 0)
+                            + COALESCE(OCTET_LENGTH(t.response_payload), 0)
+                            + COALESCE((
+                                SELECT SUM(128 + OCTET_LENGTH(s.span_id) + OCTET_LENGTH(s.name) + OCTET_LENGTH(s.attributes_json))
+                                FROM spans s WHERE s.trace_id = t.trace_id
+                            ), 0)
+                            + COALESCE((
+                                SELECT SUM(128 + OCTET_LENGTH(a.attempt_id) + OCTET_LENGTH(a.deployment_id) + OCTET_LENGTH(a.model))
+                                FROM attempts a WHERE a.trace_id = t.trace_id
+                            ), 0)
+                            + COALESCE((
+                                SELECT SUM(
+                                    128
+                                    + OCTET_LENGTH(tc.tool_call_id)
+                                    + OCTET_LENGTH(tc.tool_name)
+                                    + OCTET_LENGTH(tc.arguments_json)
+                                    + COALESCE(OCTET_LENGTH(tc.result_content), 0)
+                                )
+                                FROM tool_calls tc WHERE tc.trace_id = t.trace_id
+                            ), 0)
+                        ) AS est_bytes
+                    FROM traces t
+                    WHERE $scan_pred
+                    ORDER BY t.created_at_ms ASC, t.trace_id ASC
+                    LIMIT $page_lim
+                    """.query_as<TraceFootprintRow>() catch {
+                    err => fail map_sql_error(err, "prune_telemetry oldest traces")
+                }
+                if page.is_empty() {
+                    break
+                }
+                let page_last_ts: i64 = 0i64
+                let page_last_id = ""
+                for row in page {
+                    page_last_ts = row.created_at_ms
+                    page_last_id = row.trace_id.clone()
+                    if map_has_str(pinned_set, row.trace_id) {
+                        continue
+                    }
+                    ids.push(row.trace_id.clone())
+                    let row_bytes = if row.est_bytes > 0i64 { row.est_bytes.to_u64() } else { 0u64 }
+                    planned_reclaim = std.u64.saturating_add(planned_reclaim, row_bytes)
+                    if ids.len() >= policy.prune_batch_size || planned_reclaim >= excess_bytes {
+                        break
+                    }
+                }
+                if page.len().to_i64() < page_lim {
+                    break
+                }
+                scan_cursor = .Some((page_last_ts, page_last_id))
+            }
+            if ids.is_empty() {
+                break
+            }
+            if !size_action_fired {
+                if action is .ConcurrentlyDeleteSizeCapCandidate { target_trace_id }
+                    && vec_contains_str(ids.view_of(), target_trace_id)
+                {
+                    let _ = delete_trace_ids_batch([target_trace_id.clone()])?
+                    size_action_fired = true
+                } else if action is .ConcurrentlyDeleteAndInsertDelayedOlder {
+                    delete_trace_id,
+                    delayed_trace,
+                } && vec_contains_str(ids.view_of(), delete_trace_id) {
+                    let _ = delete_trace_ids_batch([delete_trace_id.clone()])?
+                    insert_trace(delayed_trace)?
+                    size_action_fired = true
+                }
+            }
+            if action is .ConcurrentZeroDeleteBurst { steps } && burst_step_idx < steps.len() {
+                let (del_id, replacement) = steps[burst_step_idx]
+                if vec_contains_str(ids.view_of(), del_id) {
+                    let _ = delete_trace_ids_batch([del_id.clone()])?
+                    insert_trace(replacement)?
+                    burst_step_idx += 1u64
+                }
+            }
+            let res = delete_trace_ids_batch_checked(ids.view_of(), skip_delete_ids.view_of())?
+            traces_deleted_size_cap += res.deleted
+            for i in 0u64..res.still_present_ids.len() {
+                pinned_set.insert(res.still_present_ids[i].clone(), true)
+            }
+            if !size_action_fired {
+                if action is .InsertDelayedTraceAfterSizeCapBatch {
+                    after_trace_id,
+                    delayed_trace,
+                } && vec_contains_str(ids.view_of(), after_trace_id) {
+                    insert_trace(delayed_trace)?
+                    size_action_fired = true
+                }
+            }
+            current_bytes = estimate_telemetry_bytes()?
+            if res.deleted > 0u64 || !res.still_present_ids.is_empty() {
+                vanished_retries = 0u64
+            } else {
+                // Every candidate in `ids` was already removed concurrently.
+                if current_bytes <= cap_bytes {
+                    break
+                }
+                vanished_retries += 1u64
+                if vanished_retries >= MAX_SIZE_CAP_VANISHED_RETRIES {
+                    break
+                }
+            }
+        }
+    }
+
+    PruneReport {
+        traces_deleted_ttl,
+        spans_deleted_ttl,
+        attempts_deleted_ttl,
+        tool_calls_deleted_ttl,
+        payloads_scrubbed_traces,
+        payloads_scrubbed_spans,
+        payloads_scrubbed_tool_calls,
+        traces_deleted_size_cap,
+        estimated_bytes_before: bytes_before,
+        estimated_bytes_after: current_bytes,
+        wal_checkpoint: .None,
+    }
+}
+
+/// Runs `prune_telemetry` and executes `sql.sqlite.Sqlite.wal_checkpoint_mode` on the active
+/// `bsqlite` telemetry database (outside any transaction).
+pub fn prune_telemetry_sqlite(
+    now_ms: i64,
+    policy: RetentionPolicy,
+) -> PruneReport needs { sql.Db, sql.sqlite.Sqlite } fails { Error } {
+    let report = prune_telemetry(now_ms, policy)?
+    let ckpt = sql.sqlite.Sqlite.wal_checkpoint_mode(policy.checkpoint_mode) catch {
+        err => fail map_sql_error(err, "prune_telemetry_sqlite wal_checkpoint_mode")
+    }
+    PruneReport {
+        traces_deleted_ttl: report.traces_deleted_ttl,
+        spans_deleted_ttl: report.spans_deleted_ttl,
+        attempts_deleted_ttl: report.attempts_deleted_ttl,
+        tool_calls_deleted_ttl: report.tool_calls_deleted_ttl,
+        payloads_scrubbed_traces: report.payloads_scrubbed_traces,
+        payloads_scrubbed_spans: report.payloads_scrubbed_spans,
+        payloads_scrubbed_tool_calls: report.payloads_scrubbed_tool_calls,
+        traces_deleted_size_cap: report.traces_deleted_size_cap,
+        estimated_bytes_before: report.estimated_bytes_before,
+        estimated_bytes_after: report.estimated_bytes_after,
+        wal_checkpoint: .Some(ckpt),
+    }
+}
