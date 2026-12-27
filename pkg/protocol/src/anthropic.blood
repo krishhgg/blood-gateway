@@ -70,13 +70,16 @@ priv fn finish_reason_to_anthropic(reason: gw.core.FinishReason) -> str {
     }
 }
 
-priv fn decode_anthropic_usage_fields(
+/// Single unified Anthropic usage merger returning `true` iff at least one recognized numeric
+/// component counter field was decoded and merged into `usage` (ignoring empty `{}` or null fields).
+priv fn try_merge_anthropic_usage_fields(
     node: std.json.DocNode,
     mut usage: gw.core.TokenUsage,
-) {
+) -> bool {
     if !node.is_object() {
-        return
+        return false
     }
+    let merged = false
     let has_input_fields = (node.get("input_tokens") is .Some(v) && v.as_u64() is .Some(_))
         || (node.get("cache_creation_input_tokens") is .Some(v) && v.as_u64() is .Some(_))
         || (node.get("cache_read_input_tokens") is .Some(v) && v.as_u64() is .Some(_))
@@ -95,6 +98,7 @@ priv fn decode_anthropic_usage_fields(
         }
         usage.prompt_tokens = base_in + cache_create + cache_read
         usage.cached_prompt_tokens = cache_read
+        merged = true
     }
     if node.get("output_tokens") is .Some(v) && v.as_u64() is .Some(n) {
         let thinking_tok: u64 = match node.get("thinking_tokens") {
@@ -107,7 +111,19 @@ priv fn decode_anthropic_usage_fields(
         } else {
             usage.completion_tokens = n
         }
+        merged = true
+    } else if node.get("thinking_tokens") is .Some(tv) && tv.as_u64() is .Some(t) {
+        usage.reasoning_tokens = t
+        merged = true
     }
+    merged
+}
+
+priv fn decode_anthropic_usage_fields(
+    node: std.json.DocNode,
+    mut usage: gw.core.TokenUsage,
+) {
+    let _ = try_merge_anthropic_usage_fields(node, mut usage)
 }
 
 priv fn write_anthropic_usage_object(mut w: std.json.Writer, usage: gw.core.TokenUsage) {
@@ -1163,6 +1179,7 @@ pub struct AnthropicStreamDecoder {
     priv finish_reason: gw.core.FinishReason
     priv usage: gw.core.TokenUsage
     priv has_usage: bool
+    priv usage_emitted: bool
     priv next_tool_index: u32
     priv block_to_tool_index: Map<u32, u32>
     priv open_tool_blocks: Set<u32>
@@ -1192,6 +1209,7 @@ pub fn AnthropicStreamDecoder.with_constrained_tool_extraction(
         finish_reason: .Stop,
         usage: gw.core.TokenUsage {},
         has_usage: false,
+        usage_emitted: false,
         next_tool_index: 0u32,
         block_to_tool_index: Map.new(),
         open_tool_blocks: Set.new(),
@@ -1239,17 +1257,6 @@ pub enum StreamOutputItem {
     ThinkingBlockStop { block_index: u32 }
 }
 
-priv fn anthropic_usage_node_has_fields(node: std.json.DocNode) -> bool {
-    if !node.is_object() {
-        return false
-    }
-    (node.get("input_tokens") is .Some(v) && v.as_u64() is .Some(_))
-        || (node.get("cache_creation_input_tokens") is .Some(v) && v.as_u64() is .Some(_))
-        || (node.get("cache_read_input_tokens") is .Some(v) && v.as_u64() is .Some(_))
-        || (node.get("output_tokens") is .Some(v) && v.as_u64() is .Some(_))
-        || (node.get("thinking_tokens") is .Some(v) && v.as_u64() is .Some(_))
-}
-
 /// Feeds an arbitrary chunk of Anthropic SSE bytes and emits wire-ordered `StreamOutputItem`s
 /// (preserving both canonical `StreamEvent`s and exact `signature_delta` positions).
 pub fn AnthropicStreamDecoder.feed_items(
@@ -1282,23 +1289,22 @@ pub fn AnthropicStreamDecoder.feed_items(
         }
 
         // Check top-level non-null "error" and "error" event BEFORE any event-type dispatch
-        // (including message_stop, message_delta, ping, and content_block_*), while preserving
-        // any valid same-frame usage before emitting ErrorEvent.
+        // (including message_stop, message_delta, ping, and content_block_*), while merging
+        // any valid same-frame usage and flushing any previously accumulated usage before ErrorEvent.
         if ev_type == "error" || (root.get("error") is .Some(ev_err) && !ev_err.is_null()) {
-            let emitted_usage = false
+            let merged_here = false
             if root.get("message") is .Some(msg_v) && msg_v.is_object() {
-                if msg_v.get("usage") is .Some(unode) && anthropic_usage_node_has_fields(unode) {
-                    decode_anthropic_usage_fields(unode, mut dec.usage)
+                if msg_v.get("usage") is .Some(unode) && try_merge_anthropic_usage_fields(unode, mut dec.usage) {
                     dec.has_usage = true
-                    emitted_usage = true
+                    merged_here = true
                 }
             }
-            if root.get("usage") is .Some(unode) && anthropic_usage_node_has_fields(unode) {
-                decode_anthropic_usage_fields(unode, mut dec.usage)
+            if root.get("usage") is .Some(unode) && try_merge_anthropic_usage_fields(unode, mut dec.usage) {
                 dec.has_usage = true
-                emitted_usage = true
+                merged_here = true
             }
-            if emitted_usage {
+            if merged_here || (dec.has_usage && !dec.usage_emitted) {
+                dec.usage_emitted = true
                 out.push(.Event { event: .UsageUpdate { usage: dec.usage.clone() } })
             }
             let err_status = match root.get("error") {
@@ -1326,13 +1332,14 @@ pub fn AnthropicStreamDecoder.feed_items(
                 .Some(v) => v.as_str() ?? ""
                 .None => ""
             }
-            if msg.get("usage") is .Some(unode) && anthropic_usage_node_has_fields(unode) {
-                decode_anthropic_usage_fields(unode, mut dec.usage)
-                dec.has_usage = true
-            }
             if !dec.started {
                 dec.started = true
                 out.push(.Event { event: .ResponseStart { id, model } })
+            }
+            if msg.get("usage") is .Some(unode) && try_merge_anthropic_usage_fields(unode, mut dec.usage) {
+                dec.has_usage = true
+                dec.usage_emitted = true
+                out.push(.Event { event: .UsageUpdate { usage: dec.usage.clone() } })
             }
         } else if ev_type == "content_block_start" {
             let block_idx: u32 = match root.get("index") {
@@ -1471,9 +1478,9 @@ pub fn AnthropicStreamDecoder.feed_items(
                     dec.finish_reason = parsed
                 }
             }
-            if root.get("usage") is .Some(unode) && anthropic_usage_node_has_fields(unode) {
-                decode_anthropic_usage_fields(unode, mut dec.usage)
+            if root.get("usage") is .Some(unode) && try_merge_anthropic_usage_fields(unode, mut dec.usage) {
                 dec.has_usage = true
+                dec.usage_emitted = true
                 out.push(.Event { event: .UsageUpdate { usage: dec.usage.clone() } })
             }
         } else if ev_type == "message_stop" {
@@ -1982,23 +1989,23 @@ pub fn decode_anthropic_error(status: u16, body: [u8]) -> gw.core.GatewayError {
             }
         }
     }
-    let message = match raw_msg {
+    let (code_opt, raw_message): (Option<str>, str) = match raw_msg {
         .Some(ms) => {
             if !err_code.is_empty() {
-                encode_upstream_error_diagnostic(.Some(err_code), ms)
+                (.Some(err_code), ms)
             } else {
-                encode_upstream_error_diagnostic(.None, ms)
+                (.None, ms)
             }
         }
         .None => {
             if !err_code.is_empty() && !err_type.is_empty() && err_code != err_type {
-                encode_upstream_error_diagnostic(.Some(err_code), err_type)
+                (.Some(err_code), err_type.clone())
             } else if !err_code.is_empty() {
-                encode_upstream_error_diagnostic(.Some(err_code), "")
+                (.Some(err_code), "")
             } else if !err_type.is_empty() {
-                encode_upstream_error_diagnostic(.None, err_type)
+                (.None, err_type.clone())
             } else {
-                encode_upstream_error_diagnostic(.None, std.text.from_utf8_lossy(body))
+                (.None, std.text.from_utf8_lossy(body))
             }
         }
     }
@@ -2007,17 +2014,14 @@ pub fn decode_anthropic_error(status: u16, body: [u8]) -> gw.core.GatewayError {
         || err_type == "rate_limit_error"
         || err_type == "overloaded_error"
         || err_type == "api_error"
-    gw.core.GatewayError.UpstreamError {
-        provider: "anthropic",
-        status: validated_status,
-        message,
-        retryable,
-    }
+    new_upstream_error("anthropic", validated_status, code_opt, raw_message, retryable)
 }
 
-/// Encodes a `GatewayError` into Anthropic's `{"type":"error","error":{"type":...,"message":...}}` envelope.
+/// Encodes a `GatewayError` into Anthropic's `{"type":"error","error":{"type":...,"code"?:...,"message":...}}` envelope,
+/// emitting `"code"` only when an upstream structured code is present and keeping `"message"` verbatim.
 pub fn encode_anthropic_error(err: gw.core.GatewayError) -> str {
     let mapped = err.to_openai_mapping()
+    let (upstream_code, clean_msg) = resolve_gateway_error_code_and_message(err)
     let anthropic_type = if mapped.http_status == 401u16 {
         "authentication_error"
     } else if mapped.http_status == 403u16 {
@@ -2029,14 +2033,16 @@ pub fn encode_anthropic_error(err: gw.core.GatewayError) -> str {
     } else {
         "invalid_request_error"
     }
-    let display_msg = format_gateway_error_display_message(err)
     let w = std.json.Writer.with_capacity(192u64)
     w.begin_object()
     w.field_str("type", "error")
     w.key("error")
     w.begin_object()
     w.field_str("type", anthropic_type)
-    w.field_str("message", display_msg)
+    if upstream_code is .Some(c) {
+        w.field_str("code", c)
+    }
+    w.field_str("message", clean_msg)
     w.end_object()
     w.end_object()
     w.finish()
