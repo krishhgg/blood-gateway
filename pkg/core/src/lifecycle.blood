@@ -1,0 +1,407 @@
+namespace gw.core
+
+/// Raised when a state machine transition violates a lifecycle invariant.
+@derive(Eq, Show)
+pub struct InvalidTransitionError {
+    pub entity: str
+    pub from_state: str
+    pub to_state: str
+}
+
+/// Raised when a deadline or budget policy fails invariant validation.
+@derive(Eq, Show)
+pub struct InvalidPolicyError {
+    pub field: str
+    pub message: str
+}
+
+/// Downstream HTTP response commitment state for an upstream attempt.
+/// Enforces the invariant that retries and failovers are permitted only while `PreCommit`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum CommitState {
+    PreCommit
+    HeadersCommitted
+    BodyCommitted
+}
+
+/// Returns true only before downstream headers or body bytes have been committed.
+pub fn CommitState.can_retry(state: CommitState) -> bool {
+    state is .PreCommit
+}
+
+/// Returns true once any response headers or body bytes have been sent downstream.
+pub fn CommitState.is_committed(state: CommitState) -> bool {
+    !(state is .PreCommit)
+}
+
+/// Advances a `CommitState` monotonically (`PreCommit -> HeadersCommitted -> BodyCommitted`).
+pub fn CommitState.advance(current: CommitState, next: CommitState) -> CommitState fails { InvalidTransitionError } {
+    let allowed = match (current, next) {
+        (.PreCommit, .HeadersCommitted) => true
+        (.HeadersCommitted, .BodyCommitted) => true
+        (.PreCommit, .BodyCommitted) => true
+        _ => false
+    }
+    if !allowed {
+        fail InvalidTransitionError {
+            entity: "commit_state",
+            from_state: "$current",
+            to_state: "$next",
+        }
+    }
+    next
+}
+
+/// Structured lifecycle record for a single upstream attempt of a gateway request.
+@derive(Eq, Show)
+pub struct AttemptRecord {
+    pub attempt_id: AttemptId
+    pub request_id: RequestId
+    pub attempt_index: u32
+    pub provider_id: ProviderId
+    pub deployment_id: str
+    pub model: str
+    pub started_ns: u64
+    pub ttft_ns: Option<u64> = .None
+    pub finished_ns: Option<u64> = .None
+    pub http_status: Option<u16> = .None
+    pub commit_state: CommitState = .PreCommit
+    pub outcome: Option<TerminalOutcome> = .None
+    pub ambiguous_billing: bool = false
+}
+
+/// Returns true when this attempt may still be retried or failed over safely.
+pub fn AttemptRecord.can_retry(record: AttemptRecord) -> bool {
+    record.commit_state.can_retry()
+}
+
+/// Returns elapsed time-to-first-token in nanoseconds when `ttft_ns >= started_ns`.
+pub fn AttemptRecord.ttft_latency_ns(record: AttemptRecord) -> Option<u64> {
+    let .Some(ttft) = record.ttft_ns else { return .None }
+    if ttft < record.started_ns {
+        return .None
+    }
+    .Some(ttft - record.started_ns)
+}
+
+/// Returns total attempt duration in nanoseconds when `finished_ns >= started_ns`.
+pub fn AttemptRecord.duration_ns(record: AttemptRecord) -> Option<u64> {
+    let .Some(finished) = record.finished_ns else { return .None }
+    if finished < record.started_ns {
+        return .None
+    }
+    .Some(finished - record.started_ns)
+}
+
+/// Per-route upstream timeout deadlines in milliseconds.
+@derive(Copy, Eq, Show)
+pub struct DeadlinePolicy {
+    pub connect_ms: u64
+    pub ttft_ms: u64
+    pub idle_ms: u64
+    pub total_ms: u64
+}
+
+/// Returns sensible default streaming-safe gateway deadlines.
+pub fn DeadlinePolicy.default() -> DeadlinePolicy {
+    DeadlinePolicy {
+        connect_ms: 5_000,
+        ttft_ms: 30_000,
+        idle_ms: 30_000,
+        total_ms: 300_000,
+    }
+}
+
+/// Validates that all deadline budgets are positive and ordered consistently.
+pub fn DeadlinePolicy.validate(policy: DeadlinePolicy) fails { InvalidPolicyError } {
+    if policy.connect_ms == 0 {
+        fail InvalidPolicyError { field: "connect_ms", message: "must be positive" }
+    }
+    if policy.ttft_ms == 0 {
+        fail InvalidPolicyError { field: "ttft_ms", message: "must be positive" }
+    }
+    if policy.idle_ms == 0 {
+        fail InvalidPolicyError { field: "idle_ms", message: "must be positive" }
+    }
+    if policy.total_ms == 0 {
+        fail InvalidPolicyError { field: "total_ms", message: "must be positive" }
+    }
+    if policy.connect_ms > policy.ttft_ms {
+        fail InvalidPolicyError { field: "connect_ms", message: "must not exceed ttft_ms" }
+    }
+    if policy.ttft_ms > policy.total_ms {
+        fail InvalidPolicyError { field: "ttft_ms", message: "must not exceed total_ms" }
+    }
+    if policy.idle_ms > policy.total_ms {
+        fail InvalidPolicyError { field: "idle_ms", message: "must not exceed total_ms" }
+    }
+}
+
+/// Tenant hierarchy level to which a budget applies.
+@derive(Eq, Hash, Show)
+pub enum BudgetScope {
+    Org(OrgId)
+    Project(ProjectId)
+    User(UserId)
+}
+
+/// Returns a stable string label for the scope kind.
+pub fn BudgetScope.kind_name(scope: BudgetScope) -> str {
+    match scope {
+        .Org(_) => "org"
+        .Project(_) => "project"
+        .User(_) => "user"
+    }
+}
+
+/// Time window over which a budget resets.
+@derive(Copy, Eq, Hash, Show)
+pub enum BudgetWindow {
+    Hourly
+    Daily
+    Monthly
+    Lifetime
+}
+
+/// Concurrency control mode used to enforce a budget account.
+@derive(Copy, Eq, Hash, Show)
+pub enum BudgetMode {
+    StrictTx
+    ShardedLease
+}
+
+/// Persistent budget ledger state for a tenant scope and window period.
+@derive(Eq, Show)
+pub struct BudgetAccount {
+    pub scope: BudgetScope
+    pub window: BudgetWindow
+    pub mode: BudgetMode
+    pub period_key: str
+    pub hard_limit: NanoUsd
+    pub soft_limit: Option<NanoUsd> = .None
+    pub spent: NanoUsd = NanoUsd.zero()
+    pub reserved: NanoUsd = NanoUsd.zero()
+}
+
+/// Validates that budget limits and balances are non-negative and consistent.
+pub fn BudgetAccount.validate(account: BudgetAccount) fails { InvalidPolicyError, NegativeAmount } {
+    if account.period_key.is_empty() {
+        fail InvalidPolicyError { field: "period_key", message: "must not be empty" }
+    }
+    if account.hard_limit.amount < 0 {
+        fail NegativeAmount { amount: account.hard_limit.amount }
+    }
+    if account.spent.amount < 0 {
+        fail NegativeAmount { amount: account.spent.amount }
+    }
+    if account.reserved.amount < 0 {
+        fail NegativeAmount { amount: account.reserved.amount }
+    }
+    if account.soft_limit is .Some(soft) {
+        if soft.amount < 0 {
+            fail NegativeAmount { amount: soft.amount }
+        }
+        if soft.amount > account.hard_limit.amount {
+            fail InvalidPolicyError { field: "soft_limit", message: "must not exceed hard_limit" }
+        }
+    }
+}
+
+/// Returns remaining headroom `hard_limit - (spent + reserved)` (may be negative if overspent).
+pub fn BudgetAccount.available(account: BudgetAccount) -> NanoUsd fails { MoneyOverflow } {
+    let committed = account.spent.checked_add(account.reserved)?
+    account.hard_limit.checked_sub(committed)?
+}
+
+/// Returns true when reserving `amount` stays within `hard_limit`.
+pub fn BudgetAccount.can_reserve(
+    account: BudgetAccount,
+    amount: NanoUsd,
+) -> bool fails { MoneyOverflow, NegativeAmount } {
+    if amount.amount < 0 {
+        fail NegativeAmount { amount: amount.amount }
+    }
+    let committed = account.spent.checked_add(account.reserved)?
+    let projected = committed.checked_add(amount)?
+    projected.amount <= account.hard_limit.amount
+}
+
+/// Returns true when `spent + reserved` has reached or exceeded the configured `soft_limit`.
+pub fn BudgetAccount.is_soft_limit_reached(account: BudgetAccount) -> bool fails { MoneyOverflow } {
+    let .Some(soft) = account.soft_limit else { return false }
+    let committed = account.spent.checked_add(account.reserved)?
+    committed.amount >= soft.amount
+}
+
+/// Lifecycle state of a `BudgetReservation`.
+@derive(Copy, Eq, Hash, Show)
+pub enum ReservationState {
+    Reserved
+    Settled
+    Released
+    Expired
+}
+
+/// Returns true when the reservation has reached a terminal disposition.
+pub fn ReservationState.is_terminal(state: ReservationState) -> bool {
+    !(state is .Reserved)
+}
+
+/// Transitions a `ReservationState`, forbidding transitions out of terminal states.
+pub fn ReservationState.transition(
+    current: ReservationState,
+    next: ReservationState,
+) -> ReservationState fails { InvalidTransitionError } {
+    let allowed = match (current, next) {
+        (.Reserved, .Settled) => true
+        (.Reserved, .Released) => true
+        (.Reserved, .Expired) => true
+        _ => false
+    }
+    if !allowed {
+        fail InvalidTransitionError {
+            entity: "reservation_state",
+            from_state: "$current",
+            to_state: "$next",
+        }
+    }
+    next
+}
+
+/// Atomic pre-flight budget hold bound to a single request.
+@derive(Eq, Show)
+pub struct BudgetReservation {
+    pub reservation_id: ReservationId
+    pub request_id: RequestId
+    pub scope: BudgetScope
+    pub period_key: str
+    pub estimated_max: NanoUsd
+    pub state: ReservationState = .Reserved
+    pub created_at_ms: i64
+    pub expires_at_ms: i64
+}
+
+/// Sharded budget lease slice owned by a gateway worker or node.
+@derive(Eq, Show)
+pub struct BudgetLease {
+    pub lease_id: LeaseId
+    pub scope: BudgetScope
+    pub owner_shard: str
+    pub generation: u64
+    pub allocated: NanoUsd
+    pub settled: NanoUsd
+    pub expires_at_ms: i64
+    pub period_key: str
+}
+
+/// Returns the remaining unspent balance on `lease`.
+pub fn BudgetLease.remaining(lease: BudgetLease) -> NanoUsd fails { MoneyOverflow } {
+    lease.allocated.checked_sub(lease.settled)?
+}
+
+/// Returns true when `now_ms` has reached or passed the lease expiry.
+pub fn BudgetLease.is_expired(lease: BudgetLease, now_ms: i64) -> bool {
+    now_ms >= lease.expires_at_ms
+}
+
+/// Returns true when `lease` belongs to an older generation than `active_generation`.
+pub fn BudgetLease.is_stale_generation(lease: BudgetLease, active_generation: u64) -> bool {
+    lease.generation < active_generation
+}
+
+/// Final idempotent settlement posted against a `BudgetReservation`.
+@derive(Eq, Show)
+pub struct BudgetSettlement {
+    pub settlement_id: SettlementId
+    pub reservation_id: ReservationId
+    pub actual: NanoUsd
+    pub conservative_charge: bool = false
+    pub settled_at_ms: i64
+}
+
+/// Metadata identifying a validated immutable configuration snapshot.
+@derive(Eq, Show)
+pub struct ConfigSnapshotMeta {
+    pub version: u64
+    pub checksum_sha256: str
+    pub loaded_at_ms: i64
+}
+
+/// Returns true when `checksum_sha256` is a 64-character lowercase hex digest.
+pub fn ConfigSnapshotMeta.is_valid_checksum(meta: ConfigSnapshotMeta) -> bool {
+    if meta.checksum_sha256.len() != 64 {
+        return false
+    }
+    for i in 0..64 {
+        let b = meta.checksum_sha256.byte(i)
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// Data retention tier governing TTL pruning and compliance archiving.
+@derive(Copy, Eq, Hash, Show)
+pub enum RetentionClass {
+    HotTelemetry
+    RedactedPayload
+    AuditLedger
+    EvalArtifact
+}
+
+/// Persisted top-level trace envelope for a gateway request.
+@derive(Eq, Show)
+pub struct TraceRecord {
+    pub trace_id: TraceId
+    pub request_id: RequestId
+    pub tenant: TenantContext
+    pub route_id: Option<RouteId> = .None
+    pub provider_id: Option<ProviderId> = .None
+    pub model: str
+    pub started_at_ms: i64
+    pub finished_at_ms: Option<i64> = .None
+    pub ttft_ns: Option<u64> = .None
+    pub latency_ns: Option<u64> = .None
+    pub outcome: TerminalOutcome
+    pub http_status: u16
+    pub usage: TokenUsage
+    pub cost: NanoUsd
+    pub retention_class: RetentionClass = .HotTelemetry
+    pub redacted: bool = false
+}
+
+/// Persisted span envelope within a trace.
+@derive(Eq, Show)
+pub struct SpanRecord {
+    pub span_id: SpanId
+    pub trace_id: TraceId
+    pub parent_span_id: Option<SpanId> = .None
+    pub tenant: TenantContext
+    pub name: str
+    pub started_at_ms: i64
+    pub finished_at_ms: Option<i64> = .None
+    pub duration_ns: Option<u64> = .None
+    pub outcome: Option<TerminalOutcome> = .None
+    pub attributes_json: str = "{}"
+    pub retention_class: RetentionClass = .HotTelemetry
+    pub redacted: bool = false
+}
+
+/// Persisted tool invocation envelope captured from agentic model turns.
+@derive(Eq, Show)
+pub struct ToolCallRecord {
+    pub trace_id: TraceId
+    pub span_id: SpanId
+    pub tenant: TenantContext
+    pub tool_call_id: str
+    pub tool_name: str
+    pub arguments_json: str
+    pub result_content: Option<str> = .None
+    pub is_error: bool = false
+    pub started_at_ms: i64
+    pub finished_at_ms: Option<i64> = .None
+    pub retention_class: RetentionClass = .RedactedPayload
+    pub redacted: bool = false
+}

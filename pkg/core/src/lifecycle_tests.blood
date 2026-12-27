@@ -1,0 +1,218 @@
+namespace gw.core
+
+test "commit state enforces monotonic advancement and never retries after commit" {
+    assert CommitState.PreCommit.can_retry()
+    assert !CommitState.PreCommit.is_committed()
+    assert !CommitState.HeadersCommitted.can_retry()
+    assert CommitState.HeadersCommitted.is_committed()
+    assert !CommitState.BodyCommitted.can_retry()
+    assert CommitState.BodyCommitted.is_committed()
+
+    let h = CommitState.PreCommit.advance(.HeadersCommitted)?
+    assert h == .HeadersCommitted
+    let b = h.advance(.BodyCommitted)?
+    assert b == .BodyCommitted
+    assert CommitState.PreCommit.advance(.BodyCommitted)? == .BodyCommitted
+
+    // Backwards and idempotent re-transitions are rejected
+    assert (try CommitState.HeadersCommitted.advance(.PreCommit)).is_err()
+    assert (try CommitState.BodyCommitted.advance(.HeadersCommitted)).is_err()
+    assert (try CommitState.BodyCommitted.advance(.PreCommit)).is_err()
+    assert (try CommitState.PreCommit.advance(.PreCommit)).is_err()
+}
+
+test "attempt record tracks latencies, commit retry guard, and ambiguous billing" {
+    let rec = AttemptRecord {
+        attempt_id: AttemptId.from_str("att-1")?,
+        request_id: RequestId.from_str("req-1")?,
+        attempt_index: 0u32,
+        provider_id: ProviderId.from_str("openai")?,
+        deployment_id: "dep-us-east",
+        model: "gpt-4o",
+        started_ns: 1_000_000,
+        ttft_ns: .Some(1_450_000),
+        finished_ns: .Some(2_500_000),
+        http_status: .Some(200u16),
+        commit_state: .HeadersCommitted,
+        outcome: .Some(.Succeeded),
+        ambiguous_billing: false,
+    }
+    assert !rec.can_retry()
+    assert rec.ttft_latency_ns() == .Some(450_000)
+    assert rec.duration_ns() == .Some(1_500_000)
+
+    let pre = AttemptRecord { commit_state: .PreCommit, ttft_ns: .Some(500), finished_ns: .None, ..rec }
+    assert pre.can_retry()
+    assert pre.ttft_latency_ns() is .None
+    assert pre.duration_ns() is .None
+}
+
+test "deadline policy validates positive ordered budgets" {
+    let def = DeadlinePolicy.default()
+    def.validate()?
+
+    assert (try DeadlinePolicy { connect_ms: 0, ..def }.validate()).is_err()
+    assert (try DeadlinePolicy { connect_ms: 40_000, ..def }.validate()).is_err()
+    assert (try DeadlinePolicy { ttft_ms: 400_000, ..def }.validate()).is_err()
+    assert (try DeadlinePolicy { idle_ms: 400_000, ..def }.validate()).is_err()
+}
+
+test "budget account enforces hard caps, soft limits, and reservation state transitions" {
+    let org = OrgId.from_str("org-acme")?
+    let scope = BudgetScope.Org(org)
+    assert scope.kind_name() == "org"
+
+    let acct = BudgetAccount {
+        scope: scope.clone(),
+        window: .Daily,
+        mode: .StrictTx,
+        period_key: "2026-12-26",
+        hard_limit: NanoUsd.from_dollars(10)?,
+        soft_limit: .Some(NanoUsd.from_dollars(8)?),
+        spent: NanoUsd.from_dollars(6)?,
+        reserved: NanoUsd.from_dollars(2)?,
+    }
+    acct.validate()?
+    assert acct.available()?.amount == 2_000_000_000
+    assert acct.can_reserve(NanoUsd.from_dollars(2)?)?
+    assert !acct.can_reserve(NanoUsd.from_nanos(2_000_000_001))?
+    assert acct.is_soft_limit_reached()?
+
+    let bad_soft = BudgetAccount { soft_limit: .Some(NanoUsd.from_dollars(11)?), ..acct.clone() }
+    let bad_soft_field = try {
+        bad_soft.validate()?
+        ""
+    } catch {
+        InvalidPolicyError { field, .. } => field
+        NegativeAmount { .. } => "negative"
+    }
+    assert bad_soft_field == "soft_limit"
+
+    let neg_spent = BudgetAccount { spent: NanoUsd.from_nanos(-5), ..acct }
+    let neg_spent_amt = try {
+        neg_spent.validate()?
+        0i64
+    } catch {
+        NegativeAmount { amount } => amount
+        InvalidPolicyError { .. } => 0i64
+    }
+    assert neg_spent_amt == -5
+
+    assert !ReservationState.Reserved.is_terminal()
+    assert ReservationState.Settled.is_terminal()
+    assert ReservationState.Released.is_terminal()
+    assert ReservationState.Expired.is_terminal()
+
+    assert ReservationState.Reserved.transition(.Settled)? == .Settled
+    assert ReservationState.Reserved.transition(.Released)? == .Released
+    assert ReservationState.Reserved.transition(.Expired)? == .Expired
+    assert (try ReservationState.Settled.transition(.Released)).is_err()
+    assert (try ReservationState.Released.transition(.Settled)).is_err()
+    assert (try ReservationState.Expired.transition(.Settled)).is_err()
+}
+
+test "budget lease, settlement, config snapshot checksum, and telemetry records" {
+    let proj = ProjectId.from_str("proj-core")?
+    let scope = BudgetScope.Project(proj.clone())
+    let lease = BudgetLease {
+        lease_id: LeaseId.from_str("lease-1")?,
+        scope: scope.clone(),
+        owner_shard: "worker-0",
+        generation: 3,
+        allocated: NanoUsd.from_dollars(5)?,
+        settled: NanoUsd.from_dollars(1)?,
+        expires_at_ms: 10_000,
+        period_key: "2026-12",
+    }
+    assert lease.remaining()?.amount == 4_000_000_000
+    assert !lease.is_expired(9_999)
+    assert lease.is_expired(10_000)
+    assert !lease.is_stale_generation(3)
+    assert lease.is_stale_generation(4)
+
+    let resv = BudgetReservation {
+        reservation_id: ReservationId.from_str("res-1")?,
+        request_id: RequestId.from_str("req-1")?,
+        scope,
+        period_key: "2026-12",
+        estimated_max: NanoUsd.from_cents(50)?,
+        state: .Reserved,
+        created_at_ms: 1_000,
+        expires_at_ms: 61_000,
+    }
+    let settlement = BudgetSettlement {
+        settlement_id: SettlementId.from_str("set-1")?,
+        reservation_id: resv.reservation_id.clone(),
+        actual: NanoUsd.from_cents(12)?,
+        conservative_charge: false,
+        settled_at_ms: 2_000,
+    }
+    assert settlement.reservation_id == resv.reservation_id
+
+    let good_meta = ConfigSnapshotMeta {
+        version: 1,
+        checksum_sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        loaded_at_ms: 1_000,
+    }
+    assert good_meta.is_valid_checksum()
+    let bad_meta = ConfigSnapshotMeta { checksum_sha256: "not-a-sha256", ..good_meta }
+    assert !bad_meta.is_valid_checksum()
+
+    let trace_id = TraceId.from_w3c_hex("4bf92f3577b34da6a3ce929d0e0e4736")?
+    let span_id = SpanId.from_w3c_hex("00f067aa0ba902b7")?
+    let tenant = TenantContext.virtual_key(
+        OrgId.from_str("org-acme")?,
+        .Some(proj),
+        .None,
+        VirtualKeyId.from_str("vk-1")?,
+        .None,
+    )
+    let trace = TraceRecord {
+        trace_id: trace_id.clone(),
+        request_id: RequestId.from_str("req-1")?,
+        tenant: tenant.clone(),
+        route_id: .Some(RouteId.from_str("route-chat")?),
+        provider_id: .Some(ProviderId.from_str("openai")?),
+        model: "gpt-4o",
+        started_at_ms: 1_000,
+        finished_at_ms: .Some(1_200),
+        ttft_ns: .Some(45_000_000),
+        latency_ns: .Some(200_000_000),
+        outcome: .Succeeded,
+        http_status: 200u16,
+        usage: TokenUsage { prompt_tokens: 100, completion_tokens: 50 },
+        cost: NanoUsd.from_nanos(750_000),
+        retention_class: .HotTelemetry,
+        redacted: true,
+    }
+    let span = SpanRecord {
+        span_id: span_id.clone(),
+        trace_id: trace_id.clone(),
+        tenant: tenant.clone(),
+        name: "upstream.attempt",
+        started_at_ms: 1_000,
+        finished_at_ms: .Some(1_200),
+        duration_ns: .Some(200_000_000),
+        outcome: .Some(.Succeeded),
+        retention_class: .AuditLedger,
+        redacted: true,
+    }
+    let tool = ToolCallRecord {
+        trace_id,
+        span_id,
+        tenant,
+        tool_call_id: "call_1",
+        tool_name: "search",
+        arguments_json: r#"{"query":"[REDACTED]"}"#,
+        result_content: .Some("ok"),
+        is_error: false,
+        started_at_ms: 1_050,
+        finished_at_ms: .Some(1_100),
+        retention_class: .RedactedPayload,
+        redacted: true,
+    }
+    assert trace.redacted && span.redacted && tool.redacted
+    assert trace.retention_class == .HotTelemetry
+    assert span.retention_class == .AuditLedger
+    assert tool.retention_class == .RedactedPayload
+}
