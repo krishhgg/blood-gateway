@@ -714,3 +714,181 @@ test "Custom adapter accepts status:200 message:OK success responses and validat
         r#"{"message":"OK","reply":{"segments":[{"content":"Hello"}]},"termination":"COMPLETE"}"#,
     )?.finish_reason == .Stop
 }
+
+test "Custom adapter unifies error classification with explicit fault precedence across non-streaming, SSE, and NDJSON and latches terminal stream state" {
+    let acme_ndjson = acme_inference_adapter_spec(.Ndjson)
+    let acme_sse = acme_inference_adapter_spec(.SseJson { done_sentinel: .Some("[END_ACME]") })
+
+    // 1. Acme fault with http_code=200 + detail="busy" + code="overloaded" alongside reply/chunk ALWAYS fails (status 502, preserves code & detail)
+    let fault_200_resp = r#"{"fault":{"http_code":200,"detail":"busy","code":"overloaded"},"reply":{"segments":[{"content":"partial"}]},"termination":"COMPLETE"}"#
+    if (try decode_custom_response(acme_ndjson, "acme-nova-3", fault_200_resp)).err()
+        is .Some(gw.core.GatewayError.UpstreamError { provider, status, message, .. })
+    {
+        assert provider == "acme-inference"
+        assert status == 502u16
+        assert message.contains("overloaded") && message.contains("busy")
+    } else {
+        assert false
+    }
+
+    let fault_200_frame = r#"{"run_id":"r_fault","engine_model":"acme-nova-3","fault":{"http_code":200,"detail":"busy","code":"overloaded"},"chunk":{"delta":"partial"},"termination":"COMPLETE","is_final":true}"#
+    let trailing_ok_frame = r#"{"chunk":{"delta":"ghost"},"termination":"COMPLETE","is_final":true}"#
+
+    // NDJSON streaming: emits ONLY ErrorEvent and silences all subsequent frames + finish()
+    let nd_dec = CustomStreamDecoder.new(acme_ndjson, "acme-nova-3")?
+    let nd_evs = nd_dec.feed("$fault_200_frame\n$trailing_ok_frame\n")?
+    assert nd_evs.len() == 1u64
+    if nd_evs[0] is .ErrorEvent { error: gw.core.GatewayError.UpstreamError { status, message, .. } } {
+        assert status == 502u16
+        assert message.contains("overloaded") && message.contains("busy")
+    } else {
+        assert false
+    }
+    assert nd_dec.feed("$trailing_ok_frame\n")?.is_empty()
+    assert nd_dec.finish()?.is_empty()
+
+    // SSE streaming: emits ONLY ErrorEvent and silences all subsequent frames + finish()
+    let sse_dec = CustomStreamDecoder.new(acme_sse, "acme-nova-3")?
+    let sse_evs = sse_dec.feed("data: $fault_200_frame\n\ndata: $trailing_ok_frame\n\ndata: [END_ACME]\n\n")?
+    assert sse_evs.len() == 1u64
+    if sse_evs[0] is .ErrorEvent { error: gw.core.GatewayError.UpstreamError { status, message, .. } } {
+        assert status == 502u16
+        assert message.contains("overloaded") && message.contains("busy")
+    } else {
+        assert false
+    }
+    assert sse_dec.feed("data: $trailing_ok_frame\n\n")?.is_empty()
+    assert sse_dec.finish()?.is_empty()
+
+    // 2. Configured status_path with string "429", non-numeric "failed", or float 429.5 alongside reply/chunk are errors
+    let flat_ndjson = CustomAdapterSpec {
+        error: CustomErrorMapping {
+            status_path: .Some("status"),
+            message_path: "message",
+            code_path: .None,
+        },
+        stream: CustomStreamMapping {
+            error_message_path: .None,
+            error_status_path: .None,
+            error_code_path: .None,
+            ..acme_ndjson.stream.clone()
+        },
+        ..acme_ndjson.clone()
+    }
+    let flat_sse = CustomAdapterSpec {
+        stream: CustomStreamMapping {
+            format: .SseJson { done_sentinel: .Some("[DONE]") },
+            ..flat_ndjson.stream.clone()
+        },
+        ..flat_ndjson.clone()
+    }
+    let status_cases: Vec<(str, u16)> = [
+        (r#"{"status":"429","message":"rate limited","reply":{"segments":[{"content":"x"}]},"chunk":{"delta":"x"},"termination":"COMPLETE","is_final":true}"#, 429u16),
+        (r#"{"status":"failed","message":"bad status","reply":{"segments":[{"content":"x"}]},"chunk":{"delta":"x"},"termination":"COMPLETE","is_final":true}"#, 502u16),
+        (r#"{"status":429.5,"message":"fractional","reply":{"segments":[{"content":"x"}]},"chunk":{"delta":"x"},"termination":"COMPLETE","is_final":true}"#, 502u16),
+    ]
+    for (payload, expected_status) in status_cases {
+        if (try decode_custom_response(flat_ndjson, "acme-nova-3", payload)).err()
+            is .Some(gw.core.GatewayError.UpstreamError { status, .. })
+        {
+            assert status == expected_status
+        } else {
+            assert false
+        }
+        let d_nd = CustomStreamDecoder.new(flat_ndjson, "acme-nova-3")?
+        let ev_nd = d_nd.feed("$payload\n$trailing_ok_frame\n")?
+        assert ev_nd.len() == 1u64
+        if ev_nd[0] is .ErrorEvent { error: gw.core.GatewayError.UpstreamError { status, .. } } {
+            assert status == expected_status
+        } else {
+            assert false
+        }
+        assert d_nd.finish()?.is_empty()
+
+        let d_ss = CustomStreamDecoder.new(flat_sse, "acme-nova-3")?
+        let ev_ss = d_ss.feed("data: $payload\n\ndata: [DONE]\n\n")?
+        assert ev_ss.len() == 1u64
+        if ev_ss[0] is .ErrorEvent { error: gw.core.GatewayError.UpstreamError { status, .. } } {
+            assert status == expected_status
+        } else {
+            assert false
+        }
+        assert d_ss.finish()?.is_empty()
+    }
+
+    // 3. Configured error.code_path matching "overloaded" without status_path or message fails even when reply exists
+    let code_only_ndjson = CustomAdapterSpec {
+        error: CustomErrorMapping {
+            status_path: .None,
+            message_path: "message",
+            code_path: .Some("code"),
+        },
+        ..flat_ndjson.clone()
+    }
+    let code_only_sse = CustomAdapterSpec {
+        error: code_only_ndjson.error.clone(),
+        ..flat_sse.clone()
+    }
+    let code_only_payload = r#"{"code":"overloaded","reply":{"segments":[{"content":"partial"}]},"chunk":{"delta":"partial"},"termination":"COMPLETE","is_final":true}"#
+    if (try decode_custom_response(code_only_ndjson, "acme-nova-3", code_only_payload)).err()
+        is .Some(gw.core.GatewayError.UpstreamError { status, message, .. })
+    {
+        assert status == 502u16
+        assert message.contains("overloaded")
+    } else {
+        assert false
+    }
+    let c_nd = CustomStreamDecoder.new(code_only_ndjson, "acme-nova-3")?
+    let c_nd_evs = c_nd.feed("$code_only_payload\n$trailing_ok_frame\n")?
+    assert c_nd_evs.len() == 1u64
+    assert c_nd_evs[0] is .ErrorEvent { error: gw.core.GatewayError.UpstreamError { status: 502u16, .. } }
+    assert c_nd.finish()?.is_empty()
+
+    let c_ss = CustomStreamDecoder.new(code_only_sse, "acme-nova-3")?
+    let c_ss_evs = c_ss.feed("data: $code_only_payload\n\ndata: [DONE]\n\n")?
+    assert c_ss_evs.len() == 1u64
+    assert c_ss_evs[0] is .ErrorEvent { error: gw.core.GatewayError.UpstreamError { status: 502u16, .. } }
+    assert c_ss.finish()?.is_empty()
+
+    // 4. Streaming frame with top-level non-null "error" without status_path emits ErrorEvent and latches silent
+    let top_err_frame = r#"{"error":{"code":"overloaded","message":"busy"},"chunk":{"delta":"partial"},"termination":"COMPLETE","is_final":true}"#
+    let t_nd = CustomStreamDecoder.new(code_only_ndjson, "acme-nova-3")?
+    let t_nd_evs = t_nd.feed("$top_err_frame\n$trailing_ok_frame\n")?
+    assert t_nd_evs.len() == 1u64
+    if t_nd_evs[0] is .ErrorEvent { error: gw.core.GatewayError.UpstreamError { status, message, .. } } {
+        assert status == 502u16
+        assert message.contains("overloaded") && message.contains("busy")
+    } else {
+        assert false
+    }
+    assert t_nd.feed("$trailing_ok_frame\n")?.is_empty()
+    assert t_nd.finish()?.is_empty()
+
+    let t_ss = CustomStreamDecoder.new(code_only_sse, "acme-nova-3")?
+    let t_ss_evs = t_ss.feed("data: $top_err_frame\n\ndata: $trailing_ok_frame\n\ndata: [DONE]\n\n")?
+    assert t_ss_evs.len() == 1u64
+    assert t_ss_evs[0] is .ErrorEvent { error: gw.core.GatewayError.UpstreamError { status: 502u16, .. } }
+    assert t_ss.feed("data: $trailing_ok_frame\n\n")?.is_empty()
+    assert t_ss.finish()?.is_empty()
+
+    // 5. Legitimate flat success envelope status:200 message:"OK" still succeeds in non-streaming, SSE, and NDJSON
+    let ok_flat = r#"{"status":200,"message":"OK","reply":{"segments":[{"content":"Hello"}]},"chunk":{"delta":"Hello"},"termination":"COMPLETE","is_final":true}"#
+    let ok_resp = decode_custom_response(flat_ndjson, "acme-nova-3", ok_flat)?
+    assert ok_resp.finish_reason == .Stop
+    assert ok_resp.message.content == [.Text { text: "Hello" }]
+
+    let ok_nd = CustomStreamDecoder.new(flat_ndjson, "acme-nova-3")?
+    let ok_nd_evs = ok_nd.feed("$ok_flat\n$trailing_ok_frame\n")?
+    let ok_nd_txt = std.bytes.Bytes.new()
+    let ok_nd_done = 0u64
+    for e in ok_nd_evs {
+        match e {
+            .TextDelta { text, .. } => ok_nd_txt.push_str(text)
+            .ResponseDone { finish_reason: .Stop, .. } => ok_nd_done += 1u64
+            _ => ()
+        }
+    }
+    assert ok_nd_txt.into_str_lossy() == "Hello"
+    assert ok_nd_done == 1u64
+    assert ok_nd.finish()?.is_empty()
+}

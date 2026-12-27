@@ -1102,7 +1102,7 @@ test "OpenAI Responses rejects top-level error envelopes, missing status, and in
         gw.core.GatewayError.UpstreamError {
             provider: "openai",
             status: 502u16,
-            message: "upstream generation failed",
+            message: "server_error: upstream generation failed",
             ..
         },
     )
@@ -1192,7 +1192,8 @@ test "OpenAI Responses validates output item statuses across incomplete/complete
     {
         assert provider == "openai"
         assert status == 502u16
-        assert message == "busy"
+        assert message == "overloaded: busy"
+        assert message.contains("overloaded") && message.contains("busy")
     } else {
         assert false
     }
@@ -1201,7 +1202,8 @@ test "OpenAI Responses validates output item statuses across incomplete/complete
     {
         assert provider == "openai"
         assert status == 502u16
-        assert message == "busy"
+        assert message == "overloaded: busy"
+        assert message.contains("overloaded") && message.contains("busy")
     } else {
         assert false
     }
@@ -1230,4 +1232,136 @@ test "OpenAI Responses validates output item statuses across incomplete/complete
     } else {
         assert false
     }
+}
+
+test "OpenAI Responses requires explicit valid JSON arguments and rejects explicit status:null on output items" {
+    let parents: Vec<str> = [
+        r#""status":"completed""#,
+        r#""status":"incomplete","incomplete_details":{"reason":"max_output_tokens"}"#,
+    ]
+    let bad_items: Vec<str> = [
+        r#"{"type":"function_call","status":"completed","call_id":"c","name":"fn","arguments":"  "}"#,
+        r#"{"type":"function_call","status":"completed","call_id":"c","name":"fn","arguments":""}"#,
+        r#"{"type":"function_call","status":"completed","call_id":"c","name":"fn"}"#,
+        r#"{"type":"function_call","status":"completed","call_id":"c","name":"fn","arguments":null}"#,
+        r#"{"type":"function_call","status":"completed","call_id":"c","name":"fn","arguments":42}"#,
+        r#"{"type":"function_call","status":"completed","call_id":"c","name":"fn","arguments":"{"}"#,
+        r#"{"type":"function_call","status":null,"call_id":"c","name":"fn","arguments":"{}"}"#,
+        r#"{"type":"message","role":"assistant","status":null,"content":[{"type":"output_text","text":"hi"}]}"#,
+    ]
+    for parent in parents {
+        for item in bad_items {
+            let wire = "{\"id\":\"resp_chk\",\"object\":\"response\",\"model\":\"gpt-4o\",$parent,\"output\":[$item]}"
+            assert (try decode_openai_responses_response("openai", wire)).err() is .Some(
+                gw.core.GatewayError.UpstreamError { provider: "openai", status: 502u16, retryable: false, .. },
+            )
+        }
+    }
+
+    // Legitimate zero-argument function_call with explicit "{}" succeeds (with status="completed" or absent status)
+    let valid_zero_arg = r#"{
+        "id": "resp_ok_fc",
+        "object": "response",
+        "model": "gpt-4o",
+        "status": "completed",
+        "output": [
+            {"type": "function_call", "status": "completed", "call_id": "c1", "name": "ping", "arguments": "{}"},
+            {"type": "function_call", "call_id": "c2", "name": "pong", "arguments": "{}"}
+        ]
+    }"#
+    let decoded = decode_openai_responses_response("openai", valid_zero_arg)?
+    assert decoded.finish_reason == .ToolCalls
+    assert decoded.message.content == [
+        .ToolCall { id: "c1", name: "ping", arguments_json: "{}" },
+        .ToolCall { id: "c2", name: "pong", arguments_json: "{}" },
+    ]
+}
+
+test "OpenAI stream decoders and encoders latch terminal state and silence post-error frames" {
+    let failed_then_completed = std.bytes.Bytes.new()
+    failed_then_completed.push_str("event: response.created\ndata: {\"type\":\"response.created\",\"sequence_number\":0,\"response\":{\"id\":\"resp_latch\",\"object\":\"response\",\"model\":\"gpt-4o\",\"status\":\"in_progress\",\"output\":[]}}\n\n")
+    failed_then_completed.push_str("event: response.failed\ndata: {\"type\":\"response.failed\",\"sequence_number\":1,\"response\":{\"id\":\"resp_latch\",\"object\":\"response\",\"model\":\"gpt-4o\",\"status\":\"failed\",\"error\":{\"code\":\"server_error\",\"message\":\"upstream boom\"},\"output\":[]}}\n\n")
+    failed_then_completed.push_str("event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"sequence_number\":2,\"delta\":\"ghost\"}\n\n")
+    failed_then_completed.push_str("event: response.completed\ndata: {\"type\":\"response.completed\",\"sequence_number\":3,\"response\":{\"id\":\"resp_latch\",\"object\":\"response\",\"model\":\"gpt-4o\",\"status\":\"completed\",\"output\":[]}}\n\n")
+
+    let trailing_completed = "event: response.completed\ndata: {\"type\":\"response.completed\",\"sequence_number\":4,\"response\":{\"id\":\"resp_latch\",\"object\":\"response\",\"model\":\"gpt-4o\",\"status\":\"completed\",\"output\":[]}}\n\n"
+
+    // 1. Unified Responses -> OpenAI Chat SSE: emits error only, ZERO finish_reason:stop, ZERO [DONE], silent on follow-up
+    let d_chat = ProviderStreamDecoder.openai_responses("openai")
+    let e_chat = DownstreamSseEncoder.new(.OpenAiChatSse, 1_700_000_000u64, true)
+    let out_chat = translate_stream_chunk(mut d_chat, mut e_chat, failed_then_completed.view_of())?
+    let extra_chat = translate_stream_chunk(mut d_chat, mut e_chat, trailing_completed)?
+    let fin_chat = finish_stream_translation(mut d_chat, mut e_chat)?
+    assert out_chat.contains("\"error\"")
+    assert !out_chat.contains("\"finish_reason\":\"stop\"")
+    assert !out_chat.contains("\"finish_reason\":\"length\"")
+    assert !out_chat.contains("\"finish_reason\":\"tool_calls\"")
+    assert !out_chat.contains("[DONE]")
+    assert !out_chat.contains("ghost")
+    assert extra_chat.is_empty()
+    assert fin_chat.is_empty()
+
+    // 2. Unified Responses -> Anthropic SSE: emits error only, ZERO end_turn, ZERO message_stop, silent on follow-up
+    let d_anth = ProviderStreamDecoder.openai_responses("openai")
+    let e_anth = DownstreamSseEncoder.new(.AnthropicSse, 1_700_000_000u64, true)
+    let out_anth = translate_stream_chunk(mut d_anth, mut e_anth, failed_then_completed.view_of())?
+    let extra_anth = translate_stream_chunk(mut d_anth, mut e_anth, trailing_completed)?
+    let fin_anth = finish_stream_translation(mut d_anth, mut e_anth)?
+    assert out_anth.contains("event: error\n")
+    assert !out_anth.contains("end_turn")
+    assert !out_anth.contains("message_stop")
+    assert !out_anth.contains("ghost")
+    assert extra_anth.is_empty()
+    assert fin_anth.is_empty()
+
+    // 3. Unified Responses -> Responses SSE: emits response.failed only, ZERO response.completed
+    let d_resp = ProviderStreamDecoder.openai_responses("openai")
+    let e_resp = DownstreamSseEncoder.new(.OpenAiResponsesSse, 1_700_000_000u64, true)
+    let out_resp = translate_stream_chunk(mut d_resp, mut e_resp, failed_then_completed.view_of())?
+    let extra_resp = translate_stream_chunk(mut d_resp, mut e_resp, trailing_completed)?
+    let fin_resp = finish_stream_translation(mut d_resp, mut e_resp)?
+    assert out_resp.contains("event: response.failed\n")
+    assert !out_resp.contains("response.completed")
+    assert !out_resp.contains("ghost")
+    assert extra_resp.is_empty()
+    assert fin_resp.is_empty()
+
+    // 4. Direct OpenAiResponsesStreamDecoder error preserves both code & message and silences trailing events
+    let rdec = OpenAiResponsesStreamDecoder.new("openai")
+    let r_evs = rdec.feed(
+        "event: error\ndata: {\"type\":\"error\",\"sequence_number\":1,\"code\":\"overloaded\",\"message\":\"busy\",\"param\":null}\n\nevent: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"after\"}\n\nevent: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n",
+    )?
+    assert r_evs.len() == 1u64
+    if r_evs[0] is .ErrorEvent { error: gw.core.GatewayError.UpstreamError { message, .. } } {
+        assert message.contains("overloaded") && message.contains("busy")
+    } else {
+        assert false
+    }
+    assert rdec.feed(trailing_completed)?.is_empty()
+    assert rdec.finish()?.is_empty()
+
+    // 5. Direct OpenAiStreamDecoder (Chat SSE) latches on error and on [DONE]
+    let cdec = OpenAiStreamDecoder.new("openai")
+    let c_evs = cdec.feed(
+        "data: {\"error\":{\"code\":\"overloaded\",\"message\":\"busy\"}}\n\ndata: {\"id\":\"c1\",\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ghost\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+    )?
+    assert c_evs.len() == 1u64
+    if c_evs[0] is .ErrorEvent { error: gw.core.GatewayError.UpstreamError { message, .. } } {
+        assert message.contains("overloaded") && message.contains("busy")
+    } else {
+        assert false
+    }
+    assert cdec.feed("data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"more\"}}]}\n\n")?.is_empty()
+    assert cdec.finish()?.is_empty()
+
+    // 6. Direct OpenAiSseEncoder and OpenAiResponsesSseEncoder refuse any bytes after terminal events
+    let chat_enc = OpenAiSseEncoder.new(1_700_000_000u64, true)
+    assert !chat_enc.encode_event(.ResponseDone { finish_reason: .Error, usage: .None }).is_empty()
+    assert chat_enc.encode_event(.TextDelta { text: "ghost" }).is_empty()
+    assert chat_enc.encode_event(.ResponseDone { finish_reason: .Stop, usage: .None }).is_empty()
+
+    let resp_enc = OpenAiResponsesSseEncoder.new(1_700_000_000u64)
+    assert !resp_enc.encode_event(.ResponseDone { finish_reason: .Error, usage: .None }).is_empty()
+    assert resp_enc.encode_event(.TextDelta { text: "ghost" }).is_empty()
+    assert resp_enc.encode_event(.ResponseDone { finish_reason: .Stop, usage: .None }).is_empty()
 }

@@ -208,6 +208,7 @@ pub fn CustomAdapterSpec.render_endpoint(
 }
 
 priv enum DotExtract {
+    Null
     Str { value: str }
     U64 { value: u64 }
     I64 { value: i64 }
@@ -221,6 +222,9 @@ priv fn doc_dot_path_extract_step(
     idx: u64,
 ) -> Option<DotExtract> {
     if idx >= segments.len {
+        if node.is_null() {
+            return .Some(.Null)
+        }
         if node.as_str() is .Some(s) {
             return .Some(.Str { value: s })
         }
@@ -604,23 +608,52 @@ priv enum CustomStatusState {
     Absent
     SuccessNonError
     ErrorCode { code: u16 }
-    OutOfRangeError
+    MalformedOrOutOfRange
 }
 
 priv fn custom_status_state_at(root: std.json.DocNode, path: Option<str>) -> CustomStatusState {
     let .Some(p) = path else { return .Absent }
     match doc_dot_path_extract(root, p) {
+        .None | .Some(.Null) => .Absent
         .Some(.U64 { value }) => {
             if value >= 100u64 && value < 400u64 {
                 .SuccessNonError
             } else if value >= 400u64 && value <= 599u64 {
                 .ErrorCode { code: value.to_u16() }
             } else {
-                .OutOfRangeError
+                .MalformedOrOutOfRange
             }
         }
-        .Some(.I64 { .. }) => .OutOfRangeError
-        _ => .Absent
+        .Some(.Str { value }) => {
+            let trimmed = value.trim()
+            match parse_ascii_u64(trimmed) {
+                .Some(n) => if n >= 400u64 && n <= 599u64 {
+                    .ErrorCode { code: n.to_u16() }
+                } else {
+                    .MalformedOrOutOfRange
+                }
+                .None => .MalformedOrOutOfRange
+            }
+        }
+        .Some(.I64 { .. }) | .Some(.Bool { .. }) | .Some(.Other) => .MalformedOrOutOfRange
+    }
+}
+
+priv fn doc_opt_non_empty_scalar_at(root: std.json.DocNode, path: Option<str>) -> Option<str> {
+    let .Some(p) = path else { return .None }
+    match doc_dot_path_extract(root, p) {
+        .None | .Some(.Null) => .None
+        .Some(.Str { value }) => if value.trim().is_empty() { .None } else { .Some(value) }
+        .Some(.U64 { value }) => .Some("$value")
+        .Some(.I64 { value }) => .Some("$value")
+        .Some(.Bool { value }) => .Some(if value { "true" } else { "false" })
+        .Some(.Other) => match doc_dot_path_value(root, p) {
+            .Some(v) => {
+                let s = v.encode()
+                if s.is_empty() { .None } else { .Some(s) }
+            }
+            .None => .None
+        }
     }
 }
 
@@ -633,14 +666,128 @@ priv fn custom_top_error_message(root: std.json.DocNode) -> Option<str> {
         return .Some(s)
     }
     if ev.is_object() {
-        if ev.get("message") is .Some(mv) && mv.as_str() is .Some(ms) && !ms.is_empty() {
-            return .Some(ms)
+        let code_str: Option<str> = match ev.get("code") {
+            .Some(cv) => match cv.as_str() {
+                .Some(s) => if !s.is_empty() { .Some(s) } else { .None }
+                .None => .None
+            }
+            .None => .None
         }
-        if ev.get("detail") is .Some(dv) && dv.as_str() is .Some(ds) && !ds.is_empty() {
-            return .Some(ds)
+        let msg_str: Option<str> = match ev.get("message") {
+            .Some(mv) => match mv.as_str() {
+                .Some(s) => if !s.is_empty() { .Some(s) } else { .None }
+                .None => .None
+            }
+            .None => match ev.get("detail") {
+                .Some(dv) => match dv.as_str() {
+                    .Some(s) => if !s.is_empty() { .Some(s) } else { .None }
+                    .None => .None
+                }
+                .None => .None
+            }
+        }
+        match (code_str, msg_str) {
+            (.Some(c), .Some(m)) => return .Some(if m.contains(c) { m } else { "$c: $m" })
+            (.None, .Some(m)) => return .Some(m)
+            (.Some(c), .None) => return .Some(c)
+            (.None, .None) => ()
         }
     }
     .Some(doc_node_raw_str(ev))
+}
+
+priv fn custom_format_error_message(
+    code_opt: Option<str>,
+    msg_opt: Option<str>,
+    top_err_opt: Option<str>,
+    prefer_top_err: bool,
+    fallback_msg: str,
+) -> str {
+    let base = if prefer_top_err && top_err_opt is .Some(te) {
+        te.clone()
+    } else if msg_opt is .Some(m) && !m.is_empty() {
+        m.clone()
+    } else if top_err_opt is .Some(te) {
+        te.clone()
+    } else if code_opt is .Some(c) && !c.is_empty() {
+        return c.clone()
+    } else {
+        fallback_msg.clone()
+    }
+    if code_opt is .Some(c) && !c.is_empty() && !base.contains(c) {
+        "[$c] $base"
+    } else {
+        base
+    }
+}
+
+/// Unified error classifier shared by non-streaming, SSE, and NDJSON custom adapter decoders.
+/// Gives explicit error discriminators (top-level non-null `"error"`, non-empty `code_path`,
+/// nested `message_path`, or error/malformed `status_path`) precedence over a `200` status while
+/// permitting flat success envelopes such as `{"status": 200, "message": "OK", "reply": ...}`.
+priv fn custom_classify_payload_error(
+    spec: CustomAdapterSpec,
+    root: std.json.DocNode,
+    status_path: Option<str>,
+    message_path: Option<str>,
+    code_path: Option<str>,
+    has_content_payload: bool,
+    fallback_http_status: u16,
+) -> Option<gw.core.GatewayError> {
+    let status_state = custom_status_state_at(root, status_path)
+    let top_err_opt = custom_top_error_message(root)
+    let code_opt = doc_opt_non_empty_scalar_at(root, code_path)
+    let msg_opt = doc_opt_str_at(root, message_path)
+    let has_msg = msg_opt is .Some(m) && !m.trim().is_empty()
+    let msg_is_nested = match message_path {
+        .Some(p) => p.contains(".")
+        .None => false
+    }
+
+    let has_explicit_discriminator = top_err_opt is .Some(_)
+        || code_opt is .Some(_)
+        || (msg_is_nested && has_msg)
+
+    let is_error = has_explicit_discriminator
+        || match status_state {
+            .ErrorCode { .. } | .MalformedOrOutOfRange => true
+            .SuccessNonError => false
+            .Absent => has_msg && !has_content_payload
+        }
+
+    if !is_error {
+        return .None
+    }
+
+    let valid_fallback: u16 = if fallback_http_status >= 400u16 && fallback_http_status <= 599u16 {
+        fallback_http_status
+    } else {
+        502u16
+    }
+    let status: u16 = match status_state {
+        .ErrorCode { code } => code
+        _ => valid_fallback
+    }
+    let prefer_top_err = status_state is .SuccessNonError && !msg_is_nested
+    let message = custom_format_error_message(
+        code_opt,
+        msg_opt,
+        top_err_opt,
+        prefer_top_err,
+        "upstream custom provider error",
+    )
+    let retryable = false
+    for rs in spec.error.retryable_statuses {
+        if rs == status {
+            retryable = true
+        }
+    }
+    .Some(gw.core.GatewayError.UpstreamError {
+        provider: spec.name.clone(),
+        status,
+        message,
+        retryable,
+    })
 }
 
 /// Decodes a non-streaming custom provider JSON response via dot-path extractors in `spec`.
@@ -651,19 +798,17 @@ pub fn decode_custom_response(
 ) -> gw.core.CanonicalChatResponse fails { gw.core.GatewayError } {
     let doc = parse_upstream_doc(spec.name, body)?
     let root = doc.root()
-    let status_state = custom_status_state_at(root, spec.error.status_path)
-    let has_top_error = root.get("error") is .Some(ev) && !ev.is_null()
-    let has_err_code = doc_opt_str_at(root, spec.error.code_path) is .Some(c) && !c.is_empty()
-    let has_err_msg = doc_opt_str_at(root, .Some(spec.error.message_path.clone())) is .Some(m) && !m.is_empty()
     let has_text_payload = doc_dot_path_extract(root, spec.response.text_path) is .Some(.Str { .. })
-    let is_error_payload = match status_state {
-        .ErrorCode { .. } | .OutOfRangeError => true
-        .SuccessNonError => has_top_error || (has_err_code && !has_text_payload)
-        .Absent => has_top_error
-            || (has_err_msg && (!has_text_payload || has_err_code || spec.error.message_path.contains(".")))
-    }
-    if is_error_payload {
-        fail decode_custom_error(spec, 502u16, body)
+    if custom_classify_payload_error(
+        spec,
+        root,
+        spec.error.status_path,
+        .Some(spec.error.message_path.clone()),
+        spec.error.code_path,
+        has_text_payload,
+        502u16,
+    ) is .Some(err) {
+        fail err
     }
 
     let id = doc_opt_str_at(root, spec.response.id_path) ?? "${spec.name}-resp"
@@ -730,7 +875,8 @@ pub fn decode_custom_error(
         502u16
     }
     let status = fallback_status
-    let message = std.text.from_utf8_lossy(body)
+    let raw_fallback = std.text.from_utf8_lossy(body)
+    let message = raw_fallback.clone()
     if (try std.json.Doc.parse_bytes(body)) is .Ok(doc) {
         let root = doc.root()
         let status_state = custom_status_state_at(root, spec.error.status_path)
@@ -738,17 +884,17 @@ pub fn decode_custom_error(
             .ErrorCode { code } => code
             _ => fallback_status
         }
+        let code_opt = doc_opt_non_empty_scalar_at(root, spec.error.code_path)
+        let msg_opt = doc_opt_str_at(root, .Some(spec.error.message_path.clone()))
         let top_err_opt = custom_top_error_message(root)
-        if status_state is .SuccessNonError && top_err_opt is .Some(te) {
-            message = te.clone()
-        } else if doc_opt_str_at(root, .Some(spec.error.message_path.clone())) is .Some(m) && !m.is_empty() {
-            message = m
-        } else if top_err_opt is .Some(te) {
-            message = te.clone()
-        }
-        if doc_opt_str_at(root, spec.error.code_path) is .Some(code_str) && !code_str.is_empty() {
-            message = "[$code_str] $message"
-        }
+        let prefer_top_err = status_state is .SuccessNonError && !spec.error.message_path.contains(".")
+        message = custom_format_error_message(
+            code_opt,
+            msg_opt,
+            top_err_opt,
+            prefer_top_err,
+            raw_fallback,
+        )
     }
     let retryable = false
     for rs in spec.error.retryable_statuses {
@@ -802,6 +948,9 @@ priv fn custom_decode_frame_json(
     payload: str,
     mut out: Vec<gw.core.StreamEvent>,
 ) fails { gw.core.GatewayError } {
+    if dec.finished {
+        return
+    }
     let doc = parse_upstream_doc(dec.spec.name, payload)?
     let root = doc.root()
 
@@ -809,45 +958,29 @@ priv fn custom_decode_frame_json(
         .Some(p) => .Some(p.clone())
         .None => dec.spec.error.status_path.clone()
     }
-    let stream_status_state = custom_status_state_at(root, stream_status_path)
-    let stream_err_msg = doc_opt_str_at(root, dec.spec.stream.error_message_path)
-    let is_stream_err = match stream_status_state {
-        .ErrorCode { .. } | .OutOfRangeError => true
-        .SuccessNonError => root.get("error") is .Some(ev) && !ev.is_null()
-        .Absent => stream_err_msg is .Some(m) && !m.is_empty()
+    let stream_message_path: Option<str> = match dec.spec.stream.error_message_path {
+        .Some(p) => .Some(p.clone())
+        .None => .Some(dec.spec.error.message_path.clone())
     }
-    if is_stream_err {
-        let err_msg = match stream_err_msg {
-            .Some(m) => if !m.is_empty() { m } else { custom_top_error_message(root) ?? "upstream custom stream error" }
-            .None => custom_top_error_message(root) ?? "upstream custom stream error"
-        }
+    let stream_code_path: Option<str> = match dec.spec.stream.error_code_path {
+        .Some(p) => .Some(p.clone())
+        .None => dec.spec.error.code_path.clone()
+    }
+    let has_stream_content = doc_opt_str_at(root, .Some(dec.spec.stream.text_delta_path.clone())) is .Some(_)
+        || doc_opt_str_at(root, dec.spec.stream.reasoning_delta_path) is .Some(_)
+        || doc_opt_bool_at(root, dec.spec.stream.done_flag_path) is .Some(_)
+        || doc_opt_str_at(root, dec.spec.stream.finish_reason_path) is .Some(_)
+    if custom_classify_payload_error(
+        dec.spec,
+        root,
+        stream_status_path,
+        stream_message_path,
+        stream_code_path,
+        has_stream_content,
+        502u16,
+    ) is .Some(err) {
         dec.finished = true
-        let status: u16 = match stream_status_state {
-            .ErrorCode { code } => code
-            _ => 502u16
-        }
-        let code_path: Option<str> = match dec.spec.stream.error_code_path {
-            .Some(p) => .Some(p.clone())
-            .None => dec.spec.error.code_path.clone()
-        }
-        let message = match doc_opt_str_at(root, code_path) {
-            .Some(code_str) => if !code_str.is_empty() { "[$code_str] $err_msg" } else { err_msg }
-            .None => err_msg
-        }
-        let retryable = false
-        for rs in dec.spec.error.retryable_statuses {
-            if rs == status {
-                retryable = true
-            }
-        }
-        out.push(.ErrorEvent {
-            error: gw.core.GatewayError.UpstreamError {
-                provider: dec.spec.name.clone(),
-                status,
-                message,
-                retryable,
-            },
-        })
+        out.push(.ErrorEvent { error: err })
         return
     }
 
@@ -915,6 +1048,9 @@ pub fn CustomStreamDecoder.feed(
     mut dec: CustomStreamDecoder,
     chunk: [u8],
 ) -> Vec<gw.core.StreamEvent> fails { gw.core.GatewayError } {
+    if dec.finished {
+        return []
+    }
     let out: Vec<gw.core.StreamEvent> = []
     match dec.spec.stream.format {
         .SseJson { done_sentinel } => {
@@ -922,22 +1058,23 @@ pub fn CustomStreamDecoder.feed(
                 err => fail err.to_gateway_error(dec.spec.name)
             }
             for frame in frames {
+                if dec.finished {
+                    break
+                }
                 let trimmed = frame.data.trim()
                 if trimmed.is_empty() {
                     continue
                 }
                 if done_sentinel is .Some(sentinel) && trimmed == sentinel {
-                    if !dec.finished {
-                        dec.finished = true
-                        let fr = dec.pending_finish ?? gw.core.FinishReason.Stop
-                        let final_usage: Option<gw.core.TokenUsage> = if dec.has_usage {
-                            .Some(dec.usage.clone())
-                        } else {
-                            .None
-                        }
-                        out.push(.ResponseDone { finish_reason: fr, usage: final_usage })
+                    dec.finished = true
+                    let fr = dec.pending_finish ?? gw.core.FinishReason.Stop
+                    let final_usage: Option<gw.core.TokenUsage> = if dec.has_usage {
+                        .Some(dec.usage.clone())
+                    } else {
+                        .None
                     }
-                    continue
+                    out.push(.ResponseDone { finish_reason: fr, usage: final_usage })
+                    break
                 }
                 custom_decode_frame_json(mut dec, trimmed, mut out)?
             }
@@ -947,6 +1084,9 @@ pub fn CustomStreamDecoder.feed(
                 err => fail err.to_gateway_error(dec.spec.name)
             }
             for line in lines {
+                if dec.finished {
+                    break
+                }
                 custom_decode_frame_json(mut dec, line, mut out)?
             }
         }
@@ -958,6 +1098,9 @@ pub fn CustomStreamDecoder.feed(
 pub fn CustomStreamDecoder.finish(
     mut dec: CustomStreamDecoder,
 ) -> Vec<gw.core.StreamEvent> fails { gw.core.GatewayError } {
+    if dec.finished {
+        return []
+    }
     let out: Vec<gw.core.StreamEvent> = []
     match dec.spec.stream.format {
         .SseJson { .. } => {
@@ -970,6 +1113,9 @@ pub fn CustomStreamDecoder.finish(
                 err => fail err.to_gateway_error(dec.spec.name)
             }
             for line in tail {
+                if dec.finished {
+                    break
+                }
                 custom_decode_frame_json(mut dec, line, mut out)?
             }
         }
