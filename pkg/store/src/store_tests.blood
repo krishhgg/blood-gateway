@@ -1,0 +1,3996 @@
+/// Comprehensive dual-backend integration test suite for `gw.store`.
+///
+/// Executes the exact same core behavioral suites against:
+/// 1. File-backed two-file `bsqlite` (`gateway-state.db` with `WAL` + `synchronous = FULL`,
+///    and `gateway-telemetry.db` with `WAL` + `synchronous = NORMAL` + WAL readers >= 1),
+///    including reopen durability verification, negative fail-closed durability checks,
+///    and `wal_checkpoint_mode` verification.
+/// 2. Live PostgreSQL 16 when `BLOOD_GATEWAY_TEST_PG_URL` is configured (and fails closed
+///    when `BLOOD_GATEWAY_REQUIRE_PG=1` without a URL).
+namespace gw.store
+
+// --- Negative durability test doubles ---
+
+priv layer StubBrokenSyncSqlite: sql.sqlite.Sqlite {
+    fn pragma_i64(name: str) -> i64 fails { sql.Error } {
+        if name == "synchronous" {
+            return 1i64
+        }
+        if name == "foreign_keys" {
+            return 1i64
+        }
+        0i64
+    }
+    fn pragma_str(name: str) -> str fails { sql.Error } {
+        if name == "journal_mode" {
+            return "wal"
+        }
+        ""
+    }
+    fn pragma_exec(_pragma: str) fails { sql.Error } {}
+    fn last_insert_rowid() -> i64 fails { sql.Error } { 0i64 }
+    fn changes() -> i64 fails { sql.Error } { 0i64 }
+    fn wal_checkpoint_mode(_mode: sql.sqlite.CheckpointMode) -> sql.sqlite.CheckpointStatus fails { sql.Error } {
+        sql.sqlite.CheckpointStatus { busy: 0i64, log: 0i64, checkpointed: 0i64 }
+    }
+}
+
+priv layer StubDeleteJournalSqlite: sql.sqlite.Sqlite {
+    fn pragma_i64(name: str) -> i64 fails { sql.Error } {
+        if name == "synchronous" {
+            return 2i64
+        }
+        if name == "foreign_keys" {
+            return 1i64
+        }
+        0i64
+    }
+    fn pragma_str(name: str) -> str fails { sql.Error } {
+        if name == "journal_mode" {
+            return "delete"
+        }
+        ""
+    }
+    fn pragma_exec(_pragma: str) fails { sql.Error } {}
+    fn last_insert_rowid() -> i64 fails { sql.Error } { 0i64 }
+    fn changes() -> i64 fails { sql.Error } { 0i64 }
+    fn wal_checkpoint_mode(_mode: sql.sqlite.CheckpointMode) -> sql.sqlite.CheckpointStatus fails { sql.Error } {
+        sql.sqlite.CheckpointStatus { busy: 0i64, log: 0i64, checkpointed: 0i64 }
+    }
+}
+
+/// Stub SQLite `sql.Db` simulating a replaced writer stuck at `synchronous = NORMAL` (1)
+/// that ignores `PRAGMA synchronous = FULL`; fails loudly if any mutation or commit runs.
+priv layer StubRefuseFullSyncDb: sql.Db {
+    fn dialect() -> sql.Dialect { .Sqlite }
+    fn run(_tx: sql.TxScope, _kind: sql.BatchKind, s: str, _params: [sql.Val], _stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        if s == "PRAGMA synchronous" {
+            return .Rows {
+                rows: sql.Rows {
+                    columns: ["synchronous"],
+                    items: [sql.Record { vals: [sql.Val.Int(1i64)] }],
+                },
+            }
+        }
+        if s == "PRAGMA foreign_keys" {
+            return .Rows {
+                rows: sql.Rows {
+                    columns: ["foreign_keys"],
+                    items: [sql.Record { vals: [sql.Val.Int(1i64)] }],
+                },
+            }
+        }
+        if s == "PRAGMA journal_mode" {
+            return .Rows {
+                rows: sql.Rows {
+                    columns: ["journal_mode"],
+                    items: [sql.Record { vals: [sql.Val.Text("wal")] }],
+                },
+            }
+        }
+        if s == "PRAGMA synchronous = FULL"
+            || s == "PRAGMA foreign_keys = ON"
+            || s == "PRAGMA journal_mode = WAL"
+        {
+            return .Exec { changes: 0i64 }
+        }
+        fail sql.Error.Internal
+    }
+    fn run_batch(_tx: sql.TxScope, _ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } {
+        fail sql.Error.Internal
+    }
+    fn exec_script(_s: str) fails { sql.Error } {
+        fail sql.Error.Internal
+    }
+    fn begin(_mode: sql.TxMode) -> u64 fails { sql.Error } { 1u64 }
+    fn commit(_tx_id: u64) fails { sql.Error } { fail sql.Error.Internal }
+    fn rollback(_tx_id: u64) fails { sql.Error } {}
+    fn run_savepoint(_tx_id: u64, _op: sql.SavepointOp, _seq: u64) fails { sql.Error } {}
+}
+
+/// Stub SQLite `sql.Db` simulating a replaced writer stuck in non-WAL (`delete`) mode
+/// that ignores `PRAGMA journal_mode = WAL`; fails loudly if any mutation or commit runs.
+priv layer StubRefuseWalDb: sql.Db {
+    fn dialect() -> sql.Dialect { .Sqlite }
+    fn run(_tx: sql.TxScope, _kind: sql.BatchKind, s: str, _params: [sql.Val], _stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        if s == "PRAGMA synchronous" {
+            return .Rows {
+                rows: sql.Rows {
+                    columns: ["synchronous"],
+                    items: [sql.Record { vals: [sql.Val.Int(2i64)] }],
+                },
+            }
+        }
+        if s == "PRAGMA foreign_keys" {
+            return .Rows {
+                rows: sql.Rows {
+                    columns: ["foreign_keys"],
+                    items: [sql.Record { vals: [sql.Val.Int(1i64)] }],
+                },
+            }
+        }
+        if s == "PRAGMA journal_mode" {
+            return .Rows {
+                rows: sql.Rows {
+                    columns: ["journal_mode"],
+                    items: [sql.Record { vals: [sql.Val.Text("delete")] }],
+                },
+            }
+        }
+        if s == "PRAGMA synchronous = FULL"
+            || s == "PRAGMA foreign_keys = ON"
+            || s == "PRAGMA journal_mode = WAL"
+        {
+            return .Exec { changes: 0i64 }
+        }
+        fail sql.Error.Internal
+    }
+    fn run_batch(_tx: sql.TxScope, _ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } {
+        fail sql.Error.Internal
+    }
+    fn exec_script(_s: str) fails { sql.Error } {
+        fail sql.Error.Internal
+    }
+    fn begin(_mode: sql.TxMode) -> u64 fails { sql.Error } { 1u64 }
+    fn commit(_tx_id: u64) fails { sql.Error } { fail sql.Error.Internal }
+    fn rollback(_tx_id: u64) fails { sql.Error } {}
+    fn run_savepoint(_tx_id: u64, _op: sql.SavepointOp, _seq: u64) fails { sql.Error } {}
+}
+
+// --- Shared dialect-agnostic behavioral suites ---
+
+priv fn must_org(s: str) -> gw.core.OrgId fails { Error } {
+    gw.core.OrgId.from_str(s) catch { err => fail map_id_error(err) }
+}
+
+priv fn must_project(s: str) -> gw.core.ProjectId fails { Error } {
+    gw.core.ProjectId.from_str(s) catch { err => fail map_id_error(err) }
+}
+
+priv fn must_user(s: str) -> gw.core.UserId fails { Error } {
+    gw.core.UserId.from_str(s) catch { err => fail map_id_error(err) }
+}
+
+priv fn must_key(s: str) -> gw.core.VirtualKeyId fails { Error } {
+    gw.core.VirtualKeyId.from_str(s) catch { err => fail map_id_error(err) }
+}
+
+priv fn must_provider(s: str) -> gw.core.ProviderId fails { Error } {
+    gw.core.ProviderId.from_str(s) catch { err => fail map_id_error(err) }
+}
+
+priv fn must_route(s: str) -> gw.core.RouteId fails { Error } {
+    gw.core.RouteId.from_str(s) catch { err => fail map_id_error(err) }
+}
+
+priv fn must_dataset(s: str) -> gw.core.DatasetId fails { Error } {
+    gw.core.DatasetId.from_str(s) catch { err => fail map_id_error(err) }
+}
+
+priv fn must_prompt(s: str) -> gw.core.PromptId fails { Error } {
+    gw.core.PromptId.from_str(s) catch { err => fail map_id_error(err) }
+}
+
+priv fn must_eval_run(s: str) -> gw.core.EvalRunId fails { Error } {
+    gw.core.EvalRunId.from_str(s) catch { err => fail map_id_error(err) }
+}
+
+priv fn must_trace(s: str) -> gw.core.TraceId fails { Error } {
+    gw.core.TraceId.from_str(s) catch { err => fail map_id_error(err) }
+}
+
+priv fn must_span(s: str) -> gw.core.SpanId fails { Error } {
+    gw.core.SpanId.from_str(s) catch { err => fail map_id_error(err) }
+}
+
+priv fn must_req(s: str) -> gw.core.RequestId fails { Error } {
+    gw.core.RequestId.from_str(s) catch { err => fail map_id_error(err) }
+}
+
+priv fn must_attempt(s: str) -> gw.core.AttemptId fails { Error } {
+    gw.core.AttemptId.from_str(s) catch { err => fail map_id_error(err) }
+}
+
+priv fn must_res(s: str) -> gw.core.ReservationId fails { Error } {
+    gw.core.ReservationId.from_str(s) catch { err => fail map_id_error(err) }
+}
+
+priv fn must_settle(s: str) -> gw.core.SettlementId fails { Error } {
+    gw.core.SettlementId.from_str(s) catch { err => fail map_id_error(err) }
+}
+
+priv fn must_lease(s: str) -> gw.core.LeaseId fails { Error } {
+    gw.core.LeaseId.from_str(s) catch { err => fail map_id_error(err) }
+}
+
+priv fn must_dollars(d: i64) -> gw.core.NanoUsd {
+    gw.core.NanoUsd.from_nanos(d * gw.core.NANO_USD_PER_USD)
+}
+
+priv fn must_cents(c: i64) -> gw.core.NanoUsd {
+    gw.core.NanoUsd.from_nanos(c * 10_000_000i64)
+}
+
+priv fn run_shared_budget_strict_tx_suite(tag: str) needs { sql.Db } fails { Error } {
+    let org_a = must_org("org-${tag}-a")?
+    let org_b = must_org("org-${tag}-b")?
+    let proj = must_project("proj-shared")?
+    let user = must_user("user-shared")?
+    let period = "2026-12-27"
+
+    let scope_org_a = gw.core.BudgetScope.Org { org_id: org_a.clone() }
+    let scope_proj_a = gw.core.BudgetScope.Project { org_id: org_a.clone(), project_id: proj.clone() }
+    let scope_user_a = gw.core.BudgetScope.User {
+        org_id: org_a.clone(),
+        project_id: .Some(proj.clone()),
+        user_id: user.clone(),
+    }
+    let scope_proj_b = gw.core.BudgetScope.Project { org_id: org_b.clone(), project_id: proj.clone() }
+
+    let _ = upsert_budget_account(
+        gw.core.BudgetAccount {
+            scope: scope_org_a.clone(),
+            window: .Daily,
+            mode: .StrictTx,
+            period_key: period.clone(),
+            hard_limit: must_dollars(100),
+            soft_limit: .Some(must_dollars(80)),
+        },
+        1_000i64,
+    )?
+    let _ = upsert_budget_account(
+        gw.core.BudgetAccount {
+            scope: scope_proj_a.clone(),
+            window: .Daily,
+            mode: .StrictTx,
+            period_key: period.clone(),
+            hard_limit: must_dollars(40),
+        },
+        1_000i64,
+    )?
+    let _ = upsert_budget_account(
+        gw.core.BudgetAccount {
+            scope: scope_user_a.clone(),
+            window: .Daily,
+            mode: .StrictTx,
+            period_key: period.clone(),
+            hard_limit: must_dollars(15),
+        },
+        1_000i64,
+    )?
+    let _ = upsert_budget_account(
+        gw.core.BudgetAccount {
+            scope: scope_proj_b.clone(),
+            window: .Daily,
+            mode: .StrictTx,
+            period_key: period.clone(),
+            hard_limit: must_dollars(40),
+        },
+        1_000i64,
+    )?
+
+    // Pass scopes deliberately scrambled with a duplicate Project entry; reserve_strict must
+    // normalize into deterministic Org -> Project -> User order and deduplicate.
+    let res1_req = StrictReserveRequest {
+        reservation_id: must_res("res-${tag}-1")?,
+        request_id: must_req("req-${tag}-1")?,
+        targets: [
+            BudgetScopeTarget { scope: scope_user_a.clone(), period_key: period.clone() },
+            BudgetScopeTarget { scope: scope_proj_a.clone(), period_key: period.clone() },
+            BudgetScopeTarget { scope: scope_org_a.clone(), period_key: period.clone() },
+            BudgetScopeTarget { scope: scope_proj_a.clone(), period_key: period.clone() },
+        ],
+        amount: must_dollars(10),
+        created_at_ms: 2_000i64,
+        expires_at_ms: 62_000i64,
+    }
+    let r1 = reserve_strict(res1_req)?
+    assert r1.state == .Reserved
+    assert r1.reserved == must_dollars(10)
+    assert r1.scope_keys.len() == 3u64
+    assert r1.scope_keys[0u64] == scope_org_a.canonical_key()
+    assert r1.scope_keys[1u64] == scope_proj_a.canonical_key()
+    assert r1.scope_keys[2u64] == scope_user_a.canonical_key()
+
+    // Idempotent retry returns identical reservation without double-reserving.
+    let r1_retry = reserve_strict(res1_req)?
+    assert r1_retry == r1
+
+    // Reusing reservation_id with different amount fails with BudgetConflict.
+    let conflict_req = StrictReserveRequest {
+        reservation_id: must_res("res-${tag}-1")?,
+        request_id: must_req("req-${tag}-1")?,
+        targets: [BudgetScopeTarget { scope: scope_org_a.clone(), period_key: period.clone() }],
+        amount: must_dollars(11),
+        created_at_ms: 2_100i64,
+        expires_at_ms: 62_100i64,
+    }
+    let conflict_res = try reserve_strict(conflict_req)
+    assert conflict_res is .Err(Error.BudgetConflict { .. })
+
+    // Verify all 3 scopes reserved $10 and other org's project remained untouched ($0).
+    let .Some(oa1) = get_budget_account(scope_org_a, period)? else { assert false }
+    let .Some(pa1) = get_budget_account(scope_proj_a, period)? else { assert false }
+    let .Some(ua1) = get_budget_account(scope_user_a, period)? else { assert false }
+    let .Some(pb1) = get_budget_account(scope_proj_b, period)? else { assert false }
+    assert oa1.account.reserved == must_dollars(10) && oa1.account.spent == gw.core.NanoUsd.zero()
+    assert pa1.account.reserved == must_dollars(10) && pa1.account.spent == gw.core.NanoUsd.zero()
+    assert ua1.account.reserved == must_dollars(10) && ua1.account.spent == gw.core.NanoUsd.zero()
+    assert pb1.account.reserved == gw.core.NanoUsd.zero()
+
+    // Atomic rollback test: $8 fits Org ($90 left) and Project ($30 left) but exceeds User ($5 left).
+    // Whole transaction must roll back cleanly leaving Org and Project at $10 reserved!
+    let over_req = StrictReserveRequest {
+        reservation_id: must_res("res-${tag}-over")?,
+        request_id: must_req("req-${tag}-over")?,
+        targets: [
+            BudgetScopeTarget { scope: scope_org_a.clone(), period_key: period.clone() },
+            BudgetScopeTarget { scope: scope_proj_a.clone(), period_key: period.clone() },
+            BudgetScopeTarget { scope: scope_user_a.clone(), period_key: period.clone() },
+        ],
+        amount: must_dollars(8),
+        created_at_ms: 3_000i64,
+        expires_at_ms: 63_000i64,
+    }
+    let over_res = try reserve_strict(over_req)
+    match over_res {
+        .Err(Error.BudgetExceeded { scope_key, .. }) => {
+            assert scope_key == scope_user_a.canonical_key()
+        }
+        _ => assert false
+    }
+    let .Some(oa2) = get_budget_account(scope_org_a, period)? else { assert false }
+    let .Some(pa2) = get_budget_account(scope_proj_a, period)? else { assert false }
+    let .Some(ua2) = get_budget_account(scope_user_a, period)? else { assert false }
+    assert oa2.account.reserved == must_dollars(10)
+    assert pa2.account.reserved == must_dollars(10)
+    assert ua2.account.reserved == must_dollars(10)
+    assert get_budget_reservation(must_res("res-${tag}-over")?)? is .None
+
+    // Exact boundary reservation ($5 hits $15 User cap exactly), then +1 nanoUSD must fail.
+    let exact_res = reserve_strict(StrictReserveRequest {
+        reservation_id: must_res("res-${tag}-exact")?,
+        request_id: must_req("req-${tag}-exact")?,
+        targets: [
+            BudgetScopeTarget { scope: scope_org_a.clone(), period_key: period.clone() },
+            BudgetScopeTarget { scope: scope_proj_a.clone(), period_key: period.clone() },
+            BudgetScopeTarget { scope: scope_user_a.clone(), period_key: period.clone() },
+        ],
+        amount: must_dollars(5),
+        created_at_ms: 4_000i64,
+        expires_at_ms: 64_000i64,
+    })?
+    assert exact_res.reserved == must_dollars(5)
+
+    let plus_one_nano = try reserve_strict(StrictReserveRequest {
+        reservation_id: must_res("res-${tag}-one-nano")?,
+        request_id: must_req("req-${tag}-one-nano")?,
+        targets: [BudgetScopeTarget { scope: scope_user_a.clone(), period_key: period.clone() }],
+        amount: gw.core.NanoUsd.from_nanos(1i64),
+        created_at_ms: 4_100i64,
+        expires_at_ms: 64_100i64,
+    })
+    assert plus_one_nano is .Err(Error.BudgetExceeded { .. })
+
+    // Pre-commit release returns $5 reserved back to all 3 scopes cleanly and is idempotent.
+    let rel = release_reservation_strict(must_res("res-${tag}-exact")?, 4_500i64)?
+    assert rel.state == .Released
+    let rel_again = release_reservation_strict(must_res("res-${tag}-exact")?, 4_600i64)?
+    assert rel_again.state == .Released
+    let .Some(ua3) = get_budget_account(scope_user_a, period)? else { assert false }
+    assert ua3.account.reserved == must_dollars(10)
+
+    // Idempotent settlement of $10 reservation for $7.50 actual spend.
+    let settle_req = StrictSettleRequest {
+        settlement_id: must_settle("set-${tag}-1")?,
+        reservation_id: must_res("res-${tag}-1")?,
+        actual: must_cents(750),
+        conservative_charge: false,
+        settled_at_ms: 5_000i64,
+    }
+    let s1 = settle_strict(settle_req)?
+    assert s1.actual == must_cents(750)
+    assert s1.reserved == must_dollars(10)
+    assert s1.overrun == gw.core.NanoUsd.zero()
+
+    // Repeat settlement with exact same SettlementId is idempotent (zero double-charge).
+    let s1_retry = settle_strict(settle_req)?
+    assert s1_retry == s1
+
+    // Same SettlementId with different actual fails SettlementConflict.
+    let bad_retry = try settle_strict(StrictSettleRequest {
+        settlement_id: must_settle("set-${tag}-1")?,
+        reservation_id: must_res("res-${tag}-1")?,
+        actual: must_cents(800),
+        conservative_charge: false,
+        settled_at_ms: 5_100i64,
+    })
+    assert bad_retry is .Err(Error.SettlementConflict { .. })
+
+    // New SettlementId against already-settled reservation fails ReservationAlreadySettled.
+    let double_settle = try settle_strict(StrictSettleRequest {
+        settlement_id: must_settle("set-${tag}-1-dup")?,
+        reservation_id: must_res("res-${tag}-1")?,
+        actual: must_cents(750),
+        conservative_charge: false,
+        settled_at_ms: 5_200i64,
+    })
+    assert double_settle is .Err(Error.ReservationAlreadySettled { .. })
+
+    let .Some(oa3) = get_budget_account(scope_org_a, period)? else { assert false }
+    let .Some(pa3) = get_budget_account(scope_proj_a, period)? else { assert false }
+    let .Some(ua4) = get_budget_account(scope_user_a, period)? else { assert false }
+    assert oa3.account.reserved == gw.core.NanoUsd.zero() && oa3.account.spent == must_cents(750)
+    assert pa3.account.reserved == gw.core.NanoUsd.zero() && pa3.account.spent == must_cents(750)
+    assert ua4.account.reserved == gw.core.NanoUsd.zero() && ua4.account.spent == must_cents(750)
+
+    // Controlled overrun recording on conservative settlement.
+    let _ = reserve_strict(StrictReserveRequest {
+        reservation_id: must_res("res-${tag}-overrun")?,
+        request_id: must_req("req-${tag}-overrun")?,
+        targets: [BudgetScopeTarget { scope: scope_org_a.clone(), period_key: period.clone() }],
+        amount: must_dollars(2),
+        created_at_ms: 6_000i64,
+        expires_at_ms: 66_000i64,
+    })?
+    let s_over = settle_strict(StrictSettleRequest {
+        settlement_id: must_settle("set-${tag}-overrun")?,
+        reservation_id: must_res("res-${tag}-overrun")?,
+        actual: must_cents(250),
+        conservative_charge: true,
+        settled_at_ms: 6_500i64,
+    })?
+    assert s_over.overrun == must_cents(50)
+    assert s_over.conservative_charge
+
+    let .Some(oa4) = get_budget_account(scope_org_a, period)? else { assert false }
+    assert oa4.account.reserved == gw.core.NanoUsd.zero()
+    assert oa4.account.spent == must_dollars(10)
+
+    let accts = list_budget_accounts(org_a, .Some(period.clone()))?
+    assert accts.len() == 3u64
+
+    // Mixed-window hierarchical reservation: Org Monthly + Project Daily in a single strict_tx.
+    let monthly_period = "2026-12"
+    let _ = upsert_budget_account(
+        gw.core.BudgetAccount {
+            scope: scope_org_a.clone(),
+            window: .Monthly,
+            mode: .StrictTx,
+            period_key: monthly_period.clone(),
+            hard_limit: must_dollars(500),
+        },
+        7_000i64,
+    )?
+    let mixed_req = StrictReserveRequest {
+        reservation_id: must_res("res-${tag}-mixed")?,
+        request_id: must_req("req-${tag}-mixed")?,
+        targets: [
+            BudgetScopeTarget { scope: scope_proj_a.clone(), period_key: period.clone() },
+            BudgetScopeTarget { scope: scope_org_a.clone(), period_key: monthly_period.clone() },
+        ],
+        amount: must_dollars(3),
+        created_at_ms: 7_100i64,
+        expires_at_ms: 67_100i64,
+    }
+    let mixed_res = reserve_strict(mixed_req)?
+    assert mixed_res.scope_keys.len() == 2u64
+    assert mixed_res.scope_keys[0u64] == scope_org_a.canonical_key()
+    assert mixed_res.scope_keys[1u64] == scope_proj_a.canonical_key()
+
+    // Exact mixed-window retry succeeds idempotently.
+    let mixed_retry = reserve_strict(mixed_req)?
+    assert mixed_retry == mixed_res
+
+    // Mixed-window retry changing a subordinate target's period MUST fail BudgetConflict!
+    let mixed_period_mismatch = try reserve_strict(StrictReserveRequest {
+        reservation_id: must_res("res-${tag}-mixed")?,
+        request_id: must_req("req-${tag}-mixed")?,
+        targets: [
+            BudgetScopeTarget { scope: scope_proj_a.clone(), period_key: "2026-12-28" },
+            BudgetScopeTarget { scope: scope_org_a.clone(), period_key: monthly_period.clone() },
+        ],
+        amount: must_dollars(3),
+        created_at_ms: 7_150i64,
+        expires_at_ms: 67_150i64,
+    })
+    assert mixed_period_mismatch is .Err(Error.BudgetConflict { .. })
+
+    let _ = settle_strict(StrictSettleRequest {
+        settlement_id: must_settle("set-${tag}-mixed")?,
+        reservation_id: must_res("res-${tag}-mixed")?,
+        actual: must_cents(125),
+        settled_at_ms: 7_200i64,
+    })?
+    let .Some(org_mo) = get_budget_account(scope_org_a, monthly_period)? else { assert false }
+    assert org_mo.account.spent == must_cents(125) && org_mo.account.reserved == gw.core.NanoUsd.zero()
+
+    // B7: Exhaust exact remaining cap and verify idempotent retry succeeds while distinct ID fails BudgetExceeded,
+    // plus idempotent double-release and settle-after-release rejection.
+    let scope_tight = gw.core.BudgetScope.Org { org_id: org_b.clone() }
+    let _ = upsert_budget_account(
+        gw.core.BudgetAccount {
+            scope: scope_tight.clone(),
+            window: .Daily,
+            mode: .StrictTx,
+            period_key: period.clone(),
+            hard_limit: must_dollars(10),
+        },
+        7_500i64,
+    )?
+    let exact_cap_req = StrictReserveRequest {
+        reservation_id: must_res("res-${tag}-exactcap")?,
+        request_id: must_req("req-${tag}-exactcap")?,
+        targets: [BudgetScopeTarget { scope: scope_tight.clone(), period_key: period.clone() }],
+        amount: must_dollars(10),
+        created_at_ms: 7_600i64,
+        expires_at_ms: 67_600i64,
+    }
+    let exact_r1 = reserve_strict(exact_cap_req)?
+    let exact_r2 = reserve_strict(exact_cap_req)?
+    assert exact_r1 == exact_r2
+    let distinct_over = try reserve_strict(StrictReserveRequest {
+        reservation_id: must_res("res-${tag}-exactcap-2")?,
+        request_id: must_req("req-${tag}-exactcap-2")?,
+        targets: [BudgetScopeTarget { scope: scope_tight.clone(), period_key: period.clone() }],
+        amount: must_dollars(1),
+        created_at_ms: 7_650i64,
+        expires_at_ms: 67_650i64,
+    })
+    assert distinct_over is .Err(Error.BudgetExceeded { .. })
+
+    let rel1 = release_reservation_strict(must_res("res-${tag}-exactcap")?, 7_700i64)?
+    assert rel1.state == .Released
+    let rel2 = release_reservation_strict(must_res("res-${tag}-exactcap")?, 7_750i64)?
+    assert rel2.state == .Released
+    let settle_after_rel = try settle_strict(StrictSettleRequest {
+        settlement_id: must_settle("set-${tag}-after-rel")?,
+        reservation_id: must_res("res-${tag}-exactcap")?,
+        actual: must_dollars(1),
+        settled_at_ms: 7_800i64,
+    })
+    assert settle_after_rel is .Err(Error.ReservationNotActive { .. })
+
+    // B5: Strict settlement i64::MAX overflow protection (consistent typed Error.ArithmeticOverflow).
+    let ovf_period = "2026-12-ovf-strict"
+    let _ = upsert_budget_account(
+        gw.core.BudgetAccount {
+            scope: scope_tight.clone(),
+            window: .Daily,
+            mode: .StrictTx,
+            period_key: ovf_period.clone(),
+            hard_limit: gw.core.NanoUsd.from_nanos(std.i64.MAX),
+        },
+        7_900i64,
+    )?
+    let _ = reserve_strict(StrictReserveRequest {
+        reservation_id: must_res("res-${tag}-ovf-1")?,
+        request_id: must_req("req-${tag}-ovf-1")?,
+        targets: [BudgetScopeTarget { scope: scope_tight.clone(), period_key: ovf_period.clone() }],
+        amount: gw.core.NanoUsd.from_nanos(10i64),
+        created_at_ms: 7_910i64,
+        expires_at_ms: 67_910i64,
+    })?
+    let _ = reserve_strict(StrictReserveRequest {
+        reservation_id: must_res("res-${tag}-ovf-2")?,
+        request_id: must_req("req-${tag}-ovf-2")?,
+        targets: [BudgetScopeTarget { scope: scope_tight.clone(), period_key: ovf_period.clone() }],
+        amount: gw.core.NanoUsd.from_nanos(10i64),
+        created_at_ms: 7_920i64,
+        expires_at_ms: 67_920i64,
+    })?
+    let _ = settle_strict(StrictSettleRequest {
+        settlement_id: must_settle("set-${tag}-ovf-1")?,
+        reservation_id: must_res("res-${tag}-ovf-1")?,
+        actual: gw.core.NanoUsd.from_nanos(std.i64.MAX - 5i64),
+        conservative_charge: true,
+        settled_at_ms: 7_930i64,
+    })?
+    let strict_ovf = try settle_strict(StrictSettleRequest {
+        settlement_id: must_settle("set-${tag}-ovf-2")?,
+        reservation_id: must_res("res-${tag}-ovf-2")?,
+        actual: gw.core.NanoUsd.from_nanos(10i64),
+        settled_at_ms: 7_940i64,
+    })
+    assert strict_ovf is .Err(Error.ArithmeticOverflow { .. })
+    let .Some(ovf_r2) = get_budget_reservation(must_res("res-${tag}-ovf-2")?)? else { assert false }
+    assert ovf_r2.state == .Reserved
+    let .Some(ovf_acct) = get_budget_account(scope_tight, ovf_period)? else { assert false }
+    assert ovf_acct.account.spent.amount == std.i64.MAX - 5i64
+    assert ovf_acct.account.reserved.amount == 10i64
+
+    // Round 2 #1: Reject mixed-organization reservation targets before touching any account.
+    let .Some(org_a_before_mix) = get_budget_account(scope_org_a, period)? else { assert false }
+    let .Some(proj_b_before_mix) = get_budget_account(scope_proj_b, period)? else { assert false }
+    let mixed_org_res = try reserve_strict(StrictReserveRequest {
+        reservation_id: must_res("res-${tag}-mixed-org")?,
+        request_id: must_req("req-${tag}-mixed-org")?,
+        targets: [
+            BudgetScopeTarget { scope: scope_org_a.clone(), period_key: period.clone() },
+            BudgetScopeTarget { scope: scope_proj_b.clone(), period_key: period.clone() },
+        ],
+        amount: must_dollars(2),
+        created_at_ms: 8_000i64,
+        expires_at_ms: 68_000i64,
+    })
+    assert mixed_org_res is .Err(Error.TenantConflict { .. })
+    assert get_budget_reservation(must_res("res-${tag}-mixed-org")?)? is .None
+    let .Some(org_a_after_mix) = get_budget_account(scope_org_a, period)? else { assert false }
+    let .Some(proj_b_after_mix) = get_budget_account(scope_proj_b, period)? else { assert false }
+    assert org_a_after_mix.account.reserved == org_a_before_mix.account.reserved
+    assert org_a_after_mix.account.spent == org_a_before_mix.account.spent
+    assert proj_b_after_mix.account.reserved == proj_b_before_mix.account.reserved
+    assert proj_b_after_mix.account.spent == proj_b_before_mix.account.spent
+}
+
+priv fn run_shared_lease_fencing_suite(tag: str) needs { sql.Db } fails { Error } {
+    let org = must_org("org-${tag}-lease")?
+    let scope = gw.core.BudgetScope.Org { org_id: org }
+    let period = "2026-12"
+
+    let _ = upsert_budget_account(
+        gw.core.BudgetAccount {
+            scope: scope.clone(),
+            window: .Monthly,
+            mode: .ShardedLease,
+            period_key: period.clone(),
+            hard_limit: must_dollars(50),
+        },
+        1_000i64,
+    )?
+
+    // Acquire generation 1 lease for $20.
+    let l1_req = LeaseAcquireRequest {
+        lease_id: must_lease("lease-${tag}-1")?,
+        scope: scope.clone(),
+        period_key: period.clone(),
+        owner_shard: "shard-a",
+        generation: 1u64,
+        allocated: must_dollars(20),
+        expires_at_ms: 2_000i64,
+        now_ms: 1_000i64,
+    }
+    let l1 = acquire_lease(l1_req)?
+    assert l1.state == .Active
+    assert l1.lease.generation == 1u64
+    // B8: Idempotent re-acquire of active current-generation lease succeeds with zero double-reserve.
+    let l1_retry = acquire_lease(l1_req)?
+    assert l1_retry.lease.lease_id == l1.lease.lease_id
+    // B8: Re-acquire with mismatched expires_at_ms MUST fail BudgetConflict!
+    let l1_exp_mismatch = try acquire_lease(LeaseAcquireRequest {
+        lease_id: must_lease("lease-${tag}-1")?,
+        scope: scope.clone(),
+        period_key: period.clone(),
+        owner_shard: "shard-a",
+        generation: 1u64,
+        allocated: must_dollars(20),
+        expires_at_ms: 2_500i64,
+        now_ms: 1_050i64,
+    })
+    assert l1_exp_mismatch is .Err(Error.BudgetConflict { .. })
+    // B8: Re-acquire of an active lease past its expires_at_ms MUST fail LeaseExpired!
+    let l1_past_exp = try acquire_lease(LeaseAcquireRequest {
+        lease_id: must_lease("lease-${tag}-1")?,
+        scope: scope.clone(),
+        period_key: period.clone(),
+        owner_shard: "shard-a",
+        generation: 1u64,
+        allocated: must_dollars(20),
+        expires_at_ms: 2_000i64,
+        now_ms: 2_000i64,
+    })
+    assert l1_past_exp is .Err(Error.LeaseExpired { .. })
+
+    let .Some(a1) = get_budget_account(scope, period)? else { assert false }
+    assert a1.account.reserved == must_dollars(20)
+
+    // B3: Partial reconcile using monotonic cumulative watermark ($6 moves $6 reserved -> spent).
+    let l1_rec = reconcile_lease(must_lease("lease-${tag}-1")?, 1u64, must_dollars(6), false, 1_200i64)?
+    assert l1_rec.lease.settled == must_dollars(6)
+    let .Some(a2) = get_budget_account(scope, period)? else { assert false }
+    assert a2.account.spent == must_dollars(6)
+    assert a2.account.reserved == must_dollars(14)
+
+    // B3: Duplicate partial reconcile ($6 again) MUST be an idempotent no-op (zero double-charge!).
+    let l1_dup = reconcile_lease(must_lease("lease-${tag}-1")?, 1u64, must_dollars(6), false, 1_210i64)?
+    assert l1_dup.lease.settled == must_dollars(6)
+    // B3: Out-of-order older watermark ($4 < $6) MUST be an idempotent no-op (zero balance change!).
+    let l1_older = reconcile_lease(must_lease("lease-${tag}-1")?, 1u64, must_dollars(4), false, 1_220i64)?
+    assert l1_older.lease.settled == must_dollars(6)
+    let .Some(a2_idem) = get_budget_account(scope, period)? else { assert false }
+    assert a2_idem.account.spent == must_dollars(6)
+    assert a2_idem.account.reserved == must_dollars(14)
+
+    // B3: Monotonic advance to cumulative $9 moves ONLY the $3 delta ($11 remains reserved).
+    let l1_adv = reconcile_lease(must_lease("lease-${tag}-1")?, 1u64, must_dollars(9), false, 1_250i64)?
+    assert l1_adv.lease.settled == must_dollars(9)
+    let .Some(a2_adv) = get_budget_account(scope, period)? else { assert false }
+    assert a2_adv.account.spent == must_dollars(9)
+    assert a2_adv.account.reserved == must_dollars(11)
+
+    // Wrong generation is fenced immediately.
+    let wrong_gen = try reconcile_lease(must_lease("lease-${tag}-1")?, 99u64, must_dollars(10), false, 1_300i64)
+    assert wrong_gen is .Err(Error.StaleGeneration { .. })
+
+    // Re-acquiring with stale generation 1 on same shard is rejected.
+    let stale_acq = try acquire_lease(LeaseAcquireRequest {
+        lease_id: must_lease("lease-${tag}-stale")?,
+        scope: scope.clone(),
+        period_key: period.clone(),
+        owner_shard: "shard-a",
+        generation: 1u64,
+        allocated: must_dollars(5),
+        expires_at_ms: 3_000i64,
+        now_ms: 1_400i64,
+    })
+    assert stale_acq is .Err(Error.StaleGeneration { .. })
+
+    // Generation 2 succeeds ($10 more reserved => total $21 reserved).
+    let l2_req = LeaseAcquireRequest {
+        lease_id: must_lease("lease-${tag}-2")?,
+        scope: scope.clone(),
+        period_key: period.clone(),
+        owner_shard: "shard-a",
+        generation: 2u64,
+        allocated: must_dollars(10),
+        expires_at_ms: 3_000i64,
+        now_ms: 1_500i64,
+    }
+    let l2 = acquire_lease(l2_req)?
+    assert l2.lease.generation == 2u64
+    let .Some(a3) = get_budget_account(scope, period)? else { assert false }
+    assert a3.account.reserved == must_dollars(21)
+
+    // B8: Re-acquiring superseded generation 1 lease_id MUST fail StaleGeneration!
+    let l1_reacq_stale = try acquire_lease(l1_req)
+    assert l1_reacq_stale is .Err(Error.StaleGeneration { .. })
+
+    // Lease 1 (generation 1) is now fenced by active generation 2 on shard-a!
+    let fenced_old = try reconcile_lease(must_lease("lease-${tag}-1")?, 1u64, must_dollars(10), false, 1_600i64)
+    assert fenced_old is .Err(Error.StaleGeneration { .. })
+
+    // Conservative expiry on L1: marks Expired and NEVER releases the $11 unconfirmed credit!
+    let exp1 = expire_lease_conservative(must_lease("lease-${tag}-1")?, 2_000i64)?
+    assert exp1.state == .Expired
+    assert exp1.unconfirmed_held == must_dollars(11)
+    let .Some(a4) = get_budget_account(scope, period)? else { assert false }
+    assert a4.account.reserved == must_dollars(21)
+    assert a4.account.spent == must_dollars(9)
+
+    // Expired time on L2 prohibits new admissions even before explicit expire call.
+    let exp_admit = try reconcile_lease(must_lease("lease-${tag}-2")?, 2u64, must_dollars(1), false, 3_000i64)
+    assert exp_admit is .Err(Error.LeaseExpired { .. })
+
+    // Expire L2 conservatively -> unconfirmed $10 stays reserved (total $21 still reserved!).
+    let exp2 = expire_lease_conservative(must_lease("lease-${tag}-2")?, 3_000i64)?
+    assert exp2.unconfirmed_held == must_dollars(10)
+    let .Some(a5) = get_budget_account(scope, period)? else { assert false }
+    assert a5.account.reserved == must_dollars(21)
+
+    // B8: Re-acquiring explicitly Expired L2 MUST fail LeaseExpired!
+    let l2_reacq_exp = try acquire_lease(l2_req)
+    assert l2_reacq_exp is .Err(Error.LeaseExpired { .. })
+
+    // Expired L2 rejects reconciliation even with an earlier timestamp because state == Expired.
+    let exp_state_reject = try reconcile_lease(must_lease("lease-${tag}-2")?, 2u64, must_dollars(1), false, 2_500i64)
+    assert exp_state_reject is .Err(Error.LeaseExpired { .. })
+
+    // Conservative finalization of expired L1 converts $11 unconfirmed credit into spent (never releases).
+    let fin1 = settle_expired_lease_conservatively(must_lease("lease-${tag}-1")?, 3_100i64)?
+    assert fin1.state == .Reconciled
+    assert fin1.lease.settled == must_dollars(20)
+    // Repeating conservative settlement on an already-reconciled lease is strictly idempotent (zero double-charge).
+    let fin1_again = settle_expired_lease_conservatively(must_lease("lease-${tag}-1")?, 3_150i64)?
+    assert fin1_again.state == .Reconciled
+    let .Some(a6) = get_budget_account(scope, period)? else { assert false }
+    assert a6.account.spent == must_dollars(20)
+    assert a6.account.reserved == must_dollars(10)
+
+    // Graceful active-generation close_lease on L3 releases confirmed unused credit cleanly.
+    let l3_req = LeaseAcquireRequest {
+        lease_id: must_lease("lease-${tag}-3")?,
+        scope: scope.clone(),
+        period_key: period.clone(),
+        owner_shard: "shard-a",
+        generation: 3u64,
+        allocated: must_dollars(5),
+        expires_at_ms: 5_000i64,
+        now_ms: 3_200i64,
+    }
+    let _ = acquire_lease(l3_req)?
+    let closed3 = reconcile_lease(must_lease("lease-${tag}-3")?, 3u64, must_dollars(2), true, 3_500i64)?
+    assert closed3.state == .Reconciled
+    // B3: Replaying the closing reconcile is strictly idempotent with zero double-charge.
+    let closed3_again = reconcile_lease(must_lease("lease-${tag}-3")?, 3u64, must_dollars(2), true, 3_510i64)?
+    assert closed3_again.state == .Reconciled
+    // B8: Re-acquiring an already Reconciled lease MUST fail LeaseNotActive!
+    let l3_reacq_closed = try acquire_lease(l3_req)
+    assert l3_reacq_closed is .Err(Error.LeaseNotActive { .. })
+    let .Some(a7) = get_budget_account(scope, period)? else { assert false }
+    assert a7.account.spent == must_dollars(22)
+    assert a7.account.reserved == must_dollars(10)
+
+    // Independent shard isolation: shard-b acquires generation 1 without being fenced by shard-a's generation 3.
+    let sb = acquire_lease(LeaseAcquireRequest {
+        lease_id: must_lease("lease-${tag}-sb-1")?,
+        scope: scope.clone(),
+        period_key: period.clone(),
+        owner_shard: "shard-b",
+        generation: 1u64,
+        allocated: must_dollars(4),
+        expires_at_ms: 6_000i64,
+        now_ms: 3_600i64,
+    })?
+    assert sb.lease.generation == 1u64
+    let sb_done = reconcile_lease(must_lease("lease-${tag}-sb-1")?, 1u64, must_dollars(1), true, 3_700i64)?
+    assert sb_done.state == .Reconciled
+    let .Some(a8) = get_budget_account(scope, period)? else { assert false }
+    assert a8.account.spent == must_dollars(23)
+    assert a8.account.reserved == must_dollars(10)
+
+    // Round 2 #2: Stale closing reconciliation watermark (allocated $20, partial $9, delayed close $4)
+    // MUST be rejected without closing the lease or releasing any credit, followed by valid close >= $9.
+    let stale_close_period = "2026-12-stale-close"
+    let _ = upsert_budget_account(
+        gw.core.BudgetAccount {
+            scope: scope.clone(),
+            window: .Monthly,
+            mode: .ShardedLease,
+            period_key: stale_close_period.clone(),
+            hard_limit: must_dollars(50),
+        },
+        3_710i64,
+    )?
+    let sc_lease = must_lease("lease-${tag}-staleclose")?
+    let _ = acquire_lease(LeaseAcquireRequest {
+        lease_id: sc_lease.clone(),
+        scope: scope.clone(),
+        period_key: stale_close_period.clone(),
+        owner_shard: "shard-sc",
+        generation: 1u64,
+        allocated: must_dollars(20),
+        expires_at_ms: 9_000i64,
+        now_ms: 3_720i64,
+    })?
+    let sc_part = reconcile_lease(sc_lease, 1u64, must_dollars(9), false, 3_730i64)?
+    assert sc_part.state == .Active && sc_part.lease.settled == must_dollars(9)
+    // Delayed lower closing watermark ($4 < $9) MUST fail BudgetConflict and leave lease active at $9!
+    let sc_rejected = try reconcile_lease(sc_lease, 1u64, must_dollars(4), true, 3_740i64)
+    assert sc_rejected is .Err(Error.BudgetConflict { .. })
+    let .Some(sc_still_active) = get_budget_lease(sc_lease)? else { assert false }
+    assert sc_still_active.state == .Active
+    assert sc_still_active.lease.settled == must_dollars(9)
+    let .Some(sc_acct_mid) = get_budget_account(scope, stale_close_period)? else { assert false }
+    assert sc_acct_mid.account.spent == must_dollars(9)
+    assert sc_acct_mid.account.reserved == must_dollars(11)
+    // Valid closing watermark ($12 >= $9) succeeds, charges delta $3, releases unused $8!
+    let sc_closed = reconcile_lease(sc_lease, 1u64, must_dollars(12), true, 3_750i64)?
+    assert sc_closed.state == .Reconciled && sc_closed.lease.settled == must_dollars(12)
+    let .Some(sc_acct_end) = get_budget_account(scope, stale_close_period)? else { assert false }
+    assert sc_acct_end.account.spent == must_dollars(12)
+    assert sc_acct_end.account.reserved == gw.core.NanoUsd.zero()
+    // Exact closing replay ($12) is idempotent; stale closing replay ($9 < $12) is rejected.
+    let sc_closed_replay = reconcile_lease(sc_lease, 1u64, must_dollars(12), true, 3_755i64)?
+    assert sc_closed_replay.state == .Reconciled
+    assert (try reconcile_lease(sc_lease, 1u64, must_dollars(9), true, 3_760i64)) is .Err(Error.BudgetConflict { .. })
+
+    // Polish 14: Generation at i64::MAX must fence stale generation without i64 overflow!
+    let max_gen_u64 = std.i64.MAX.to_u64()
+    let _ = acquire_lease(LeaseAcquireRequest {
+        lease_id: must_lease("lease-${tag}-maxgen-1")?,
+        scope: scope.clone(),
+        period_key: period.clone(),
+        owner_shard: "shard-maxgen",
+        generation: max_gen_u64,
+        allocated: must_dollars(1),
+        expires_at_ms: 8_000i64,
+        now_ms: 3_800i64,
+    })?
+    let max_gen_stale = try acquire_lease(LeaseAcquireRequest {
+        lease_id: must_lease("lease-${tag}-maxgen-2")?,
+        scope: scope.clone(),
+        period_key: period.clone(),
+        owner_shard: "shard-maxgen",
+        generation: max_gen_u64,
+        allocated: must_dollars(1),
+        expires_at_ms: 8_000i64,
+        now_ms: 3_850i64,
+    })
+    assert max_gen_stale is .Err(Error.StaleGeneration { expected_min: 9_223_372_036_854_775_808u64, .. })
+
+    // B5: Checked i64 overflow protection on BOTH reconcile_lease and settle_expired_lease_conservatively
+    // (preventing SQLite silent REAL promotion and matching PostgreSQL BIGINT overflow cleanly).
+    let ovf_period = "2026-12-ovf-lease"
+    let _ = upsert_budget_account(
+        gw.core.BudgetAccount {
+            scope: scope.clone(),
+            window: .Monthly,
+            mode: .ShardedLease,
+            period_key: ovf_period.clone(),
+            hard_limit: gw.core.NanoUsd.from_nanos(std.i64.MAX),
+        },
+        4_000i64,
+    )?
+    let ovf_lease_id = must_lease("lease-${tag}-ovf")?
+    let _ = acquire_lease(LeaseAcquireRequest {
+        lease_id: ovf_lease_id.clone(),
+        scope: scope.clone(),
+        period_key: ovf_period.clone(),
+        owner_shard: "shard-ovf",
+        generation: 1u64,
+        allocated: gw.core.NanoUsd.from_nanos(10i64),
+        expires_at_ms: 5_000i64,
+        now_ms: 4_000i64,
+    })?
+    let _ = reserve_strict(StrictReserveRequest {
+        reservation_id: must_res("res-${tag}-lease-ovf-seed")?,
+        request_id: must_req("req-${tag}-lease-ovf-seed")?,
+        targets: [BudgetScopeTarget { scope: scope.clone(), period_key: ovf_period.clone() }],
+        amount: gw.core.NanoUsd.from_nanos(10i64),
+        created_at_ms: 4_010i64,
+        expires_at_ms: 64_010i64,
+    })?
+    let _ = settle_strict(StrictSettleRequest {
+        settlement_id: must_settle("set-${tag}-lease-ovf-seed")?,
+        reservation_id: must_res("res-${tag}-lease-ovf-seed")?,
+        actual: gw.core.NanoUsd.from_nanos(std.i64.MAX - 5i64),
+        conservative_charge: true,
+        settled_at_ms: 4_020i64,
+    })?
+    // Now spent == i64::MAX - 5, reserved == 10. Reconciling +10 MUST fail ArithmeticOverflow!
+    let rec_ovf = try reconcile_lease(ovf_lease_id, 1u64, gw.core.NanoUsd.from_nanos(10i64), false, 4_100i64)
+    assert rec_ovf is .Err(Error.ArithmeticOverflow { .. })
+    let .Some(ovf_l_after_rec) = get_budget_lease(ovf_lease_id)? else { assert false }
+    assert ovf_l_after_rec.lease.settled == gw.core.NanoUsd.zero()
+    assert ovf_l_after_rec.state == .Active
+
+    // Expire conservatively, then conservative finalization (+10) MUST also fail ArithmeticOverflow!
+    let _ = expire_lease_conservative(ovf_lease_id, 5_000i64)?
+    let exp_settle_ovf = try settle_expired_lease_conservatively(ovf_lease_id, 5_100i64)
+    assert exp_settle_ovf is .Err(Error.ArithmeticOverflow { .. })
+    let .Some(ovf_l_after_exp) = get_budget_lease(ovf_lease_id)? else { assert false }
+    assert ovf_l_after_exp.state == .Expired
+    assert ovf_l_after_exp.lease.settled == gw.core.NanoUsd.zero()
+    let .Some(ovf_a) = get_budget_account(scope, ovf_period)? else { assert false }
+    assert ovf_a.account.spent.amount == std.i64.MAX - 5i64
+    assert ovf_a.account.reserved.amount == 10i64
+}
+
+priv fn run_forced_rollback_tx(org_id: gw.core.OrgId) needs { sql.Db } fails { Error } {
+    let tx = begin_write_tx("test_rollback")?
+    defer WriteTx.finish(move tx)
+    provide { sql.InTx(tx.id()) } {
+        upsert_org(OrgRecord {
+            org_id: org_id.clone(),
+            name: "Should Roll Back",
+            created_at_ms: 1_000i64,
+            updated_at_ms: 1_000i64,
+        })?
+        fail Error.BudgetConflict { message: "force rollback" }
+    }
+    tx.commit()?
+}
+
+priv fn run_shared_state_entities_suite(tag: str) needs { sql.Db } fails { Error } {
+    let org_id = must_org("org-${tag}-ent")?
+    let org2_id = must_org("org-${tag}-ent2")?
+    let proj_id = must_project("proj-main")?
+    let user_id = must_user("u-ada")?
+
+    // Atomic create_org_with_project via in_write_tx / sql.InTx.
+    create_org_with_project(
+        OrgRecord {
+            org_id: org_id.clone(),
+            name: "Acme AI",
+            created_at_ms: 1_000i64,
+            updated_at_ms: 1_000i64,
+        },
+        ProjectRecord {
+            org_id: org_id.clone(),
+            project_id: proj_id.clone(),
+            name: "Production",
+            created_at_ms: 1_000i64,
+            updated_at_ms: 1_000i64,
+        },
+    )?
+    upsert_org(OrgRecord {
+        org_id: org2_id.clone(),
+        name: "Beta Labs",
+        created_at_ms: 1_000i64,
+        updated_at_ms: 1_000i64,
+    })?
+    assert get_org(org_id)? is .Some(_)
+    assert get_project(org_id, proj_id)? is .Some(_)
+
+    // Prove nested sql.InTx rollback leaves no partial org row when second op fails.
+    let roll_org = must_org("org-${tag}-rolled")?
+    let rb = try run_forced_rollback_tx(roll_org)
+    assert rb is .Err(Error.BudgetConflict { .. })
+    assert get_org(roll_org)? is .None
+
+    upsert_user(UserRecord {
+        org_id: org_id.clone(),
+        user_id: user_id.clone(),
+        email: .Some("ada@example.test"),
+        display_name: "Ada",
+        role: .ProjectAdmin,
+        created_at_ms: 1_100i64,
+        updated_at_ms: 1_100i64,
+    })?
+    let .Some(u) = get_user(org_id, user_id)? else { assert false }
+    assert u.role == .ProjectAdmin
+
+    // Virtual keys: store ONLY prefix + SHA-256 hash, reject non-SHA256 hash.
+    let secret_sample = "bgw_test_synthetic_token_${tag}_0001"
+    let key_hash = hash_virtual_key_sha256(secret_sample)
+    assert is_valid_sha256_hex(key_hash)
+    let bad_vk = try create_virtual_key(VirtualKeyRecord {
+        key_id: must_key("vk-${tag}-bad")?,
+        org_id: org_id.clone(),
+        name: "bad-key",
+        key_prefix: "bgw_test",
+        key_hash_sha256: "not-a-sha256-digest",
+        role: .Developer,
+        created_at_ms: 1_200i64,
+    })
+    assert bad_vk is .Err(Error.InvalidData { .. })
+
+    let vk_id = must_key("vk-${tag}-1")?
+    create_virtual_key(VirtualKeyRecord {
+        key_id: vk_id.clone(),
+        org_id: org_id.clone(),
+        project_id: .Some(proj_id.clone()),
+        user_id: .Some(user_id.clone()),
+        name: "ci-runner",
+        key_prefix: "bgw_test",
+        key_hash_sha256: key_hash.clone(),
+        role: .Developer,
+        rate_limit_rpm: .Some(600u64),
+        rate_limit_tpm: .Some(1_000_000u64),
+        max_concurrency: .Some(32u64),
+        allowed_models_json: "[\"gpt-4o-mini\"]",
+        expires_at_ms: .Some(9_999_999i64),
+        created_at_ms: 1_200i64,
+    })?
+    let .Some(found_vk) = lookup_virtual_key_by_prefix_hash("bgw_test", key_hash)? else { assert false }
+    assert found_vk.key_id == vk_id
+    assert found_vk.is_active(2_000i64)
+    assert touch_virtual_key_last_used(vk_id, 2_500i64)?
+    assert list_virtual_keys(org_id, false)?.len() == 1u64
+    assert revoke_virtual_key(vk_id, 3_000i64)?
+    assert list_virtual_keys(org_id, false)?.len() == 0u64
+    assert list_virtual_keys(org_id, true)?.len() == 1u64
+    let .Some(revoked_vk) = get_virtual_key(vk_id)? else { assert false }
+    assert !revoked_vk.is_active(3_100i64)
+
+    // Providers & Routes.
+    let prov_id = must_provider("prov-${tag}-openai")?
+    upsert_provider(ProviderRecord {
+        provider_id: prov_id.clone(),
+        kind: .OpenAi,
+        display_name: "Synthetic OpenAI",
+        base_url: "http://127.0.0.1:18080/v1",
+        capabilities_json: "{\"streaming\":true,\"tools\":true}",
+        enabled: true,
+        deadlines: gw.core.DeadlinePolicy.default(),
+        created_at_ms: 1_300i64,
+        updated_at_ms: 1_300i64,
+    })?
+    let route_id = must_route("route-${tag}-chat")?
+    upsert_route(RouteRecord {
+        route_id: route_id.clone(),
+        org_id: .Some(org_id.clone()),
+        project_id: .Some(proj_id.clone()),
+        model_alias: "chat-fast",
+        primary_provider_id: prov_id.clone(),
+        primary_model: "gpt-4o-mini",
+        fallback_targets_json: "[]",
+        strategy: "priority",
+        enabled: true,
+        created_at_ms: 1_400i64,
+        updated_at_ms: 1_400i64,
+    })?
+    // B4 (routes): same-org update succeeds; cross-tenant or global overwrite reusing route_id MUST fail TenantConflict!
+    upsert_route(RouteRecord {
+        route_id: route_id.clone(),
+        org_id: .Some(org_id.clone()),
+        project_id: .Some(proj_id.clone()),
+        model_alias: "chat-fast-v2",
+        primary_provider_id: prov_id.clone(),
+        primary_model: "gpt-4o-mini",
+        fallback_targets_json: "[]",
+        strategy: "priority",
+        enabled: true,
+        created_at_ms: 1_400i64,
+        updated_at_ms: 1_410i64,
+    })?
+    let route_xtenant = try upsert_route(RouteRecord {
+        route_id: route_id.clone(),
+        org_id: .Some(org2_id.clone()),
+        project_id: .None,
+        model_alias: "hijacked-route",
+        primary_provider_id: prov_id.clone(),
+        primary_model: "gpt-4o-mini",
+        created_at_ms: 1_420i64,
+        updated_at_ms: 1_420i64,
+    })
+    assert route_xtenant is .Err(Error.TenantConflict { .. })
+    let route_global_hijack = try upsert_route(RouteRecord {
+        route_id: route_id.clone(),
+        org_id: .None,
+        project_id: .None,
+        model_alias: "global-hijack",
+        primary_provider_id: prov_id.clone(),
+        primary_model: "gpt-4o-mini",
+        created_at_ms: 1_430i64,
+        updated_at_ms: 1_430i64,
+    })
+    assert route_global_hijack is .Err(Error.TenantConflict { .. })
+    // Round 2 #6 (routes): same-org, different-project (Some(p2) or None) MUST fail TenantConflict!
+    let proj2_id = must_project("proj-secondary")?
+    let route_xproject = try upsert_route(RouteRecord {
+        route_id: route_id.clone(),
+        org_id: .Some(org_id.clone()),
+        project_id: .Some(proj2_id.clone()),
+        model_alias: "xproject-hijack",
+        primary_provider_id: prov_id.clone(),
+        primary_model: "gpt-4o-mini",
+        created_at_ms: 1_435i64,
+        updated_at_ms: 1_435i64,
+    })
+    assert route_xproject is .Err(Error.TenantConflict { .. })
+    let route_none_project = try upsert_route(RouteRecord {
+        route_id: route_id.clone(),
+        org_id: .Some(org_id.clone()),
+        project_id: .None,
+        model_alias: "orgwide-hijack",
+        primary_provider_id: prov_id.clone(),
+        primary_model: "gpt-4o-mini",
+        created_at_ms: 1_436i64,
+        updated_at_ms: 1_436i64,
+    })
+    assert route_none_project is .Err(Error.TenantConflict { .. })
+    let .Some(route_after) = get_route(route_id)? else { assert false }
+    assert route_after.org_id == .Some(org_id.clone())
+    assert route_after.project_id == .Some(proj_id.clone())
+    assert route_after.model_alias == "chat-fast-v2"
+    assert get_provider(prov_id)? is .Some(_)
+    assert list_routes(.Some(org_id.clone()), true)?.len() == 1u64
+
+    // Pricing revisions + effective-time lookup.
+    insert_pricing_revision(
+        gw.core.PricingRevision {
+            revision_id: "pr-${tag}-v1",
+            provider: "openai-${tag}",
+            model: "gpt-4o-mini",
+            effective_from_ms: 1_000i64,
+            input_per_million: must_cents(15),
+            output_per_million: must_cents(60),
+        },
+        1_000i64,
+    )?
+    insert_pricing_revision(
+        gw.core.PricingRevision {
+            revision_id: "pr-${tag}-v2",
+            provider: "openai-${tag}",
+            model: "gpt-4o-mini",
+            effective_from_ms: 5_000i64,
+            input_per_million: must_cents(10),
+            output_per_million: must_cents(40),
+        },
+        5_000i64,
+    )?
+    let .Some(eff_early) = get_effective_pricing("openai-${tag}", "gpt-4o-mini", 3_000i64)? else { assert false }
+    assert eff_early.revision_id == "pr-${tag}-v1"
+    let .Some(eff_late) = get_effective_pricing("openai-${tag}", "gpt-4o-mini", 6_000i64)? else { assert false }
+    assert eff_late.revision_id == "pr-${tag}-v2"
+
+    // Exact + semantic cache entries with tenant/model isolation, vector blob, and TTL pruning.
+    let emb_bytes: Vec<u8> = [0u8, 0u8, 128u8, 63u8, 0u8, 0u8, 0u8, 64u8]
+    put_cache_entry(CacheEntryRecord {
+        cache_key: "ck-${tag}-exact",
+        org_id: org_id.clone(),
+        project_id: .Some(proj_id.clone()),
+        model: "gpt-4o-mini",
+        cache_kind: .Exact,
+        request_hash: "reqhash-abc",
+        response_body: "{\"answer\":\"42\"}",
+        created_at_ms: 2_000i64,
+        expires_at_ms: 10_000i64,
+    })?
+    put_cache_entry(CacheEntryRecord {
+        cache_key: "ck-${tag}-sem",
+        org_id: org_id.clone(),
+        project_id: .Some(proj_id.clone()),
+        model: "gpt-4o-mini",
+        cache_kind: .Semantic,
+        request_hash: "semhash-abc",
+        embedding_blob: .Some(emb_bytes.clone()),
+        embedding_dims: 2u32,
+        response_body: "{\"answer\":\"semantic\"}",
+        created_at_ms: 2_000i64,
+        expires_at_ms: 10_000i64,
+    })?
+    // Same-identity cache refresh succeeds; conflicting tenant/model/hash reusing cache_key MUST fail!
+    put_cache_entry(CacheEntryRecord {
+        cache_key: "ck-${tag}-exact",
+        org_id: org_id.clone(),
+        project_id: .Some(proj_id.clone()),
+        model: "gpt-4o-mini",
+        cache_kind: .Exact,
+        request_hash: "reqhash-abc",
+        response_body: "{\"answer\":\"42-refreshed\"}",
+        created_at_ms: 2_000i64,
+        expires_at_ms: 10_000i64,
+    })?
+    let cross_tenant_poison = try put_cache_entry(CacheEntryRecord {
+        cache_key: "ck-${tag}-exact",
+        org_id: org2_id.clone(),
+        project_id: .Some(proj_id.clone()),
+        model: "gpt-4o-mini",
+        cache_kind: .Exact,
+        request_hash: "reqhash-abc",
+        response_body: "{\"answer\":\"poisoned\"}",
+        created_at_ms: 2_500i64,
+        expires_at_ms: 10_000i64,
+    })
+    assert cross_tenant_poison is .Err(Error.TenantConflict { .. })
+    let cross_project_cache = try put_cache_entry(CacheEntryRecord {
+        cache_key: "ck-${tag}-exact",
+        org_id: org_id.clone(),
+        project_id: .Some(proj2_id.clone()),
+        model: "gpt-4o-mini",
+        cache_kind: .Exact,
+        request_hash: "reqhash-abc",
+        response_body: "{\"answer\":\"poisoned-proj\"}",
+        created_at_ms: 2_500i64,
+        expires_at_ms: 10_000i64,
+    })
+    assert cross_project_cache is .Err(Error.TenantConflict { .. })
+    let cross_hash_poison = try put_cache_entry(CacheEntryRecord {
+        cache_key: "ck-${tag}-exact",
+        org_id: org_id.clone(),
+        project_id: .Some(proj_id.clone()),
+        model: "gpt-4o-mini",
+        cache_kind: .Exact,
+        request_hash: "different-request-hash",
+        response_body: "{\"answer\":\"poisoned-hash\"}",
+        created_at_ms: 2_500i64,
+        expires_at_ms: 10_000i64,
+    })
+    assert cross_hash_poison is .Err(Error.AlreadyExists { .. })
+
+    // Tenant & model isolation: org2 or wrong model must NEVER see org1's cache entry!
+    assert get_exact_cache_entry(org2_id, .Some(proj_id.clone()), "gpt-4o-mini", "reqhash-abc", 5_000i64)? is .None
+    assert get_exact_cache_entry(org_id, .Some(proj_id.clone()), "other-model", "reqhash-abc", 5_000i64)? is .None
+    let .Some(hit_exact) = get_exact_cache_entry(org_id, .Some(proj_id.clone()), "gpt-4o-mini", "reqhash-abc", 5_000i64)? else { assert false }
+    assert hit_exact.response_body == "{\"answer\":\"42-refreshed\"}"
+    assert record_cache_hit("ck-${tag}-exact", 5_500i64)?
+
+    let sem_list = list_semantic_cache_entries(org_id, .Some(proj_id.clone()), "gpt-4o-mini", 5_000i64, 10i64)?
+    assert sem_list.len() == 1u64
+    assert sem_list[0u64].embedding_dims == 2u32
+    assert sem_list[0u64].embedding_blob == .Some(emb_bytes)
+
+    // Expired at 10_000ms.
+    assert get_exact_cache_entry(org_id, .Some(proj_id.clone()), "gpt-4o-mini", "reqhash-abc", 10_000i64)? is .None
+    let pruned_cache = prune_expired_cache_entries(10_000i64)?
+    assert pruned_cache >= 2i64
+
+    // Round 3 #3: Checked i64::MAX overflow protection on `record_cache_hit` (no SQLite REAL promotion).
+    put_cache_entry(CacheEntryRecord {
+        cache_key: "ck-${tag}-hitmax",
+        org_id: org_id.clone(),
+        project_id: .Some(proj_id.clone()),
+        model: "gpt-4o-mini",
+        cache_kind: .Exact,
+        request_hash: "reqhash-hitmax",
+        response_body: "{\"answer\":\"max\"}",
+        hit_count: std.i64.MAX.to_u64(),
+        created_at_ms: 2_000i64,
+        expires_at_ms: 10_000i64,
+    })?
+    assert (try record_cache_hit("ck-${tag}-hitmax", 5_600i64)) is .Err(Error.ArithmeticOverflow { .. })
+    let .Some(hit_max_entry) = get_exact_cache_entry(org_id, .Some(proj_id.clone()), "gpt-4o-mini", "reqhash-hitmax", 5_700i64)? else { assert false }
+    assert hit_max_entry.hit_count == std.i64.MAX.to_u64()
+    assert !(record_cache_hit("ck-${tag}-missing", 5_700i64)?)
+
+    // Datasets, Prompts, Eval Runs/Results, Fixtures + B4 cross-tenant isolation across all entities.
+    let ds_id = must_dataset("ds-${tag}-1")?
+    let ds2_id = must_dataset("ds-${tag}-2")?
+    let ds1b_id = must_dataset("ds-${tag}-1b")?
+    upsert_dataset(DatasetRecord {
+        dataset_id: ds_id.clone(),
+        org_id: org_id.clone(),
+        project_id: .Some(proj_id.clone()),
+        name: "golden-qa",
+        description: "Core regression set",
+        version: 1u64,
+        created_at_ms: 2_000i64,
+        updated_at_ms: 2_000i64,
+    })?
+    // B4 (datasets): different org reusing dataset_id MUST fail TenantConflict & keep org1 row intact!
+    let ds_xtenant = try upsert_dataset(DatasetRecord {
+        dataset_id: ds_id.clone(),
+        org_id: org2_id.clone(),
+        name: "hijacked-ds",
+        version: 99u64,
+        created_at_ms: 2_010i64,
+        updated_at_ms: 2_010i64,
+    })
+    assert ds_xtenant is .Err(Error.TenantConflict { .. })
+    // Round 2 #6 (datasets): same-org, different-project (Some(p2) or None) MUST fail TenantConflict!
+    let ds_xproject = try upsert_dataset(DatasetRecord {
+        dataset_id: ds_id.clone(),
+        org_id: org_id.clone(),
+        project_id: .Some(proj2_id.clone()),
+        name: "xproject-ds",
+        version: 2u64,
+        created_at_ms: 2_012i64,
+        updated_at_ms: 2_012i64,
+    })
+    assert ds_xproject is .Err(Error.TenantConflict { .. })
+    let ds_none_project = try upsert_dataset(DatasetRecord {
+        dataset_id: ds_id.clone(),
+        org_id: org_id.clone(),
+        project_id: .None,
+        name: "orgwide-ds",
+        version: 2u64,
+        created_at_ms: 2_013i64,
+        updated_at_ms: 2_013i64,
+    })
+    assert ds_none_project is .Err(Error.TenantConflict { .. })
+    let .Some(ds_after) = get_dataset(ds_id)? else { assert false }
+    assert ds_after.org_id == org_id && ds_after.project_id == .Some(proj_id.clone()) && ds_after.name == "golden-qa"
+
+    upsert_dataset(DatasetRecord {
+        dataset_id: ds2_id.clone(),
+        org_id: org2_id.clone(),
+        name: "beta-ds",
+        created_at_ms: 2_020i64,
+        updated_at_ms: 2_020i64,
+    })?
+    upsert_dataset(DatasetRecord {
+        dataset_id: ds1b_id.clone(),
+        org_id: org_id.clone(),
+        name: "golden-qa-2",
+        created_at_ms: 2_020i64,
+        updated_at_ms: 2_020i64,
+    })?
+    upsert_dataset_item(DatasetItemRecord {
+        item_id: "item-${tag}-1",
+        dataset_id: ds_id.clone(),
+        org_id: org_id.clone(),
+        item_index: 0u64,
+        input_json: "{\"q\":\"2+2\"}",
+        expected_json: .Some("{\"a\":\"4\"}"),
+        created_at_ms: 2_100i64,
+    })?
+    // B4 (dataset_items): cross-tenant write into org1 dataset, cross-tenant item_id overwrite,
+    // and cross-dataset item_id move MUST ALL fail TenantConflict!
+    let dsi_wrong_org = try upsert_dataset_item(DatasetItemRecord {
+        item_id: "item-${tag}-other",
+        dataset_id: ds_id.clone(),
+        org_id: org2_id.clone(),
+        item_index: 1u64,
+        input_json: "{\"q\":\"hijack\"}",
+        created_at_ms: 2_110i64,
+    })
+    assert dsi_wrong_org is .Err(Error.TenantConflict { .. })
+    let dsi_xtenant_id = try upsert_dataset_item(DatasetItemRecord {
+        item_id: "item-${tag}-1",
+        dataset_id: ds2_id.clone(),
+        org_id: org2_id.clone(),
+        item_index: 0u64,
+        input_json: "{\"q\":\"poisoned\"}",
+        created_at_ms: 2_120i64,
+    })
+    assert dsi_xtenant_id is .Err(Error.TenantConflict { .. })
+    let dsi_xdataset_id = try upsert_dataset_item(DatasetItemRecord {
+        item_id: "item-${tag}-1",
+        dataset_id: ds1b_id.clone(),
+        org_id: org_id.clone(),
+        item_index: 0u64,
+        input_json: "{\"q\":\"moved\"}",
+        created_at_ms: 2_130i64,
+    })
+    assert dsi_xdataset_id is .Err(Error.TenantConflict { .. })
+    let ds_items_after = list_dataset_items(ds_id)?
+    assert ds_items_after.len() == 1u64
+    assert ds_items_after[0u64].input_json == "{\"q\":\"2+2\"}"
+    assert ds_items_after[0u64].org_id == org_id
+
+    let pr_id = must_prompt("prompt-${tag}-1")?
+    upsert_prompt(PromptRecord {
+        prompt_id: pr_id.clone(),
+        org_id: org_id.clone(),
+        project_id: .Some(proj_id.clone()),
+        name: "assistant-system",
+        created_at_ms: 2_200i64,
+        updated_at_ms: 2_200i64,
+    })?
+    // B4 + Round 2 #6 (prompts): cross-org AND same-org different-project MUST fail TenantConflict!
+    let pr_xtenant = try upsert_prompt(PromptRecord {
+        prompt_id: pr_id.clone(),
+        org_id: org2_id.clone(),
+        project_id: .Some(proj_id.clone()),
+        name: "hijacked-prompt",
+        created_at_ms: 2_210i64,
+        updated_at_ms: 2_210i64,
+    })
+    assert pr_xtenant is .Err(Error.TenantConflict { .. })
+    let pr_xproject = try upsert_prompt(PromptRecord {
+        prompt_id: pr_id.clone(),
+        org_id: org_id.clone(),
+        project_id: .Some(proj2_id.clone()),
+        name: "xproject-prompt",
+        created_at_ms: 2_212i64,
+        updated_at_ms: 2_212i64,
+    })
+    assert pr_xproject is .Err(Error.TenantConflict { .. })
+    let pr_none_project = try upsert_prompt(PromptRecord {
+        prompt_id: pr_id.clone(),
+        org_id: org_id.clone(),
+        project_id: .None,
+        name: "orgwide-prompt",
+        created_at_ms: 2_213i64,
+        updated_at_ms: 2_213i64,
+    })
+    assert pr_none_project is .Err(Error.TenantConflict { .. })
+    let .Some(pr_after) = get_prompt(pr_id)? else { assert false }
+    assert pr_after.org_id == org_id && pr_after.project_id == .Some(proj_id.clone()) && pr_after.name == "assistant-system"
+
+    let p_sum = hash_virtual_key_sha256("You are helpful.")
+    insert_prompt_version(PromptVersionRecord {
+        prompt_id: pr_id.clone(),
+        org_id: org_id.clone(),
+        project_id: .Some(proj_id.clone()),
+        version: 1u64,
+        template_text: "You are helpful.",
+        variables_json: "[]",
+        checksum_sha256: p_sum.clone(),
+        created_by: .Some("ada"),
+        created_at_ms: 2_200i64,
+    })?
+    // Round 3 #1: Cross-org AND same-org cross-project/org-wide prompt_version inserts MUST fail TenantConflict!
+    let pv_xtenant = try insert_prompt_version(PromptVersionRecord {
+        prompt_id: pr_id.clone(),
+        org_id: org2_id.clone(),
+        project_id: .Some(proj_id.clone()),
+        version: 2u64,
+        template_text: "Hijacked prompt version",
+        variables_json: "[]",
+        checksum_sha256: p_sum.clone(),
+        created_at_ms: 2_210i64,
+    })
+    assert pv_xtenant is .Err(Error.TenantConflict { .. })
+    let pv_xproject = try insert_prompt_version(PromptVersionRecord {
+        prompt_id: pr_id.clone(),
+        org_id: org_id.clone(),
+        project_id: .Some(proj2_id.clone()),
+        version: 2u64,
+        template_text: "Cross-project prompt version",
+        variables_json: "[]",
+        checksum_sha256: p_sum.clone(),
+        created_at_ms: 2_211i64,
+    })
+    assert pv_xproject is .Err(Error.TenantConflict { .. })
+    let pv_none_proj = try insert_prompt_version(PromptVersionRecord {
+        prompt_id: pr_id.clone(),
+        org_id: org_id.clone(),
+        project_id: .None,
+        version: 2u64,
+        template_text: "Org-wide prompt version on project prompt",
+        variables_json: "[]",
+        checksum_sha256: p_sum,
+        created_at_ms: 2_212i64,
+    })
+    assert pv_none_proj is .Err(Error.TenantConflict { .. })
+    let .Some(pv1) = get_prompt_version(pr_id, 1u64)? else { assert false }
+    assert pv1.org_id == org_id && pv1.project_id == .Some(proj_id.clone())
+    assert list_prompt_versions(pr_id)?.len() == 1u64
+
+    let er_id = must_eval_run("eval-${tag}-1")?
+    create_eval_run(EvalRunRecord {
+        eval_run_id: er_id.clone(),
+        org_id: org_id.clone(),
+        project_id: .Some(proj_id.clone()),
+        dataset_id: ds_id.clone(),
+        prompt_id: .Some(pr_id.clone()),
+        prompt_version: .Some(1u64),
+        model: "gpt-4o-mini",
+        status: "running",
+        total_items: 1u64,
+        started_at_ms: 2_300i64,
+    })?
+    // Round 3 #1 (eval_runs):
+    // (a) org2 eval_run referencing org1's dataset MUST fail TenantConflict!
+    let er_xorg_ds = try create_eval_run(EvalRunRecord {
+        eval_run_id: must_eval_run("eval-${tag}-xorg-ds")?,
+        org_id: org2_id.clone(),
+        project_id: .Some(proj_id.clone()),
+        dataset_id: ds_id.clone(),
+        model: "gpt-4o-mini",
+        status: "running",
+        started_at_ms: 2_310i64,
+    })
+    assert er_xorg_ds is .Err(Error.TenantConflict { .. })
+    // (b) org2 eval_run referencing its own dataset + org1's prompt version MUST fail TenantConflict!
+    let er_xorg_pr = try create_eval_run(EvalRunRecord {
+        eval_run_id: must_eval_run("eval-${tag}-xorg-pr")?,
+        org_id: org2_id.clone(),
+        dataset_id: ds2_id.clone(),
+        prompt_id: .Some(pr_id.clone()),
+        prompt_version: .Some(1u64),
+        model: "gpt-4o-mini",
+        status: "running",
+        started_at_ms: 2_320i64,
+    })
+    assert er_xorg_pr is .Err(Error.TenantConflict { .. })
+    // (c) same-org different-project eval_run referencing proj1's dataset MUST fail TenantConflict!
+    let er_xproj_ds = try create_eval_run(EvalRunRecord {
+        eval_run_id: must_eval_run("eval-${tag}-xproj-ds")?,
+        org_id: org_id.clone(),
+        project_id: .Some(proj2_id.clone()),
+        dataset_id: ds_id.clone(),
+        model: "gpt-4o-mini",
+        status: "running",
+        started_at_ms: 2_330i64,
+    })
+    assert er_xproj_ds is .Err(Error.TenantConflict { .. })
+
+    insert_eval_result(EvalResultRecord {
+        result_id: "res-${tag}-1",
+        eval_run_id: er_id.clone(),
+        item_id: "item-${tag}-1",
+        passed: true,
+        score: 1.0,
+        output_json: "{\"a\":\"4\"}",
+        latency_ns: 1_500_000u64,
+        cost: must_cents(1),
+        created_at_ms: 2_400i64,
+    })?
+    // Round 3 #1 (eval_results):
+    // (d) valid org2 eval_run inserting a result referencing org1's dataset item MUST fail TenantConflict!
+    let er2_id = must_eval_run("eval-${tag}-org2")?
+    create_eval_run(EvalRunRecord {
+        eval_run_id: er2_id.clone(),
+        org_id: org2_id.clone(),
+        dataset_id: ds2_id.clone(),
+        model: "gpt-4o-mini",
+        status: "running",
+        started_at_ms: 2_410i64,
+    })?
+    let res_xorg_item = try insert_eval_result(EvalResultRecord {
+        result_id: "res-${tag}-xorg",
+        eval_run_id: er2_id.clone(),
+        item_id: "item-${tag}-1",
+        passed: true,
+        score: 1.0,
+        output_json: "{}",
+        created_at_ms: 2_420i64,
+    })
+    assert res_xorg_item is .Err(Error.TenantConflict { .. })
+    // (e) same-org item from a DIFFERENT dataset (`ds1b_id`) inserted into `er_id` (`ds_id`) MUST fail TenantConflict!
+    upsert_dataset_item(DatasetItemRecord {
+        item_id: "item-${tag}-1b",
+        dataset_id: ds1b_id.clone(),
+        org_id: org_id.clone(),
+        item_index: 0u64,
+        input_json: "{\"q\":\"3+3\"}",
+        created_at_ms: 2_430i64,
+    })?
+    let res_xds_item = try insert_eval_result(EvalResultRecord {
+        result_id: "res-${tag}-xds",
+        eval_run_id: er_id.clone(),
+        item_id: "item-${tag}-1b",
+        passed: true,
+        score: 1.0,
+        output_json: "{}",
+        created_at_ms: 2_440i64,
+    })
+    assert res_xds_item is .Err(Error.TenantConflict { .. })
+    assert list_eval_results(er2_id)?.len() == 0u64
+
+    assert update_eval_run_summary(er_id, "completed", 1u64, 1u64, 0u64, must_cents(1), .Some(2_500i64))?
+    let .Some(eval_got) = get_eval_run(er_id)? else { assert false }
+    assert eval_got.status == "completed" && eval_got.passed_items == 1u64
+    assert list_eval_results(er_id)?.len() == 1u64
+
+    upsert_fixture(FixtureRecord {
+        fixture_id: "fix-${tag}-1",
+        org_id: org_id.clone(),
+        project_id: .Some(proj_id.clone()),
+        name: "sse-replay",
+        provider: "openai",
+        model: "gpt-4o-mini",
+        request_match_json: "{\"model\":\"gpt-4o-mini\"}",
+        response_payload: "data: {\"ok\":true}\n\ndata: [DONE]\n\n",
+        is_sse: true,
+        created_at_ms: 2_600i64,
+        updated_at_ms: 2_600i64,
+    })?
+    // B4 + Round 2 #6 (fixtures): cross-org AND same-org different-project MUST fail TenantConflict!
+    let fix_xtenant = try upsert_fixture(FixtureRecord {
+        fixture_id: "fix-${tag}-1",
+        org_id: org2_id.clone(),
+        project_id: .Some(proj_id.clone()),
+        name: "hijacked-fixture",
+        provider: "openai",
+        model: "gpt-4o-mini",
+        request_match_json: "{}",
+        response_payload: "poisoned",
+        is_sse: false,
+        created_at_ms: 2_610i64,
+        updated_at_ms: 2_610i64,
+    })
+    assert fix_xtenant is .Err(Error.TenantConflict { .. })
+    let fix_xproject = try upsert_fixture(FixtureRecord {
+        fixture_id: "fix-${tag}-1",
+        org_id: org_id.clone(),
+        project_id: .Some(proj2_id.clone()),
+        name: "xproject-fixture",
+        provider: "openai",
+        model: "gpt-4o-mini",
+        request_match_json: "{}",
+        response_payload: "poisoned-proj",
+        is_sse: false,
+        created_at_ms: 2_612i64,
+        updated_at_ms: 2_612i64,
+    })
+    assert fix_xproject is .Err(Error.TenantConflict { .. })
+    let fix_none_project = try upsert_fixture(FixtureRecord {
+        fixture_id: "fix-${tag}-1",
+        org_id: org_id.clone(),
+        project_id: .None,
+        name: "orgwide-fixture",
+        provider: "openai",
+        model: "gpt-4o-mini",
+        request_match_json: "{}",
+        response_payload: "poisoned-orgwide",
+        is_sse: false,
+        created_at_ms: 2_613i64,
+        updated_at_ms: 2_613i64,
+    })
+    assert fix_none_project is .Err(Error.TenantConflict { .. })
+    let .Some(fix) = get_fixture("fix-${tag}-1")? else { assert false }
+    assert fix.is_sse && fix.org_id == org_id && fix.project_id == .Some(proj_id.clone()) && fix.name == "sse-replay"
+    assert list_fixtures(org_id, .Some("openai"), .Some("gpt-4o-mini"))?.len() == 1u64
+    assert delete_fixture("fix-${tag}-1")?
+    assert delete_route(route_id)?
+    assert delete_provider(prov_id)?
+}
+
+priv fn make_sample_trace(
+    trace_id_s: str,
+    req_id_s: str,
+    org_s: str,
+    session_s: str,
+    model_s: str,
+    status: u16,
+    created_at_ms: i64,
+    payload: str,
+) -> TraceInsert fails { Error } {
+    let org_id = must_org(org_s)?
+    let proj_id = must_project("proj-obs")?
+    let prov_id = must_provider("prov-openai")?
+    let tenant = gw.core.TenantContext.passthrough(
+        .Some(org_id),
+        .Some(proj_id),
+        .None,
+        .Some(session_s.clone()),
+    )
+    let outcome: gw.core.TerminalOutcome = if status >= 400u16 { .ProviderError } else { .Succeeded }
+    let trace = gw.core.TraceRecord {
+        trace_id: must_trace(trace_id_s)?,
+        request_id: must_req(req_id_s)?,
+        tenant,
+        provider_id: .Some(prov_id),
+        model: model_s.clone(),
+        started_at_ms: created_at_ms,
+        finished_at_ms: .Some(created_at_ms + 45i64),
+        ttft_ns: .Some(12_000_000u64),
+        latency_ns: .Some(45_000_000u64),
+        outcome,
+        http_status: status,
+        usage: gw.core.TokenUsage {
+            prompt_tokens: 100u64,
+            completion_tokens: 50u64,
+            cached_prompt_tokens: 20u64,
+            reasoning_tokens: 0u64,
+            source: .Reported,
+        },
+        cost: must_cents(3),
+        retention_class: .HotTelemetry,
+        redacted: false,
+    }
+    TraceInsert {
+        trace,
+        request_payload: .Some(payload.clone()),
+        response_payload: .Some("resp:$payload"),
+        created_at_ms,
+    }
+}
+
+priv fn install_pin_prefix_trigger(prefix: str) needs { sql.Db } fails { Error } {
+    if sql.Db.dialect() == .Postgres {
+        sql.exec_script("""
+            CREATE OR REPLACE FUNCTION bgw_r9_pin_fn() RETURNS TRIGGER AS '
+            BEGIN
+                IF OLD.trace_id LIKE ''${prefix}%'' THEN
+                    RETURN NULL;
+                END IF;
+                RETURN OLD;
+            END;
+            ' LANGUAGE plpgsql;
+            DROP TRIGGER IF EXISTS bgw_r9_pin_trig ON traces;
+            CREATE TRIGGER bgw_r9_pin_trig
+                BEFORE DELETE ON traces
+                FOR EACH ROW EXECUTE FUNCTION bgw_r9_pin_fn();
+            """) catch {
+            err => fail map_sql_error(err, "install_pin_prefix_trigger pg")
+        }
+    } else {
+        sql.exec_script("""
+            DROP TRIGGER IF EXISTS bgw_r9_pin_trig;
+            CREATE TRIGGER bgw_r9_pin_trig
+                BEFORE DELETE ON traces
+                WHEN OLD.trace_id LIKE '${prefix}%'
+            BEGIN
+                SELECT RAISE(IGNORE);
+            END;
+            """) catch {
+            err => fail map_sql_error(err, "install_pin_prefix_trigger sqlite")
+        }
+    }
+}
+
+priv fn install_pin_all_trigger() needs { sql.Db } fails { Error } {
+    if sql.Db.dialect() == .Postgres {
+        sql.exec_script("""
+            CREATE OR REPLACE FUNCTION bgw_r9_pin_fn() RETURNS TRIGGER AS '
+            BEGIN
+                RETURN NULL;
+            END;
+            ' LANGUAGE plpgsql;
+            DROP TRIGGER IF EXISTS bgw_r9_pin_trig ON traces;
+            CREATE TRIGGER bgw_r9_pin_trig
+                BEFORE DELETE ON traces
+                FOR EACH ROW EXECUTE FUNCTION bgw_r9_pin_fn();
+            """) catch {
+            err => fail map_sql_error(err, "install_pin_all_trigger pg")
+        }
+    } else {
+        sql.exec_script("""
+            DROP TRIGGER IF EXISTS bgw_r9_pin_trig;
+            CREATE TRIGGER bgw_r9_pin_trig
+                BEFORE DELETE ON traces
+            BEGIN
+                SELECT RAISE(IGNORE);
+            END;
+            """) catch {
+            err => fail map_sql_error(err, "install_pin_all_trigger sqlite")
+        }
+    }
+}
+
+priv fn drop_pin_trigger() needs { sql.Db } fails { Error } {
+    if sql.Db.dialect() == .Postgres {
+        sql.exec_script("""
+            DROP TRIGGER IF EXISTS bgw_r9_pin_trig ON traces;
+            DROP FUNCTION IF EXISTS bgw_r9_pin_fn();
+            """) catch {
+            err => fail map_sql_error(err, "drop_pin_trigger pg")
+        }
+    } else {
+        sql.exec_script("DROP TRIGGER IF EXISTS bgw_r9_pin_trig;") catch {
+            err => fail map_sql_error(err, "drop_pin_trigger sqlite")
+        }
+    }
+}
+
+priv fn run_readonly_dashboard_checks(
+    org_id: gw.core.OrgId,
+    trace_id: gw.core.TraceId,
+    session_id: str,
+) needs { sql.Db } fails { Error } {
+    provide { sql.ReadOnly } {
+        let found = search_traces(TraceFilter {
+            org_id: .Some(org_id.clone()),
+            session_id: .Some(session_id.clone()),
+            model: .Some("gpt-4o-mini"),
+            status_code: .Some(200u16),
+        })?
+        assert found.len() >= 1u64
+
+        let .Some(wf) = get_trace_waterfall(trace_id)? else { assert false }
+        assert wf.spans.len() == 1u64
+        assert wf.attempts.len() == 1u64
+        assert wf.tool_calls.len() == 1u64
+        assert wf.tool_calls[0u64].tool_call.tool_name == "search_docs"
+
+        let timeline = get_session_tool_timeline(.Some(org_id.clone()), session_id)?
+        assert timeline.len() >= 1u64
+
+        let rollups = query_usage_rollups(org_id, "daily", 0i64, 9_999_999_999_999i64)?
+        assert !rollups.is_empty()
+    }
+}
+
+priv fn run_shared_telemetry_writer_and_retention_suite(tag: str) needs { sql.Db } fails { Error } {
+    let now_ms: i64 = 1_766_800_000_000i64
+    let org_s = "org-${tag}-tel"
+    let org_id = must_org(org_s)?
+    let sess = "sess-${tag}-agent"
+
+    let t_fresh_id = "tr-${tag}-fresh"
+    let t_fresh = make_sample_trace(
+        t_fresh_id,
+        "req-${tag}-fresh",
+        org_s,
+        sess,
+        "gpt-4o-mini",
+        200u16,
+        now_ms - MS_PER_DAY,
+        "fresh-secret-request-payload",
+    )?
+    let t_scrub_id = "tr-${tag}-scrub"
+    let t_scrub = make_sample_trace(
+        t_scrub_id,
+        "req-${tag}-scrub",
+        org_s,
+        sess,
+        "gpt-4o-mini",
+        200u16,
+        now_ms - 10i64 * MS_PER_DAY,
+        "old-pii-request-payload-to-scrub",
+    )?
+    let t_expired_id = "tr-${tag}-expired"
+    let t_expired = make_sample_trace(
+        t_expired_id,
+        "req-${tag}-expired",
+        org_s,
+        sess,
+        "gpt-4o-mini",
+        502u16,
+        now_ms - 40i64 * MS_PER_DAY,
+        "very-old-expired-payload",
+    )?
+    let span_scrub = gw.core.SpanRecord {
+        span_id: must_span("sp-${tag}-scrub")?,
+        trace_id: must_trace(t_scrub_id)?,
+        tenant: t_scrub.trace.tenant.clone(),
+        name: "upstream.chat",
+        started_at_ms: now_ms - 10i64 * MS_PER_DAY,
+        finished_at_ms: .Some(now_ms - 10i64 * MS_PER_DAY + 30i64),
+        duration_ns: .Some(30_000_000u64),
+        outcome: .Some(.Succeeded),
+        attributes_json: "{\"raw_prompt\":\"sensitive\"}",
+        retention_class: .HotTelemetry,
+    }
+    let att_scrub = AttemptInsert {
+        trace_id: must_trace(t_scrub_id)?,
+        org_id: .Some(org_id.clone()),
+        attempt: gw.core.AttemptRecord {
+            attempt_id: must_attempt("att-${tag}-scrub")?,
+            request_id: must_req("req-${tag}-scrub")?,
+            attempt_index: 0u32,
+            provider_id: must_provider("prov-openai")?,
+            deployment_id: "dep-1",
+            model: "gpt-4o-mini",
+            started_ns: 1_000u64,
+            ttft_ns: .Some(12_000_000u64),
+            finished_ns: .Some(45_000_000u64),
+            http_status: .Some(200u16),
+            commit_state: .BodyCommitted,
+            outcome: .Some(.Succeeded),
+        },
+        created_at_ms: now_ms - 10i64 * MS_PER_DAY,
+    }
+    let tc_scrub = gw.core.ToolCallRecord {
+        trace_id: must_trace(t_scrub_id)?,
+        span_id: must_span("sp-${tag}-scrub")?,
+        tenant: t_scrub.trace.tenant.clone(),
+        tool_call_id: "call-1",
+        tool_name: "search_docs",
+        arguments_json: "{\"query\":\"secret-customer-id\"}",
+        result_content: .Some("sensitive tool output"),
+        is_error: false,
+        started_at_ms: now_ms - 10i64 * MS_PER_DAY + 5i64,
+        finished_at_ms: .Some(now_ms - 10i64 * MS_PER_DAY + 15i64),
+    }
+
+    // 1. Bounded non-blocking TelemetryWriter: capacity 3, enqueue 5 => 3 buffered, 2 dropped.
+    let writer = TelemetryWriter.new(TelemetryWriterConfig {
+        capacity: 3u64,
+        max_batch_size: 2u64,
+    })?
+
+    assert writer.enqueue(.Trace { item: t_fresh.clone() })
+    assert writer.enqueue(.Trace { item: t_scrub.clone() })
+    assert writer.enqueue(.Trace { item: t_expired.clone() })
+    // Queue is now full (cap == 3); next 2 enqueues MUST return false immediately without blocking!
+    assert !writer.enqueue(.Trace { item: t_fresh.clone() })
+    assert !writer.enqueue(.Trace { item: t_scrub.clone() })
+    let mid_stats = writer.stats()
+    assert mid_stats.enqueued == 3u64
+    assert mid_stats.dropped == 2u64
+
+    // Flush batch of max_batch_size (2) then enqueue child span, attempt, tool_call and shutdown_and_drain.
+    let flush1_res = try writer.flush_batch()
+    let flushed_first = match flush1_res {
+        .Ok(n) => n
+        .Err(err) => {
+            let _ = TelemetryWriter.close_and_discard(move writer)
+            fail err
+        }
+    }
+    assert flushed_first == 2u64
+
+    // 1 item remains in queue (`t_expired`), capacity 3 => room for 2 more, flush, then last one.
+    assert writer.enqueue(.Span { span: span_scrub, created_at_ms: now_ms - 10i64 * MS_PER_DAY })
+    assert writer.enqueue(.Attempt { item: att_scrub })
+    let flush2_res = try writer.flush_batch()
+    if flush2_res is .Err(err) {
+        let _ = TelemetryWriter.close_and_discard(move writer)
+        fail err
+    }
+    assert writer.enqueue(.ToolCall { call: tc_scrub, created_at_ms: now_ms - 10i64 * MS_PER_DAY })
+
+    let final_stats = TelemetryWriter.shutdown_and_drain(move writer)?
+    assert final_stats.enqueued == 6u64
+    assert final_stats.dropped == 2u64
+    assert final_stats.flushed == 6u64
+    assert final_stats.flush_errors == 0u64
+    assert final_stats.lost_items == 0u64
+
+    // Polish 10: Failed batch flush accurately increments `flush_errors` AND `lost_items`.
+    let err_writer = TelemetryWriter.new(TelemetryWriterConfig {
+        capacity: 4u64,
+        max_batch_size: 2u64,
+    })?
+    // Enqueue a duplicate trace_id that will fail the PRIMARY KEY constraint on flush.
+    assert err_writer.enqueue(.Trace { item: t_fresh.clone() })
+    let fail_flush = try err_writer.flush_batch()
+    assert fail_flush is .Err(_)
+    let err_stats = TelemetryWriter.close_and_discard(move err_writer)
+    assert err_stats.flush_errors == 1u64
+    assert err_stats.lost_items == 1u64
+
+    // Polish 11 & 12: Anonymous trace uses non-colliding `!anonymous` sentinel and duplicate insert_trace rolls back cleanly.
+    assert (try gw.core.OrgId.from_str(ANONYMOUS_ROLLUP_ORG_ID)) is .Err(_)
+    let anon_trace = gw.core.TraceRecord {
+        trace_id: must_trace("tr-${tag}-anon")?,
+        request_id: must_req("req-${tag}-anon")?,
+        tenant: gw.core.TenantContext.passthrough(.None, .None, .None, .None),
+        provider_id: .Some(must_provider("prov-openai")?),
+        model: "gpt-4o-mini",
+        started_at_ms: now_ms - 5_000i64,
+        finished_at_ms: .Some(now_ms - 4_950i64),
+        outcome: .Succeeded,
+        http_status: 200u16,
+        usage: gw.core.TokenUsage { prompt_tokens: 10u64, completion_tokens: 5u64, source: .Reported },
+        cost: must_cents(1),
+        retention_class: .HotTelemetry,
+    }
+    insert_trace(TraceInsert { trace: anon_trace, created_at_ms: now_ms - 5_000i64 })?
+    let anon_rollup_count = sql"""
+        SELECT request_count
+        FROM usage_rollups
+        WHERE org_id = $ANONYMOUS_ROLLUP_ORG_ID AND granularity = 'daily'
+        """.scalar<i64>() catch { err => fail map_sql_error(err, "anon rollup verify") }
+    assert anon_rollup_count == 1i64
+    // Duplicate insert_trace MUST fail and leave rollups untouched.
+    assert (try insert_trace(t_fresh)) is .Err(_)
+
+    // Round 2 #4: Parent trace tenant ownership enforced atomically on direct & batched children!
+    let evil_org = must_org("org-${tag}-evil")?
+    let evil_tenant = gw.core.TenantContext.passthrough(
+        .Some(evil_org.clone()),
+        .Some(must_project("proj-obs")?),
+        .None,
+        .Some(sess.clone()),
+    )
+    let wrong_proj_tenant = gw.core.TenantContext.passthrough(
+        .Some(org_id.clone()),
+        .Some(must_project("proj-other")?),
+        .None,
+        .Some(sess.clone()),
+    )
+    let evil_span = gw.core.SpanRecord {
+        span_id: must_span("sp-${tag}-evil")?,
+        trace_id: must_trace(t_fresh_id)?,
+        tenant: evil_tenant.clone(),
+        name: "injected.span",
+        started_at_ms: now_ms - MS_PER_DAY,
+        retention_class: .HotTelemetry,
+    }
+    assert (try insert_span(evil_span, now_ms - MS_PER_DAY)) is .Err(Error.TenantConflict { .. })
+    let wrong_proj_span = gw.core.SpanRecord {
+        span_id: must_span("sp-${tag}-wrongproj")?,
+        trace_id: must_trace(t_fresh_id)?,
+        tenant: wrong_proj_tenant,
+        name: "wrongproj.span",
+        started_at_ms: now_ms - MS_PER_DAY,
+        retention_class: .HotTelemetry,
+    }
+    assert (try insert_span(wrong_proj_span, now_ms - MS_PER_DAY)) is .Err(Error.TenantConflict { .. })
+
+    let evil_attempt = AttemptInsert {
+        trace_id: must_trace(t_fresh_id)?,
+        org_id: .Some(evil_org.clone()),
+        attempt: gw.core.AttemptRecord {
+            attempt_id: must_attempt("att-${tag}-evil")?,
+            request_id: must_req("req-${tag}-fresh")?,
+            attempt_index: 1u32,
+            provider_id: must_provider("prov-openai")?,
+            deployment_id: "dep-evil",
+            model: "gpt-4o-mini",
+            started_ns: 1_000u64,
+        },
+        created_at_ms: now_ms - MS_PER_DAY,
+    }
+    assert (try insert_attempt(evil_attempt)) is .Err(Error.TenantConflict { .. })
+
+    let evil_tool = gw.core.ToolCallRecord {
+        trace_id: must_trace(t_scrub_id)?,
+        span_id: must_span("sp-${tag}-scrub")?,
+        tenant: evil_tenant,
+        tool_call_id: "call-evil",
+        tool_name: "exfil",
+        arguments_json: "{}",
+        is_error: false,
+        started_at_ms: now_ms - 10i64 * MS_PER_DAY,
+    }
+    assert (try insert_tool_call(evil_tool, now_ms - 10i64 * MS_PER_DAY)) is .Err(Error.TenantConflict { .. })
+
+    // Batched cross-tenant child MUST fail TenantConflict AND roll back the sibling trace atomically!
+    let batch_victim = make_sample_trace(
+        "tr-${tag}-batch-rb",
+        "req-${tag}-batch-rb",
+        org_s,
+        sess,
+        "gpt-4o-mini",
+        200u16,
+        now_ms - 2_000i64,
+        "should-rollback",
+    )?
+    let batch_fail = try insert_telemetry_batch(
+        [batch_victim],
+        [(evil_span, now_ms - MS_PER_DAY)],
+        [],
+        [],
+    )
+    assert batch_fail is .Err(Error.TenantConflict { .. })
+    assert get_trace(must_trace("tr-${tag}-batch-rb")?)? is .None
+
+    // Round 3 #2: Same-org cross-project attempt with mismatched `request_id` MUST fail BOTH
+    // direct `insert_attempt` AND batched `TelemetryWriter.flush_batch`, with zero waterfall leakage!
+    let p2_tenant = gw.core.TenantContext.passthrough(
+        .Some(org_id.clone()),
+        .Some(must_project("proj-other")?),
+        .None,
+        .Some(sess.clone()),
+    )
+    let p2_trace = TraceInsert {
+        trace: gw.core.TraceRecord {
+            trace_id: must_trace("tr-${tag}-p2")?,
+            request_id: must_req("req-${tag}-p2")?,
+            tenant: p2_tenant,
+            provider_id: .Some(must_provider("prov-openai")?),
+            model: "gpt-4o-mini",
+            started_at_ms: now_ms - 1_500i64,
+            finished_at_ms: .Some(now_ms - 1_450i64),
+            outcome: .Succeeded,
+            http_status: 200u16,
+            usage: gw.core.TokenUsage { prompt_tokens: 10u64, completion_tokens: 5u64, source: .Reported },
+            cost: must_cents(1),
+            retention_class: .HotTelemetry,
+        },
+        created_at_ms: now_ms - 1_500i64,
+    }
+    insert_trace(p2_trace)?
+    let mismatched_rid_attempt = AttemptInsert {
+        trace_id: must_trace(t_fresh_id)?,
+        org_id: .Some(org_id.clone()),
+        attempt: gw.core.AttemptRecord {
+            attempt_id: must_attempt("att-${tag}-wrong-rid")?,
+            request_id: must_req("req-${tag}-p2")?,
+            attempt_index: 0u32,
+            provider_id: must_provider("prov-openai")?,
+            deployment_id: "dep-1",
+            model: "gpt-4o-mini",
+            started_ns: 1_000u64,
+        },
+        created_at_ms: now_ms - 1_400i64,
+    }
+    assert (try insert_attempt(mismatched_rid_attempt)) is .Err(Error.TenantConflict { .. })
+    let rid_writer = TelemetryWriter.new(TelemetryWriterConfig { capacity: 4u64, max_batch_size: 2u64 })?
+    assert rid_writer.enqueue(.Attempt { item: mismatched_rid_attempt })
+    let rid_flush_err = try rid_writer.flush_batch()
+    assert rid_flush_err is .Err(Error.TenantConflict { .. })
+    let rid_stats = TelemetryWriter.close_and_discard(move rid_writer)
+    assert rid_stats.flush_errors == 1u64 && rid_stats.lost_items == 1u64
+
+    // Cross-trace `parent_span_id` on `insert_span` MUST also fail TenantConflict!
+    let cross_trace_parent_span = gw.core.SpanRecord {
+        span_id: must_span("sp-${tag}-xparent")?,
+        trace_id: must_trace(t_fresh_id)?,
+        parent_span_id: .Some(must_span("sp-${tag}-scrub")?),
+        tenant: t_fresh.trace.tenant.clone(),
+        name: "cross.trace.parent",
+        started_at_ms: now_ms - MS_PER_DAY,
+        retention_class: .HotTelemetry,
+    }
+    assert (try insert_span(cross_trace_parent_span, now_ms - MS_PER_DAY)) is .Err(Error.TenantConflict { .. })
+
+    // Round 4 #1: Topological span ordering within telemetry batches.
+    // (a) Reverse-order `[trace, child_span, parent_span]` in a single batch succeeds with 3 persisted and 0 lost!
+    let topo_org_s = "org-${tag}-topo"
+    let topo_tr = make_sample_trace(
+        "tr-${tag}-topo",
+        "req-${tag}-topo",
+        topo_org_s,
+        "sess-${tag}-topo",
+        "gpt-4o-mini",
+        200u16,
+        now_ms - 2_500i64,
+        "topo-payload",
+    )?
+    let topo_parent_id = must_span("sp-${tag}-topo-parent")?
+    let topo_child_id = must_span("sp-${tag}-topo-child")?
+    let topo_child_span = gw.core.SpanRecord {
+        span_id: topo_child_id.clone(),
+        trace_id: topo_tr.trace.trace_id.clone(),
+        parent_span_id: .Some(topo_parent_id.clone()),
+        tenant: topo_tr.trace.tenant.clone(),
+        name: "llm.child",
+        started_at_ms: now_ms - 2_490i64,
+        finished_at_ms: .Some(now_ms - 2_480i64),
+        duration_ns: .Some(10_000_000u64),
+        outcome: .Some(.Succeeded),
+        retention_class: .HotTelemetry,
+    }
+    let topo_parent_span = gw.core.SpanRecord {
+        span_id: topo_parent_id.clone(),
+        trace_id: topo_tr.trace.trace_id.clone(),
+        parent_span_id: .None,
+        tenant: topo_tr.trace.tenant.clone(),
+        name: "llm.parent",
+        started_at_ms: now_ms - 2_500i64,
+        finished_at_ms: .Some(now_ms - 2_450i64),
+        duration_ns: .Some(50_000_000u64),
+        outcome: .Some(.Succeeded),
+        retention_class: .HotTelemetry,
+    }
+    let topo_writer = TelemetryWriter.new(TelemetryWriterConfig { capacity: 8u64, max_batch_size: 8u64 })?
+    assert topo_writer.enqueue(.Trace { item: topo_tr.clone() })
+    assert topo_writer.enqueue(.Span { span: topo_child_span, created_at_ms: now_ms - 2_480i64 })
+    assert topo_writer.enqueue(.Span { span: topo_parent_span, created_at_ms: now_ms - 2_450i64 })
+    let topo_flush = try topo_writer.flush_batch()
+    let topo_flushed = match topo_flush {
+        .Ok(n) => n
+        .Err(err) => {
+            let _ = TelemetryWriter.close_and_discard(move topo_writer)
+            fail err
+        }
+    }
+    assert topo_flushed == 3u64
+    let topo_stats = TelemetryWriter.shutdown_and_drain(move topo_writer)?
+    assert topo_stats.flushed == 3u64 && topo_stats.flush_errors == 0u64 && topo_stats.lost_items == 0u64
+    let .Some(topo_wf) = get_trace_waterfall(topo_tr.trace.trace_id)? else { assert false }
+    assert topo_wf.spans.len() == 2u64
+    assert topo_wf.spans[0u64].span.span_id == topo_parent_id
+    assert topo_wf.spans[1u64].span.span_id == topo_child_id
+    assert topo_wf.spans[1u64].span.parent_span_id == .Some(topo_parent_id)
+
+    // (b) Missing parent span not in batch/DB fails cleanly with Error.NotFound and rolls back batch!
+    let miss_tr = make_sample_trace(
+        "tr-${tag}-miss-parent",
+        "req-${tag}-miss-parent",
+        topo_org_s,
+        "sess-${tag}-topo",
+        "gpt-4o-mini",
+        200u16,
+        now_ms - 2_400i64,
+        "missing-parent",
+    )?
+    let orphan_span = gw.core.SpanRecord {
+        span_id: must_span("sp-${tag}-orphan")?,
+        trace_id: miss_tr.trace.trace_id.clone(),
+        parent_span_id: .Some(must_span("sp-${tag}-nonexistent")?),
+        tenant: miss_tr.trace.tenant.clone(),
+        name: "orphan.span",
+        started_at_ms: now_ms - 2_400i64,
+        retention_class: .HotTelemetry,
+    }
+    let miss_res = try insert_telemetry_batch(
+        [miss_tr.clone()],
+        [(orphan_span, now_ms - 2_400i64)],
+        [],
+        [],
+    )
+    assert miss_res is .Err(Error.NotFound { entity: "span", .. })
+    assert get_trace(miss_tr.trace.trace_id)? is .None
+
+    // (c) Self-parent and mutual span cycles fail cleanly with Error.InvalidData without persisting anything!
+    let self_span_id = must_span("sp-${tag}-self-cyc")?
+    let self_span = gw.core.SpanRecord {
+        span_id: self_span_id.clone(),
+        trace_id: must_trace(t_fresh_id)?,
+        parent_span_id: .Some(self_span_id),
+        tenant: t_fresh.trace.tenant.clone(),
+        name: "self.cycle",
+        started_at_ms: now_ms - MS_PER_DAY,
+        retention_class: .HotTelemetry,
+    }
+    assert (try insert_span(self_span, now_ms - MS_PER_DAY)) is .Err(Error.InvalidData { field: "parent_span_id", .. })
+
+    let cyc_tr = make_sample_trace(
+        "tr-${tag}-cycle",
+        "req-${tag}-cycle",
+        topo_org_s,
+        "sess-${tag}-topo",
+        "gpt-4o-mini",
+        200u16,
+        now_ms - 2_350i64,
+        "cycle-trace",
+    )?
+    let cyc_a_id = must_span("sp-${tag}-cyc-a")?
+    let cyc_b_id = must_span("sp-${tag}-cyc-b")?
+    let cyc_a = gw.core.SpanRecord {
+        span_id: cyc_a_id.clone(),
+        trace_id: cyc_tr.trace.trace_id.clone(),
+        parent_span_id: .Some(cyc_b_id.clone()),
+        tenant: cyc_tr.trace.tenant.clone(),
+        name: "cycle.a",
+        started_at_ms: now_ms - 2_350i64,
+        retention_class: .HotTelemetry,
+    }
+    let cyc_b = gw.core.SpanRecord {
+        span_id: cyc_b_id,
+        trace_id: cyc_tr.trace.trace_id.clone(),
+        parent_span_id: .Some(cyc_a_id),
+        tenant: cyc_tr.trace.tenant.clone(),
+        name: "cycle.b",
+        started_at_ms: now_ms - 2_340i64,
+        retention_class: .HotTelemetry,
+    }
+    let cyc_res = try insert_telemetry_batch(
+        [cyc_tr.clone()],
+        [(cyc_a, now_ms - 2_350i64), (cyc_b, now_ms - 2_340i64)],
+        [],
+        [],
+    )
+    assert cyc_res is .Err(Error.InvalidData { field: "parent_span_id", .. })
+    assert get_trace(cyc_tr.trace.trace_id)? is .None
+
+    let .Some(fresh_wf) = get_trace_waterfall(must_trace(t_fresh_id)?)? else { assert false }
+    assert fresh_wf.spans.is_empty() && fresh_wf.attempts.is_empty() && fresh_wf.tool_calls.is_empty()
+
+    // Round 2 #7: Checked i64 overflow protection on `usage_rollups` (consistent on SQLite & PG 16).
+    let ro_org = must_org("org-${tag}-ro-ovf")?
+    let ro_tenant = gw.core.TenantContext.passthrough(.Some(ro_org.clone()), .None, .None, .None)
+    let ro_t1 = TraceInsert {
+        trace: gw.core.TraceRecord {
+            trace_id: must_trace("tr-${tag}-ro-1")?,
+            request_id: must_req("req-${tag}-ro-1")?,
+            tenant: ro_tenant.clone(),
+            provider_id: .Some(must_provider("prov-openai")?),
+            model: "gpt-4o-mini",
+            started_at_ms: now_ms - 6_000i64,
+            finished_at_ms: .Some(now_ms - 5_950i64),
+            outcome: .Succeeded,
+            http_status: 200u16,
+            usage: gw.core.TokenUsage { prompt_tokens: 10u64, completion_tokens: 5u64, source: .Reported },
+            cost: gw.core.NanoUsd.from_nanos(std.i64.MAX - 5i64),
+            retention_class: .HotTelemetry,
+        },
+        created_at_ms: now_ms - 6_000i64,
+    }
+    insert_trace(ro_t1)?
+    let ro_t2 = TraceInsert {
+        trace: gw.core.TraceRecord {
+            trace_id: must_trace("tr-${tag}-ro-2")?,
+            request_id: must_req("req-${tag}-ro-2")?,
+            tenant: ro_tenant,
+            provider_id: .Some(must_provider("prov-openai")?),
+            model: "gpt-4o-mini",
+            started_at_ms: now_ms - 5_900i64,
+            finished_at_ms: .Some(now_ms - 5_850i64),
+            outcome: .Succeeded,
+            http_status: 200u16,
+            usage: gw.core.TokenUsage { prompt_tokens: 10u64, completion_tokens: 5u64, source: .Reported },
+            cost: gw.core.NanoUsd.from_nanos(10i64),
+            retention_class: .HotTelemetry,
+        },
+        created_at_ms: now_ms - 5_900i64,
+    }
+    assert (try insert_trace(ro_t2)) is .Err(Error.ArithmeticOverflow { .. })
+    assert get_trace(must_trace("tr-${tag}-ro-2")?)? is .None
+    let ro_rollups = query_usage_rollups(ro_org, "daily", 0i64, now_ms + MS_PER_DAY)?
+    assert ro_rollups.len() == 1u64
+    assert ro_rollups[0u64].request_count == 1u64
+    assert ro_rollups[0u64].total_cost.amount == std.i64.MAX - 5i64
+
+    // 2. Verify dashboard queries run cleanly under `sql.ReadOnly` (zero write transactions!).
+    run_readonly_dashboard_checks(org_id, must_trace(t_scrub_id)?, sess)?
+
+    // Snapshot rollup total BEFORE retention pruning/scrubbing (`t_fresh`, `t_scrub`, `t_expired`, `tr-*-p2`).
+    let rollups_before = query_usage_rollups(org_id, "daily", 0i64, now_ms + MS_PER_DAY)?
+    let total_req_before: u64 = 0u64
+    for r in rollups_before {
+        total_req_before += r.request_count
+    }
+    assert total_req_before == 4u64
+
+    // Round 4 #2: TTL-boundary retention consistency setup:
+    // (a) Exact counterexample: trace at `ttl_cutoff`, tool call at `ttl_cutoff`, parent span at `ttl_cutoff - 1ms`
+    //     -> parent span MUST NOT be deleted while trace & tool call survive!
+    // (b) Long-running trace at `ttl_cutoff - 1ms`, parent span at `ttl_cutoff - 2ms`, tool call at `ttl_cutoff`
+    //     -> entire trace survives because its tool call is still within TTL!
+    // (c) Truly expired trace (40d) with span, attempt, and tool call all at 40d -> all 4 deleted cleanly!
+    let ttl_cutoff = now_ms - 30i64 * MS_PER_DAY
+    let ttl_org_s = "org-${tag}-ttl"
+    let ttl_org = must_org(ttl_org_s)?
+    let sess_edge = "sess-${tag}-ttl-edge"
+    let tr_edge = make_sample_trace(
+        "tr-${tag}-ttl-edge",
+        "req-${tag}-ttl-edge",
+        ttl_org_s,
+        sess_edge,
+        "gpt-4o-mini",
+        200u16,
+        ttl_cutoff,
+        "edge-payload",
+    )?
+    let sp_edge_id = must_span("sp-${tag}-ttl-edge")?
+    let sp_edge = gw.core.SpanRecord {
+        span_id: sp_edge_id.clone(),
+        trace_id: tr_edge.trace.trace_id.clone(),
+        tenant: tr_edge.trace.tenant.clone(),
+        name: "edge.parent",
+        started_at_ms: ttl_cutoff - 1i64,
+        retention_class: .HotTelemetry,
+    }
+    let tc_edge = gw.core.ToolCallRecord {
+        trace_id: tr_edge.trace.trace_id.clone(),
+        span_id: sp_edge_id.clone(),
+        tenant: tr_edge.trace.tenant.clone(),
+        tool_call_id: "call-ttl-edge",
+        tool_name: "lookup",
+        arguments_json: "{\"k\":\"v\"}",
+        is_error: false,
+        started_at_ms: ttl_cutoff,
+    }
+    let _ = insert_telemetry_batch(
+        [tr_edge.clone()],
+        [(sp_edge, ttl_cutoff - 1i64)],
+        [],
+        [(tc_edge, ttl_cutoff)],
+    )?
+
+    let sess_long = "sess-${tag}-ttl-long"
+    let tr_long = make_sample_trace(
+        "tr-${tag}-ttl-long",
+        "req-${tag}-ttl-long",
+        ttl_org_s,
+        sess_long,
+        "gpt-4o-mini",
+        200u16,
+        ttl_cutoff - 1i64,
+        "long-payload",
+    )?
+    let sp_long_id = must_span("sp-${tag}-ttl-long")?
+    let sp_long = gw.core.SpanRecord {
+        span_id: sp_long_id.clone(),
+        trace_id: tr_long.trace.trace_id.clone(),
+        tenant: tr_long.trace.tenant.clone(),
+        name: "long.parent",
+        started_at_ms: ttl_cutoff - 2i64,
+        retention_class: .HotTelemetry,
+    }
+    let tc_long = gw.core.ToolCallRecord {
+        trace_id: tr_long.trace.trace_id.clone(),
+        span_id: sp_long_id.clone(),
+        tenant: tr_long.trace.tenant.clone(),
+        tool_call_id: "call-ttl-long",
+        tool_name: "lookup",
+        arguments_json: "{\"k\":\"v\"}",
+        is_error: false,
+        started_at_ms: ttl_cutoff,
+    }
+    let _ = insert_telemetry_batch(
+        [tr_long.clone()],
+        [(sp_long, ttl_cutoff - 2i64)],
+        [],
+        [(tc_long, ttl_cutoff)],
+    )?
+
+    let sess_exp = "sess-${tag}-ttl-exp"
+    let exp_ts = now_ms - 40i64 * MS_PER_DAY
+    let tr_exp_full = make_sample_trace(
+        "tr-${tag}-ttl-exp",
+        "req-${tag}-ttl-exp",
+        ttl_org_s,
+        sess_exp,
+        "gpt-4o-mini",
+        200u16,
+        exp_ts,
+        "expired-full",
+    )?
+    let sp_exp_id = must_span("sp-${tag}-ttl-exp")?
+    let sp_exp = gw.core.SpanRecord {
+        span_id: sp_exp_id.clone(),
+        trace_id: tr_exp_full.trace.trace_id.clone(),
+        tenant: tr_exp_full.trace.tenant.clone(),
+        name: "expired.parent",
+        started_at_ms: exp_ts,
+        retention_class: .HotTelemetry,
+    }
+    let att_exp = AttemptInsert {
+        trace_id: tr_exp_full.trace.trace_id.clone(),
+        org_id: .Some(ttl_org.clone()),
+        attempt: gw.core.AttemptRecord {
+            attempt_id: must_attempt("att-${tag}-ttl-exp")?,
+            request_id: tr_exp_full.trace.request_id.clone(),
+            attempt_index: 0u32,
+            provider_id: must_provider("prov-openai")?,
+            deployment_id: "dep-1",
+            model: "gpt-4o-mini",
+            started_ns: 1_000u64,
+        },
+        created_at_ms: exp_ts,
+    }
+    let tc_exp = gw.core.ToolCallRecord {
+        trace_id: tr_exp_full.trace.trace_id.clone(),
+        span_id: sp_exp_id,
+        tenant: tr_exp_full.trace.tenant.clone(),
+        tool_call_id: "call-ttl-exp",
+        tool_name: "lookup",
+        arguments_json: "{}",
+        is_error: false,
+        started_at_ms: exp_ts,
+    }
+    let _ = insert_telemetry_batch(
+        [tr_exp_full.clone()],
+        [(sp_exp, exp_ts)],
+        [att_exp],
+        [(tc_exp, exp_ts)],
+    )?
+
+    // 3. Retention TTL deletion + raw payload scrubbing while preserving metadata & usage_rollups.
+    let report = prune_telemetry(
+        now_ms,
+        RetentionPolicy {
+            telemetry_ttl_days: 30u64,
+            payload_ttl_days: 7u64,
+            max_telemetry_mb: 0u64,
+        },
+    )?
+    assert report.traces_deleted_ttl >= 2u64
+    assert report.spans_deleted_ttl >= 1u64
+    assert report.attempts_deleted_ttl >= 1u64
+    assert report.tool_calls_deleted_ttl >= 1u64
+    assert report.payloads_scrubbed_traces >= 1u64
+    assert report.payloads_scrubbed_spans >= 1u64
+    assert report.payloads_scrubbed_tool_calls >= 1u64
+
+    // Expired traces (40d) + all their spans/attempts/tool_calls are gone.
+    assert get_trace(must_trace(t_expired_id)?)? is .None
+    assert get_trace(tr_exp_full.trace.trace_id)? is .None
+    assert get_session_tool_timeline(.Some(ttl_org.clone()), sess_exp)?.is_empty()
+
+    // Round 4 #2 counterexample: trace at `cutoff`, tool call at `cutoff`, parent span at `cutoff - 1ms`
+    // MUST preserve the parent span so `get_trace_waterfall` and `get_session_tool_timeline` BOTH return 1 tool call!
+    let .Some(wf_edge) = get_trace_waterfall(tr_edge.trace.trace_id)? else { assert false }
+    assert wf_edge.spans.len() == 1u64 && wf_edge.spans[0u64].span.span_id == sp_edge_id
+    assert wf_edge.tool_calls.len() == 1u64 && wf_edge.tool_calls[0u64].tool_call.tool_call_id == "call-ttl-edge"
+    let tl_edge = get_session_tool_timeline(.Some(ttl_org.clone()), sess_edge)?
+    assert tl_edge.len() == 1u64 && tl_edge[0u64].tool_call.tool_call_id == "call-ttl-edge"
+
+    // Long-running trace at `cutoff - 1ms` with surviving tool call at `cutoff` ALSO keeps its parent span & waterfall!
+    let .Some(wf_long) = get_trace_waterfall(tr_long.trace.trace_id)? else { assert false }
+    assert wf_long.spans.len() == 1u64 && wf_long.spans[0u64].span.span_id == sp_long_id
+    assert wf_long.tool_calls.len() == 1u64 && wf_long.tool_calls[0u64].tool_call.tool_call_id == "call-ttl-long"
+    let tl_long = get_session_tool_timeline(.Some(ttl_org), sess_long)?
+    assert tl_long.len() == 1u64 && tl_long[0u64].tool_call.tool_call_id == "call-ttl-long"
+
+    let .Some(wf_scrubbed) = get_trace_waterfall(must_trace(t_scrub_id)?)? else { assert false }
+    assert wf_scrubbed.trace.payload_scrubbed
+    assert wf_scrubbed.trace.trace.redacted
+    assert wf_scrubbed.trace.request_payload is .None
+    assert wf_scrubbed.trace.response_payload is .None
+    assert wf_scrubbed.trace.trace.usage.prompt_tokens == 100u64
+    assert wf_scrubbed.trace.trace.cost == must_cents(3)
+    assert wf_scrubbed.spans.len() == 1u64
+    assert wf_scrubbed.spans[0u64].payload_scrubbed
+    assert wf_scrubbed.spans[0u64].span.attributes_json == "{}"
+    assert wf_scrubbed.tool_calls.len() == 1u64
+    assert wf_scrubbed.tool_calls[0u64].payload_scrubbed
+    assert wf_scrubbed.tool_calls[0u64].tool_call.arguments_json == "{}"
+    assert wf_scrubbed.tool_calls[0u64].tool_call.result_content is .None
+
+    let .Some(fresh_after) = get_trace(must_trace(t_fresh_id)?)? else { assert false }
+    assert !fresh_after.payload_scrubbed
+    assert fresh_after.request_payload == .Some("fresh-secret-request-payload")
+
+    // Usage rollups MUST survive both TTL deletion and payload scrubbing!
+    let rollups_after = query_usage_rollups(org_id, "daily", 0i64, now_ms + MS_PER_DAY)?
+    let total_req_after: u64 = 0u64
+    for r in rollups_after {
+        total_req_after += r.request_count
+    }
+    assert total_req_after == total_req_before
+
+    // 4. Size-cap oldest-first pruning + Polish 13:
+    //    (a) Verify UTF-8 `octet_length` measures exact bytes (not character count).
+    //    (b) Verify large `prune_batch_size` (100) does NOT overshoot and wipe newer traces unnecessarily!
+    let utf8_before = estimate_telemetry_bytes()?
+    let utf8_body = "éééééééééééééééééééé"
+    // 20 Unicode chars, 40 UTF-8 bytes (`request_payload` = 40 B, `response_payload` = 45 B).
+    let utf8_tr = make_sample_trace(
+        "tr-${tag}-utf8",
+        "req-${tag}-utf8",
+        org_s,
+        sess,
+        "gpt-4o-mini",
+        200u16,
+        now_ms - 4_000i64,
+        utf8_body,
+    )?
+    insert_trace(utf8_tr)?
+    let utf8_after = estimate_telemetry_bytes()?
+    // If LENGTH (chars) were used instead of OCTET_LENGTH (bytes), delta would be 40 bytes smaller!
+    let expected_utf8_min_delta: u64 = 256u64 + utf8_body.len() + ("resp:$utf8_body").len()
+    assert utf8_after - utf8_before >= expected_utf8_min_delta
+
+    let big_body = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    insert_trace(make_sample_trace(
+        "tr-${tag}-cap-1",
+        "req-${tag}-cap-1",
+        org_s,
+        sess,
+        "gpt-4o-mini",
+        200u16,
+        now_ms - 3_000i64,
+        big_body,
+    )?)?
+    insert_trace(make_sample_trace(
+        "tr-${tag}-cap-2",
+        "req-${tag}-cap-2",
+        org_s,
+        sess,
+        "gpt-4o-mini",
+        200u16,
+        now_ms - 1_000i64,
+        big_body,
+    )?)?
+
+    let bytes_pre_cap = estimate_telemetry_bytes()?
+    let cap_target: u64 = 1_400u64
+    assert bytes_pre_cap > cap_target
+
+    // Use a large `prune_batch_size` (100) to prove pruning stops once excess bytes are reclaimed
+    // instead of blindly wiping all traces in a single 100-row batch!
+    let cap_report = prune_telemetry(
+        now_ms,
+        RetentionPolicy {
+            telemetry_ttl_days: 0u64,
+            payload_ttl_days: 0u64,
+            max_telemetry_bytes: .Some(cap_target),
+            prune_batch_size: 100u64,
+        },
+    )?
+    assert cap_report.traces_deleted_size_cap >= 1u64
+    assert cap_report.estimated_bytes_after <= cap_target
+    // Oldest trace (`t_scrub` at -10d) pruned first; newest (`tr-*-cap-2` at -1s) survives!
+    assert get_trace(must_trace(t_scrub_id)?)? is .None
+    assert get_trace(must_trace("tr-${tag}-cap-2")?)? is .Some(_)
+
+    // 5. Round 5 #1: Retention loop continuation when post-lock verification rescues a candidate
+    //    (TTL loop) OR when a concurrent worker deletes a candidate first (size-cap loop).
+    // (a) TTL loop with `prune_batch_size = 1`: expired trace A (older) is rescued by a fresh span
+    //     after candidate locking; the FIRST invocation MUST preserve A AND delete expired trace B!
+    let r5_org_s = "org-${tag}-r5"
+    let r5_tr_a = make_sample_trace(
+        "tr-${tag}-r5-a",
+        "req-${tag}-r5-a",
+        r5_org_s,
+        "sess-${tag}-r5",
+        "gpt-4o-mini",
+        200u16,
+        now_ms - 50i64 * MS_PER_DAY,
+        "r5-a",
+    )?
+    let r5_tr_b = make_sample_trace(
+        "tr-${tag}-r5-b",
+        "req-${tag}-r5-b",
+        r5_org_s,
+        "sess-${tag}-r5",
+        "gpt-4o-mini",
+        200u16,
+        now_ms - 45i64 * MS_PER_DAY,
+        "r5-b",
+    )?
+    insert_trace(r5_tr_a)?
+    insert_trace(r5_tr_b)?
+    let r5_rescue_span_id = must_span("sp-${tag}-r5-rescue")?
+    let r5_rescue_span = gw.core.SpanRecord {
+        span_id: r5_rescue_span_id.clone(),
+        trace_id: r5_tr_a.trace.trace_id.clone(),
+        tenant: r5_tr_a.trace.tenant,
+        name: "r5.rescued",
+        started_at_ms: ttl_cutoff,
+        retention_class: .HotTelemetry,
+    }
+    let r5_ttl_report = prune_telemetry_with_action(
+        now_ms,
+        RetentionPolicy {
+            telemetry_ttl_days: 30u64,
+            payload_ttl_days: 0u64,
+            max_telemetry_mb: 0u64,
+            prune_batch_size: 1u64,
+        },
+        .RescueTtlCandidateWithSpan {
+            target_trace_id: "tr-${tag}-r5-a",
+            span: r5_rescue_span,
+            span_created_at_ms: ttl_cutoff,
+        },
+    )?
+    assert r5_ttl_report.traces_deleted_ttl == 1u64
+    let .Some(wf_r5_a) = get_trace_waterfall(must_trace("tr-${tag}-r5-a")?)? else { assert false }
+    assert wf_r5_a.spans.len() == 1u64 && wf_r5_a.spans[0u64].span.span_id == r5_rescue_span_id
+    assert get_trace(must_trace("tr-${tag}-r5-b")?)? is .None
+
+    // (b) Size-cap loop with `prune_batch_size = 1`: oldest candidate S1 is concurrently deleted
+    //     right before `delete_trace_ids_batch([S1])` (yielding `removed == 0`); the FIRST
+    //     invocation MUST NOT exit early and MUST advance to delete S2 to satisfy the byte cap!
+    let r5_base_bytes = estimate_telemetry_bytes()?
+    let r5_sz1 = make_sample_trace(
+        "tr-${tag}-r5-sz1",
+        "req-${tag}-r5-sz1",
+        r5_org_s,
+        "sess-${tag}-r5",
+        "gpt-4o-mini",
+        200u16,
+        now_ms - 60i64 * MS_PER_DAY,
+        "r5-size-candidate-1",
+    )?
+    let r5_sz2 = make_sample_trace(
+        "tr-${tag}-r5-sz2",
+        "req-${tag}-r5-sz2",
+        r5_org_s,
+        "sess-${tag}-r5",
+        "gpt-4o-mini",
+        200u16,
+        now_ms - 59i64 * MS_PER_DAY,
+        "r5-size-candidate-2",
+    )?
+    insert_trace(r5_sz1)?
+    insert_trace(r5_sz2)?
+    assert estimate_telemetry_bytes()? > r5_base_bytes
+    let r5_sz_report = prune_telemetry_with_action(
+        now_ms,
+        RetentionPolicy {
+            telemetry_ttl_days: 0u64,
+            payload_ttl_days: 0u64,
+            max_telemetry_bytes: .Some(r5_base_bytes),
+            prune_batch_size: 1u64,
+        },
+        .ConcurrentlyDeleteSizeCapCandidate { target_trace_id: "tr-${tag}-r5-sz1" },
+    )?
+    assert r5_sz_report.traces_deleted_size_cap == 1u64
+    assert r5_sz_report.estimated_bytes_after <= r5_base_bytes
+    assert get_trace(must_trace("tr-${tag}-r5-sz1")?)? is .None
+    assert get_trace(must_trace("tr-${tag}-r5-sz2")?)? is .None
+    assert get_trace(must_trace("tr-${tag}-cap-2")?)? is .Some(_)
+
+    // 6. Round 6 #1: Size-cap cursor resets after productive deletions (`removed > 0`) so
+    //    concurrently committed older traces (earlier timestamp OR equal-timestamp earlier ID)
+    //    are pruned oldest-first while preserving newer traces and satisfying `max_telemetry_bytes`.
+    // (a) Earlier timestamp delayed trace B (`-71d`, ~660B) committed between batch 1 deleting A
+    //     (`-70d`) and batch 2 selecting -> MUST delete A & B, preserve C (`-65d`), satisfy cap!
+    let r6_big_payload = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let r6_c = make_sample_trace(
+        "tr-${tag}-r6-c",
+        "req-${tag}-r6-c",
+        r5_org_s,
+        "sess-${tag}-r6",
+        "gpt-4o-mini",
+        200u16,
+        now_ms - 65i64 * MS_PER_DAY,
+        "c",
+    )?
+    insert_trace(r6_c)?
+    let r6_cap = estimate_telemetry_bytes()?
+    let r6_a = make_sample_trace(
+        "tr-${tag}-r6-a",
+        "req-${tag}-r6-a",
+        r5_org_s,
+        "sess-${tag}-r6",
+        "gpt-4o-mini",
+        200u16,
+        now_ms - 70i64 * MS_PER_DAY,
+        "a",
+    )?
+    insert_trace(r6_a)?
+    let r6_b_delayed = make_sample_trace(
+        "tr-${tag}-r6-b",
+        "req-${tag}-r6-b",
+        r5_org_s,
+        "sess-${tag}-r6",
+        "gpt-4o-mini",
+        200u16,
+        now_ms - 71i64 * MS_PER_DAY,
+        r6_big_payload,
+    )?
+    let r6_report = prune_telemetry_with_action(
+        now_ms,
+        RetentionPolicy {
+            telemetry_ttl_days: 0u64,
+            payload_ttl_days: 0u64,
+            max_telemetry_bytes: .Some(r6_cap),
+            prune_batch_size: 1u64,
+        },
+        .InsertDelayedTraceAfterSizeCapBatch {
+            after_trace_id: "tr-${tag}-r6-a",
+            delayed_trace: r6_b_delayed,
+        },
+    )?
+    assert r6_report.traces_deleted_size_cap == 2u64
+    assert r6_report.estimated_bytes_after <= r6_cap
+    assert get_trace(must_trace("tr-${tag}-r6-a")?)? is .None
+    assert get_trace(must_trace("tr-${tag}-r6-b")?)? is .None
+    assert get_trace(must_trace("tr-${tag}-r6-c")?)? is .Some(_)
+
+    // (b) Equal-timestamp, earlier-ID tie: delayed trace B (`tr-*-r6-tie-a`, `-70d`) committed
+    //     after batch 1 deletes A (`tr-*-r6-tie-m`, `-70d`) -> MUST delete A & B, preserve C!
+    let r6_tie_c = make_sample_trace(
+        "tr-${tag}-r6-tie-z",
+        "req-${tag}-r6-tie-z",
+        r5_org_s,
+        "sess-${tag}-r6",
+        "gpt-4o-mini",
+        200u16,
+        now_ms - 66i64 * MS_PER_DAY,
+        "z",
+    )?
+    insert_trace(r6_tie_c)?
+    let r6_tie_cap = estimate_telemetry_bytes()?
+    let r6_tie_a = make_sample_trace(
+        "tr-${tag}-r6-tie-m",
+        "req-${tag}-r6-tie-m",
+        r5_org_s,
+        "sess-${tag}-r6",
+        "gpt-4o-mini",
+        200u16,
+        now_ms - 70i64 * MS_PER_DAY,
+        "m",
+    )?
+    insert_trace(r6_tie_a)?
+    let r6_tie_b_delayed = make_sample_trace(
+        "tr-${tag}-r6-tie-a",
+        "req-${tag}-r6-tie-a",
+        r5_org_s,
+        "sess-${tag}-r6",
+        "gpt-4o-mini",
+        200u16,
+        now_ms - 70i64 * MS_PER_DAY,
+        r6_big_payload,
+    )?
+    let r6_tie_report = prune_telemetry_with_action(
+        now_ms,
+        RetentionPolicy {
+            telemetry_ttl_days: 0u64,
+            payload_ttl_days: 0u64,
+            max_telemetry_bytes: .Some(r6_tie_cap),
+            prune_batch_size: 1u64,
+        },
+        .InsertDelayedTraceAfterSizeCapBatch {
+            after_trace_id: "tr-${tag}-r6-tie-m",
+            delayed_trace: r6_tie_b_delayed,
+        },
+    )?
+    assert r6_tie_report.traces_deleted_size_cap == 2u64
+    assert r6_tie_report.estimated_bytes_after <= r6_tie_cap
+    assert get_trace(must_trace("tr-${tag}-r6-tie-m")?)? is .None
+    assert get_trace(must_trace("tr-${tag}-r6-tie-a")?)? is .None
+    assert get_trace(must_trace("tr-${tag}-r6-tie-z")?)? is .Some(_)
+    assert get_trace(must_trace("tr-${tag}-r6-c")?)? is .Some(_)
+
+    // 7. Round 7 #1: Combined concurrent deletion of M (`-70d`) yielding `removed == 0` AND
+    //    concurrent delayed insertion of older ~660B trace B (`-71d`) while newer Z (`-67d`)
+    //    exists (`prune_batch_size = 1`, cap keeps Z): MUST reconsider globally oldest B from
+    //    `size_cursor = .None`, delete B, preserve Z, and satisfy `estimated_bytes_after <= cap`!
+    let r7_z = make_sample_trace(
+        "tr-${tag}-r7-z",
+        "req-${tag}-r7-z",
+        r5_org_s,
+        "sess-${tag}-r7",
+        "gpt-4o-mini",
+        200u16,
+        now_ms - 67i64 * MS_PER_DAY,
+        "z",
+    )?
+    insert_trace(r7_z)?
+    let r7_cap = estimate_telemetry_bytes()?
+    let r7_m = make_sample_trace(
+        "tr-${tag}-r7-m",
+        "req-${tag}-r7-m",
+        r5_org_s,
+        "sess-${tag}-r7",
+        "gpt-4o-mini",
+        200u16,
+        now_ms - 70i64 * MS_PER_DAY,
+        "m",
+    )?
+    insert_trace(r7_m)?
+    let r7_b_delayed = make_sample_trace(
+        "tr-${tag}-r7-b",
+        "req-${tag}-r7-b",
+        r5_org_s,
+        "sess-${tag}-r7",
+        "gpt-4o-mini",
+        200u16,
+        now_ms - 71i64 * MS_PER_DAY,
+        r6_big_payload,
+    )?
+    let r7_report = prune_telemetry_with_action(
+        now_ms,
+        RetentionPolicy {
+            telemetry_ttl_days: 0u64,
+            payload_ttl_days: 0u64,
+            max_telemetry_bytes: .Some(r7_cap),
+            prune_batch_size: 1u64,
+        },
+        .ConcurrentlyDeleteAndInsertDelayedOlder {
+            delete_trace_id: "tr-${tag}-r7-m",
+            delayed_trace: r7_b_delayed,
+        },
+    )?
+    assert r7_report.traces_deleted_size_cap == 1u64
+    assert r7_report.estimated_bytes_after == r7_cap
+    assert get_trace(must_trace("tr-${tag}-r7-m")?)? is .None
+    assert get_trace(must_trace("tr-${tag}-r7-b")?)? is .None
+    assert get_trace(must_trace("tr-${tag}-r7-z")?)? is .Some(_)
+
+    // 8. Round 8 #1: Exact lock-and-check classification distinguishes concurrently vanished
+    //    candidates (`locked_ids.is_empty()`) from genuinely pinned/undeletable candidates.
+    // (a) 12 consecutive DISTINCT concurrent zero-deletion batches + successively older 660B
+    //     replacements while newer trace Z exists -> NEVER advances `size_cursor`, deletes only
+    //     the final oldest replacement (1 deletion), satisfies cap, and preserves Z!
+    let r8_z = make_sample_trace(
+        "tr-${tag}-r8-dist-z",
+        "req-${tag}-r8-dist-z",
+        r5_org_s,
+        "sess-${tag}-r8",
+        "gpt-4o-mini",
+        200u16,
+        now_ms - 68i64 * MS_PER_DAY,
+        "z",
+    )?
+    insert_trace(r8_z)?
+    let r8_dist_cap = estimate_telemetry_bytes()?
+    let r8_d0 = make_sample_trace(
+        "tr-${tag}-r8-d0",
+        "req-${tag}-r8-d0",
+        r5_org_s,
+        "sess-${tag}-r8",
+        "gpt-4o-mini",
+        200u16,
+        now_ms - 75i64 * MS_PER_DAY,
+        "d0",
+    )?
+    insert_trace(r8_d0)?
+    let dist_steps: Vec<(str, TraceInsert)> = []
+    for k in 0i64..12i64 {
+        let next_k = k + 1i64
+        let rep = make_sample_trace(
+            "tr-${tag}-r8-d${next_k}",
+            "req-${tag}-r8-d${next_k}",
+            r5_org_s,
+            "sess-${tag}-r8",
+            "gpt-4o-mini",
+            200u16,
+            now_ms - (76i64 + k) * MS_PER_DAY,
+            r6_big_payload,
+        )?
+        dist_steps.push(("tr-${tag}-r8-d${k}", rep))
+    }
+    let r8_dist_report = prune_telemetry_with_action(
+        now_ms,
+        RetentionPolicy {
+            telemetry_ttl_days: 0u64,
+            payload_ttl_days: 0u64,
+            max_telemetry_bytes: .Some(r8_dist_cap),
+            prune_batch_size: 1u64,
+        },
+        .ConcurrentZeroDeleteBurst { steps: dist_steps },
+    )?
+    assert r8_dist_report.traces_deleted_size_cap == 1u64
+    assert r8_dist_report.estimated_bytes_after == r8_dist_cap
+    assert get_trace(must_trace("tr-${tag}-r8-d0")?)? is .None
+    assert get_trace(must_trace("tr-${tag}-r8-d12")?)? is .None
+    assert get_trace(must_trace("tr-${tag}-r8-dist-z")?)? is .Some(_)
+
+    // (b) 12 consecutive ALTERNATING concurrent zero-deletion batches (`alt-a` <-> `alt-b`,
+    //     successively older 660B replacements) while newer trace Z exists -> deletes only the
+    //     final oldest replacement (1 deletion), satisfies cap, and preserves Z!
+    let r8_alt_z = make_sample_trace(
+        "tr-${tag}-r8-alt-z",
+        "req-${tag}-r8-alt-z",
+        r5_org_s,
+        "sess-${tag}-r8",
+        "gpt-4o-mini",
+        200u16,
+        now_ms - 68i64 * MS_PER_DAY,
+        "z",
+    )?
+    insert_trace(r8_alt_z)?
+    let r8_alt_cap = estimate_telemetry_bytes()?
+    let r8_alt0 = make_sample_trace(
+        "tr-${tag}-r8-alt-a",
+        "req-${tag}-r8-alt-a",
+        r5_org_s,
+        "sess-${tag}-r8",
+        "gpt-4o-mini",
+        200u16,
+        now_ms - 95i64 * MS_PER_DAY,
+        "alt0",
+    )?
+    insert_trace(r8_alt0)?
+    let alt_steps: Vec<(str, TraceInsert)> = []
+    for k in 0i64..12i64 {
+        let cur_name = if k % 2i64 == 0i64 { "tr-${tag}-r8-alt-a" } else { "tr-${tag}-r8-alt-b" }
+        let nxt_name = if k % 2i64 == 0i64 { "tr-${tag}-r8-alt-b" } else { "tr-${tag}-r8-alt-a" }
+        let rep = make_sample_trace(
+            nxt_name,
+            "req-${tag}-r8-alt-${k}",
+            r5_org_s,
+            "sess-${tag}-r8",
+            "gpt-4o-mini",
+            200u16,
+            now_ms - (96i64 + k) * MS_PER_DAY,
+            r6_big_payload,
+        )?
+        alt_steps.push((cur_name, rep))
+    }
+    let r8_alt_report = prune_telemetry_with_action(
+        now_ms,
+        RetentionPolicy {
+            telemetry_ttl_days: 0u64,
+            payload_ttl_days: 0u64,
+            max_telemetry_bytes: .Some(r8_alt_cap),
+            prune_batch_size: 1u64,
+        },
+        .ConcurrentZeroDeleteBurst { steps: alt_steps },
+    )?
+    assert r8_alt_report.traces_deleted_size_cap == 1u64
+    assert r8_alt_report.estimated_bytes_after == r8_alt_cap
+    assert get_trace(must_trace("tr-${tag}-r8-alt-a")?)? is .None
+    assert get_trace(must_trace("tr-${tag}-r8-alt-b")?)? is .None
+    assert get_trace(must_trace("tr-${tag}-r8-alt-z")?)? is .Some(_)
+
+    // (c) Genuinely pinned / undeletable trace (`still_present_ids` non-empty) with child span &
+    //     tool_call: mixed batch `[pinned, deletable]` AND single-item batch `[pinned]` MUST roll
+    //     back partial child deletions so the pinned trace retains its child rows intact, exclude
+    //     the pinned trace via `pinned_ids`, delete the deletable trace to satisfy the cap, and
+    //     terminate cleanly in bounded passes even if only pinned rows remain!
+    let r8_pin_tr = make_sample_trace(
+        "tr-${tag}-r8-pin",
+        "req-${tag}-r8-pin",
+        r5_org_s,
+        "sess-${tag}-r8-pin",
+        "gpt-4o-mini",
+        200u16,
+        now_ms - 120i64 * MS_PER_DAY,
+        "pinned-trace",
+    )?
+    let r8_pin_sp_id = must_span("sp-${tag}-r8-pin")?
+    let r8_pin_sp = gw.core.SpanRecord {
+        span_id: r8_pin_sp_id.clone(),
+        trace_id: r8_pin_tr.trace.trace_id.clone(),
+        tenant: r8_pin_tr.trace.tenant.clone(),
+        name: "pinned.span",
+        started_at_ms: now_ms - 120i64 * MS_PER_DAY,
+        retention_class: .HotTelemetry,
+    }
+    let r8_pin_tc = gw.core.ToolCallRecord {
+        trace_id: r8_pin_tr.trace.trace_id.clone(),
+        span_id: r8_pin_sp_id.clone(),
+        tenant: r8_pin_tr.trace.tenant.clone(),
+        tool_call_id: "call-r8-pin",
+        tool_name: "keep_tool",
+        arguments_json: "{}",
+        is_error: false,
+        started_at_ms: now_ms - 120i64 * MS_PER_DAY,
+    }
+    let _ = insert_telemetry_batch(
+        [r8_pin_tr],
+        [(r8_pin_sp, now_ms - 120i64 * MS_PER_DAY)],
+        [],
+        [(r8_pin_tc, now_ms - 120i64 * MS_PER_DAY)],
+    )?
+    let r8_pin_cap = estimate_telemetry_bytes()?
+    let r8_del_tr = make_sample_trace(
+        "tr-${tag}-r8-del",
+        "req-${tag}-r8-del",
+        r5_org_s,
+        "sess-${tag}-r8-pin",
+        "gpt-4o-mini",
+        200u16,
+        now_ms - 119i64 * MS_PER_DAY,
+        "deletable-after-pinned",
+    )?
+    insert_trace(r8_del_tr)?
+    // Mixed batch (`prune_batch_size = 2`) covering `[pinned, deletable]` in one batch!
+    let r8_pin_report = prune_telemetry_with_action(
+        now_ms,
+        RetentionPolicy {
+            telemetry_ttl_days: 0u64,
+            payload_ttl_days: 0u64,
+            max_telemetry_bytes: .Some(r8_pin_cap),
+            prune_batch_size: 2u64,
+        },
+        .SimulatePinnedTraces { pinned_trace_ids: ["tr-${tag}-r8-pin"] },
+    )?
+    assert r8_pin_report.traces_deleted_size_cap == 1u64
+    assert r8_pin_report.estimated_bytes_after == r8_pin_cap
+    assert get_trace(must_trace("tr-${tag}-r8-del")?)? is .None
+    let .Some(wf_pin) = get_trace_waterfall(must_trace("tr-${tag}-r8-pin")?)? else { assert false }
+    assert wf_pin.spans.len() == 1u64 && wf_pin.spans[0u64].span.span_id == r8_pin_sp_id
+    assert wf_pin.tool_calls.len() == 1u64 && wf_pin.tool_calls[0u64].tool_call.tool_call_id == "call-r8-pin"
+
+    // Single-item batch (`prune_batch_size = 1`) with another deletable trace AND verify bounded
+    // termination when only pinned rows remain below target cap (`1u64` byte target).
+    let r8_del2 = make_sample_trace(
+        "tr-${tag}-r8-del2",
+        "req-${tag}-r8-del2",
+        r5_org_s,
+        "sess-${tag}-r8-pin",
+        "gpt-4o-mini",
+        200u16,
+        now_ms - 118i64 * MS_PER_DAY,
+        "deletable-2",
+    )?
+    insert_trace(r8_del2)?
+    let r8_pin_single = prune_telemetry_with_action(
+        now_ms,
+        RetentionPolicy {
+            telemetry_ttl_days: 0u64,
+            payload_ttl_days: 0u64,
+            max_telemetry_bytes: .Some(r8_pin_cap),
+            prune_batch_size: 1u64,
+        },
+        .SimulatePinnedTraces { pinned_trace_ids: ["tr-${tag}-r8-pin"] },
+    )?
+    assert r8_pin_single.traces_deleted_size_cap == 1u64
+    assert r8_pin_single.estimated_bytes_after == r8_pin_cap
+    assert get_trace(must_trace("tr-${tag}-r8-del2")?)? is .None
+    let .Some(wf_pin2) = get_trace_waterfall(must_trace("tr-${tag}-r8-pin")?)? else { assert false }
+    assert wf_pin2.spans.len() == 1u64 && wf_pin2.tool_calls.len() == 1u64
+
+    // Real PostgreSQL 16 BEFORE DELETE trigger test calling public `prune_telemetry` directly!
+    if sql.Db.dialect() == .Postgres {
+        sql.exec_script("""
+            CREATE OR REPLACE FUNCTION bgw_r8_pin_trigger_fn() RETURNS TRIGGER AS '
+            BEGIN
+                IF OLD.trace_id = ''tr-pg-r8-trig-pin'' THEN
+                    RETURN NULL;
+                END IF;
+                RETURN OLD;
+            END;
+            ' LANGUAGE plpgsql;
+            DROP TRIGGER IF EXISTS bgw_r8_pin_trigger ON traces;
+            CREATE TRIGGER bgw_r8_pin_trigger
+                BEFORE DELETE ON traces
+                FOR EACH ROW EXECUTE FUNCTION bgw_r8_pin_trigger_fn();
+            """) catch {
+            err => fail map_sql_error(err, "create pg r8 pin trigger")
+        }
+        let trig_pin = make_sample_trace(
+            "tr-pg-r8-trig-pin",
+            "req-pg-r8-trig-pin",
+            r5_org_s,
+            "sess-pg-r8-trig",
+            "gpt-4o-mini",
+            200u16,
+            now_ms - 130i64 * MS_PER_DAY,
+            "pg-trigger-pinned",
+        )?
+        let trig_sp_id = must_span("sp-pg-r8-trig-pin")?
+        let trig_sp = gw.core.SpanRecord {
+            span_id: trig_sp_id.clone(),
+            trace_id: trig_pin.trace.trace_id.clone(),
+            tenant: trig_pin.trace.tenant.clone(),
+            name: "trig.pinned.span",
+            started_at_ms: now_ms - 130i64 * MS_PER_DAY,
+            retention_class: .HotTelemetry,
+        }
+        let trig_tc = gw.core.ToolCallRecord {
+            trace_id: trig_pin.trace.trace_id.clone(),
+            span_id: trig_sp_id.clone(),
+            tenant: trig_pin.trace.tenant.clone(),
+            tool_call_id: "call-pg-r8-trig",
+            tool_name: "trig_tool",
+            arguments_json: "{}",
+            is_error: false,
+            started_at_ms: now_ms - 130i64 * MS_PER_DAY,
+        }
+        let _ = insert_telemetry_batch(
+            [trig_pin],
+            [(trig_sp, now_ms - 130i64 * MS_PER_DAY)],
+            [],
+            [(trig_tc, now_ms - 130i64 * MS_PER_DAY)],
+        )?
+        let trig_cap = estimate_telemetry_bytes()?
+        let trig_del = make_sample_trace(
+            "tr-pg-r8-trig-del",
+            "req-pg-r8-trig-del",
+            r5_org_s,
+            "sess-pg-r8-trig",
+            "gpt-4o-mini",
+            200u16,
+            now_ms - 129i64 * MS_PER_DAY,
+            "pg-trigger-deletable",
+        )?
+        insert_trace(trig_del)?
+        // Public `prune_telemetry` (no test hooks!) handles real PG trigger-pinned trace cleanly!
+        let trig_rep = prune_telemetry(
+            now_ms,
+            RetentionPolicy {
+                telemetry_ttl_days: 0u64,
+                payload_ttl_days: 0u64,
+                max_telemetry_bytes: .Some(trig_cap),
+                prune_batch_size: 2u64,
+            },
+        )?
+        assert trig_rep.traces_deleted_size_cap == 1u64
+        assert trig_rep.estimated_bytes_after == trig_cap
+        assert get_trace(must_trace("tr-pg-r8-trig-del")?)? is .None
+        let .Some(wf_trig) = get_trace_waterfall(must_trace("tr-pg-r8-trig-pin")?)? else { assert false }
+        assert wf_trig.spans.len() == 1u64 && wf_trig.spans[0u64].span.span_id == trig_sp_id
+        assert wf_trig.tool_calls.len() == 1u64 && wf_trig.tool_calls[0u64].tool_call.tool_call_id == "call-pg-r8-trig"
+        sql.exec_script("""
+            DROP TRIGGER IF EXISTS bgw_r8_pin_trigger ON traces;
+            DROP FUNCTION IF EXISTS bgw_r8_pin_trigger_fn();
+            """) catch {
+            err => fail map_sql_error(err, "drop pg r8 pin trigger")
+        }
+    }
+
+    // 9. Round 9 #2: TTL pruning with REAL BEFORE DELETE triggers (`RAISE(IGNORE)` on SQLite,
+    //    `RETURN NULL` on PostgreSQL) MUST roll back partial deletions so pinned expired traces
+    //    retain ALL child `spans`, `attempts`, and `tool_calls`, while deletable expired traces
+    //    are pruned with exact committed `PruneReport` counts (both `prune_batch_size = 1` and
+    //    mixed `prune_batch_size >= 2`).
+    let r9_org_s = "org-${tag}-r9"
+    let r9_org = must_org(r9_org_s)?
+    let r9_ttl_prefix = "tr-${tag}-r9-ttlpin-"
+    install_pin_prefix_trigger(r9_ttl_prefix)?
+
+    let r9_exp_ts1 = now_ms - 55i64 * MS_PER_DAY
+    let r9_tp1 = make_sample_trace(
+        "tr-${tag}-r9-ttlpin-1",
+        "req-${tag}-r9-ttlpin-1",
+        r9_org_s,
+        "sess-${tag}-r9-ttl",
+        "gpt-4o-mini",
+        200u16,
+        r9_exp_ts1,
+        "ttl-pinned-1",
+    )?
+    let r9_tp1_sp_id = must_span("sp-${tag}-r9-ttlpin-1")?
+    let r9_tp1_sp = gw.core.SpanRecord {
+        span_id: r9_tp1_sp_id.clone(),
+        trace_id: r9_tp1.trace.trace_id.clone(),
+        tenant: r9_tp1.trace.tenant.clone(),
+        name: "ttl.pinned.span.1",
+        started_at_ms: r9_exp_ts1,
+        retention_class: .HotTelemetry,
+    }
+    let r9_tp1_att = AttemptInsert {
+        trace_id: r9_tp1.trace.trace_id.clone(),
+        org_id: .Some(r9_org.clone()),
+        attempt: gw.core.AttemptRecord {
+            attempt_id: must_attempt("att-${tag}-r9-ttlpin-1")?,
+            request_id: r9_tp1.trace.request_id.clone(),
+            attempt_index: 0u32,
+            provider_id: must_provider("prov-openai")?,
+            deployment_id: "dep-1",
+            model: "gpt-4o-mini",
+            started_ns: 1_000u64,
+        },
+        created_at_ms: r9_exp_ts1,
+    }
+    let r9_tp1_tc = gw.core.ToolCallRecord {
+        trace_id: r9_tp1.trace.trace_id.clone(),
+        span_id: r9_tp1_sp_id.clone(),
+        tenant: r9_tp1.trace.tenant.clone(),
+        tool_call_id: "call-r9-ttlpin-1",
+        tool_name: "keep_ttl",
+        arguments_json: "{}",
+        is_error: false,
+        started_at_ms: r9_exp_ts1,
+    }
+    let _ = insert_telemetry_batch(
+        [r9_tp1],
+        [(r9_tp1_sp, r9_exp_ts1)],
+        [r9_tp1_att],
+        [(r9_tp1_tc, r9_exp_ts1)],
+    )?
+
+    let r9_exp_ts2 = now_ms - 54i64 * MS_PER_DAY
+    let r9_td1 = make_sample_trace(
+        "tr-${tag}-r9-ttldel-1",
+        "req-${tag}-r9-ttldel-1",
+        r9_org_s,
+        "sess-${tag}-r9-ttl",
+        "gpt-4o-mini",
+        200u16,
+        r9_exp_ts2,
+        "ttl-del-1",
+    )?
+    let r9_td1_sp_id = must_span("sp-${tag}-r9-ttldel-1")?
+    let r9_td1_sp = gw.core.SpanRecord {
+        span_id: r9_td1_sp_id.clone(),
+        trace_id: r9_td1.trace.trace_id.clone(),
+        tenant: r9_td1.trace.tenant.clone(),
+        name: "ttl.del.span.1",
+        started_at_ms: r9_exp_ts2,
+        retention_class: .HotTelemetry,
+    }
+    let r9_td1_att = AttemptInsert {
+        trace_id: r9_td1.trace.trace_id.clone(),
+        org_id: .Some(r9_org.clone()),
+        attempt: gw.core.AttemptRecord {
+            attempt_id: must_attempt("att-${tag}-r9-ttldel-1")?,
+            request_id: r9_td1.trace.request_id.clone(),
+            attempt_index: 0u32,
+            provider_id: must_provider("prov-openai")?,
+            deployment_id: "dep-1",
+            model: "gpt-4o-mini",
+            started_ns: 1_000u64,
+        },
+        created_at_ms: r9_exp_ts2,
+    }
+    let r9_td1_tc = gw.core.ToolCallRecord {
+        trace_id: r9_td1.trace.trace_id.clone(),
+        span_id: r9_td1_sp_id,
+        tenant: r9_td1.trace.tenant.clone(),
+        tool_call_id: "call-r9-ttldel-1",
+        tool_name: "drop_ttl",
+        arguments_json: "{}",
+        is_error: false,
+        started_at_ms: r9_exp_ts2,
+    }
+    let _ = insert_telemetry_batch(
+        [r9_td1],
+        [(r9_td1_sp, r9_exp_ts2)],
+        [r9_td1_att],
+        [(r9_td1_tc, r9_exp_ts2)],
+    )?
+
+    // (a) Single-row batch (`prune_batch_size = 1`): pinned trace keeps all 3 child rows, deletable pruned!
+    let r9_ttl_single = prune_telemetry(
+        now_ms,
+        RetentionPolicy {
+            telemetry_ttl_days: 30u64,
+            payload_ttl_days: 0u64,
+            max_telemetry_mb: 0u64,
+            prune_batch_size: 1u64,
+        },
+    )?
+    assert r9_ttl_single.traces_deleted_ttl >= 1u64
+    assert r9_ttl_single.spans_deleted_ttl >= 1u64
+    assert r9_ttl_single.attempts_deleted_ttl == 1u64
+    assert r9_ttl_single.tool_calls_deleted_ttl >= 1u64
+    assert get_trace(must_trace("tr-${tag}-r9-ttldel-1")?)? is .None
+    let .Some(wf_tp1_a) = get_trace_waterfall(must_trace("tr-${tag}-r9-ttlpin-1")?)? else { assert false }
+    assert wf_tp1_a.spans.len() == 1u64 && wf_tp1_a.spans[0u64].span.span_id == r9_tp1_sp_id
+    assert wf_tp1_a.attempts.len() == 1u64
+    assert wf_tp1_a.tool_calls.len() == 1u64 && wf_tp1_a.tool_calls[0u64].tool_call.tool_call_id == "call-r9-ttlpin-1"
+
+    // (b) Mixed batch (`prune_batch_size = 4`): `[ttlpin-1, ttlpin-2, ttldel-2]` in one batch!
+    //     Now that all older unrelated expired traces are already gone, exact counts MUST be 1/1/1/1!
+    let r9_exp_ts3 = now_ms - 53i64 * MS_PER_DAY
+    let r9_tp2 = make_sample_trace(
+        "tr-${tag}-r9-ttlpin-2",
+        "req-${tag}-r9-ttlpin-2",
+        r9_org_s,
+        "sess-${tag}-r9-ttl",
+        "gpt-4o-mini",
+        200u16,
+        r9_exp_ts3,
+        "ttl-pinned-2",
+    )?
+    let r9_tp2_sp_id = must_span("sp-${tag}-r9-ttlpin-2")?
+    let r9_tp2_sp = gw.core.SpanRecord {
+        span_id: r9_tp2_sp_id.clone(),
+        trace_id: r9_tp2.trace.trace_id.clone(),
+        tenant: r9_tp2.trace.tenant.clone(),
+        name: "ttl.pinned.span.2",
+        started_at_ms: r9_exp_ts3,
+        retention_class: .HotTelemetry,
+    }
+    let r9_tp2_att = AttemptInsert {
+        trace_id: r9_tp2.trace.trace_id.clone(),
+        org_id: .Some(r9_org.clone()),
+        attempt: gw.core.AttemptRecord {
+            attempt_id: must_attempt("att-${tag}-r9-ttlpin-2")?,
+            request_id: r9_tp2.trace.request_id.clone(),
+            attempt_index: 0u32,
+            provider_id: must_provider("prov-openai")?,
+            deployment_id: "dep-1",
+            model: "gpt-4o-mini",
+            started_ns: 1_000u64,
+        },
+        created_at_ms: r9_exp_ts3,
+    }
+    let r9_tp2_tc = gw.core.ToolCallRecord {
+        trace_id: r9_tp2.trace.trace_id.clone(),
+        span_id: r9_tp2_sp_id.clone(),
+        tenant: r9_tp2.trace.tenant.clone(),
+        tool_call_id: "call-r9-ttlpin-2",
+        tool_name: "keep_ttl_2",
+        arguments_json: "{}",
+        is_error: false,
+        started_at_ms: r9_exp_ts3,
+    }
+    let _ = insert_telemetry_batch(
+        [r9_tp2],
+        [(r9_tp2_sp, r9_exp_ts3)],
+        [r9_tp2_att],
+        [(r9_tp2_tc, r9_exp_ts3)],
+    )?
+
+    let r9_exp_ts4 = now_ms - 52i64 * MS_PER_DAY
+    let r9_td2 = make_sample_trace(
+        "tr-${tag}-r9-ttldel-2",
+        "req-${tag}-r9-ttldel-2",
+        r9_org_s,
+        "sess-${tag}-r9-ttl",
+        "gpt-4o-mini",
+        200u16,
+        r9_exp_ts4,
+        "ttl-del-2",
+    )?
+    let r9_td2_sp_id = must_span("sp-${tag}-r9-ttldel-2")?
+    let r9_td2_sp = gw.core.SpanRecord {
+        span_id: r9_td2_sp_id.clone(),
+        trace_id: r9_td2.trace.trace_id.clone(),
+        tenant: r9_td2.trace.tenant.clone(),
+        name: "ttl.del.span.2",
+        started_at_ms: r9_exp_ts4,
+        retention_class: .HotTelemetry,
+    }
+    let r9_td2_att = AttemptInsert {
+        trace_id: r9_td2.trace.trace_id.clone(),
+        org_id: .Some(r9_org),
+        attempt: gw.core.AttemptRecord {
+            attempt_id: must_attempt("att-${tag}-r9-ttldel-2")?,
+            request_id: r9_td2.trace.request_id.clone(),
+            attempt_index: 0u32,
+            provider_id: must_provider("prov-openai")?,
+            deployment_id: "dep-1",
+            model: "gpt-4o-mini",
+            started_ns: 1_000u64,
+        },
+        created_at_ms: r9_exp_ts4,
+    }
+    let r9_td2_tc = gw.core.ToolCallRecord {
+        trace_id: r9_td2.trace.trace_id.clone(),
+        span_id: r9_td2_sp_id,
+        tenant: r9_td2.trace.tenant.clone(),
+        tool_call_id: "call-r9-ttldel-2",
+        tool_name: "drop_ttl_2",
+        arguments_json: "{}",
+        is_error: false,
+        started_at_ms: r9_exp_ts4,
+    }
+    let _ = insert_telemetry_batch(
+        [r9_td2],
+        [(r9_td2_sp, r9_exp_ts4)],
+        [r9_td2_att],
+        [(r9_td2_tc, r9_exp_ts4)],
+    )?
+
+    let r9_ttl_mixed = prune_telemetry(
+        now_ms,
+        RetentionPolicy {
+            telemetry_ttl_days: 30u64,
+            payload_ttl_days: 0u64,
+            max_telemetry_mb: 0u64,
+            prune_batch_size: 4u64,
+        },
+    )?
+    assert r9_ttl_mixed.traces_deleted_ttl == 1u64
+    assert r9_ttl_mixed.spans_deleted_ttl == 1u64
+    assert r9_ttl_mixed.attempts_deleted_ttl == 1u64
+    assert r9_ttl_mixed.tool_calls_deleted_ttl == 1u64
+    assert get_trace(must_trace("tr-${tag}-r9-ttldel-2")?)? is .None
+    let .Some(wf_tp1_b) = get_trace_waterfall(must_trace("tr-${tag}-r9-ttlpin-1")?)? else { assert false }
+    assert wf_tp1_b.spans.len() == 1u64 && wf_tp1_b.attempts.len() == 1u64 && wf_tp1_b.tool_calls.len() == 1u64
+    let .Some(wf_tp2) = get_trace_waterfall(must_trace("tr-${tag}-r9-ttlpin-2")?)? else { assert false }
+    assert wf_tp2.spans.len() == 1u64 && wf_tp2.spans[0u64].span.span_id == r9_tp2_sp_id
+    assert wf_tp2.attempts.len() == 1u64
+    assert wf_tp2.tool_calls.len() == 1u64 && wf_tp2.tool_calls[0u64].tool_call.tool_call_id == "call-r9-ttlpin-2"
+
+    drop_pin_trigger()?
+    let _ = delete_trace_ids_batch(["tr-${tag}-r9-ttlpin-1", "tr-${tag}-r9-ttlpin-2"])?
+
+    // 10. Round 9 #1: >= 501 real-trigger-pinned traces MUST NOT engage any 500-pin cursor fallback
+    //     or delete newer trace Z when an older deletable replacement trace arrives!
+    let r9_pin501_prefix = "tr-${tag}-r9-p501-"
+    install_pin_prefix_trigger(r9_pin501_prefix)?
+    let pin501_traces: Vec<TraceInsert> = Vec.with_capacity<TraceInsert>(501u64)
+    let pin501_ids: Vec<str> = Vec.with_capacity<str>(501u64)
+    for k in 0i64..501i64 {
+        let tid_s = "tr-${tag}-r9-p501-${k}"
+        pin501_ids.push(tid_s.clone())
+        pin501_traces.push(make_sample_trace(
+            tid_s,
+            "req-${tag}-r9-p501-${k}",
+            r9_org_s,
+            "sess-${tag}-r9-501",
+            "gpt-4o-mini",
+            200u16,
+            now_ms - (700i64 - k) * MS_PER_DAY,
+            "p",
+        )?)
+    }
+    let _ = insert_telemetry_batch(pin501_traces.view_of(), [], [], [])?
+    let r9_z = make_sample_trace(
+        "tr-${tag}-r9-501-z",
+        "req-${tag}-r9-501-z",
+        r9_org_s,
+        "sess-${tag}-r9-501",
+        "gpt-4o-mini",
+        200u16,
+        now_ms - 100i64 * MS_PER_DAY,
+        "z",
+    )?
+    insert_trace(r9_z)?
+    let r9_501_cap = estimate_telemetry_bytes()?
+
+    let r9_m = make_sample_trace(
+        "tr-${tag}-r9-501-m",
+        "req-${tag}-r9-501-m",
+        r9_org_s,
+        "sess-${tag}-r9-501",
+        "gpt-4o-mini",
+        200u16,
+        now_ms - 150i64 * MS_PER_DAY,
+        "m",
+    )?
+    insert_trace(r9_m)?
+    let r9_b_older = make_sample_trace(
+        "tr-${tag}-r9-501-b",
+        "req-${tag}-r9-501-b",
+        r9_org_s,
+        "sess-${tag}-r9-501",
+        "gpt-4o-mini",
+        200u16,
+        now_ms - 750i64 * MS_PER_DAY,
+        r6_big_payload,
+    )?
+    let r9_501_report = prune_telemetry_with_action(
+        now_ms,
+        RetentionPolicy {
+            telemetry_ttl_days: 0u64,
+            payload_ttl_days: 0u64,
+            max_telemetry_bytes: .Some(r9_501_cap),
+            prune_batch_size: 1u64,
+        },
+        .InsertDelayedTraceAfterSizeCapBatch {
+            after_trace_id: "tr-${tag}-r9-501-m",
+            delayed_trace: r9_b_older,
+        },
+    )?
+    assert r9_501_report.traces_deleted_size_cap == 2u64
+    assert r9_501_report.estimated_bytes_after == r9_501_cap
+    assert get_trace(must_trace("tr-${tag}-r9-501-m")?)? is .None
+    assert get_trace(must_trace("tr-${tag}-r9-501-b")?)? is .None
+    assert get_trace(must_trace("tr-${tag}-r9-501-z")?)? is .Some(_)
+    assert get_trace(must_trace("tr-${tag}-r9-p501-0")?)? is .Some(_)
+    assert get_trace(must_trace("tr-${tag}-r9-p501-500")?)? is .Some(_)
+
+    // Bounded termination with >= 501 ALL-PINNED traces via real trigger + public `prune_telemetry`!
+    install_pin_all_trigger()?
+    let all_pinned_before = estimate_telemetry_bytes()?
+    let r9_all_pinned_report = prune_telemetry(
+        now_ms,
+        RetentionPolicy {
+            telemetry_ttl_days: 0u64,
+            payload_ttl_days: 0u64,
+            max_telemetry_bytes: .Some(1u64),
+            prune_batch_size: 128u64,
+        },
+    )?
+    assert r9_all_pinned_report.traces_deleted_size_cap == 0u64
+    assert r9_all_pinned_report.estimated_bytes_after == all_pinned_before
+    assert get_trace(must_trace("tr-${tag}-r9-501-z")?)? is .Some(_)
+    assert get_trace(must_trace("tr-${tag}-r9-p501-500")?)? is .Some(_)
+
+    drop_pin_trigger()?
+    let _ = delete_trace_ids_batch(pin501_ids.view_of())?
+}
+
+// --- SQLite-specific & Two-File durability tests ---
+
+test "sqlite config validation and fail-closed durability checks reject unsafe configurations" {
+    let same_path = SqliteStoreConfig {
+        state_path: "/tmp/same.db",
+        telemetry_path: "/tmp/same.db",
+    }
+    assert (try same_path.validate()) is .Err(Error.InvalidConfig { .. })
+
+    let zero_readers = SqliteStoreConfig {
+        state_path: "/tmp/state.db",
+        telemetry_path: "/tmp/tel.db",
+        telemetry_readers: 0u64,
+    }
+    assert (try zero_readers.validate()) is .Err(Error.InvalidConfig { .. })
+
+    // Negative durability check: if SQLite fails to hold synchronous = FULL (2), startup MUST fail.
+    provide { StubBrokenSyncSqlite } {
+        let res = try enforce_state_sqlite_durability("gateway-state.db", true)
+        assert res is .Err(Error.DurabilityCheckFailed { .. })
+    }
+
+    // Negative WAL check: if file-backed state DB is not in WAL mode, startup MUST fail.
+    provide { StubDeleteJournalSqlite } {
+        let res = try enforce_state_sqlite_durability("gateway-state.db", true)
+        assert res is .Err(Error.DurabilityCheckFailed { .. })
+    }
+
+    // B1 negative test: if a replaced SQLite writer refuses to restore synchronous = FULL (2),
+    // `begin_state_write_tx` / state mutations MUST fail closed with Error.DurabilityCheckFailed
+    // BEFORE executing any SQL mutation or commit!
+    provide { StubRefuseFullSyncDb } {
+        let refused = try upsert_org(OrgRecord {
+            org_id: must_org("org-refused-sync")?,
+            name: "Must Not Write",
+            created_at_ms: 1_000i64,
+            updated_at_ms: 1_000i64,
+        })
+        assert refused is .Err(Error.DurabilityCheckFailed { .. })
+    }
+
+    // Round 2 #3 negative test: if a replaced SQLite writer refuses to restore journal_mode = wal,
+    // `begin_state_write_tx` MUST fail closed with Error.DurabilityCheckFailed BEFORE any write!
+    provide { StubRefuseWalDb } {
+        let refused_wal = try upsert_org(OrgRecord {
+            org_id: must_org("org-refused-wal")?,
+            name: "Must Not Write Non-WAL",
+            created_at_ms: 1_000i64,
+            updated_at_ms: 1_000i64,
+        })
+        assert refused_wal is .Err(Error.DurabilityCheckFailed { .. })
+    }
+
+    // Verify Error -> gw.core.GatewayError HTTP status mappings.
+    let budget_gw = (Error.BudgetExceeded {
+        scope_key: "org/acme",
+        period_key: "2026-12-27",
+        requested_nano: 1_000i64,
+    }).to_gateway_error()
+    assert budget_gw.http_status() == 402u16
+    let tenant_gw = (Error.TenantConflict { entity: "route", id: "r1" }).to_gateway_error()
+    assert tenant_gw.http_status() == 403u16
+    let cfg_gw = (Error.InvalidConfig { field: "state_path", message: "empty" }).to_gateway_error()
+    assert cfg_gw.http_status() == 400u16
+    let dur_gw = (Error.DurabilityCheckFailed {
+        expected: "synchronous = 2 (FULL)",
+        actual: "synchronous = 1",
+        path: "gateway-state.db",
+    }).to_gateway_error()
+    assert dur_gw.http_status() == 503u16
+}
+
+test "size-cap pruning terminates cleanly when every trace is pinned and preserves child rows" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("gw-store-allpin")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db_path = std.path.join(std.r#test.TempDir.path(tmp), "allpin-telemetry.db")
+        provide { sql.sqlite.Open(db_path, sql.sqlite.OpenOptions { readers: 0u64 }) } {
+            let _ = migrate_telemetry()?
+            let now_ms: i64 = 1_766_800_000_000i64
+            let p1 = make_sample_trace(
+                "tr-allpin-1",
+                "req-allpin-1",
+                "org-allpin",
+                "sess-allpin",
+                "gpt-4o-mini",
+                200u16,
+                now_ms - 10_000i64,
+                "pin-1",
+            )?
+            let sp1_id = must_span("sp-allpin-1")?
+            let sp1 = gw.core.SpanRecord {
+                span_id: sp1_id.clone(),
+                trace_id: p1.trace.trace_id.clone(),
+                tenant: p1.trace.tenant.clone(),
+                name: "allpin.1",
+                started_at_ms: now_ms - 10_000i64,
+                retention_class: .HotTelemetry,
+            }
+            let tc1 = gw.core.ToolCallRecord {
+                trace_id: p1.trace.trace_id.clone(),
+                span_id: sp1_id,
+                tenant: p1.trace.tenant.clone(),
+                tool_call_id: "call-allpin-1",
+                tool_name: "keep",
+                arguments_json: "{}",
+                is_error: false,
+                started_at_ms: now_ms - 10_000i64,
+            }
+            let _ = insert_telemetry_batch(
+                [p1],
+                [(sp1, now_ms - 10_000i64)],
+                [],
+                [(tc1, now_ms - 10_000i64)],
+            )?
+            let p2 = make_sample_trace(
+                "tr-allpin-2",
+                "req-allpin-2",
+                "org-allpin",
+                "sess-allpin",
+                "gpt-4o-mini",
+                200u16,
+                now_ms - 5_000i64,
+                "pin-2",
+            )?
+            insert_trace(p2)?
+            let before_bytes = estimate_telemetry_bytes()?
+            let rep = prune_telemetry_with_action(
+                now_ms,
+                RetentionPolicy {
+                    telemetry_ttl_days: 0u64,
+                    payload_ttl_days: 0u64,
+                    max_telemetry_bytes: .Some(1u64),
+                    prune_batch_size: 1u64,
+                },
+                .SimulatePinnedTraces { pinned_trace_ids: ["tr-allpin-1", "tr-allpin-2"] },
+            )?
+            assert rep.traces_deleted_size_cap == 0u64
+            assert rep.estimated_bytes_after == before_bytes
+            let .Some(wf1) = get_trace_waterfall(must_trace("tr-allpin-1")?)? else { assert false }
+            assert wf1.spans.len() == 1u64 && wf1.tool_calls.len() == 1u64
+            assert get_trace(must_trace("tr-allpin-2")?)? is .Some(_)
+        }
+    }
+}
+
+test "two-file bsqlite enforces synchronous=FULL on every reopen, runs full dual-storage suite and WAL checkpoint" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("gw-store-twofile")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.r#test.TempDir.path(tmp)
+
+        let cfg = SqliteStoreConfig {
+            state_path: std.path.join(root, "gateway-state.db"),
+            telemetry_path: std.path.join(root, "gateway-telemetry.db"),
+            state_readers: 0u64,
+            telemetry_readers: 2u64,
+        }
+
+        // 1. First open of gateway-state.db: WAL + synchronous = FULL + foreign_keys = ON + migrations.
+        provide { sql.sqlite.Open(cfg.state_path, cfg.state_open_options()) } {
+            provide { StateSqliteGuard(cfg.clone(), SqliteOpenPolicy {}) } {
+                let report = SqliteDurability.report()
+                assert report.synchronous == SQLITE_SYNC_FULL
+                assert report.foreign_keys == 1i64
+                assert std.text.eq_ignore_ascii_case(report.journal_mode, "wal")
+
+                // Idempotent re-run of state migrations applies 0 new migrations.
+                assert migrate_state()? == 0u64
+
+                run_shared_budget_strict_tx_suite("sqlite")?
+                run_shared_lease_fencing_suite("sqlite")?
+                run_shared_state_entities_suite("sqlite")?
+
+                // B1 + Round 2 #3: Simulate poisoned-writer replacement resetting synchronous to NORMAL
+                // and journal_mode to DELETE mid-session; StateSqliteGuard + begin_state_write_tx MUST
+                // detect and restore WAL + FULL (2) before executing/committing the state write!
+                sql.sqlite.Sqlite.pragma_exec("synchronous = NORMAL")?
+                sql.sqlite.Sqlite.pragma_exec("journal_mode = DELETE")?
+                assert sql.sqlite.Sqlite.pragma_i64("synchronous")? == SQLITE_SYNC_NORMAL
+                assert !std.text.eq_ignore_ascii_case(sql.sqlite.Sqlite.pragma_str("journal_mode")?, "wal")
+                upsert_org(OrgRecord {
+                    org_id: must_org("org-sqlite-restored-guard")?,
+                    name: "Restored Under Guard",
+                    created_at_ms: 9_000i64,
+                    updated_at_ms: 9_000i64,
+                })?
+                assert sql.sqlite.Sqlite.pragma_i64("synchronous")? == SQLITE_SYNC_FULL
+                assert std.text.eq_ignore_ascii_case(sql.sqlite.Sqlite.pragma_str("journal_mode")?, "wal")
+            }
+        }
+
+        // 2. Prove Blood 0.0.23's raw `sql.sqlite.Open` resets `synchronous` back to NORMAL (1)
+        //    on reopen, `open_state_sqlite` immediately restores FULL (2), AND even without
+        //    StateSqliteGuard, `begin_state_write_tx` catches a writer downgraded to NORMAL / non-WAL
+        //    and restores WAL + FULL!
+        provide { sql.sqlite.Open(cfg.state_path, cfg.state_open_options()) } {
+            assert sql.sqlite.Sqlite.pragma_i64("synchronous")? == SQLITE_SYNC_NORMAL
+        }
+        provide { sql.sqlite.Open(cfg.state_path, cfg.state_open_options()) } {
+            let report = open_state_sqlite(cfg.state_path, SqliteOpenPolicy {})?
+            assert report.synchronous == SQLITE_SYNC_FULL
+            assert sql.sqlite.Sqlite.pragma_i64("synchronous")? == SQLITE_SYNC_FULL
+            assert migrate_state()? == 0u64
+
+            // Simulate writer replacement resetting synchronous = NORMAL & journal_mode = DELETE WITHOUT StateSqliteGuard.
+            sql.sqlite.Sqlite.pragma_exec("synchronous = NORMAL")?
+            sql.sqlite.Sqlite.pragma_exec("journal_mode = DELETE")?
+            assert sql.sqlite.Sqlite.pragma_i64("synchronous")? == SQLITE_SYNC_NORMAL
+            assert !std.text.eq_ignore_ascii_case(sql.sqlite.Sqlite.pragma_str("journal_mode")?, "wal")
+            upsert_org(OrgRecord {
+                org_id: must_org("org-sqlite-restored-tx")?,
+                name: "Restored By StateWriteTx",
+                created_at_ms: 9_100i64,
+                updated_at_ms: 9_100i64,
+            })?
+            assert sql.sqlite.Sqlite.pragma_i64("synchronous")? == SQLITE_SYNC_FULL
+            assert std.text.eq_ignore_ascii_case(sql.sqlite.Sqlite.pragma_str("journal_mode")?, "wal")
+
+            // Data persisted across close/reopen.
+            let .Some(org) = get_org(must_org("org-sqlite-ent")?)? else { assert false }
+            assert org.name == "Acme AI"
+        }
+
+        // 3. File-backed gateway-telemetry.db: WAL + synchronous = NORMAL + WAL readers >= 1 + checkpoint.
+        provide { sql.sqlite.Open(cfg.telemetry_path, cfg.telemetry_open_options()) } {
+            provide { TelemetrySqliteGuard(cfg.clone(), SqliteOpenPolicy {}) } {
+                let report = SqliteDurability.report()
+                assert report.synchronous == SQLITE_SYNC_NORMAL
+                assert report.foreign_keys == 1i64
+                assert std.text.eq_ignore_ascii_case(report.journal_mode, "wal")
+                assert migrate_telemetry()? == 0u64
+
+                run_shared_telemetry_writer_and_retention_suite("sqlite")?
+
+                // Verify SQLite WAL checkpoint executes cleanly via `prune_telemetry_sqlite`.
+                let ckpt_report = prune_telemetry_sqlite(
+                    1_766_800_000_000i64,
+                    RetentionPolicy {
+                        telemetry_ttl_days: 30u64,
+                        payload_ttl_days: 7u64,
+                        checkpoint_mode: .Truncate,
+                    },
+                )?
+                let .Some(ckpt) = ckpt_report.wal_checkpoint else { assert false }
+                assert ckpt.busy == 0i64
+                assert ckpt.log >= 0i64
+            }
+        }
+    }
+}
+
+// --- Real PostgreSQL 16 Full Integration Suite (isolated per-run schema, never truncates public) ---
+
+priv fn make_isolated_pg_schema_name() -> str needs { std.sys.Clock, std.sys.Random } fails { Error } {
+    let now_ns = std.sys.Clock.now()
+    let raw = std.sys.Random.bytes(8u64) catch {
+        err => fail Error.InvalidData { field: "random", message: "$err" }
+    }
+    let hex_chars = "0123456789abcdef"
+    let hex = ""
+    for i in 0u64..raw.len() {
+        let b = raw[i].to_u64()
+        let hi = (b >> 4u64) & 15u64
+        let lo = b & 15u64
+        hex.push(hex_chars[hi..(hi + 1u64)])
+        hex.push(hex_chars[lo..(lo + 1u64)])
+    }
+    "bgw_test_${now_ns}_${hex}"
+}
+
+priv fn append_pg_search_path(url: str, schema: str) -> str {
+    let hash_pos = std.text.find_byte_in(url, 0u64, url.len(), '#')
+    let base = url[0u64..hash_pos]
+    let suffix = url[hash_pos..]
+    let sep = if std.text.find_byte_in(base, 0u64, base.len(), '?') < base.len() { "&" } else { "?" }
+    "${base}${sep}options=-c%20search_path%3D${schema}${suffix}"
+}
+
+@derive(sql.Row)
+priv struct PgTableNameRow {
+    priv table_name: str
+}
+
+@derive(sql.Row)
+priv struct CanaryRow {
+    priv row_json: str
+}
+
+priv fn list_public_pg_tables() -> Vec<str> needs { sql.Db } fails { Error } {
+    let rows = sql"""
+        SELECT table_name
+        FROM information_schema.tables
+        WHERE table_schema = 'public'
+        ORDER BY table_name ASC
+        """.query_as<PgTableNameRow>() catch {
+        err => fail map_sql_error(err, "list_public_pg_tables")
+    }
+    let out: Vec<str> = Vec.with_capacity<str>(rows.len())
+    for r in rows {
+        out.push(r.table_name.clone())
+    }
+    out
+}
+
+priv fn read_canary_rows() -> Vec<str> needs { sql.Db } fails { Error } {
+    let rows = sql"""
+        SELECT row_to_json(t)::text AS row_json
+        FROM public.canary_untouched t
+        ORDER BY 1 ASC
+        """.query_as<CanaryRow>() catch {
+        err => fail map_sql_error(err, "read_canary_rows")
+    }
+    let out: Vec<str> = Vec.with_capacity<str>(rows.len())
+    for r in rows {
+        out.push(r.row_json.clone())
+    }
+    out
+}
+
+priv fn has_canary_table(tables: Vec<str>) -> bool {
+    for i in 0u64..tables.len() {
+        if tables[i] == "canary_untouched" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn drop_pg_schema_quiet(
+    store: PostgresStore,
+    schema: str,
+) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    provide { PostgresStateDb(store) } {
+        let _ = (try sql.exec_script("DROP SCHEMA IF EXISTS \"${schema}\" CASCADE;")).ok()
+    }
+}
+
+test "postgres 16 backend runs full dual-storage migrations, strict_tx budgets, leases, repos, writer, and retention" {
+    provide { std.sys.Host } {
+        let require_pg = (std.sys.Env.var("BLOOD_GATEWAY_REQUIRE_PG") ?? "") == "1"
+        let maybe_url = std.sys.Env.var("BLOOD_GATEWAY_TEST_PG_URL")
+        match maybe_url {
+            .Some(url) if !url.is_empty() => {
+                // B9 + Round 2 #9 + Round 3 #4: Run inside an isolated ephemeral PostgreSQL schema,
+                // assert `current_schema()` BEFORE migrations, drop strictly without swallowing
+                // errors, and assert `public` tables AND exact canary row values survive intact!
+                let schema = make_isolated_pg_schema_name()?
+                let admin_store = PostgresStore.open(PostgresStoreConfig { state_url: url.clone() })?
+                defer PostgresStore.close(move admin_store)
+
+                let (public_before, canary_rows_before) = provide { PostgresStateDb(admin_store) } {
+                    let pub_tables = list_public_pg_tables()?
+                    let canary_opt: Option<Vec<str>> = if has_canary_table(pub_tables) {
+                        .Some(read_canary_rows()?)
+                    } else {
+                        .None
+                    }
+                    sql.exec_script("CREATE SCHEMA \"${schema}\";") catch {
+                        err => fail map_sql_error(err, "create isolated pg test schema")
+                    }
+                    (pub_tables, canary_opt)
+                }
+
+                let schema_dropped: bool = false
+                defer {
+                    if !schema_dropped {
+                        drop_pg_schema_quiet(admin_store, schema)
+                    }
+                }
+
+                {
+                    let scoped_url = append_pg_search_path(url, schema)
+                    let store = PostgresStore.open(PostgresStoreConfig { state_url: scoped_url })?
+                    defer PostgresStore.close(move store)
+
+                    // Assert active `current_schema()` matches the ephemeral schema BEFORE migrating!
+                    provide { PostgresStateDb(store) } {
+                        assert sql.Db.dialect() == .Postgres
+                        let pre_migrate_schema = sql"SELECT current_schema()".scalar<str>() catch {
+                            err => fail map_sql_error(err, "verify isolated pg schema before migrate")
+                        }
+                        assert pre_migrate_schema == schema
+                    }
+
+                    let _ = store.migrate()?
+                    // Second migrate call must be strictly idempotent (0 new migrations).
+                    assert store.migrate()? == 0u64
+
+                    provide { PostgresStateDb(store) } {
+                        assert sql.Db.dialect() == .Postgres
+                        let active_schema = sql"SELECT current_schema()".scalar<str>() catch {
+                            err => fail map_sql_error(err, "verify isolated pg schema")
+                        }
+                        assert active_schema == schema
+                        run_shared_budget_strict_tx_suite("pg")?
+                        run_shared_lease_fencing_suite("pg")?
+                        run_shared_state_entities_suite("pg")?
+                    }
+
+                    provide { PostgresTelemetryDb(store) } {
+                        assert sql.Db.dialect() == .Postgres
+                        run_shared_telemetry_writer_and_retention_suite("pg")?
+                    }
+                }
+
+                // Strict cleanup: drop ephemeral schema (never swallowing errors), assert it no
+                // longer exists in `information_schema.schemata`, and confirm `public` + canary row values intact.
+                let canary_status = provide { PostgresStateDb(admin_store) } {
+                    sql.exec_script("DROP SCHEMA \"${schema}\" CASCADE;") catch {
+                        err => fail map_sql_error(err, "drop isolated pg test schema")
+                    }
+                    schema_dropped = true
+
+                    let remaining = sql"""
+                        SELECT COUNT(*)
+                        FROM information_schema.schemata
+                        WHERE schema_name = $schema
+                        """.scalar<i64>() catch {
+                        err => fail map_sql_error(err, "verify dropped pg schema absent")
+                    }
+                    assert remaining == 0i64
+
+                    let public_after = list_public_pg_tables()?
+                    assert public_after == public_before
+
+                    match canary_rows_before {
+                        .Some(expected_rows) => {
+                            let after_rows = read_canary_rows()?
+                            assert after_rows == expected_rows
+                            if after_rows.len() > 0u64 {
+                                "verified(rows=${after_rows.len()},first=${after_rows[0u64]})"
+                            } else {
+                                "verified(rows=0)"
+                            }
+                        }
+                        .None => "none_present(public_tables=${public_after.len()})"
+                    }
+                }
+
+                std.sys.Stdio.write_out(
+                    "gw.store: verified live PostgreSQL 16 dual-storage full suite (schema=${schema}, dropped=true, public_untouched=true, canary=${canary_status})\n",
+                )?
+            }
+            _ => {
+                assert !require_pg
+                let cfg = PostgresStoreConfig {
+                    state_url: "postgres://blood:blood_test@127.0.0.1:5432/blood_gateway_test?sslmode=disable",
+                }
+                let store = PostgresStore.open(cfg)?
+                assert store.shares_pool()
+                assert store.state_pool.stats().in_use == 0u64
+                PostgresStore.close(move store)
+            }
+        }
+    }
+}
