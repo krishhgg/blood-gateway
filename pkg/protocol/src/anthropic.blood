@@ -226,14 +226,50 @@ priv struct AnthropicTurn {
     parts: Vec<gw.core.ContentPart>
 }
 
+priv fn should_skip_anthropic_part(part: gw.core.ContentPart) -> bool {
+    // Skip unsigned empty thinking blocks and Gemini synthetic signature carriers,
+    // while preserving genuine signed empty Anthropic thinking blocks intact.
+    if part is .Reasoning { text, signature } && text.is_empty() {
+        return match signature {
+            .None => true
+            .Some(sig) => sig.starts_with(GEMINI_THOUGHT_SIGNATURE_PREFIX)
+        }
+    }
+    false
+}
+
+priv fn json_schema_node_is_object(node: std.json.DocNode) -> bool {
+    if node.get("properties") is .Some(_) || node.get("patternProperties") is .Some(_) {
+        return true
+    }
+    match node.get("type") {
+        .Some(t) => {
+            if t.as_str() == .Some("object") {
+                true
+            } else if t.is_array() {
+                let it = t.elems()
+                let found = false
+                while true {
+                    let .Some(elem) = it.next(t) else { break }
+                    if elem.as_str() == .Some("object") {
+                        found = true
+                        break
+                    }
+                }
+                found
+            } else {
+                false
+            }
+        }
+        .None => false
+    }
+}
+
 priv fn validate_anthropic_json_schema_node(node: std.json.DocNode) fails { gw.core.GatewayError } {
     if !node.is_object() {
         return
     }
-    let is_object_schema = match node.get("type") {
-        .Some(t) => t.as_str() == .Some("object")
-        .None => node.get("properties") is .Some(_)
-    }
+    let is_object_schema = json_schema_node_is_object(node)
     if node.get("additionalProperties") is .Some(ap) {
         if ap.as_bool() != .Some(false) {
             fail gw.core.GatewayError.InvalidRequest {
@@ -252,7 +288,7 @@ priv fn validate_anthropic_json_schema_node(node: std.json.DocNode) fails { gw.c
     while true {
         let .Some(f) = it.next(node) else { break }
         let k = f.key_str()
-        if k == "properties" || k == "$$defs" || k == "definitions" || k == "patternProperties" {
+        if k == "properties" || k == "$$defs" || k == "definitions" || k == "patternProperties" || k == "dependentSchemas" {
             if f.value.is_object() {
                 let pit = f.value.fields()
                 while true {
@@ -270,7 +306,7 @@ priv fn validate_anthropic_json_schema_node(node: std.json.DocNode) fails { gw.c
                     validate_anthropic_json_schema_node(elem)?
                 }
             }
-        } else if k == "not" || k == "if" || k == "then" || k == "else" {
+        } else if k == "not" || k == "if" || k == "then" || k == "else" || k == "contains" || k == "propertyNames" {
             validate_anthropic_json_schema_node(f.value)?
         }
     }
@@ -407,16 +443,8 @@ pub fn encode_anthropic_request_with(
             if part is .Text { text } && text.is_empty() && has_non_empty_other {
                 continue
             }
-            // Skip unsigned empty thinking blocks and Gemini synthetic signature carriers,
-            // while preserving legitimate signed empty Anthropic thinking blocks intact.
-            if part is .Reasoning { text, signature } && text.is_empty() {
-                let is_drop_carrier = match signature {
-                    .None => true
-                    .Some(sig) => sig.starts_with(GEMINI_THOUGHT_SIGNATURE_PREFIX)
-                }
-                if is_drop_carrier {
-                    continue
-                }
+            if should_skip_anthropic_part(part) {
+                continue
             }
             write_anthropic_content_block(mut w, part)?
         }
@@ -897,25 +925,19 @@ pub fn decode_anthropic_request(
     }
 
     let max_output_tokens: Option<u64> = match root.get("max_tokens") {
-        .Some(v) => {
-            if v.is_null() {
-                .None
-            } else {
-                match v.as_u64() {
-                    .Some(n) => {
-                        if n == 0u64 {
-                            fail gw.core.GatewayError.InvalidRequest {
-                                message: "Anthropic 'max_tokens' must be a positive integer",
-                                param: .Some("max_tokens"),
-                            }
-                        }
-                        .Some(n)
-                    }
-                    .None => fail gw.core.GatewayError.InvalidRequest {
+        .Some(v) => match v.as_u64() {
+            .Some(n) => {
+                if n == 0u64 {
+                    fail gw.core.GatewayError.InvalidRequest {
                         message: "Anthropic 'max_tokens' must be a positive integer",
                         param: .Some("max_tokens"),
                     }
                 }
+                .Some(n)
+            }
+            .None => fail gw.core.GatewayError.InvalidRequest {
+                message: "Anthropic 'max_tokens' must be a positive integer",
+                param: .Some("max_tokens"),
             }
         }
         .None => .None
@@ -1092,6 +1114,9 @@ pub fn encode_anthropic_response(
     w.key("content")
     w.begin_array()
     for part in resp.message.content {
+        if should_skip_anthropic_part(part) {
+            continue
+        }
         write_anthropic_content_block(mut w, part)?
     }
     w.end_array()
@@ -1128,6 +1153,7 @@ pub struct AnthropicStreamDecoder {
     priv block_to_tool_index: Map<u32, u32>
     priv extract_constrained_tool: bool
     priv structured_tool_block: Option<u32>
+    priv thinking_blocks: Set<u32>
     priv block_signatures: Map<u32, str>
     priv last_signature_block: Option<u32>
     priv signature_deltas: Vec<ReasoningSignatureDelta>
@@ -1153,6 +1179,7 @@ pub fn AnthropicStreamDecoder.with_constrained_tool_extraction(
         block_to_tool_index: Map.new(),
         extract_constrained_tool,
         structured_tool_block: .None,
+        thinking_blocks: Set.new(),
         block_signatures: Map.new(),
         last_signature_block: .None,
         signature_deltas: [],
@@ -1182,12 +1209,14 @@ pub fn AnthropicStreamDecoder.take_signature_deltas(
     std.mem.take(mut dec.signature_deltas)
 }
 
-/// Wire-ordered stream output item carrying either a canonical `gw.core.StreamEvent`
-/// or a provider-native thinking-block `ReasoningSignatureDelta` for lossless SSE replay.
+/// Wire-ordered stream output item carrying either a canonical `gw.core.StreamEvent`,
+/// a provider-native thinking-block `ReasoningSignatureDelta`, or a thinking-block boundary
+/// (`ThinkingBlockStop`) for lossless Anthropic SSE replay across adjacent thinking blocks.
 @derive(Eq, Show)
 pub enum StreamOutputItem {
     Event { event: gw.core.StreamEvent }
     SignatureDelta { delta: ReasoningSignatureDelta }
+    ThinkingBlockStop { block_index: u32 }
 }
 
 /// Feeds an arbitrary chunk of Anthropic SSE bytes and emits wire-ordered `StreamOutputItem`s
@@ -1281,8 +1310,20 @@ pub fn AnthropicStreamDecoder.feed_items(
                         out.push(.Event { event: .TextDelta { index: 0u32, text: t } })
                     }
                 } else if btype == "thinking" {
+                    dec.thinking_blocks.insert(block_idx)
                     if blk.get("thinking") is .Some(v) && v.as_str() is .Some(t) && !t.is_empty() {
-                        out.push(.Event { event: .ReasoningDelta { index: 0u32, text: t } })
+                        out.push(.Event { event: .ReasoningDelta { index: block_idx, text: t } })
+                    }
+                    if blk.get("signature") is .Some(sv) && sv.as_str() is .Some(sig) && !sig.is_empty() {
+                        let prev = dec.block_signatures.lookup(block_idx) ?? ""
+                        dec.block_signatures.insert(block_idx, "$prev$sig")
+                        dec.last_signature_block = .Some(block_idx)
+                        let sdelta = ReasoningSignatureDelta {
+                            block_index: block_idx,
+                            signature_delta: sig,
+                        }
+                        dec.signature_deltas.push(sdelta.clone())
+                        out.push(.SignatureDelta { delta: sdelta })
                     }
                 }
             }
@@ -1302,7 +1343,7 @@ pub fn AnthropicStreamDecoder.feed_items(
                     }
                 } else if dtype == "thinking_delta" {
                     if delta.get("thinking") is .Some(v) && v.as_str() is .Some(text) && !text.is_empty() {
-                        out.push(.Event { event: .ReasoningDelta { index: 0u32, text } })
+                        out.push(.Event { event: .ReasoningDelta { index: block_idx, text } })
                     }
                 } else if dtype == "input_json_delta" {
                     if delta.get("partial_json") is .Some(v) && v.as_str() is .Some(pj) && !pj.is_empty() {
@@ -1334,6 +1375,9 @@ pub fn AnthropicStreamDecoder.feed_items(
             }
             if dec.structured_tool_block == .Some(block_idx) {
                 dec.structured_tool_block = .None
+            }
+            if dec.thinking_blocks.remove(block_idx) {
+                out.push(.ThinkingBlockStop { block_index: block_idx })
             }
         } else if ev_type == "message_delta" {
             if root.get("delta") is .Some(delta) && delta.get("stop_reason") is .Some(sr) && sr.as_str() is .Some(s) {
@@ -1405,7 +1449,7 @@ pub fn AnthropicStreamDecoder.finish(
 priv enum ActiveAnthropicBlock {
     None
     Text { block_index: u32 }
-    Thinking { block_index: u32 }
+    Thinking { block_index: u32, source_block: Option<u32> }
 }
 
 priv struct BufferedAnthropicTool {
@@ -1454,7 +1498,7 @@ priv fn anthropic_close_active_block(mut enc: AnthropicSseEncoder, mut out: std.
     let idx_opt: Option<u32> = match enc.active {
         .None => .None
         .Text { block_index } => .Some(block_index)
-        .Thinking { block_index } => .Some(block_index)
+        .Thinking { block_index, .. } => .Some(block_index)
     }
     if idx_opt is .Some(idx) {
         let w = std.json.Writer.new()
@@ -1465,6 +1509,41 @@ priv fn anthropic_close_active_block(mut enc: AnthropicSseEncoder, mut out: std.
         anthropic_emit_sse(mut out, "content_block_stop", w.finish())
         enc.active = .None
     }
+}
+
+priv fn anthropic_open_or_reuse_thinking_block(
+    mut enc: AnthropicSseEncoder,
+    source_block: Option<u32>,
+    mut out: std.bytes.Bytes,
+) -> u32 {
+    if enc.active is .Thinking { block_index, source_block: cur } {
+        let matches = match (cur, source_block) {
+            (.Some(a), .Some(b)) => a == b
+            _ => true
+        }
+        if matches {
+            if cur is .None && source_block is .Some(_) {
+                enc.active = .Thinking { block_index, source_block }
+            }
+            return block_index
+        }
+    }
+    anthropic_close_active_block(mut enc, mut out)
+    let idx = enc.next_block_index
+    enc.next_block_index += 1u32
+    enc.active = .Thinking { block_index: idx, source_block }
+    let sw = std.json.Writer.new()
+    sw.begin_object()
+    sw.field_str("type", "content_block_start")
+    sw.field_u64("index", idx.to_u64())
+    sw.key("content_block")
+    sw.begin_object()
+    sw.field_str("type", "thinking")
+    sw.field_str("thinking", "")
+    sw.end_object()
+    sw.end_object()
+    anthropic_emit_sse(mut out, "content_block_start", sw.finish())
+    idx
 }
 
 priv fn anthropic_flush_buffered_tools(mut enc: AnthropicSseEncoder, mut out: std.bytes.Bytes) {
@@ -1516,37 +1595,19 @@ priv fn anthropic_flush_buffered_tools(mut enc: AnthropicSseEncoder, mut out: st
     }
 }
 
-/// Encodes an Anthropic thinking-block `signature_delta` event on the active thinking block.
-pub fn AnthropicSseEncoder.encode_signature_delta(
+/// Encodes an Anthropic thinking-block `signature_delta` event scoped to `source_block`
+/// (starting a new thinking block if the active block belongs to a different source block).
+pub fn AnthropicSseEncoder.encode_signature_delta_for_block(
     mut enc: AnthropicSseEncoder,
+    source_block: Option<u32>,
     signature_delta: str,
 ) -> str {
-    if signature_delta.is_empty() {
+    if signature_delta.is_empty() || signature_delta.starts_with(GEMINI_THOUGHT_SIGNATURE_PREFIX) {
         return ""
     }
     let out = std.bytes.Bytes.new()
     anthropic_ensure_started(mut enc, mut out)
-    let block_idx = match enc.active {
-        .Thinking { block_index } => block_index
-        _ => {
-            anthropic_close_active_block(mut enc, mut out)
-            let idx = enc.next_block_index
-            enc.next_block_index += 1u32
-            enc.active = .Thinking { block_index: idx }
-            let sw = std.json.Writer.new()
-            sw.begin_object()
-            sw.field_str("type", "content_block_start")
-            sw.field_u64("index", idx.to_u64())
-            sw.key("content_block")
-            sw.begin_object()
-            sw.field_str("type", "thinking")
-            sw.field_str("thinking", "")
-            sw.end_object()
-            sw.end_object()
-            anthropic_emit_sse(mut out, "content_block_start", sw.finish())
-            idx
-        }
-    }
+    let block_idx = anthropic_open_or_reuse_thinking_block(mut enc, source_block, mut out)
     let dw = std.json.Writer.new()
     dw.begin_object()
     dw.field_str("type", "content_block_delta")
@@ -1559,6 +1620,34 @@ pub fn AnthropicSseEncoder.encode_signature_delta(
     dw.end_object()
     anthropic_emit_sse(mut out, "content_block_delta", dw.finish())
     out.into_str_lossy()
+}
+
+/// Encodes an Anthropic thinking-block `signature_delta` event on the active thinking block.
+pub fn AnthropicSseEncoder.encode_signature_delta(
+    mut enc: AnthropicSseEncoder,
+    signature_delta: str,
+) -> str {
+    enc.encode_signature_delta_for_block(.None, signature_delta)
+}
+
+/// Explicitly closes the active Anthropic thinking block when its source block matches
+/// (preserving adjacent thinking block boundaries during unified SSE translation).
+pub fn AnthropicSseEncoder.close_thinking_block(
+    mut enc: AnthropicSseEncoder,
+    source_block: Option<u32>,
+) -> str {
+    if enc.active is .Thinking { source_block: cur, .. } {
+        let matches = match (cur, source_block) {
+            (.Some(a), .Some(b)) => a == b
+            _ => true
+        }
+        if matches {
+            let out = std.bytes.Bytes.new()
+            anthropic_close_active_block(mut enc, mut out)
+            return out.into_str_lossy()
+        }
+    }
+    ""
 }
 
 priv fn anthropic_ensure_started(mut enc: AnthropicSseEncoder, mut out: std.bytes.Bytes) {
@@ -1599,29 +1688,9 @@ pub fn AnthropicSseEncoder.encode_event(
             enc.model = model.clone()
             anthropic_ensure_started(mut enc, mut out)
         }
-        .ReasoningDelta { text, .. } => {
+        .ReasoningDelta { index, text } => {
             anthropic_ensure_started(mut enc, mut out)
-            let block_idx = match enc.active {
-                .Thinking { block_index } => block_index
-                _ => {
-                    anthropic_close_active_block(mut enc, mut out)
-                    let idx = enc.next_block_index
-                    enc.next_block_index += 1u32
-                    enc.active = .Thinking { block_index: idx }
-                    let sw = std.json.Writer.new()
-                    sw.begin_object()
-                    sw.field_str("type", "content_block_start")
-                    sw.field_u64("index", idx.to_u64())
-                    sw.key("content_block")
-                    sw.begin_object()
-                    sw.field_str("type", "thinking")
-                    sw.field_str("thinking", "")
-                    sw.end_object()
-                    sw.end_object()
-                    anthropic_emit_sse(mut out, "content_block_start", sw.finish())
-                    idx
-                }
-            }
+            let block_idx = anthropic_open_or_reuse_thinking_block(mut enc, .Some(index), mut out)
             let dw = std.json.Writer.new()
             dw.begin_object()
             dw.field_str("type", "content_block_delta")
