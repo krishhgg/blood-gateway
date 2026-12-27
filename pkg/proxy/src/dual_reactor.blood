@@ -2,7 +2,7 @@ namespace gw.proxy
 
 // ---------------------------------------------------------------------------
 // Candidate B: Sharded SO_REUSEPORT http.Reactor + http.ClientReactorCore
-// bridged via bounded lock-free Channels + explicit Wakers.
+// bridged via bounded lock-free Channels + explicit Wakers + atomic stop flag.
 // ---------------------------------------------------------------------------
 
 priv enum OutboundCmd {
@@ -20,14 +20,15 @@ priv enum OutboundCmd {
         ticket: http.ReactorTicket
         max_bytes: u64
     }
-    Cancel {
-        ticket: http.ReactorTicket
+    CancelAttempt {
+        conn: http.ConnId
+        attempt_seq: u64
+        ticket: Option<http.ReactorTicket>
     }
     Close {
         ticket: http.ReactorTicket
         abort: bool
     }
-    Shutdown
 }
 
 priv enum InboundEvent {
@@ -69,6 +70,50 @@ priv fn ticket_key(ticket: http.ReactorTicket) -> u64 {
     ticket_key_raw(ticket.slot, ticket.gen)
 }
 
+priv fn inbound_event_reclaim_budget(move event: InboundEvent, budget: GlobalQueueBudget) {
+    match move event {
+        InboundEvent.Opened { pre_read_credit, .. } => {
+            if pre_read_credit > 0u64 {
+                budget.release_bytes(pre_read_credit)
+            }
+        }
+        InboundEvent.OpenFailed { .. }
+            | InboundEvent.Chunk { .. }
+            | InboundEvent.ReadFailed { .. } => ()
+    }
+}
+
+priv fn release_optional_roots(move roots: Option<std.sync.Shared<tls.TrustStore>>) {
+    if move roots is .Some(store) {
+        std.sync.Shared.release<tls.TrustStore>(move store)
+    }
+}
+
+priv fn share_optional_roots(roots: Option<std.sync.Shared<tls.TrustStore>>) -> Option<std.sync.Shared<tls.TrustStore>> {
+    match roots {
+        .Some(store) => .Some(std.sync.Shared.share<tls.TrustStore>(store))
+        .None => .None
+    }
+}
+
+priv fn release_init_result(move res: Result<std.sys.Waker, std.sys.IoError>) {
+    if move res is .Ok(w) {
+        std.sys.Waker.release(move w)
+    }
+}
+
+priv fn send_init_result(
+    ch: std.sync.Channel<Result<std.sys.Waker, std.sys.IoError>>,
+    move res: Result<std.sys.Waker, std.sys.IoError>,
+) {
+    match ch.try_send(move res) {
+        .Ok(()) => ()
+        .Err(err) => match move err {
+            .Full { item } | .Closed { item } => release_init_result(move item)
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Outbound task: single-owner ClientReactorCore + linear BodyHandle table
 // ---------------------------------------------------------------------------
@@ -92,6 +137,8 @@ priv struct OutboundTable {
     priv phases: Vec<OutboundPhase>
     priv free: Vec<u64>
     priv ticket_to_idx: Map<u64, u64>
+    priv attempt_to_idx: Map<u64, u64>
+    priv cancelled_attempts: Set<u64>
 }
 
 priv fn outbound_table_new() -> OutboundTable {
@@ -100,6 +147,8 @@ priv fn outbound_table_new() -> OutboundTable {
         phases: Vec.new_linear<OutboundPhase>(),
         free: [],
         ticket_to_idx: Map.new<u64, u64>(),
+        attempt_to_idx: Map.new<u64, u64>(),
+        cancelled_attempts: Set.new<u64>(),
     }
 }
 
@@ -133,6 +182,7 @@ priv fn outbound_table_alloc(
         }
     }
     let _ = table.ticket_to_idx.put(ticket_key(ticket), idx)
+    let _ = table.attempt_to_idx.put(meta.attempt_seq, idx)
 }
 
 priv fn outbound_table_take_phase(mut table: OutboundTable, idx: u64) -> OutboundPhase from {} {
@@ -155,12 +205,75 @@ priv fn outbound_table_put_phase(
     }
 }
 
+priv fn outbound_table_cancel_attempt(
+    mut table: OutboundTable,
+    mut core: http.ClientReactorCore,
+    attempt_seq: u64,
+    ticket_opt: Option<http.ReactorTicket>,
+    now_ns: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    if attempt_seq > 0u64 {
+        if table.attempt_to_idx.remove(attempt_seq) is .Some(idx) {
+            let phase = outbound_table_take_phase(mut table, idx)
+            match move phase {
+                OutboundPhase.Empty => ()
+                OutboundPhase.Opening { ticket: tk } => {
+                    let _ = table.ticket_to_idx.remove(ticket_key(tk))
+                    let _ = core.submit_cancel(tk, now_ns)
+                    table.free.push(idx)
+                }
+                OutboundPhase.Streaming { ticket: tk, body } => {
+                    let _ = table.ticket_to_idx.remove(ticket_key(tk))
+                    let _ = core.submit_close(move body, true, now_ns)
+                    table.free.push(idx)
+                }
+            }
+            return
+        }
+    }
+    if ticket_opt is .Some(tk) {
+        let tkey = ticket_key(tk)
+        if table.ticket_to_idx.remove(tkey) is .Some(idx) {
+            let meta = table.metas[idx]
+            let _ = table.attempt_to_idx.remove(meta.attempt_seq)
+            let phase = outbound_table_take_phase(mut table, idx)
+            match move phase {
+                OutboundPhase.Empty => ()
+                OutboundPhase.Opening { ticket: ot } => {
+                    let _ = core.submit_cancel(ot, now_ns)
+                    table.free.push(idx)
+                }
+                OutboundPhase.Streaming { ticket: _, body } => {
+                    let _ = core.submit_close(move body, true, now_ns)
+                    table.free.push(idx)
+                }
+            }
+        } else {
+            let _ = core.submit_cancel(tk, now_ns)
+        }
+        return
+    }
+    if attempt_seq > 0u64 {
+        if table.cancelled_attempts.len() >= DEFAULT_MAX_SPILL_ITEMS * 4u64 {
+            table.cancelled_attempts.clear()
+        }
+        let _ = table.cancelled_attempts.insert(attempt_seq)
+    }
+}
+
 priv fn outbound_table_close_all(
     move table: OutboundTable,
     mut core: http.ClientReactorCore,
     now_ns: u64,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
-    let OutboundTable { metas: _, phases, free: _, ticket_to_idx: _ } = move table
+    let OutboundTable {
+        metas: _,
+        phases,
+        free: _,
+        ticket_to_idx: _,
+        attempt_to_idx: _,
+        cancelled_attempts: _,
+    } = move table
     for ph in move phases {
         match move ph {
             OutboundPhase.Empty | OutboundPhase.Opening { .. } => ()
@@ -171,41 +284,61 @@ priv fn outbound_table_close_all(
     }
 }
 
+priv fn outbound_drain_outbox_reclaim(mut outbox: Vec<InboundEvent>, budget: GlobalQueueBudget) {
+    let leftover = std.mem.replace<Vec<InboundEvent>>(mut outbox, [])
+    for ev in move leftover {
+        inbound_event_reclaim_budget(move ev, budget)
+    }
+}
+
 priv fn outbound_push_event(
     ch: std.sync.Channel<InboundEvent>,
     mut outbox: Vec<InboundEvent>,
     move event: InboundEvent,
+    budget: GlobalQueueBudget,
     metrics: Metrics,
     mut sent_any: bool,
-) {
+) -> bool {
     if outbox.len() == 0u64 {
         match ch.try_send(move event) {
-            .Ok(()) => { sent_any = true }
+            .Ok(()) => {
+                sent_any = true
+                true
+            }
             .Err(err) => match move err {
                 .Full { item } => {
                     metrics.on_channel_spill()
                     outbox.push(move item)
+                    true
                 }
-                .Closed { item: _ } => ()
+                .Closed { item } => {
+                    inbound_event_reclaim_budget(move item, budget)
+                    false
+                }
             }
         }
     } else {
         outbox.push(move event)
+        true
     }
 }
 
 priv fn outbound_flush_outbox(
     ch: std.sync.Channel<InboundEvent>,
     mut outbox: Vec<InboundEvent>,
+    budget: GlobalQueueBudget,
     mut sent_any: bool,
-) {
+) -> bool {
     if outbox.len() == 0u64 {
-        return
+        return true
     }
     let old = std.mem.replace<Vec<InboundEvent>>(mut outbox, [])
     let blocked: bool = false
+    let closed: bool = false
     for ev in move old {
-        if blocked {
+        if closed {
+            inbound_event_reclaim_budget(move ev, budget)
+        } else if blocked {
             outbox.push(move ev)
         } else {
             match ch.try_send(move ev) {
@@ -215,17 +348,67 @@ priv fn outbound_flush_outbox(
                         blocked = true
                         outbox.push(move item)
                     }
-                    .Closed { item: _ } => {
-                        blocked = true
+                    .Closed { item } => {
+                        closed = true
+                        inbound_event_reclaim_budget(move item, budget)
                     }
                 }
             }
         }
     }
+    !closed
 }
 
 priv fn has_http_representation(status: u16) -> bool {
     status >= 200u16 && status != 204u16 && status != 205u16 && status != 304u16
+}
+
+priv fn is_https_url(url: str) -> bool {
+    let b: [u8] = url
+    if b.len() < 8u64 {
+        return false
+    }
+    (b[0] == 104u8 || b[0] == 72u8)
+        && (b[1] == 116u8 || b[1] == 84u8)
+        && (b[2] == 116u8 || b[2] == 84u8)
+        && (b[3] == 112u8 || b[3] == 80u8)
+        && (b[4] == 115u8 || b[4] == 83u8)
+        && b[5] == 58u8
+        && b[6] == 47u8
+        && b[7] == 47u8
+}
+
+priv fn outbound_resolve_roots_for_url(
+    mut cached_roots: Option<std.sync.Shared<tls.TrustStore>>,
+    method: http.Method,
+    url: str,
+) -> Option<tls.TrustStore> needs { std.sys.TlsRoots } fails { http.ClientError } {
+    if !is_https_url(url) {
+        return .None
+    }
+    if cached_roots is .Some(shared) {
+        let cloned = std.sync.Shared.with<tls.TrustStore, tls.TrustStore>(shared) { store => store.clone() }
+        return .Some(move cloned)
+    }
+    let loaded: tls.TrustStore = try {
+        tls.TrustStore.system()?
+    } catch {
+        err => fail http.ClientError.Request {
+            method,
+            url: url.clone(),
+            kind: http.RequestError.Tls {
+                kind: http.TlsErrorKind.Handshake,
+                detail: std.text.show(err),
+            },
+        }
+    }
+    let cloned = loaded.clone()
+    let prev = std.mem.replace<Option<std.sync.Shared<tls.TrustStore>>>(
+        mut cached_roots,
+        .Some(std.sync.Shared.new<tls.TrustStore>(move loaded)),
+    )
+    release_optional_roots(move prev)
+    .Some(move cloned)
 }
 
 priv fn outbound_build_client_request(
@@ -252,38 +435,306 @@ priv fn outbound_build_client_request(
     move req
 }
 
+priv fn outbound_handle_reactor_event(
+    move ev: http.ReactorEvent,
+    mut core: http.ClientReactorCore,
+    mut table: OutboundTable,
+    budget: GlobalQueueBudget,
+    metrics: Metrics,
+    ev_ch: std.sync.Channel<InboundEvent>,
+    mut outbox: Vec<InboundEvent>,
+    dispatch_ns: u64,
+    mut sent_any: bool,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    match move ev {
+        http.ReactorEvent.Opened { slot: eslot, gen: egen, response } => {
+            let tkey = ticket_key_raw(eslot, egen)
+            let ticket = http.ReactorTicket { slot: eslot, gen: egen }
+            let (status, headers, body) = http.OpenedResponse.into_parts(move response)
+            strip_hop_by_hop_headers(mut headers)
+            let .Some(idx) = table.ticket_to_idx.get_cloned(tkey) else {
+                let _ = core.submit_close(move body, true, dispatch_ns)
+                return true
+            }
+            let meta = table.metas[idx]
+            let has_body = has_http_representation(status) && !(meta.method is http.Method.Head)
+            if !has_body {
+                let _ = table.ticket_to_idx.remove(tkey)
+                let _ = table.attempt_to_idx.remove(meta.attempt_seq)
+                let _ = core.submit_close(move body, false, dispatch_ns)
+                outbound_table_put_phase(mut table, mut core, idx, OutboundPhase.Empty, dispatch_ns)
+                table.free.push(idx)
+                return outbound_push_event(
+                    ev_ch,
+                    mut outbox,
+                    InboundEvent.Opened {
+                        conn: meta.conn,
+                        attempt_seq: meta.attempt_seq,
+                        ticket,
+                        status,
+                        headers: move headers,
+                        has_body: false,
+                        pre_read_credit: 0u64,
+                    },
+                    budget,
+                    metrics,
+                    mut sent_any,
+                )
+            }
+
+            // Fast-path TTFT optimization: on clean 2xx responses, pre-issue one budget-guarded
+            // read immediately ONLY when global headroom leaves >= 16 KiB margin for concurrent
+            // response-head commits so speculative pre-reads never starve pre-commit headers.
+            let pre_credit: u64 = 0u64
+            let read_failed: Option<http.ClientError> = .None
+            if status >= 200u16 && status < 300u16 && meta.initial_read_bytes > 0u64 {
+                let head_margin: u64 = 16_384u64
+                if budget.available() >= meta.initial_read_bytes + head_margin {
+                    let floor = if meta.initial_read_bytes < 1_024u64 {
+                        meta.initial_read_bytes
+                    } else {
+                        1_024u64
+                    }
+                    let granted = budget.try_reserve_up_to(meta.initial_read_bytes, floor)
+                    if granted > 0u64 {
+                        match core.submit_read(body, granted, dispatch_ns) {
+                            .Ok(()) => { pre_credit = granted }
+                            .Err(rerr) => {
+                                budget.release_bytes(granted)
+                                read_failed = .Some(move rerr)
+                            }
+                        }
+                    }
+                }
+            }
+            if read_failed is .Some(rerr) {
+                let _ = table.ticket_to_idx.remove(tkey)
+                let _ = table.attempt_to_idx.remove(meta.attempt_seq)
+                let _ = core.submit_close(move body, true, dispatch_ns)
+                outbound_table_put_phase(mut table, mut core, idx, OutboundPhase.Empty, dispatch_ns)
+                table.free.push(idx)
+                let ok1 = outbound_push_event(
+                    ev_ch,
+                    mut outbox,
+                    InboundEvent.Opened {
+                        conn: meta.conn,
+                        attempt_seq: meta.attempt_seq,
+                        ticket,
+                        status,
+                        headers: move headers,
+                        has_body: true,
+                        pre_read_credit: 0u64,
+                    },
+                    budget,
+                    metrics,
+                    mut sent_any,
+                )
+                if !ok1 { return false }
+                return outbound_push_event(
+                    ev_ch,
+                    mut outbox,
+                    InboundEvent.ReadFailed {
+                        conn: meta.conn,
+                        attempt_seq: meta.attempt_seq,
+                        ticket,
+                        err: move rerr,
+                    },
+                    budget,
+                    metrics,
+                    mut sent_any,
+                )
+            }
+            outbound_table_put_phase(
+                mut table,
+                mut core,
+                idx,
+                OutboundPhase.Streaming { ticket, body },
+                dispatch_ns,
+            )
+            outbound_push_event(
+                ev_ch,
+                mut outbox,
+                InboundEvent.Opened {
+                    conn: meta.conn,
+                    attempt_seq: meta.attempt_seq,
+                    ticket,
+                    status,
+                    headers: move headers,
+                    has_body: true,
+                    pre_read_credit: pre_credit,
+                },
+                budget,
+                metrics,
+                mut sent_any,
+            )
+        }
+        http.ReactorEvent.OpenFailed { slot: eslot, gen: egen, err, retryable_stale: _ } => {
+            let tkey = ticket_key_raw(eslot, egen)
+            let ticket = http.ReactorTicket { slot: eslot, gen: egen }
+            if table.ticket_to_idx.remove(tkey) is .Some(idx) {
+                let meta = table.metas[idx]
+                let _ = table.attempt_to_idx.remove(meta.attempt_seq)
+                outbound_table_put_phase(mut table, mut core, idx, OutboundPhase.Empty, dispatch_ns)
+                table.free.push(idx)
+                return outbound_push_event(
+                    ev_ch,
+                    mut outbox,
+                    InboundEvent.OpenFailed {
+                        conn: meta.conn,
+                        attempt_seq: meta.attempt_seq,
+                        ticket,
+                        err: move err,
+                    },
+                    budget,
+                    metrics,
+                    mut sent_any,
+                )
+            }
+            true
+        }
+        http.ReactorEvent.ReadDone { slot: eslot, gen: egen, chunk } => {
+            let tkey = ticket_key_raw(eslot, egen)
+            let ticket = http.ReactorTicket { slot: eslot, gen: egen }
+            let .Some(idx) = table.ticket_to_idx.get_cloned(tkey) else { return true }
+            let meta = table.metas[idx]
+            let http.ClientBodyChunk { data, done } = move chunk
+            if done {
+                let _ = table.ticket_to_idx.remove(tkey)
+                let _ = table.attempt_to_idx.remove(meta.attempt_seq)
+                let ph = outbound_table_take_phase(mut table, idx)
+                match move ph {
+                    OutboundPhase.Streaming { ticket: _, body } => {
+                        let _ = core.submit_close(move body, false, dispatch_ns)
+                    }
+                    OutboundPhase.Empty | OutboundPhase.Opening { .. } => ()
+                }
+                table.free.push(idx)
+            }
+            outbound_push_event(
+                ev_ch,
+                mut outbox,
+                InboundEvent.Chunk {
+                    conn: meta.conn,
+                    attempt_seq: meta.attempt_seq,
+                    ticket,
+                    data: move data,
+                    done,
+                },
+                budget,
+                metrics,
+                mut sent_any,
+            )
+        }
+        http.ReactorEvent.ReadFailed { slot: eslot, gen: egen, err } => {
+            let tkey = ticket_key_raw(eslot, egen)
+            let ticket = http.ReactorTicket { slot: eslot, gen: egen }
+            if table.ticket_to_idx.remove(tkey) is .Some(idx) {
+                let meta = table.metas[idx]
+                let _ = table.attempt_to_idx.remove(meta.attempt_seq)
+                let ph = outbound_table_take_phase(mut table, idx)
+                match move ph {
+                    OutboundPhase.Streaming { ticket: _, body } => {
+                        let _ = core.submit_close(move body, true, dispatch_ns)
+                    }
+                    OutboundPhase.Empty | OutboundPhase.Opening { .. } => ()
+                }
+                table.free.push(idx)
+                return outbound_push_event(
+                    ev_ch,
+                    mut outbox,
+                    InboundEvent.ReadFailed {
+                        conn: meta.conn,
+                        attempt_seq: meta.attempt_seq,
+                        ticket,
+                        err: move err,
+                    },
+                    budget,
+                    metrics,
+                    mut sent_any,
+                )
+            }
+            true
+        }
+        http.ReactorEvent.Closed { .. } => true
+    }
+}
+
+priv fn shard_stop_is_set(flag: std.sync.Shared<std.sync.Atomic<bool>>) -> bool {
+    std.sync.Shared.with<std.sync.Atomic<bool>, bool>(flag) { a => a.load(std.sync.Ordering.Acquire) }
+}
+
+priv fn shard_stop_signal(flag: std.sync.Shared<std.sync.Atomic<bool>>) {
+    std.sync.Shared.with<std.sync.Atomic<bool>, ()>(flag) { a => a.store(true, std.sync.Ordering.Release) }
+}
+
 priv fn run_outbound_loop(
     config: TransportConfig,
     budget: GlobalQueueBudget,
     metrics: Metrics,
+    handle: Handle,
+    shard_stop: std.sync.Shared<std.sync.Atomic<bool>>,
     cmd_ch: std.sync.Channel<OutboundCmd>,
     ev_ch: std.sync.Channel<InboundEvent>,
-    out_waker_ch: std.sync.Channel<std.sys.Waker>,
-    in_waker_ch: std.sync.Channel<std.sys.Waker>,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } fails { std.sys.IoError } {
+    out_init_ch: std.sync.Channel<Result<std.sys.Waker, std.sys.IoError>>,
+    in_init_ch: std.sync.Channel<Result<std.sys.Waker, std.sys.IoError>>,
+    move initial_roots: Option<std.sync.Shared<tls.TrustStore>>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { std.sys.IoError } {
+    let cached_roots: Option<std.sync.Shared<tls.TrustStore>> = move initial_roots
+    defer release_optional_roots(move cached_roots)
+
+    let sent_out_init: bool = false
+    defer {
+        if !sent_out_init {
+            send_init_result(
+                out_init_ch,
+                Result<std.sys.Waker, std.sys.IoError>.Err(
+                    std.sys.io(std.sys.IoKind.Invalid, "outbound shard exited before completing handshake"),
+                ),
+            )
+        }
+        shard_stop_signal(shard_stop)
+    }
+
     let client_cfg = config.to_client_reactor_config()
-    let core = http.ClientReactorCore.open(client_cfg)?
-    let out_waker = try {
-        core.waker(std.sys.WAKE_TOKEN)?
-    } catch {
-        err => {
+    let core = match (try http.ClientReactorCore.open(client_cfg)) {
+        .Ok(c) => move c
+        .Err(err) => {
+            sent_out_init = true
+            send_init_result(
+                out_init_ch,
+                Result<std.sys.Waker, std.sys.IoError>.Err(std.sys.IoError { kind: err.kind, path: err.path.clone() }),
+            )
+            fail err
+        }
+    }
+    let out_waker = match (try core.waker(std.sys.WAKE_TOKEN)) {
+        .Ok(w) => move w
+        .Err(err) => {
+            sent_out_init = true
+            send_init_result(
+                out_init_ch,
+                Result<std.sys.Waker, std.sys.IoError>.Err(std.sys.IoError { kind: err.kind, path: err.path.clone() }),
+            )
             core.shutdown()
             fail err
         }
     }
-    match out_waker_ch.try_send(out_waker.share()) {
-        .Ok(()) => ()
-        .Err(err) => match move err {
-            .Full { item } | .Closed { item } => std.sys.Waker.release(move item)
-        }
-    }
+    sent_out_init = true
+    send_init_result(out_init_ch, Result<std.sys.Waker, std.sys.IoError>.Ok(out_waker.share()))
     std.sys.Waker.release(move out_waker)
 
-    let .Ok(in_waker) = (try in_waker_ch.recv()) else {
-        core.shutdown()
-        return
+    let in_waker = match (try in_init_ch.recv()) {
+        .Ok(.Ok(w)) => move w
+        .Ok(.Err(_)) | .Err(_) => {
+            core.shutdown()
+            return
+        }
     }
-    defer std.sys.Waker.release(move in_waker)
+    defer {
+        shard_stop_signal(shard_stop)
+        in_waker.wake()
+        std.sys.Waker.release(move in_waker)
+    }
 
     let table = outbound_table_new()
     let outbox: Vec<InboundEvent> = []
@@ -291,24 +742,34 @@ priv fn run_outbound_loop(
     let loop_err: Option<std.sys.IoError> = .None
 
     while running {
+        if shard_stop_is_set(shard_stop) || handle.is_stopping() {
+            break
+        }
         let now_ns = std.sys.Clock.now()
         let sent_any: bool = false
 
         // 1. Flush any previously spilled outbound->inbound events first.
-        outbound_flush_outbox(ev_ch, mut outbox, mut sent_any)
+        if !outbound_flush_outbox(ev_ch, mut outbox, budget, mut sent_any) {
+            running = false
+            break
+        }
 
-        // 2. Drain inbound->outbound commands from lock-free ring channel.
-        loop {
+        // 2. Drain inbound->outbound commands (bounded by spill cap so outbox cannot grow unbounded).
+        while running && outbox.len() < DEFAULT_MAX_SPILL_ITEMS {
+            if shard_stop_is_set(shard_stop) {
+                running = false
+                break
+            }
             match cmd_ch.try_recv() {
                 .Ok(cmd) => match move cmd {
-                    OutboundCmd.Shutdown => {
-                        running = false
-                        break
-                    }
                     OutboundCmd.Open { conn, attempt_seq, method, url, headers, body, timeout, initial_read_bytes } => {
+                        if table.cancelled_attempts.remove(attempt_seq) {
+                            continue
+                        }
                         let req = outbound_build_client_request(method, url, headers, body, timeout)
                         let prep_res: Result<http.PreparedOpen, http.ClientError> = try {
-                            Result.Ok(client_cfg.resolve_request(move req, .None)?)
+                            let roots_opt = outbound_resolve_roots_for_url(mut cached_roots, method, url)?
+                            Result.Ok(client_cfg.resolve_request(move req, move roots_opt)?)
                         } catch {
                             err => Result.Err(err)
                         }
@@ -316,29 +777,30 @@ priv fn run_outbound_loop(
                             .Ok(prep) => {
                                 let ticket = core.submit_open(move prep, now_ns)
                                 if ticket.gen == 0u32 {
-                                    // Synchronous open failure (e.g. policy refusal / slot exhaustion).
+                                    // Synchronous open failure (slot/policy refusal): extract the
+                                    // zero-gen failure while preserving EVERY unrelated completion!
                                     let sync_err: Option<http.ClientError> = .None
                                     let sync_evs = core.take_events()
-                                    let kept_evs: Vec<http.ReactorEvent> = Vec.new_linear<http.ReactorEvent>()
                                     for ev in move sync_evs {
                                         match move ev {
                                             http.ReactorEvent.OpenFailed { slot: 0u32, gen: 0u32, err, retryable_stale: _ } if sync_err is .None => {
                                                 sync_err = .Some(move err)
                                             }
-                                            other => kept_evs.push_linear(move other)
-                                        }
-                                    }
-                                    // Re-process any unrelated synchronous events below via a fallback error.
-                                    for ev in move kept_evs {
-                                        match move ev {
-                                            http.ReactorEvent.Opened { slot: _, gen: _, response } => {
-                                                let (_, _, bh) = http.OpenedResponse.into_parts(move response)
-                                                let _ = core.submit_close(move bh, true, now_ns)
+                                            other => {
+                                                if !outbound_handle_reactor_event(
+                                                    move other,
+                                                    mut core,
+                                                    mut table,
+                                                    budget,
+                                                    metrics,
+                                                    ev_ch,
+                                                    mut outbox,
+                                                    now_ns,
+                                                    mut sent_any,
+                                                ) {
+                                                    running = false
+                                                }
                                             }
-                                            http.ReactorEvent.OpenFailed { .. }
-                                                | http.ReactorEvent.ReadDone { .. }
-                                                | http.ReactorEvent.ReadFailed { .. }
-                                                | http.ReactorEvent.Closed { .. } => ()
                                         }
                                     }
                                     let final_err = sync_err ?? http.ClientError.Request {
@@ -346,20 +808,23 @@ priv fn run_outbound_loop(
                                         url: "",
                                         kind: http.RequestError.Connect { detail: "client reactor open rejected" },
                                     }
-                                    outbound_push_event(
+                                    if !outbound_push_event(
                                         ev_ch,
                                         mut outbox,
                                         InboundEvent.OpenFailed { conn, attempt_seq, ticket, err: move final_err },
+                                        budget,
                                         metrics,
                                         mut sent_any,
-                                    )
+                                    ) {
+                                        running = false
+                                    }
                                 } else {
                                     let meta = OutboundMeta { conn, attempt_seq, method, initial_read_bytes }
                                     outbound_table_alloc(mut table, mut core, ticket, meta, now_ns)
                                 }
                             }
                             .Err(err) => {
-                                outbound_push_event(
+                                if !outbound_push_event(
                                     ev_ch,
                                     mut outbox,
                                     InboundEvent.OpenFailed {
@@ -368,9 +833,12 @@ priv fn run_outbound_loop(
                                         ticket: http.ReactorTicket { slot: 0u32, gen: 0u32 },
                                         err: move err,
                                     },
+                                    budget,
                                     metrics,
                                     mut sent_any,
-                                )
+                                ) {
+                                    running = false
+                                }
                             }
                         }
                     }
@@ -395,9 +863,10 @@ priv fn run_outbound_loop(
                                             .Err(err) => {
                                                 let _ = table.ticket_to_idx.remove(tkey)
                                                 let meta = table.metas[idx]
+                                                let _ = table.attempt_to_idx.remove(meta.attempt_seq)
                                                 let _ = core.submit_close(move body, true, now_ns)
                                                 table.free.push(idx)
-                                                outbound_push_event(
+                                                if !outbound_push_event(
                                                     ev_ch,
                                                     mut outbox,
                                                     InboundEvent.ReadFailed {
@@ -406,9 +875,12 @@ priv fn run_outbound_loop(
                                                         ticket: tk,
                                                         err: move err,
                                                     },
+                                                    budget,
                                                     metrics,
                                                     mut sent_any,
-                                                )
+                                                ) {
+                                                    running = false
+                                                }
                                             }
                                         }
                                     } else {
@@ -425,28 +897,14 @@ priv fn run_outbound_loop(
                             }
                         }
                     }
-                    OutboundCmd.Cancel { ticket } => {
-                        let tkey = ticket_key(ticket)
-                        if table.ticket_to_idx.remove(tkey) is .Some(idx) {
-                            let phase = outbound_table_take_phase(mut table, idx)
-                            match move phase {
-                                OutboundPhase.Empty => ()
-                                OutboundPhase.Opening { ticket: tk } => {
-                                    let _ = core.submit_cancel(tk, now_ns)
-                                    table.free.push(idx)
-                                }
-                                OutboundPhase.Streaming { ticket: _, body } => {
-                                    let _ = core.submit_close(move body, true, now_ns)
-                                    table.free.push(idx)
-                                }
-                            }
-                        } else {
-                            let _ = core.submit_cancel(ticket, now_ns)
-                        }
+                    OutboundCmd.CancelAttempt { conn: _, attempt_seq, ticket } => {
+                        outbound_table_cancel_attempt(mut table, mut core, attempt_seq, ticket, now_ns)
                     }
                     OutboundCmd.Close { ticket, abort } => {
                         let tkey = ticket_key(ticket)
                         if table.ticket_to_idx.remove(tkey) is .Some(idx) {
+                            let meta = table.metas[idx]
+                            let _ = table.attempt_to_idx.remove(meta.attempt_seq)
                             let phase = outbound_table_take_phase(mut table, idx)
                             match move phase {
                                 OutboundPhase.Empty => ()
@@ -469,210 +927,28 @@ priv fn run_outbound_loop(
                 }
             }
         }
-        if !running {
+        if !running || shard_stop_is_set(shard_stop) {
             break
         }
 
-        // 3. Dispatch socket/timer readiness and drain all completion events (including immediate
-        //    first-packet body reads triggered right after 2xx Opened).
+        // 3. Dispatch socket/timer readiness and drain all completion events.
         let dispatch_ns = std.sys.Clock.now()
         core.dispatch_ready(dispatch_ns)
-        while core.has_events() {
+        while running && core.has_events() {
             let events = core.take_events()
             for ev in move events {
-                match move ev {
-                    http.ReactorEvent.Opened { slot: eslot, gen: egen, response } => {
-                        let tkey = ticket_key_raw(eslot, egen)
-                        let ticket = http.ReactorTicket { slot: eslot, gen: egen }
-                        let (status, headers, body) = http.OpenedResponse.into_parts(move response)
-                        strip_hop_by_hop_headers(mut headers)
-                        let .Some(idx) = table.ticket_to_idx.get_cloned(tkey) else {
-                            let _ = core.submit_close(move body, true, dispatch_ns)
-                            continue
-                        }
-                        let meta = table.metas[idx]
-                        let has_body = has_http_representation(status) && !(meta.method is http.Method.Head)
-                        if !has_body {
-                            let _ = table.ticket_to_idx.remove(tkey)
-                            let _ = core.submit_close(move body, false, dispatch_ns)
-                            outbound_table_put_phase(mut table, mut core, idx, OutboundPhase.Empty, dispatch_ns)
-                            table.free.push(idx)
-                            outbound_push_event(
-                                ev_ch,
-                                mut outbox,
-                                InboundEvent.Opened {
-                                    conn: meta.conn,
-                                    attempt_seq: meta.attempt_seq,
-                                    ticket,
-                                    status,
-                                    headers: move headers,
-                                    has_body: false,
-                                    pre_read_credit: 0u64,
-                                },
-                                metrics,
-                                mut sent_any,
-                            )
-                        } else {
-                            // Fast-path TTFT optimization: on clean 2xx responses, pre-issue one
-                            // budget-guarded read immediately so first-packet SSE chunks ship in
-                            // the exact same wakeup batch as OpenedHead.
-                            let pre_credit: u64 = 0u64
-                            let read_failed: Option<http.ClientError> = .None
-                            if status >= 200u16 && status < 300u16 && meta.initial_read_bytes > 0u64 {
-                                let floor = if meta.initial_read_bytes < 1_024u64 {
-                                    meta.initial_read_bytes
-                                } else {
-                                    1_024u64
-                                }
-                                let granted = budget.try_reserve_up_to(meta.initial_read_bytes, floor)
-                                if granted > 0u64 {
-                                    match core.submit_read(body, granted, dispatch_ns) {
-                                        .Ok(()) => { pre_credit = granted }
-                                        .Err(rerr) => {
-                                            budget.release_bytes(granted)
-                                            read_failed = .Some(move rerr)
-                                        }
-                                    }
-                                }
-                            }
-                            if read_failed is .Some(rerr) {
-                                let _ = table.ticket_to_idx.remove(tkey)
-                                let _ = core.submit_close(move body, true, dispatch_ns)
-                                outbound_table_put_phase(mut table, mut core, idx, OutboundPhase.Empty, dispatch_ns)
-                                table.free.push(idx)
-                                outbound_push_event(
-                                    ev_ch,
-                                    mut outbox,
-                                    InboundEvent.Opened {
-                                        conn: meta.conn,
-                                        attempt_seq: meta.attempt_seq,
-                                        ticket,
-                                        status,
-                                        headers: move headers,
-                                        has_body: true,
-                                        pre_read_credit: 0u64,
-                                    },
-                                    metrics,
-                                    mut sent_any,
-                                )
-                                outbound_push_event(
-                                    ev_ch,
-                                    mut outbox,
-                                    InboundEvent.ReadFailed {
-                                        conn: meta.conn,
-                                        attempt_seq: meta.attempt_seq,
-                                        ticket,
-                                        err: move rerr,
-                                    },
-                                    metrics,
-                                    mut sent_any,
-                                )
-                            } else {
-                                outbound_table_put_phase(
-                                    mut table,
-                                    mut core,
-                                    idx,
-                                    OutboundPhase.Streaming { ticket, body },
-                                    dispatch_ns,
-                                )
-                                outbound_push_event(
-                                    ev_ch,
-                                    mut outbox,
-                                    InboundEvent.Opened {
-                                        conn: meta.conn,
-                                        attempt_seq: meta.attempt_seq,
-                                        ticket,
-                                        status,
-                                        headers: move headers,
-                                        has_body: true,
-                                        pre_read_credit: pre_credit,
-                                    },
-                                    metrics,
-                                    mut sent_any,
-                                )
-                            }
-                        }
-                    }
-                    http.ReactorEvent.OpenFailed { slot: eslot, gen: egen, err, retryable_stale: _ } => {
-                        let tkey = ticket_key_raw(eslot, egen)
-                        let ticket = http.ReactorTicket { slot: eslot, gen: egen }
-                        if table.ticket_to_idx.remove(tkey) is .Some(idx) {
-                            let meta = table.metas[idx]
-                            outbound_table_put_phase(mut table, mut core, idx, OutboundPhase.Empty, dispatch_ns)
-                            table.free.push(idx)
-                            outbound_push_event(
-                                ev_ch,
-                                mut outbox,
-                                InboundEvent.OpenFailed {
-                                    conn: meta.conn,
-                                    attempt_seq: meta.attempt_seq,
-                                    ticket,
-                                    err: move err,
-                                },
-                                metrics,
-                                mut sent_any,
-                            )
-                        }
-                    }
-                    http.ReactorEvent.ReadDone { slot: eslot, gen: egen, chunk } => {
-                        let tkey = ticket_key_raw(eslot, egen)
-                        let ticket = http.ReactorTicket { slot: eslot, gen: egen }
-                        let .Some(idx) = table.ticket_to_idx.get_cloned(tkey) else { continue }
-                        let meta = table.metas[idx]
-                        let http.ClientBodyChunk { data, done } = move chunk
-                        if done {
-                            let _ = table.ticket_to_idx.remove(tkey)
-                            let ph = outbound_table_take_phase(mut table, idx)
-                            match move ph {
-                                OutboundPhase.Streaming { ticket: _, body } => {
-                                    let _ = core.submit_close(move body, false, dispatch_ns)
-                                }
-                                OutboundPhase.Empty | OutboundPhase.Opening { .. } => ()
-                            }
-                            table.free.push(idx)
-                        }
-                        outbound_push_event(
-                            ev_ch,
-                            mut outbox,
-                            InboundEvent.Chunk {
-                                conn: meta.conn,
-                                attempt_seq: meta.attempt_seq,
-                                ticket,
-                                data: move data,
-                                done,
-                            },
-                            metrics,
-                            mut sent_any,
-                        )
-                    }
-                    http.ReactorEvent.ReadFailed { slot: eslot, gen: egen, err } => {
-                        let tkey = ticket_key_raw(eslot, egen)
-                        let ticket = http.ReactorTicket { slot: eslot, gen: egen }
-                        if table.ticket_to_idx.remove(tkey) is .Some(idx) {
-                            let meta = table.metas[idx]
-                            let ph = outbound_table_take_phase(mut table, idx)
-                            match move ph {
-                                OutboundPhase.Streaming { ticket: _, body } => {
-                                    let _ = core.submit_close(move body, true, dispatch_ns)
-                                }
-                                OutboundPhase.Empty | OutboundPhase.Opening { .. } => ()
-                            }
-                            table.free.push(idx)
-                            outbound_push_event(
-                                ev_ch,
-                                mut outbox,
-                                InboundEvent.ReadFailed {
-                                    conn: meta.conn,
-                                    attempt_seq: meta.attempt_seq,
-                                    ticket,
-                                    err: move err,
-                                },
-                                metrics,
-                                mut sent_any,
-                            )
-                        }
-                    }
-                    http.ReactorEvent.Closed { .. } => ()
+                if !outbound_handle_reactor_event(
+                    move ev,
+                    mut core,
+                    mut table,
+                    budget,
+                    metrics,
+                    ev_ch,
+                    mut outbox,
+                    dispatch_ns,
+                    mut sent_any,
+                ) {
+                    running = false
                 }
             }
         }
@@ -680,6 +956,9 @@ priv fn run_outbound_loop(
         // 4. Coalesced single wakeup to inbound reactor if any events were pushed.
         if sent_any {
             in_waker.wake()
+        }
+        if !running || shard_stop_is_set(shard_stop) || handle.is_stopping() {
+            break
         }
 
         // 5. Block on outbound Poller until socket readiness, timer expiry, or inbound Waker.
@@ -709,6 +988,7 @@ priv fn run_outbound_loop(
         }
     }
 
+    outbound_drain_outbox_reclaim(mut outbox, budget)
     metrics.add_upstream_pool_stats(core.dials(), core.reuses())
     outbound_table_close_all(move table, mut core, std.sys.Clock.now())
     core.shutdown()
@@ -724,9 +1004,10 @@ priv fn run_outbound_loop(
 @derive(Copy, Eq)
 priv enum InboundPhase {
     WaitingHead
+    WaitingHeadBudget
+    ApplyingHead
     CommittingHead
     Streaming
-    ClosingReply
 }
 
 priv struct InboundStream {
@@ -741,6 +1022,9 @@ priv struct InboundStream {
     priv guard: AttemptGuard
     priv lease: StreamQueueLease
     priv phase: InboundPhase
+    priv response_status: u16 = 0u16
+    priv pending_head: Option<http.ResponseHead> = .None
+    priv pending_head_bytes: u64 = 0u64
     priv read_in_flight: bool = false
     priv upstream_eof: bool = false
     priv abort_downstream: bool = false
@@ -836,6 +1120,25 @@ priv fn inbound_send_cmd(mut st: InboundBridgeState, move cmd: OutboundCmd) {
     st.cmd_outbox.push(move cmd)
 }
 
+priv fn inbound_cancel_attempt(mut st: InboundBridgeState, conn: http.ConnId, attempt_seq: u64, ticket: Option<http.ReactorTicket>) {
+    // Drop any unsent Open for this attempt still sitting in the local outbox before sending Cancel.
+    let had_unsent_open: bool = false
+    if st.cmd_outbox.len() > 0u64 {
+        let old = std.mem.replace<Vec<OutboundCmd>>(mut st.cmd_outbox, [])
+        for c in move old {
+            match move c {
+                OutboundCmd.Open { attempt_seq: aseq, .. } if aseq == attempt_seq => {
+                    had_unsent_open = true
+                }
+                other => st.cmd_outbox.push(move other)
+            }
+        }
+    }
+    if !had_unsent_open {
+        inbound_send_cmd(mut st, OutboundCmd.CancelAttempt { conn, attempt_seq, ticket })
+    }
+}
+
 priv fn inbound_drain_cmds_to_channel(
     bridge: InboundBridge,
     cmd_ch: std.sync.Channel<OutboundCmd>,
@@ -889,6 +1192,14 @@ priv fn inbound_drain_cmds_to_channel(
     sent_any
 }
 
+priv fn inbound_initial_read_bytes(config: TransportConfig) -> u64 {
+    let eff = config.effective_read_chunk_bytes()
+    // Leave at least half of per_stream_queue_cap_bytes available for pre-commit response head bytes.
+    let half_cap = config.per_stream_queue_cap_bytes / 2u64
+    let safe_cap = if half_cap > 0u64 { half_cap } else { eff }
+    if eff > safe_cap { safe_cap } else { eff }
+}
+
 priv fn inbound_dispatch_attempt(
     mut st: InboundBridgeState,
     mut stream: InboundStream,
@@ -911,7 +1222,7 @@ priv fn inbound_dispatch_attempt(
             headers: stream.headers.clone(),
             body: stream.body_bytes.clone(),
             timeout: st.config.to_client_timeout(),
-            initial_read_bytes: st.config.effective_read_chunk_bytes(),
+            initial_read_bytes: inbound_initial_read_bytes(st.config),
         },
     )
 }
@@ -973,6 +1284,7 @@ priv fn inbound_handle_event(mut st: InboundBridgeState, move ev: InboundEvent, 
                         let _ = st.streams.put(raw, move stream)
                     } else {
                         stream.lease.release_all(st.budget)
+                        let _ = stream.guard.mark_completed_status(status, perf_ns)
                         st.metrics.on_stream_close(false)
                         st.ready_outcomes.push(http.OffloadResult {
                             conn,
@@ -982,26 +1294,50 @@ priv fn inbound_handle_event(mut st: InboundBridgeState, move ev: InboundEvent, 
                 }
                 FailoverDecision.Commit | FailoverDecision.TerminalError { .. } => {
                     if has_body {
-                        stream.ticket = .Some(ticket)
-                        stream.phase = InboundPhase.CommittingHead
+                        // Strict global ceiling: reserve conservative wire bytes of the SSE head
+                        // BEFORE committing Outcome.Sse downstream.
                         if pre_read_credit > 0u64 {
                             stream.read_in_flight = true
                             stream.lease.in_flight_credit = pre_read_credit
                         }
-                        let sse_cfg = http.SseConfig {
-                            max_queue_bytes: st.config.per_stream_queue_cap_bytes,
-                            heartbeat_ms: 0u64,
-                            write_timeout_ms: st.config.idle_timeout_ms,
+                        let head_bytes = estimate_sse_head_wire_bytes(status, headers)
+                        if head_bytes > stream.lease.cap_bytes || head_bytes > st.budget.limit() {
+                            stream.lease.release_all(st.budget)
+                            inbound_send_cmd(mut st, OutboundCmd.Close { ticket, abort: true })
+                            let _ = stream.guard.mark_completed_status(503u16, perf_ns)
+                            st.metrics.on_stream_close(false)
+                            st.ready_outcomes.push(http.OffloadResult {
+                                conn,
+                                value: http.Outcome.Reply(http.Response.status(503u16)),
+                            })
+                            return
                         }
+                        stream.response_status = status
+                        stream.ticket = .Some(ticket)
                         let head = http.ResponseHead { status, headers: move headers }
-                        st.ready_outcomes.push(http.OffloadResult {
-                            conn,
-                            value: http.Outcome.Sse {
-                                head: move head,
-                                config: sse_cfg,
-                                flight: http.FlightId.new(attempt_seq),
-                            },
-                        })
+                        if stream.lease.reserve_exact_tx(st.budget, head_bytes) {
+                            stream.phase = InboundPhase.CommittingHead
+                            let sse_cfg = http.SseConfig {
+                                max_queue_bytes: st.config.per_stream_queue_cap_bytes,
+                                heartbeat_ms: 0u64,
+                                write_timeout_ms: st.config.idle_timeout_ms,
+                            }
+                            st.ready_outcomes.push(http.OffloadResult {
+                                conn,
+                                value: http.Outcome.Sse {
+                                    head: move head,
+                                    config: sse_cfg,
+                                    flight: http.FlightId.new(attempt_seq),
+                                },
+                            })
+                        } else {
+                            // Transient global saturation: pause pre-commit head admission until
+                            // concurrent slow streams flush bytes back to GlobalQueueBudget.
+                            stream.phase = InboundPhase.WaitingHeadBudget
+                            stream.pending_head = .Some(move head)
+                            stream.pending_head_bytes = head_bytes
+                            st.paused_on_global += 1u64
+                        }
                         inbound_mark_pump(mut st, raw, mut stream)
                         let _ = st.streams.put(raw, move stream)
                     } else {
@@ -1009,11 +1345,11 @@ priv fn inbound_handle_event(mut st: InboundBridgeState, move ev: InboundEvent, 
                             st.budget.release_bytes(pre_read_credit)
                         }
                         stream.lease.release_all(st.budget)
-                        stream.guard.mark_succeeded(perf_ns)
-                        st.metrics.on_stream_close(status >= 200u16 && status < 400u16)
+                        let ok = stream.guard.mark_completed_status(status, perf_ns)
+                        st.metrics.on_stream_close(ok)
                         st.ready_outcomes.push(http.OffloadResult {
                             conn,
-                            value: http.Outcome.Reply(http.Response.status(status)),
+                            value: http.Outcome.Reply(build_bodyless_response(status, headers)),
                         })
                     }
                 }
@@ -1082,7 +1418,18 @@ priv fn inbound_handle_event(mut st: InboundBridgeState, move ev: InboundEvent, 
             }
             stream.read_in_flight = false
             let dlen = data.len()
-            stream.lease.settle_read_arrival(st.budget, dlen)
+            if !stream.lease.settle_read_arrival(st.budget, dlen) {
+                // Strict ceiling violation: abort downstream rather than enqueue unbudgeted bytes.
+                if stream.ticket is .Some(tk) {
+                    inbound_cancel_attempt(mut st, conn, stream.attempt_seq, .Some(tk))
+                    stream.ticket = .None
+                }
+                stream.abort_downstream = true
+                st.pending_chunk_events += 1u64
+                inbound_mark_pump(mut st, raw, mut stream)
+                let _ = st.streams.put(raw, move stream)
+                return
+            }
             if dlen > 0u64 {
                 stream.guard.on_body_byte_sent(perf_ns)
                 st.metrics.add_bytes_forwarded(dlen)
@@ -1104,7 +1451,6 @@ priv fn inbound_handle_event(mut st: InboundBridgeState, move ev: InboundEvent, 
                 return
             }
             stream.read_in_flight = false
-            // Release any unused in-flight credit immediately.
             if stream.lease.in_flight_credit > 0u64 {
                 st.budget.release_bytes(stream.lease.in_flight_credit)
                 stream.lease.in_flight_credit = 0u64
@@ -1187,7 +1533,9 @@ priv layer DualBridgeWorkerLane(bridge: InboundBridge): http.WorkerLane {
 
         let accepted: bool = std.sync.Shared.with<std.sync.Mutex<InboundBridgeState>, bool>(bridge.inner) { m =>
             std.sync.Mutex.with<InboundBridgeState, bool>(m) { mut st =>
-                if st.streams.len() >= st.config.max_conns_per_shard {
+                if st.streams.len() >= st.config.max_conns_per_shard
+                    || st.cmd_outbox.len() >= DEFAULT_MAX_SPILL_ITEMS
+                {
                     return false
                 }
                 let plan = st.routes.resolve(req_target)
@@ -1282,18 +1630,14 @@ priv layer DualBridgeExchange(bridge: InboundBridge): http.Exchange {
                 let raw = meta.conn_id.raw()
                 let .Some(stream) = st.streams.remove(raw) else { return }
                 stream.lease.release_all(st.budget)
-                let was_clean_reply = stream.phase is InboundPhase.ClosingReply
-                if !was_clean_reply {
-                    if stream.ticket is .Some(tk) {
-                        inbound_send_cmd(mut st, OutboundCmd.Cancel { ticket: tk })
-                    }
-                    if reason is http.StreamCloseReason.PeerClosed {
-                        stream.guard.mark_client_disconnected(now_ns)
-                        st.metrics.on_client_disconnect_cancel()
-                    }
+                // Always cancel by (conn, attempt_seq) even when stream.ticket is still .None
+                // (e.g. client disconnected before upstream headers arrived).
+                inbound_cancel_attempt(mut st, stream.conn, stream.attempt_seq, stream.ticket)
+                if reason is http.StreamCloseReason.PeerClosed {
+                    stream.guard.mark_client_disconnected(now_ns)
+                    st.metrics.on_client_disconnect_cancel()
                 }
-                let ok = was_clean_reply && stream.guard.record.outcome is .Some(gw.core.TerminalOutcome.Succeeded)
-                st.metrics.on_stream_close(ok)
+                st.metrics.on_stream_close(false)
             }
         }
     }
@@ -1325,9 +1669,7 @@ priv fn pump_downstream_streams(
                 if stream.phase is InboundPhase.WaitingHead {
                     if !reactor.is_stream_alive(conn) {
                         stream.lease.release_all(st.budget)
-                        if stream.ticket is .Some(tk) {
-                            inbound_send_cmd(mut st, OutboundCmd.Cancel { ticket: tk })
-                        }
+                        inbound_cancel_attempt(mut st, conn, stream.attempt_seq, stream.ticket)
                         st.metrics.on_client_disconnect_cancel()
                         st.metrics.on_stream_close(false)
                         continue
@@ -1336,11 +1678,48 @@ priv fn pump_downstream_streams(
                     continue
                 }
 
-                if stream.phase is InboundPhase.ClosingReply {
-                    stream.lease.release_all(st.budget)
-                    let ok = stream.guard.record.outcome is .Some(gw.core.TerminalOutcome.Succeeded)
-                    st.metrics.on_stream_close(ok)
-                    continue
+                if stream.phase is InboundPhase.WaitingHeadBudget {
+                    if !reactor.is_stream_alive(conn) {
+                        stream.lease.release_all(st.budget)
+                        inbound_cancel_attempt(mut st, conn, stream.attempt_seq, stream.ticket)
+                        st.metrics.on_client_disconnect_cancel()
+                        st.metrics.on_stream_close(false)
+                        continue
+                    }
+                    if stream.lease.reserve_exact_tx(st.budget, stream.pending_head_bytes) {
+                        let head_opt = std.mem.replace<Option<http.ResponseHead>>(mut stream.pending_head, .None)
+                        stream.pending_head_bytes = 0u64
+                        if move head_opt is .Some(head) {
+                            let sse_cfg = http.SseConfig {
+                                max_queue_bytes: st.config.per_stream_queue_cap_bytes,
+                                heartbeat_ms: 0u64,
+                                write_timeout_ms: st.config.idle_timeout_ms,
+                            }
+                            stream.phase = InboundPhase.ApplyingHead
+                            st.ready_outcomes.push(http.OffloadResult {
+                                conn,
+                                value: http.Outcome.Sse {
+                                    head: move head,
+                                    config: sse_cfg,
+                                    flight: http.FlightId.new(stream.attempt_seq),
+                                },
+                            })
+                            inbound_mark_pump(mut st, k, mut stream)
+                            let _ = st.streams.put(k, move stream)
+                            continue
+                        }
+                    } else {
+                        st.paused_on_global += 1u64
+                        inbound_mark_pump(mut st, k, mut stream)
+                        let _ = st.streams.put(k, move stream)
+                        continue
+                    }
+                }
+
+                if stream.phase is InboundPhase.ApplyingHead {
+                    // Outcome.Sse was enqueued during the prior pump; dispatch_exchange_sockets
+                    // just applied it in Step 2 of this turn, so promote to Streaming now.
+                    stream.phase = InboundPhase.Streaming
                 }
 
                 if stream.phase is InboundPhase.CommittingHead {
@@ -1369,9 +1748,7 @@ priv fn pump_downstream_streams(
 
                 if push_dead {
                     stream.lease.release_all(st.budget)
-                    if stream.ticket is .Some(tk) {
-                        inbound_send_cmd(mut st, OutboundCmd.Cancel { ticket: tk })
-                    }
+                    inbound_cancel_attempt(mut st, conn, stream.attempt_seq, stream.ticket)
                     st.metrics.on_client_disconnect_cancel()
                     st.metrics.on_stream_close(false)
                     continue
@@ -1380,14 +1757,20 @@ priv fn pump_downstream_streams(
                 // 2. Reconcile exact Reactor.stream_queued(conn) against GlobalQueueBudget.
                 let .Some(queued) = reactor.stream_queued(conn) else {
                     stream.lease.release_all(st.budget)
-                    if stream.ticket is .Some(tk) {
-                        inbound_send_cmd(mut st, OutboundCmd.Cancel { ticket: tk })
-                    }
+                    inbound_cancel_attempt(mut st, conn, stream.attempt_seq, stream.ticket)
                     st.metrics.on_client_disconnect_cancel()
                     st.metrics.on_stream_close(false)
                     continue
                 }
-                stream.lease.reconcile_downstream_queued(st.budget, queued)
+                if !stream.lease.reconcile_downstream_queued(st.budget, queued) {
+                    // Strict ceiling invariant violated; close immediately so tx_reserved < queued
+                    // can never persist.
+                    let _ = reactor.close_stream_sockets(transport, conn)
+                    stream.lease.release_all(st.budget)
+                    inbound_cancel_attempt(mut st, conn, stream.attempt_seq, stream.ticket)
+                    st.metrics.on_stream_close(false)
+                    continue
+                }
 
                 // 3. Handle post-commit upstream abort or clean EOF drain.
                 if stream.abort_downstream {
@@ -1399,8 +1782,8 @@ priv fn pump_downstream_streams(
                 if stream.upstream_eof && queued == 0u64 {
                     let _ = reactor.close_stream_sockets(transport, conn)
                     stream.lease.release_all(st.budget)
-                    stream.guard.mark_succeeded(perf_ns)
-                    st.metrics.on_stream_close(true)
+                    let ok = stream.guard.mark_completed_status(stream.response_status, perf_ns)
+                    st.metrics.on_stream_close(ok)
                     continue
                 }
 
@@ -1449,18 +1832,41 @@ priv fn run_dual_shard(
     config: TransportConfig,
     routes: RouteTable,
     handle: Handle,
-) needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } fails { std.sys.IoError } {
+    move roots: Option<std.sync.Shared<tls.TrustStore>>,
+) needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { std.sys.IoError } {
     defer std.sys.Net.close_quiet(move listener)
     let lraw = listener.borrow().raw_fd()
+
+    let ev_drain_budget = handle.budget()
+    defer ev_drain_budget.release()
 
     let cmd_ch: std.sync.Channel<OutboundCmd> = std.sync.Channel.new<OutboundCmd>(DEFAULT_CHANNEL_CAPACITY)
     defer cmd_ch.close_drain(|move _: OutboundCmd| {})
     let ev_ch: std.sync.Channel<InboundEvent> = std.sync.Channel.new<InboundEvent>(DEFAULT_CHANNEL_CAPACITY)
-    defer ev_ch.close_drain(|move _: InboundEvent| {})
-    let out_waker_ch: std.sync.Channel<std.sys.Waker> = std.sync.Channel.new<std.sys.Waker>(1u64)
-    defer out_waker_ch.close_drain(|move w: std.sys.Waker| { std.sys.Waker.release(move w) })
-    let in_waker_ch: std.sync.Channel<std.sys.Waker> = std.sync.Channel.new<std.sys.Waker>(1u64)
-    defer in_waker_ch.close_drain(|move w: std.sys.Waker| { std.sys.Waker.release(move w) })
+    defer ev_ch.close_drain(|move ev: InboundEvent| { inbound_event_reclaim_budget(move ev, ev_drain_budget) })
+
+    let out_init_ch: std.sync.Channel<Result<std.sys.Waker, std.sys.IoError>> =
+        std.sync.Channel.new<Result<std.sys.Waker, std.sys.IoError>>(1u64)
+    defer out_init_ch.close_drain(|move r: Result<std.sys.Waker, std.sys.IoError>| { release_init_result(move r) })
+    let in_init_ch: std.sync.Channel<Result<std.sys.Waker, std.sys.IoError>> =
+        std.sync.Channel.new<Result<std.sys.Waker, std.sys.IoError>>(1u64)
+    defer in_init_ch.close_drain(|move r: Result<std.sys.Waker, std.sys.IoError>| { release_init_result(move r) })
+
+    let roots_ch: std.sync.Channel<std.sync.Shared<tls.TrustStore>> =
+        std.sync.Channel.new<std.sync.Shared<tls.TrustStore>>(1u64)
+    defer roots_ch.close_drain(|move s: std.sync.Shared<tls.TrustStore>| { std.sync.Shared.release<tls.TrustStore>(move s) })
+    if move roots is .Some(store) {
+        match roots_ch.try_send(move store) {
+            .Ok(()) => ()
+            .Err(err) => match move err {
+                .Full { item } | .Closed { item } => std.sync.Shared.release<tls.TrustStore>(move item)
+            }
+        }
+    }
+
+    let shard_stop: std.sync.Shared<std.sync.Atomic<bool>> =
+        std.sync.Shared.new<std.sync.Atomic<bool>>(std.sync.Atomic.new<bool>(false))
+    defer std.sync.Shared.release<std.sync.Atomic<bool>>(move shard_stop)
 
     let http_cfg = http.Config {
         idle_ms: config.idle_timeout_ms,
@@ -1473,17 +1879,28 @@ priv fn run_dual_shard(
             let s_cfg = config.clone()
             let s_budget = handle.budget()
             let s_metrics = handle.metrics()
+            let s_handle = handle.share()
+            let s_stop = std.sync.Shared.share<std.sync.Atomic<bool>>(shard_stop)
+            let s_roots: Option<std.sync.Shared<tls.TrustStore>> = match roots_ch.try_recv() {
+                .Ok(r) => .Some(move r)
+                .Err(_) => .None
+            }
             defer s_budget.release()
             defer s_metrics.release()
+            defer s_handle.release()
+            defer std.sync.Shared.release<std.sync.Atomic<bool>>(move s_stop)
             try {
                 run_outbound_loop(
                     s_cfg,
                     s_budget,
                     s_metrics,
+                    s_handle,
+                    s_stop,
                     cmd_ch,
                     ev_ch,
-                    out_waker_ch,
-                    in_waker_ch,
+                    out_init_ch,
+                    in_init_ch,
+                    move s_roots,
                 )?
                 Option<std.sys.IoError>.None
             } catch {
@@ -1492,6 +1909,19 @@ priv fn run_dual_shard(
         }
 
         let in_res: Option<std.sys.IoError> = try {
+            let sent_in_init: bool = false
+            defer {
+                if !sent_in_init {
+                    send_init_result(
+                        in_init_ch,
+                        Result<std.sys.Waker, std.sys.IoError>.Err(
+                            std.sys.io(std.sys.IoKind.Invalid, "inbound shard exited before completing handshake"),
+                        ),
+                    )
+                }
+                shard_stop_signal(shard_stop)
+            }
+
             let budget = handle.budget()
             let metrics = handle.metrics()
             defer budget.release()
@@ -1500,29 +1930,53 @@ priv fn run_dual_shard(
             let bridge = inbound_bridge_new(config, routes, budget, metrics)
             defer bridge.release()
 
-            let reactor = http.Reactor.open(http_cfg, lraw, config.max_conns_per_shard)?
+            let reactor = match (try http.Reactor.open(http_cfg, lraw, config.max_conns_per_shard)) {
+                .Ok(r) => move r
+                .Err(err) => {
+                    sent_in_init = true
+                    send_init_result(
+                        in_init_ch,
+                        Result<std.sys.Waker, std.sys.IoError>.Err(
+                            std.sys.IoError { kind: err.kind, path: err.path.clone() },
+                        ),
+                    )
+                    fail err
+                }
+            }
             let transport = http.SocketTransport { listener: lraw }
             let session = http.ExchangeSession.new()
             defer session.close()
             defer reactor.close_sockets(transport)
 
-            let in_waker = reactor.waker()?
-            handle_add_waker(handle, in_waker.share())
-            match in_waker_ch.try_send(in_waker.share()) {
-                .Ok(()) => ()
-                .Err(err) => match move err {
-                    .Full { item } | .Closed { item } => std.sys.Waker.release(move item)
+            let in_waker = match (try reactor.waker()) {
+                .Ok(w) => move w
+                .Err(err) => {
+                    sent_in_init = true
+                    send_init_result(
+                        in_init_ch,
+                        Result<std.sys.Waker, std.sys.IoError>.Err(
+                            std.sys.IoError { kind: err.kind, path: err.path.clone() },
+                        ),
+                    )
+                    fail err
                 }
             }
+            handle_add_waker(handle, in_waker.share())
+            sent_in_init = true
+            send_init_result(in_init_ch, Result<std.sys.Waker, std.sys.IoError>.Ok(in_waker.share()))
             std.sys.Waker.release(move in_waker)
 
-            let out_waker_opt: Option<std.sys.Waker> = (try out_waker_ch.recv()).ok()
+            let out_waker = match (try out_init_ch.recv()) {
+                .Ok(.Ok(w)) => move w
+                .Ok(.Err(e)) => fail e
+                .Err(_) => fail std.sys.io(std.sys.IoKind.Invalid, "outbound shard handshake channel closed")
+            }
             defer {
-                if move out_waker_opt is .Some(w) {
-                    let _ = cmd_ch.try_send(OutboundCmd.Shutdown)
-                    w.wake()
-                    std.sys.Waker.release(move w)
-                }
+                // Guaranteed non-blocking shutdown: flip atomic stop flag and wake outbound Poller
+                // directly — never depends on cmd_ch capacity!
+                shard_stop_signal(shard_stop)
+                out_waker.wake()
+                std.sys.Waker.release(move out_waker)
             }
 
             let date_cache = http.DateCache.new()
@@ -1537,7 +1991,7 @@ priv fn run_dual_shard(
                 defer http.WorkerLane.release_reactor(rid)
 
                 while !reactor.is_drained() && !std.tasks.scope_cancelled() {
-                    if handle.is_stopping() && !reactor.is_draining() {
+                    if (handle.is_stopping() || shard_stop_is_set(shard_stop)) && !reactor.is_draining() {
                         let stop_ms = std.sys.Clock.now() / 1_000_000u64
                         reactor.begin_drain_sockets(transport, stop_ms, 500u64)
                     }
@@ -1586,9 +2040,7 @@ priv fn run_dual_shard(
 
                     // Step 4: Flush outbound commands outside the mutex and ring out_waker ONCE per batch.
                     if inbound_drain_cmds_to_channel(bridge, cmd_ch, metrics) {
-                        if out_waker_opt is .Some(ow) {
-                            ow.wake()
-                        }
+                        out_waker.wake()
                     }
                 }
             }
@@ -1598,10 +2050,12 @@ priv fn run_dual_shard(
             rc => Option<std.sys.IoError>.Some(std.sys.io(std.sys.IoKind.Invalid, std.text.show(rc)))
         }
 
-        let _ = cmd_ch.try_send(OutboundCmd.Shutdown)
+        shard_stop_signal(shard_stop)
         let o_res = match std.tasks.Task.join<Option<std.sys.IoError>, std.tasks.NoError>(move t_out) {
             .Ok(v) => v
-            .Err { .. } => Option<std.sys.IoError>.None
+            .Err { .. } => Option<std.sys.IoError>.Some(
+                std.sys.io(std.sys.IoKind.Invalid, "outbound shard task terminated abnormally"),
+            )
         }
         (in_res, o_res)
     }
@@ -1616,22 +2070,40 @@ priv fn run_dual_shard(
 
 /// Candidate B production-grade sharded dual-reactor streaming proxy server.
 /// Each shard pairs an `SO_REUSEPORT` `http.Reactor` (bound with `http.listen_reuseport_on`) with
-/// a dedicated `http.ClientReactorCore` over bounded channels and explicit `Waker`s.
+/// a dedicated `http.ClientReactorCore` over bounded channels, explicit `Waker`s, and atomic stop flags.
 pub linear struct DualReactorServer {
     priv listeners: Vec<std.os.Fd>
     priv config: TransportConfig
     priv routes: RouteTable
     priv handle: Handle
+    priv roots: Option<std.sync.Shared<tls.TrustStore>>
 }
 
-/// Binds `config.shards` `SO_REUSEPORT` TCP listeners on `addr:port` using `http.listen_reuseport_on`.
+/// Binds `config.shards` `SO_REUSEPORT` TCP listeners on `addr:port` using `http.listen_reuseport_on`,
+/// lazily loading system TLS roots via `std.sys.TlsRoots` on outbound `https://` requests.
 pub fn DualReactorServer.bind(
     addr: u32,
     port: u16,
     config: TransportConfig,
     routes: RouteTable,
 ) -> (DualReactorServer, Handle) needs { std.sys.Net } fails { std.sys.IoError, gw.core.InvalidPolicyError } {
-    config.validate()?
+    DualReactorServer.bind_with_roots(addr, port, config, routes, .None)?
+}
+
+/// Binds `config.shards` `SO_REUSEPORT` TCP listeners on `addr:port` with an explicit optional
+/// shared `tls.TrustStore` for outbound HTTPS upstreams (falls back to system roots when `.None`).
+pub fn DualReactorServer.bind_with_roots(
+    addr: u32,
+    port: u16,
+    config: TransportConfig,
+    routes: RouteTable,
+    move roots: Option<std.sync.Shared<tls.TrustStore>>,
+) -> (DualReactorServer, Handle) needs { std.sys.Net } fails { std.sys.IoError, gw.core.InvalidPolicyError } {
+    let held_roots: Option<std.sync.Shared<tls.TrustStore>> = move roots
+    if (try config.validate()) is .Err(verr) {
+        release_optional_roots(move held_roots)
+        fail verr
+    }
     let budget = GlobalQueueBudget.new(config.max_global_queue_bytes)
     let metrics = Metrics.new()
 
@@ -1644,6 +2116,7 @@ pub fn DualReactorServer.bind(
         move f
     } catch {
         err => {
+            release_optional_roots(move held_roots)
             budget.release()
             metrics.release()
             fail err
@@ -1654,6 +2127,7 @@ pub fn DualReactorServer.bind(
             .Ok(p) => p
             .Err(err) => {
                 std.sys.Net.close_quiet(move fd0)
+                release_optional_roots(move held_roots)
                 budget.release()
                 metrics.release()
                 fail err
@@ -1688,6 +2162,7 @@ pub fn DualReactorServer.bind(
                 for l in move listeners {
                     std.sys.Net.close_quiet(move l)
                 }
+                release_optional_roots(move held_roots)
                 handle_mark_done(handle)
                 handle.release()
                 fail err
@@ -1703,6 +2178,7 @@ pub fn DualReactorServer.bind(
             config: config.clone(),
             routes: routes.clone(),
             handle: move handle,
+            roots: move held_roots,
         },
         move caller_handle,
     )
@@ -1710,21 +2186,23 @@ pub fn DualReactorServer.bind(
 
 /// Closes all listening sockets without running the shard loops.
 pub fn DualReactorServer.close(move server: DualReactorServer) needs { std.sys.Net } {
-    let DualReactorServer { listeners, config: _, routes: _, handle } = move server
+    let DualReactorServer { listeners, config: _, routes: _, handle, roots } = move server
     for l in move listeners {
         std.sys.Net.close_quiet(move l)
     }
+    release_optional_roots(move roots)
     handle_mark_done(handle)
     handle.release()
 }
 
 /// Runs all `SO_REUSEPORT` dual-reactor shards until `Handle.shutdown()` completes.
 pub fn DualReactorServer.run(move server: DualReactorServer)
-    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup }
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { std.sys.IoError }
 {
-    let DualReactorServer { listeners, config, routes, handle } = move server
+    let DualReactorServer { listeners, config, routes, handle, roots } = move server
     defer {
+        release_optional_roots(move roots)
         handle_mark_done(handle)
         handle.release()
     }
@@ -1734,8 +2212,9 @@ pub fn DualReactorServer.run(move server: DualReactorServer)
         handle_mark_ready(handle)
         let first_io: Option<std.sys.IoError> = .None
         for only in move listeners {
+            let s_roots = share_optional_roots(roots)
             try {
-                run_dual_shard(move only, config, routes, handle)?
+                run_dual_shard(move only, config, routes, handle, move s_roots)?
             } catch {
                 std.sys.IoError { kind, path } => {
                     if first_io is .None { first_io = .Some(std.sys.IoError { kind, path }) }
@@ -1748,11 +2227,25 @@ pub fn DualReactorServer.run(move server: DualReactorServer)
 
     let fd_ch: std.sync.Channel<std.os.Fd> = std.sync.Channel.new<std.os.Fd>(shard_count)
     defer fd_ch.close_drain(|move fd: std.os.Fd| { std.sys.Net.close_quiet(move fd) })
+    let shard_roots_ch: std.sync.Channel<std.sync.Shared<tls.TrustStore>> =
+        std.sync.Channel.new<std.sync.Shared<tls.TrustStore>>(shard_count)
+    defer shard_roots_ch.close_drain(|move s: std.sync.Shared<tls.TrustStore>| {
+        std.sync.Shared.release<tls.TrustStore>(move s)
+    })
+
     for l in move listeners {
         match fd_ch.try_send(move l) {
             .Ok(()) => ()
             .Err(err) => match move err {
                 .Full { item } | .Closed { item } => std.sys.Net.close_quiet(move item)
+            }
+        }
+        if share_optional_roots(roots) is .Some(sr) {
+            match shard_roots_ch.try_send(move sr) {
+                .Ok(()) => ()
+                .Err(err) => match move err {
+                    .Full { item } | .Closed { item } => std.sync.Shared.release<tls.TrustStore>(move item)
+                }
             }
         }
     }
@@ -1764,10 +2257,17 @@ pub fn DualReactorServer.run(move server: DualReactorServer)
             let t = fork {
                 let s_cfg = config.clone()
                 let s_routes = routes.clone()
+                let s_roots: Option<std.sync.Shared<tls.TrustStore>> = match shard_roots_ch.try_recv() {
+                    .Ok(r) => .Some(move r)
+                    .Err(_) => .None
+                }
                 match (try fd_ch.recv()) {
-                    .Err(_) => Option<std.sys.IoError>.None
+                    .Err(_) => {
+                        release_optional_roots(move s_roots)
+                        Option<std.sys.IoError>.None
+                    }
                     .Ok(fd) => try {
-                        run_dual_shard(move fd, s_cfg, s_routes, handle)?
+                        run_dual_shard(move fd, s_cfg, s_routes, handle, move s_roots)?
                         Option<std.sys.IoError>.None
                     } catch {
                         std.sys.IoError { kind, path } => Option<std.sys.IoError>.Some(std.sys.IoError { kind, path })
@@ -1779,9 +2279,17 @@ pub fn DualReactorServer.run(move server: DualReactorServer)
         handle_mark_ready(handle)
         let err_out: Option<std.sys.IoError> = .None
         for t in move tasks {
-            if std.tasks.Task.join<Option<std.sys.IoError>, std.tasks.NoError>(move t) is .Ok(.Some(e)) {
-                if err_out is .None {
-                    err_out = .Some(e)
+            match std.tasks.Task.join<Option<std.sys.IoError>, std.tasks.NoError>(move t) {
+                .Ok(.Some(e)) => {
+                    if err_out is .None {
+                        err_out = .Some(e)
+                    }
+                }
+                .Ok(.None) => ()
+                .Err { .. } => {
+                    if err_out is .None {
+                        err_out = .Some(std.sys.io(std.sys.IoKind.Invalid, "dual shard task terminated abnormally"))
+                    }
                 }
             }
         }

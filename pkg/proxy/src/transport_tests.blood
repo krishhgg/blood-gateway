@@ -57,14 +57,25 @@ test "global queue budget enforces hard ceiling and zero byte leaks across lease
     assert budget.used() <= budget.limit()
 
     // Partial arrival + partial flush releases exact deltas.
-    l1.settle_read_arrival(budget, 16_000u64)
+    assert l1.settle_read_arrival(budget, 16_000u64)
     assert budget.used() == 41_536u64
-    l1.reconcile_downstream_queued(budget, 4_000u64)
+    assert l1.reconcile_downstream_queued(budget, 4_000u64)
+    assert budget.used() == 29_536u64
+
+    // Strict ceiling guard: never accept partial/zero grant when actual_queued > tx_reserved
+    // or when pre-commit response head exceeds remaining global budget!
+    let l3 = StreamQueueLease.new(49_152u64)
+    assert !l3.reserve_exact_tx(budget, 40_000u64)
+    assert l3.tx_reserved == 0u64
+    assert budget.used() == 29_536u64
+    assert !l1.reconcile_downstream_queued(budget, 45_000u64)
+    assert l1.tx_reserved == 4_000u64
     assert budget.used() == 29_536u64
 
     // Disconnect / cleanup releases all remaining bytes with zero leak and zero underflow.
     l1.release_all(budget)
     l2.release_all(budget)
+    l3.release_all(budget)
     assert budget.used() == 0u64
     assert budget.available() == 65_536u64
     assert budget.total_reserved_bytes() == budget.total_released_bytes()
@@ -229,5 +240,328 @@ test "global queue budget handles concurrent multi-task contention without excee
         assert budget.peak() <= budget.limit()
         assert budget.total_reserved_bytes() == budget.total_released_bytes()
         assert budget.underflow_guards() == 0u64
+    }
+}
+
+test "strict global ceiling invariant holds across head reservation, chunk arrival, and partial flush under contention" {
+    let limit = 32_768u64
+    let budget = GlobalQueueBudget.new(limit)
+    defer budget.release()
+
+    let leases: Vec<StreamQueueLease> = []
+    let actual_queued: Vec<u64> = []
+    for _i in 0u64..8u64 {
+        leases.push(StreamQueueLease.new(16_384u64))
+        actual_queued.push(0u64)
+    }
+
+    // Step 1: Pre-commit exact head reservation on every stream.
+    let head_bytes = 512u64
+    for i in 0u64..leases.len() {
+        assert leases[i].reserve_exact_tx(budget, head_bytes)
+        actual_queued[i] = 320u64
+    }
+    // Step 2: Interleave credit grants, chunk arrivals, and flushes, checking the strict invariant
+    // `sum(actual_queued) + sum(in_flight_credit) <= budget.used() <= limit` at EVERY step!
+    let saw_backpressure: bool = false
+    for round in 0u64..6u64 {
+        for i in 0u64..leases.len() {
+            assert leases[i].reconcile_downstream_queued(budget, actual_queued[i])
+            let granted = leases[i].reserve_read_credit(budget, actual_queued[i], 8_192u64, 1_024u64)
+            if granted == 0u64 {
+                saw_backpressure = true
+            } else {
+                let arrived = if granted > 4_096u64 { 4_096u64 } else { granted }
+                assert leases[i].settle_read_arrival(budget, arrived)
+                actual_queued[i] += arrived
+            }
+            let sum_actual: u64 = 0u64
+            let sum_credits: u64 = 0u64
+            let sum_reserved: u64 = 0u64
+            for j in 0u64..leases.len() {
+                assert leases[j].tx_reserved >= actual_queued[j]
+                sum_actual += actual_queued[j]
+                sum_credits += leases[j].in_flight_credit
+                sum_reserved += leases[j].total_held()
+            }
+            assert sum_actual + sum_credits <= sum_reserved
+            assert sum_reserved == budget.used()
+            assert budget.used() <= limit
+        }
+        // Drain half of each stream's downstream queue between rounds.
+        if round % 2u64 == 1u64 {
+            for i in 0u64..leases.len() {
+                actual_queued[i] = actual_queued[i] / 2u64
+                assert leases[i].reconcile_downstream_queued(budget, actual_queued[i])
+            }
+        }
+    }
+    assert saw_backpressure
+    assert budget.backpressure_events() > 0u64
+
+    for i in 0u64..leases.len() {
+        leases[i].release_all(budget)
+    }
+    assert budget.used() == 0u64
+    assert budget.peak() <= limit
+    assert budget.underflow_guards() == 0u64
+}
+
+test "bodyless responses preserve filtered upstream headers and completed error statuses classify as ProviderError" {
+    let hdrs = http.ClientHeaders.new()
+    hdrs.append("ETag", "\"v42\"")?
+    hdrs.append("Cache-Control", "max-age=60")?
+    hdrs.append("X-Request-Id", "req-99")?
+    hdrs.append("Connection", "keep-alive")?
+    strip_hop_by_hop_headers(mut hdrs)
+
+    let resp = build_bodyless_response(304u16, hdrs)
+    assert resp.status == 304u16
+    assert resp.headers.contains("ETag: \"v42\"")
+    assert resp.headers.contains("Cache-Control: max-age=60")
+    assert resp.headers.contains("X-Request-Id: req-99")
+    assert !resp.headers.contains("Connection:")
+
+    let g_err = AttemptGuard.new(10u64, http.Method.Post, "primary", "dep-1", "gpt-4o", 1_000u64, FailoverPolicy.default(), 1u32)
+    assert g_err.on_upstream_status(400u16) == FailoverDecision.Commit
+    assert !g_err.mark_completed_status(400u16, 2_000u64)
+    assert g_err.record.outcome == .Some(gw.core.TerminalOutcome.ProviderError)
+
+    let g_ok = AttemptGuard.new(11u64, http.Method.Get, "primary", "dep-1", "gpt-4o", 1_000u64, FailoverPolicy.default(), 1u32)
+    assert g_ok.on_upstream_status(304u16) == FailoverDecision.Commit
+    assert g_ok.mark_completed_status(304u16, 2_000u64)
+    assert g_ok.record.outcome == .Some(gw.core.TerminalOutcome.Succeeded)
+
+    // Verify failover path_override preserves client stream_id query params.
+    let fb = UpstreamTarget {
+        provider_id: "fallback",
+        deployment_id: "fb-1",
+        base_url: "http://127.0.0.1:9000",
+        path_override: .Some("/v1/healthy-sse"),
+    }
+    assert fb.build_url("/v1/fail-pre-commit-429?stream_id=77&chunks=6") == "http://127.0.0.1:9000/v1/healthy-sse?stream_id=77&chunks=6"
+}
+
+test "dual-reactor outbound shuts down promptly under a 100% saturated command channel and reclaims abandoned credits" {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Empty,
+        http.LiteralLookup,
+    } {
+        let cfg = TransportConfig.local_test(1u32)
+        let budget = GlobalQueueBudget.new(65_536u64)
+        let metrics = Metrics.new()
+        let handle = handle_new(0u16, budget, metrics)
+        defer budget.release()
+        defer metrics.release()
+        defer handle.release()
+
+        // Tiny channel capacity 4 so we can saturate it 100% before shutdown.
+        let cmd_ch: std.sync.Channel<OutboundCmd> = std.sync.Channel.new<OutboundCmd>(4u64)
+        defer cmd_ch.close_drain(|move _: OutboundCmd| {})
+        let ev_ch: std.sync.Channel<InboundEvent> = std.sync.Channel.new<InboundEvent>(4u64)
+        let drain_budget = budget.share()
+        defer drain_budget.release()
+        defer ev_ch.close_drain(|move ev: InboundEvent| { inbound_event_reclaim_budget(move ev, drain_budget) })
+
+        let out_init_ch: std.sync.Channel<Result<std.sys.Waker, std.sys.IoError>> =
+            std.sync.Channel.new<Result<std.sys.Waker, std.sys.IoError>>(1u64)
+        defer out_init_ch.close_drain(|move r: Result<std.sys.Waker, std.sys.IoError>| { release_init_result(move r) })
+        let in_init_ch: std.sync.Channel<Result<std.sys.Waker, std.sys.IoError>> =
+            std.sync.Channel.new<Result<std.sys.Waker, std.sys.IoError>>(1u64)
+        defer in_init_ch.close_drain(|move r: Result<std.sys.Waker, std.sys.IoError>| { release_init_result(move r) })
+
+        let shard_stop: std.sync.Shared<std.sync.Atomic<bool>> =
+            std.sync.Shared.new<std.sync.Atomic<bool>>(std.sync.Atomic.new<bool>(false))
+        defer std.sync.Shared.release<std.sync.Atomic<bool>>(move shard_stop)
+
+        let dummy_core = http.ClientReactorCore.open(cfg.to_client_reactor_config())?
+        let dummy_waker = match (try dummy_core.waker(std.sys.WAKE_TOKEN)) {
+            .Ok(w) => move w
+            .Err(err) => {
+                dummy_core.shutdown()
+                fail err
+            }
+        }
+        defer dummy_core.shutdown()
+
+        let out_err: Option<std.sys.IoError> = scope {
+            let t_out = fork {
+                let s_cfg = cfg.clone()
+                let s_b = budget.share()
+                let s_m = metrics.share()
+                let s_h = handle.share()
+                let s_stop = std.sync.Shared.share<std.sync.Atomic<bool>>(shard_stop)
+                defer s_b.release()
+                defer s_m.release()
+                defer s_h.release()
+                defer std.sync.Shared.release<std.sync.Atomic<bool>>(move s_stop)
+                try {
+                    run_outbound_loop(
+                        s_cfg,
+                        s_b,
+                        s_m,
+                        s_h,
+                        s_stop,
+                        cmd_ch,
+                        ev_ch,
+                        out_init_ch,
+                        in_init_ch,
+                        .None,
+                    )?
+                    Option<std.sys.IoError>.None
+                } catch {
+                    std.sys.IoError { kind, path } => Option<std.sys.IoError>.Some(std.sys.IoError { kind, path })
+                }
+            }
+
+            let out_waker_opt: Option<std.sys.Waker> = match (try out_init_ch.recv()) {
+                .Ok(.Ok(w)) => .Some(move w)
+                .Ok(.Err(_)) | .Err(_) => .None
+            }
+            let handshake_ok: bool = match move out_waker_opt {
+                .Some(out_waker) => {
+                    send_init_result(in_init_ch, Result<std.sys.Waker, std.sys.IoError>.Ok(move dummy_waker))
+
+                    // Reserve a pre-read credit and place an unconsumed Opened event into ev_ch to
+                    // verify reclamation on teardown.
+                    assert budget.try_reserve(16_384u64)
+                    let _ = ev_ch.try_send(InboundEvent.Opened {
+                        conn: http.RequestMeta {}.conn_id,
+                        attempt_seq: 1u64,
+                        ticket: http.ReactorTicket { slot: 0u32, gen: 1u32 },
+                        status: 200u16,
+                        headers: http.ClientHeaders.new(),
+                        has_body: true,
+                        pre_read_credit: 16_384u64,
+                    })
+
+                    // Saturate cmd_ch 100% before signalling shutdown!
+                    for seq in 1u64..8u64 {
+                        let _ = cmd_ch.try_send(OutboundCmd.CancelAttempt {
+                            conn: http.RequestMeta {}.conn_id,
+                            attempt_seq: seq,
+                            ticket: .None,
+                        })
+                    }
+
+                    // Shutdown via atomic stop flag + direct waker.wake() (never depends on cmd_ch space).
+                    shard_stop_signal(shard_stop)
+                    out_waker.wake()
+                    std.sys.Waker.release(move out_waker)
+                    true
+                }
+                .None => {
+                    std.sys.Waker.release(move dummy_waker)
+                    shard_stop_signal(shard_stop)
+                    false
+                }
+            }
+            assert handshake_ok
+
+            match std.tasks.Task.join<Option<std.sys.IoError>, std.tasks.NoError>(move t_out) {
+                .Ok(res) => res
+                .Err { .. } => Option<std.sys.IoError>.Some(std.sys.io(std.sys.IoKind.Invalid, "join failed"))
+            }
+        }
+        assert out_err is .None
+        // Drain unconsumed events from ev_ch via our budget reclaimer and verify 0 leaked bytes!
+        loop {
+            match ev_ch.try_recv() {
+                .Ok(ev) => inbound_event_reclaim_budget(move ev, drain_budget)
+                .Err(_) => break
+            }
+        }
+        assert budget.used() == 0u64
+        assert budget.underflow_guards() == 0u64
+    }
+}
+
+test "dual-reactor startup handshake unblocks outbound immediately when inbound init fails" {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Empty,
+        http.LiteralLookup,
+    } {
+        let cfg = TransportConfig.local_test(1u32)
+        let budget = GlobalQueueBudget.new(65_536u64)
+        let metrics = Metrics.new()
+        let handle = handle_new(0u16, budget, metrics)
+        defer budget.release()
+        defer metrics.release()
+        defer handle.release()
+
+        let cmd_ch: std.sync.Channel<OutboundCmd> = std.sync.Channel.new<OutboundCmd>(4u64)
+        defer cmd_ch.close_drain(|move _: OutboundCmd| {})
+        let ev_ch: std.sync.Channel<InboundEvent> = std.sync.Channel.new<InboundEvent>(4u64)
+        defer ev_ch.close_drain(|move _: InboundEvent| {})
+
+        let out_init_ch: std.sync.Channel<Result<std.sys.Waker, std.sys.IoError>> =
+            std.sync.Channel.new<Result<std.sys.Waker, std.sys.IoError>>(1u64)
+        defer out_init_ch.close_drain(|move r: Result<std.sys.Waker, std.sys.IoError>| { release_init_result(move r) })
+        let in_init_ch: std.sync.Channel<Result<std.sys.Waker, std.sys.IoError>> =
+            std.sync.Channel.new<Result<std.sys.Waker, std.sys.IoError>>(1u64)
+        defer in_init_ch.close_drain(|move r: Result<std.sys.Waker, std.sys.IoError>| { release_init_result(move r) })
+
+        let shard_stop: std.sync.Shared<std.sync.Atomic<bool>> =
+            std.sync.Shared.new<std.sync.Atomic<bool>>(std.sync.Atomic.new<bool>(false))
+        defer std.sync.Shared.release<std.sync.Atomic<bool>>(move shard_stop)
+
+        let exited_cleanly: bool = scope {
+            let t_out = fork {
+                let s_cfg = cfg.clone()
+                let s_b = budget.share()
+                let s_m = metrics.share()
+                let s_h = handle.share()
+                let s_stop = std.sync.Shared.share<std.sync.Atomic<bool>>(shard_stop)
+                defer s_b.release()
+                defer s_m.release()
+                defer s_h.release()
+                defer std.sync.Shared.release<std.sync.Atomic<bool>>(move s_stop)
+                try {
+                    run_outbound_loop(
+                        s_cfg,
+                        s_b,
+                        s_m,
+                        s_h,
+                        s_stop,
+                        cmd_ch,
+                        ev_ch,
+                        out_init_ch,
+                        in_init_ch,
+                        .None,
+                    )?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false
+                }
+            }
+
+            // Receive outbound waker, then simulate inbound Reactor.open failure via Err on in_init_ch.
+            match (try out_init_ch.recv()) {
+                .Ok(res) => release_init_result(move res)
+                .Err(_) => ()
+            }
+            send_init_result(
+                in_init_ch,
+                Result<std.sys.Waker, std.sys.IoError>.Err(
+                    std.sys.io(std.sys.IoKind.Denied, "simulated inbound init failure"),
+                ),
+            )
+            match std.tasks.Task.join<bool, std.tasks.NoError>(move t_out) {
+                .Ok(v) => v
+                .Err { .. } => false
+            }
+        }
+        assert exited_cleanly
+        assert shard_stop_is_set(shard_stop)
     }
 }

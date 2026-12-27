@@ -29,6 +29,7 @@ pub struct CliConfig {
     pub chunk_delay_ms: u64 = 0u64
     pub slow_clients: u64 = 100u64
     pub shards: u32 = 4u32
+    pub sample_peak_fds: bool = false
     pub run_verify: bool = true
     pub run_bench: bool = true
 }
@@ -56,6 +57,8 @@ pub fn parse_cli_args(args: [str]) -> Result<CliConfig, str> {
         } else if arg == "--bench-only" {
             cfg.run_verify = false
             cfg.run_bench = true
+        } else if arg == "--sample-peak-fds" {
+            cfg.sample_peak_fds = true
         } else if arg == "--candidate" {
             i += 1u64
             if i >= args.len() { return .Err("missing value for --candidate") }
@@ -138,13 +141,14 @@ pub fn format_cli_help() -> str {
     out.push("  --chunk-delay-ms N        Synthetic inter-chunk delay in ms (default: 0)\n")
     out.push("  --slow-clients N          Slow downstream client count for backpressure check (default: 100)\n")
     out.push("  --shards N                SO_REUSEPORT shard count in 1..=4 (default: 4)\n")
+    out.push("  --sample-peak-fds         Sample mid-flight /proc/self/fd during bench rounds (adds kernel lock overhead)\n")
     out.push("  --verify-only             Run correctness scenarios only\n")
     out.push("  --bench-only              Run progressive concurrency benchmarks only\n")
     out.push("  --help                    Show this help message\n")
     out
 }
 
-/// Outcome report of the 9-point correctness verification suite for one candidate.
+/// Outcome report of the correctness verification suite for one candidate.
 @derive(Eq, Show)
 pub struct CorrectnessReport {
     pub candidate_name: str
@@ -155,21 +159,28 @@ pub struct CorrectnessReport {
     pub ambiguous_post_default_blocked_ok: bool = false
     pub ambiguous_post_opt_in_retry_ok: bool = false
     pub slow_client_backpressure_ok: bool = false
+    pub slow_client_count: u64 = 0u64
+    pub slow_client_backpressure_events: u64 = 0u64
     pub slow_client_peak_queue_bytes: u64 = 0u64
     pub slow_client_queue_limit_bytes: u64 = 0u64
     pub slow_client_end_queue_bytes: u64 = 0u64
     pub mid_stream_cancel_ok: bool = false
+    pub pre_header_cancel_ok: bool = false
+    pub bodyless_headers_and_error_status_ok: bool = false
     pub fd_recovery_ok: bool = false
     pub fds_before: u64 = 0u64
     pub fds_peak: u64 = 0u64
     pub fds_after: u64 = 0u64
-    pub tls_smoke_ok: bool = false
+    pub tls_verified_ok: bool = false
 }
 
 /// Returns true when every mandatory correctness gate passed for Candidate B (or all non-blocker
 /// gates for Candidate A, where `failover_connect_post_ok` is a documented `PipeLane.Live` blocker).
-pub fn CorrectnessReport.all_passed(report: CorrectnessReport, require_connect_post_failover: bool) -> bool {
-    let connect_ok = !require_connect_post_failover || report.failover_connect_post_ok
+pub fn CorrectnessReport.all_passed(report: CorrectnessReport, is_dual: bool) -> bool {
+    let connect_ok = !is_dual || report.failover_connect_post_ok
+    let bp_events_ok = !is_dual || report.slow_client_backpressure_events > 0u64
+    let pre_hdr_ok = !is_dual || report.pre_header_cancel_ok
+    let bodyless_ok = !is_dual || report.bodyless_headers_and_error_status_ok
     report.failover_429_ok
         && report.failover_503_ok
         && connect_ok
@@ -177,9 +188,12 @@ pub fn CorrectnessReport.all_passed(report: CorrectnessReport, require_connect_p
         && report.ambiguous_post_default_blocked_ok
         && report.ambiguous_post_opt_in_retry_ok
         && report.slow_client_backpressure_ok
+        && bp_events_ok
         && report.mid_stream_cancel_ok
+        && pre_hdr_ok
+        && bodyless_ok
         && report.fd_recovery_ok
-        && report.tls_smoke_ok
+        && report.tls_verified_ok
 }
 
 priv fn build_fault_route_table(
@@ -253,13 +267,324 @@ priv fn reserve_dead_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError
     port
 }
 
+// ---------------------------------------------------------------------------
+// Real in-memory TLS 1.3 HTTPS upstream fixture & Candidate B end-to-end check
+// ---------------------------------------------------------------------------
+
+priv fn tls_fixture_key(tag: u8) -> [u8; 32] {
+    let key: [u8; 32] = [0u8; 32]
+    key[0] = tag
+    key[31] = tag
+    key
+}
+
+priv fn tls_fixture_serial(tag: u8) -> [u8; 16] {
+    let serial: [u8; 16] = [0u8; 16]
+    serial[0] = 0x80u8
+    serial[15] = tag
+    serial
+}
+
+priv fn tls_fixture_validity() -> tls.CertValidity {
+    tls.CertValidity {
+        not_before: std.time.Timestamp { ns: 1_600_000_000i64 * 1_000_000_000i64 },
+        not_after: std.time.Timestamp { ns: 2_000_000_000i64 * 1_000_000_000i64 },
+    }
+}
+
+priv fn build_local_tls13_fixture() -> (tls.TlsServer, tls.TrustStore)
+    fails { tls.CertWriteError, tls.ServerConfigError, tls.CertRejected }
+{
+    let root_der = tls.cert_ca_p256(tls.CertAuthority {
+        common_name: "blood-gateway spike test ca",
+        key: tls_fixture_key(11u8),
+        serial: tls_fixture_serial(1u8),
+        validity: tls_fixture_validity(),
+    })?
+    let leaf_der = tls.cert_leaf_p256(
+        "127.0.0.1",
+        tls_fixture_validity(),
+        root_der.view_of(),
+        tls_fixture_key(11u8),
+        tls_fixture_key(12u8),
+        tls_fixture_serial(2u8),
+    )?
+    let chain_pem = tls.cert_pem(leaf_der.view_of())
+    let root_pem = tls.cert_pem(root_der.view_of())
+    chain_pem.push_bytes(root_pem.view_of())
+    let key_pem = tls.p256_pkcs8_pem(tls_fixture_key(12u8))?
+    defer { std.crypto.Wipe.wipe_in_place(mut key_pem) }
+    let roots = tls.TrustStore.new()
+    roots.insert_der(root_der.view_of())?
+    let identity = tls.ServerIdentity.from_pem(chain_pem.view_of(), key_pem.view_of(), ["localhost"])?
+    let srv = tls.TlsServer.from_config(tls.ServerConfig {
+        identities: [identity],
+        alpn: ["http/1.1"],
+    })?
+    (move srv, move roots)
+}
+
+priv layer HttpsSseUpstreamExchange: http.Exchange {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Get, "/v1/healthy-sse", 1u32, http.RoutePolicy {})?
+        b.add(http.Method.Post, "/v1/healthy-sse", 2u32, http.RoutePolicy {})?
+    }
+
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let query = (try std.bytes.to_str(req.query())).ok() ?? ""
+        let params = parse_query_params(
+            query,
+            UpstreamConfig { chunks: 6u32, chunk_bytes: 128u64, tag: "https-tls13" },
+            0u64,
+        )
+        let body = std.bytes.Bytes.with_capacity(2048u64)
+        for seq in 0u32..params.chunks {
+            let data = format_sse_chunk_data("https-tls13", params.stream_id, seq, params.chunk_bytes)
+            http.sse_event(mut body, "message", "${seq}", data)
+        }
+        http.sse_event(mut body, "done", "done", "[DONE]")
+        let body_str = body.to_str() ?? ""
+        let resp = http.Response.with_content_type(
+            http.Response.text(200u16, body_str),
+            "text/event-stream; charset=utf-8",
+        )
+        http.Outcome.Reply(move resp)
+    }
+}
+
+/// Verifies Candidate B end-to-end TLS 1.3 HTTPS upstream SSE proxying with a custom `TrustStore`
+/// (with `allow_http = false`) AND verifies fail-closed rejection (`502`) when trust roots are empty.
+pub fn run_dual_https_upstream_check()
+    -> bool
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, http.HostLookup }
+{
+    let fixture_opt: Option<(tls.TlsServer, tls.TrustStore)> = try build_local_tls13_fixture()
+    let .Some((tls_srv, trust_roots)) = move fixture_opt else {
+        return false
+    }
+
+    let bound_opt: Option<(http.BoundServer, http.ServerHandle)> = try http.BoundServer.bind(http.ServerConfig {
+        addr: http.LOOPBACK,
+        port: 0u16,
+        reuseport: false,
+        max_conns: 64u64,
+        drain_ms: 200u64,
+    })
+    let .Some((up_srv, up_handle)) = move bound_opt else {
+        tls_srv.close()
+        return false
+    }
+    let tls_port = up_handle.port()
+
+    let up_ch: std.sync.Channel<(http.BoundServer, tls.TlsServer)> =
+        std.sync.Channel.new<(http.BoundServer, tls.TlsServer)>(1u64)
+    defer up_ch.close_drain(|move pair: (http.BoundServer, tls.TlsServer)| {
+        let (s, t) = move pair
+        s.close()
+        t.close()
+    })
+    match up_ch.try_send((move up_srv, move tls_srv)) {
+        .Ok(()) => ()
+        .Err(err) => match move err {
+            .Full { item } | .Closed { item } => {
+                let (s, t) = move item
+                s.close()
+                t.close()
+                up_handle.release()
+                return false
+            }
+        }
+    }
+
+    let https_routes = gw.proxy.RouteTable.single(
+        gw.proxy.UpstreamTarget {
+            provider_id: "tls-primary",
+            deployment_id: "tls-1",
+            base_url: "https://127.0.0.1:${tls_port}",
+        },
+        .None,
+    )
+    // Fail-closed cleartext policy (`allow_http = false`): ONLY HTTPS is permitted!
+    let https_proxy_cfg = gw.proxy.TransportConfig {
+        shards: 1u32,
+        max_conns_per_shard: 64u64,
+        allow_http: false,
+        allow_private_ips: true,
+        connect_timeout_ms: 5_000u64,
+        headers_timeout_ms: 10_000u64,
+        idle_timeout_ms: 10_000u64,
+        ..gw.proxy.TransportConfig.default()
+    }
+
+    let verified_ok: bool = scope {
+        let t_up = fork {
+            match (try up_ch.recv()) {
+                .Ok((s, t)) => try {
+                    provide {
+                        HttpsSseUpstreamExchange,
+                        http.Ticker.None,
+                        http.SseHub.None,
+                        http.WorkerLane.None,
+                        http.PipeLane.None,
+                    } {
+                        s.run_tls(move t)?
+                    }
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false
+                    rc => {
+                        let _ = rc
+                        false
+                    }
+                }
+                .Err(_) => false
+            }
+        }
+        let ready_dl = std.perf.now_ns() + 2_000_000_000u64
+        while !up_handle.is_ready() && std.perf.now_ns() < ready_dl {
+            sleep_ms(2u64)
+        }
+
+        // Part 1: Positive live TLS 1.3 SSE proxying through DualReactorServer with custom TrustStore.
+        let shared_roots = std.sync.Shared.new<tls.TrustStore>(move trust_roots)
+        let bound_p: Option<(gw.proxy.DualReactorServer, gw.proxy.Handle)> =
+            try gw.proxy.DualReactorServer.bind_with_roots(
+                http.LOOPBACK,
+                0u16,
+                https_proxy_cfg.clone(),
+                https_routes,
+                .Some(move shared_roots),
+            )
+        let part1_ok: bool = match move bound_p {
+            .None => false
+            .Some((px_srv, px_h)) => {
+                defer px_h.release()
+                let px_port = px_h.port()
+                let px_ch: std.sync.Channel<gw.proxy.DualReactorServer> =
+                    std.sync.Channel.new<gw.proxy.DualReactorServer>(1u64)
+                defer px_ch.close_drain(|move s: gw.proxy.DualReactorServer| { s.close() })
+                let enq_ok: bool = match px_ch.try_send(move px_srv) {
+                    .Ok(()) => true
+                    .Err(err) => match move err {
+                        .Full { item } | .Closed { item } => { item.close(); false }
+                    }
+                }
+                if !enq_ok {
+                    false
+                } else {
+                    scope {
+                        let t_px = fork {
+                            match (try px_ch.recv()) {
+                                .Ok(s) => match (try s.run()) {
+                                    .Ok(()) => true
+                                    .Err(_) => false
+                                }
+                                .Err(_) => false
+                            }
+                        }
+                        let _ = px_h.wait_ready(2_000_000_000u64)
+                        let res_ok = match (try run_load_batch(LoadBatchConfig {
+                            target_port: px_port,
+                            path: "/v1/healthy-sse",
+                            concurrency: 4u64,
+                            workers: 1u32,
+                            expected_chunks: 6u32,
+                            chunk_bytes: 128u64,
+                        })) {
+                            .Ok(r) => r.succeeded_streams == 4u64
+                                && r.failed_streams == 0u64
+                                && r.corrupted_streams == 0u64
+                                && r.total_chunks_verified == 24u64
+                                && r.last_tag == "https-tls13"
+                            .Err(_) => false
+                        }
+                        px_h.shutdown()
+                        let px_run_ok = match std.tasks.Task.join<bool, std.tasks.NoError>(move t_px) {
+                            .Ok(v) => v
+                            .Err { .. } => false
+                        }
+                        let b = px_h.budget()
+                        let end_q = b.used()
+                        b.release()
+                        res_ok && px_run_ok && end_q == 0u64
+                    }
+                }
+            }
+        }
+
+        // Part 2: Negative fail-closed check — untrusted self-signed cert MUST be rejected with 502!
+        let part2_ok: bool = provide { std.sys.TlsRoots.Empty } {
+            let bound_p2: Option<(gw.proxy.DualReactorServer, gw.proxy.Handle)> =
+                try gw.proxy.DualReactorServer.bind(
+                    http.LOOPBACK,
+                    0u16,
+                    https_proxy_cfg,
+                    https_routes,
+                )
+            match move bound_p2 {
+                .None => false
+                .Some((px_srv2, px_h2)) => {
+                    defer px_h2.release()
+                    let px_port2 = px_h2.port()
+                    let px_ch2: std.sync.Channel<gw.proxy.DualReactorServer> =
+                        std.sync.Channel.new<gw.proxy.DualReactorServer>(1u64)
+                    defer px_ch2.close_drain(|move s: gw.proxy.DualReactorServer| { s.close() })
+                    let enq2_ok: bool = match px_ch2.try_send(move px_srv2) {
+                        .Ok(()) => true
+                        .Err(err) => match move err {
+                            .Full { item } | .Closed { item } => { item.close(); false }
+                        }
+                    }
+                    if !enq2_ok {
+                        false
+                    } else {
+                        scope {
+                            let t_px2 = fork {
+                                match (try px_ch2.recv()) {
+                                    .Ok(s) => match (try s.run()) {
+                                        .Ok(()) => true
+                                        .Err(_) => false
+                                    }
+                                    .Err(_) => false
+                                }
+                            }
+                            let _ = px_h2.wait_ready(2_000_000_000u64)
+                            let rej_ok = match (try run_load_batch(LoadBatchConfig {
+                                target_port: px_port2,
+                                path: "/v1/healthy-sse",
+                                concurrency: 1u64,
+                                workers: 1u32,
+                                expected_chunks: 6u32,
+                                chunk_bytes: 128u64,
+                            })) {
+                                .Ok(r) => r.succeeded_streams == 0u64
+                                    && r.failed_streams == 1u64
+                                    && r.last_status == 502u16
+                                .Err(_) => false
+                            }
+                            px_h2.shutdown()
+                            let _ = std.tasks.Task.join<bool, std.tasks.NoError>(move t_px2)
+                            rej_ok
+                        }
+                    }
+                }
+            }
+        }
+
+        up_handle.shutdown()
+        let _ = std.tasks.Task.join<bool, std.tasks.NoError>(move t_up)
+        part1_ok && part2_ok
+    }
+    up_handle.release()
+    verified_ok
+}
+
 /// Verifies fail-closed TLS policy on `TransportConfig.default()` and live `http.Client.Reactor`
 /// HTTPS initiation with system `std.sys.TlsRoots` against a controlled local listener.
 pub fn run_tls_smoke_check()
     -> bool
     needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
 {
-    // 1. Default TransportConfig is fail-closed for cleartext HTTP and private IPs.
     let strict_cfg = gw.proxy.TransportConfig.default().to_client_reactor_config()
     let http_rejected = match (try strict_cfg.prepare_request(http.ClientRequest.get("http://93.184.216.34/v1/chat"), .None, ["93.184.216.34"])) {
         .Err(http.ClientError.Request { kind: http.RequestError.Insecure, .. }) => true
@@ -270,7 +595,6 @@ pub fn run_tls_smoke_check()
         return false
     }
 
-    // 2. Direct ClientReactorCore without an explicit TrustStore fails closed on https://.
     let priv_cfg = strict_cfg.with_allow_private_ips(true)
     let missing_roots_rejected = match (try priv_cfg.prepare_request(http.ClientRequest.get("https://127.0.0.1:443/v1/chat"), .None, ["127.0.0.1"])) {
         .Err(http.ClientError.Request { kind: http.RequestError.Tls { kind: http.TlsErrorKind.Disabled, .. }, .. }) => true
@@ -281,8 +605,6 @@ pub fn run_tls_smoke_check()
         return false
     }
 
-    // 3. Live HTTPS path via http.Client.Reactor (loads std.sys.TlsRoots internally) dials a
-    //    local TCP listener that closes immediately and returns a clean TLS/transport error.
     let listener_res = try std.sys.Net.listen(
         std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), 0u16),
         std.sys.ListenOptions { backlog: 4 },
@@ -344,7 +666,259 @@ pub fn run_tls_smoke_check()
     tls_err_ok
 }
 
-/// Runs all 9 correctness scenarios against either Candidate A (`use_dual == false`) or Candidate B
+// ---------------------------------------------------------------------------
+// Pre-header disconnect cancellation check (slow-head upstream holding headers)
+// ---------------------------------------------------------------------------
+
+/// Verifies that disconnecting a client BEFORE upstream response headers arrive immediately
+/// cancels the opening upstream attempt (well before timeout) and leaks 0 slots or queue bytes.
+pub fn run_pre_header_cancel_check(use_dual: bool)
+    -> bool
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, http.HostLookup }
+{
+    let l_res = try std.sys.Net.listen(
+        std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), 0u16),
+        std.sys.ListenOptions { backlog: 16 },
+    )
+    let .Ok(listener) = l_res else { return false }
+    if (try std.sys.Net.set_nonblocking(listener, true)) is .Err(_) {
+        std.sys.Net.close_quiet(move listener)
+        return false
+    }
+    let slow_port = match (try std.sys.Net.local_port(listener)) {
+        .Ok(p) => p
+        .Err(_) => {
+            std.sys.Net.close_quiet(move listener)
+            return false
+        }
+    }
+
+    let lch: std.sync.Channel<std.os.Fd> = std.sync.Channel.new<std.os.Fd>(1u64)
+    defer lch.close_drain(|move fd: std.os.Fd| { std.sys.Net.close_quiet(move fd) })
+    match lch.try_send(move listener) {
+        .Ok(()) => ()
+        .Err(err) => match move err {
+            .Full { item } | .Closed { item } => {
+                std.sys.Net.close_quiet(move item)
+                return false
+            }
+        }
+    }
+
+    let stop_flag = std.sync.Shared.new<std.sync.Atomic<bool>>(std.sync.Atomic.new<bool>(false))
+    let closed_before_head = std.sync.Shared.new<std.sync.Atomic<u64>>(std.sync.Atomic.new<u64>(0u64))
+    defer std.sync.Shared.release<std.sync.Atomic<bool>>(move stop_flag)
+    defer std.sync.Shared.release<std.sync.Atomic<u64>>(move closed_before_head)
+
+    let routes = gw.proxy.RouteTable.single(
+        gw.proxy.UpstreamTarget {
+            provider_id: "slow-head",
+            deployment_id: "slow-1",
+            base_url: "http://127.0.0.1:${slow_port}",
+        },
+        .None,
+    )
+    let cfg = gw.proxy.TransportConfig {
+        shards: 1u32,
+        max_conns_per_shard: 64u64,
+        allow_http: true,
+        allow_private_ips: true,
+        connect_timeout_ms: 5_000u64,
+        headers_timeout_ms: 10_000u64,
+        idle_timeout_ms: 10_000u64,
+        ..gw.proxy.TransportConfig.default()
+    }
+
+    let t_start_ns = std.perf.now_ns()
+    let passed: bool = scope {
+        // Non-blocking slow-head upstream: accepts connections, reads request bytes, holds
+        // WITHOUT writing any response bytes, and counts how many peers close cleanly.
+        let t_slow = fork {
+            let s_stop = std.sync.Shared.share<std.sync.Atomic<bool>>(stop_flag)
+            let s_closed = std.sync.Shared.share<std.sync.Atomic<u64>>(closed_before_head)
+            defer std.sync.Shared.release<std.sync.Atomic<bool>>(move s_stop)
+            defer std.sync.Shared.release<std.sync.Atomic<u64>>(move s_closed)
+            if (try lch.recv()) is .Ok(lfd) {
+                defer std.sys.Net.close_quiet(move lfd)
+                let conns: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+                let buf = std.bytes.Bytes.with_capacity(512u64)
+                let deadline = std.perf.now_ns() + 3_000_000_000u64
+                while std.perf.now_ns() < deadline {
+                    let stopping = std.sync.Shared.with<std.sync.Atomic<bool>, bool>(s_stop) { a =>
+                        a.load(std.sync.Ordering.Acquire)
+                    }
+                    if stopping { break }
+                    loop {
+                        match (try std.sys.Net.accept(lfd)) {
+                            .Ok(cfd) => {
+                                if (try std.sys.Net.set_nonblocking(cfd, true)) is .Ok(()) {
+                                    conns.push_linear(move cfd)
+                                } else {
+                                    std.sys.Net.close_quiet(move cfd)
+                                }
+                            }
+                            .Err(_) => break
+                        }
+                    }
+                    let next_conns: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+                    for c in move conns {
+                        buf.clear()
+                        match (try std.sys.Net.recv(c, mut buf)) {
+                            .Ok(0u64) => {
+                                std.sys.Net.close_quiet(move c)
+                                std.sync.Shared.with<std.sync.Atomic<u64>, ()>(s_closed) { a =>
+                                    let _ = a.fetch_add(1u64, std.sync.Ordering.AcqRel)
+                                }
+                            }
+                            .Ok(_) => next_conns.push_linear(move c)
+                            .Err(std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. }) => {
+                                next_conns.push_linear(move c)
+                            }
+                            .Err(_) => {
+                                std.sys.Net.close_quiet(move c)
+                                std.sync.Shared.with<std.sync.Atomic<u64>, ()>(s_closed) { a =>
+                                    let _ = a.fetch_add(1u64, std.sync.Ordering.AcqRel)
+                                }
+                            }
+                        }
+                    }
+                    conns = move next_conns
+                    sleep_ms(5u64)
+                }
+                for c in move conns {
+                    std.sys.Net.close_quiet(move c)
+                }
+            }
+        }
+
+        let ok = if use_dual {
+            let bound: Option<(gw.proxy.DualReactorServer, gw.proxy.Handle)> =
+                try gw.proxy.DualReactorServer.bind(http.LOOPBACK, 0u16, cfg, routes)
+            match move bound {
+                .None => false
+                .Some((srv, handle)) => {
+                    defer handle.release()
+                    let port = handle.port()
+                    let pch: std.sync.Channel<gw.proxy.DualReactorServer> =
+                        std.sync.Channel.new<gw.proxy.DualReactorServer>(1u64)
+                    defer pch.close_drain(|move s: gw.proxy.DualReactorServer| { s.close() })
+                    let enq_d: bool = match pch.try_send(move srv) {
+                        .Ok(()) => true
+                        .Err(err) => match move err { .Full { item } | .Closed { item } => { item.close(); false } }
+                    }
+                    if !enq_d {
+                        false
+                    } else {
+                        scope {
+                            let t_px = fork {
+                                match (try pch.recv()) {
+                                    .Ok(s) => match (try s.run()) { .Ok(()) => true, .Err(_) => false }
+                                    .Err(_) => false
+                                }
+                            }
+                            let _ = handle.wait_ready(2_000_000_000u64)
+                            let r_ok = match (try run_load_batch(LoadBatchConfig {
+                                target_port: port,
+                                path: "/v1/slow-head",
+                                concurrency: 2u64,
+                                workers: 1u32,
+                                cancel_after_open_ms: 60u64,
+                                timeout_ms: 5_000u64,
+                            })) {
+                                .Ok(r) => r.cancelled_streams == 2u64
+                                .Err(_) => false
+                            }
+                            // Wait up to 800ms (well below the 10s headers_timeout!) for upstream FINs.
+                            let wait_dl = std.perf.now_ns() + 800_000_000u64
+                            let closed_cnt: u64 = 0u64
+                            while std.perf.now_ns() < wait_dl {
+                                closed_cnt = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(closed_before_head) { a =>
+                                    a.load(std.sync.Ordering.Acquire)
+                                }
+                                if closed_cnt >= 2u64 {
+                                    break
+                                }
+                                sleep_ms(10u64)
+                            }
+                            let elapsed_ms = (std.perf.now_ns() - t_start_ns) / 1_000_000u64
+                            let b = handle.budget()
+                            let m = handle.metrics()
+                            let end_q = b.used()
+                            let active = m.snapshot().active_streams
+                            b.release()
+                            m.release()
+                            handle.shutdown()
+                            let _ = std.tasks.Task.join<bool, std.tasks.NoError>(move t_px)
+                            r_ok && closed_cnt >= 2u64 && elapsed_ms < 1_500u64 && active == 0u64 && end_q == 0u64
+                        }
+                    }
+                }
+            }
+        } else {
+            let bound: Option<(gw.proxy.PipeServer, gw.proxy.Handle)> =
+                try gw.proxy.PipeServer.bind(http.LOOPBACK, 0u16, cfg, routes)
+            match move bound {
+                .None => false
+                .Some((srv, handle)) => {
+                    defer handle.release()
+                    let port = handle.port()
+                    let pch: std.sync.Channel<gw.proxy.PipeServer> =
+                        std.sync.Channel.new<gw.proxy.PipeServer>(1u64)
+                    defer pch.close_drain(|move s: gw.proxy.PipeServer| { s.close() })
+                    let enq_p: bool = match pch.try_send(move srv) {
+                        .Ok(()) => true
+                        .Err(err) => match move err { .Full { item } | .Closed { item } => { item.close(); false } }
+                    }
+                    if !enq_p {
+                        false
+                    } else {
+                        scope {
+                            let t_px = fork {
+                                match (try pch.recv()) {
+                                    .Ok(s) => try { s.run()?; true } catch { std.sys.IoError { .. } => false, rc => { let _ = rc; false } }
+                                    .Err(_) => false
+                                }
+                            }
+                            let _ = handle.wait_ready(2_000_000_000u64)
+                            let r_ok = match (try run_load_batch(LoadBatchConfig {
+                                target_port: port,
+                                path: "/v1/slow-head",
+                                concurrency: 2u64,
+                                workers: 1u32,
+                                cancel_after_open_ms: 60u64,
+                                timeout_ms: 5_000u64,
+                            })) {
+                                .Ok(r) => r.cancelled_streams == 2u64
+                                .Err(_) => false
+                            }
+                            let wait_dl = std.perf.now_ns() + 800_000_000u64
+                            let closed_cnt: u64 = 0u64
+                            while std.perf.now_ns() < wait_dl {
+                                closed_cnt = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(closed_before_head) { a =>
+                                    a.load(std.sync.Ordering.Acquire)
+                                }
+                                if closed_cnt >= 2u64 {
+                                    break
+                                }
+                                sleep_ms(10u64)
+                            }
+                            handle.shutdown()
+                            let _ = std.tasks.Task.join<bool, std.tasks.NoError>(move t_px)
+                            r_ok && closed_cnt >= 2u64
+                        }
+                    }
+                }
+            }
+        }
+
+        std.sync.Shared.with<std.sync.Atomic<bool>, ()>(stop_flag) { a => a.store(true, std.sync.Ordering.Release) }
+        let _ = std.tasks.Task.join<(), std.tasks.NoError>(move t_slow)
+        ok
+    }
+    passed
+}
+
+/// Runs the full live correctness suite against Candidate A (`use_dual == false`) or Candidate B
 /// (`use_dual == true`) with controlled local synthetic upstreams.
 pub fn run_correctness_suite(
     use_dual: bool,
@@ -356,19 +930,30 @@ pub fn run_correctness_suite(
 {
     let name = if use_dual { "dual" } else { "pipe" }
     let report = CorrectnessReport { candidate_name: name }
-    report.tls_smoke_ok = run_tls_smoke_check()
 
-    let fds_before = count_open_fds()
+    let fds_before = count_open_fds()?
     report.fds_before = fds_before
+
+    // Candidate B verifies full live TLS 1.3 HTTPS upstream SSE proxying + fail-closed untrusted
+    // cert rejection; Candidate A verifies transport policy + client reactor TLS smoke.
+    report.tls_verified_ok = if use_dual {
+        run_tls_smoke_check() && run_dual_https_upstream_check()
+    } else {
+        run_tls_smoke_check()
+    }
+    report.pre_header_cancel_ok = run_pre_header_cancel_check(use_dual)
 
     // 1. Bind controlled primary and fallback synthetic upstreams + dead port.
     let up_ch: std.sync.Channel<SyntheticUpstream> = std.sync.Channel.new<SyntheticUpstream>(2u64)
     defer up_ch.close_drain(|move u: SyntheticUpstream| { u.close() })
 
+    let slow_n = if slow_clients == 0u64 { 16u64 } else { slow_clients }
+    let up_cap = if slow_n + 256u64 > 512u64 { slow_n + 256u64 } else { 512u64 }
+
     let dead_port = reserve_dead_port()?
     let (up_pri, h_pri) = SyntheticUpstream.bind(
         0u16,
-        UpstreamConfig { shards: 2u32, max_conns_per_shard: 512u64, chunks: 6u32, chunk_bytes: 128u64, tag: "primary" },
+        UpstreamConfig { shards: 2u32, max_conns_per_shard: up_cap, chunks: 6u32, chunk_bytes: 128u64, tag: "primary" },
     )?
     defer h_pri.release()
     let pri_port = h_pri.port()
@@ -379,7 +964,7 @@ pub fn run_correctness_suite(
 
     let (up_fb, h_fb) = SyntheticUpstream.bind(
         0u16,
-        UpstreamConfig { shards: 2u32, max_conns_per_shard: 512u64, chunks: 6u32, chunk_bytes: 128u64, tag: "fallback" },
+        UpstreamConfig { shards: 2u32, max_conns_per_shard: up_cap, chunks: 6u32, chunk_bytes: 128u64, tag: "fallback" },
     )?
     defer h_fb.release()
     let fb_port = h_fb.port()
@@ -389,12 +974,15 @@ pub fn run_correctness_suite(
     }
 
     let eff_shards = if shards == 0u32 { 1u32 } else if shards > 2u32 { 2u32 } else { shards }
-    let tight_limit = 262_144u64
+    // Tight global queue cap sized so all `slow_n` response heads fit cleanly (~512 B each) while
+    // 16 x 4 KiB chunks across `slow_n` slow clients reliably saturate the cap and trigger genuine
+    // backpressure pause -> drain -> resume!
+    let tight_limit = if slow_n * 2_048u64 > 131_072u64 { slow_n * 2_048u64 } else { 131_072u64 }
     let proxy_cfg = gw.proxy.TransportConfig {
         shards: eff_shards,
-        max_conns_per_shard: 512u64,
+        max_conns_per_shard: up_cap,
         max_global_queue_bytes: tight_limit,
-        per_stream_queue_cap_bytes: 49_152u64,
+        per_stream_queue_cap_bytes: 32_768u64,
         read_chunk_bytes: 8_192u64,
         max_idle_per_host: 64u64,
         max_idle_total: 128u64,
@@ -402,7 +990,7 @@ pub fn run_correctness_suite(
         allow_private_ips: true,
         connect_timeout_ms: 5_000u64,
         headers_timeout_ms: 10_000u64,
-        idle_timeout_ms: 15_000u64,
+        idle_timeout_ms: 20_000u64,
     }
     let default_routes = build_fault_route_table(pri_port, fb_port, dead_port, gw.proxy.FailoverPolicy.default())
     let opt_in_policy = gw.proxy.FailoverPolicy { retry_ambiguous_post: true, ..gw.proxy.FailoverPolicy.default() }
@@ -435,7 +1023,7 @@ pub fn run_correctness_suite(
             default_routes,
             h_pri,
             h_fb,
-            slow_clients,
+            slow_n,
             mut report,
         )
 
@@ -451,13 +1039,21 @@ pub fn run_correctness_suite(
         report
     }
 
-    // Allow kernel/poller handles to settle, then sample post-drain FD count.
-    sleep_ms(30u64)
-    let fds_after = count_open_fds()
+    // Poll cleanly for kernel/poller FD teardown and enforce strict 0-FD leak recovery (`after <= before`).
+    let fds_after = wait_fds_recover(fds_before, 1_000u64)?
     rep_out.fds_after = fds_after
-    // Clean FD recovery: post-drain FDs must return within +8 of baseline (accounting for cached pool threads/eventfds).
-    rep_out.fd_recovery_ok = fds_after <= fds_before + 8u64
+    rep_out.fd_recovery_ok = fds_after <= fds_before
     rep_out
+}
+
+priv fn wait_fds_recover(target_max: u64, timeout_ms: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let deadline = std.perf.now_ns() + timeout_ms * 1_000_000u64
+    let cur = count_open_fds()?
+    while cur > target_max && std.perf.now_ns() < deadline {
+        sleep_ms(10u64)
+        cur = count_open_fds()?
+    }
+    cur
 }
 
 priv fn run_correctness_against_proxy(
@@ -466,7 +1062,7 @@ priv fn run_correctness_against_proxy(
     routes: gw.proxy.RouteTable,
     h_pri: UpstreamHandle,
     h_fb: UpstreamHandle,
-    slow_clients: u64,
+    slow_n: u64,
     mut report: CorrectnessReport,
 ) -> bool
     needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, http.HostLookup }
@@ -487,19 +1083,22 @@ priv fn run_correctness_against_proxy(
         }
         scope {
             let t_srv = fork {
-                if (try ch.recv()) is .Ok(s) {
-                    match (try s.run()) {
-                        .Ok(()) => ()
-                        .Err(err) => { let _ = err }
+                match (try ch.recv()) {
+                    .Ok(s) => match (try s.run()) {
+                        .Ok(()) => true
+                        .Err(_) => false
                     }
+                    .Err(_) => false
                 }
             }
             let _ = handle.wait_ready(2_000_000_000u64)
-            execute_correctness_scenarios(port, true, handle, h_pri, h_fb, slow_clients, mut report)
+            execute_correctness_scenarios(port, true, handle, h_pri, h_fb, slow_n, mut report)
             handle.shutdown()
-            let _ = std.tasks.Task.join<(), std.tasks.NoError>(move t_srv)
+            match std.tasks.Task.join<bool, std.tasks.NoError>(move t_srv) {
+                .Ok(v) => v
+                .Err { .. } => false
+            }
         }
-        true
     } else {
         let bound: Option<(gw.proxy.PipeServer, gw.proxy.Handle)> =
             try gw.proxy.PipeServer.bind(http.LOOPBACK, 0u16, config, routes)
@@ -531,11 +1130,13 @@ priv fn run_correctness_against_proxy(
                 }
             }
             let _ = handle.wait_ready(2_000_000_000u64)
-            execute_correctness_scenarios(port, false, handle, h_pri, h_fb, slow_clients, mut report)
+            execute_correctness_scenarios(port, false, handle, h_pri, h_fb, slow_n, mut report)
             handle.shutdown()
-            let _ = std.tasks.Task.join<bool, std.tasks.NoError>(move t_srv)
+            match std.tasks.Task.join<bool, std.tasks.NoError>(move t_srv) {
+                .Ok(v) => v
+                .Err { .. } => false
+            }
         }
-        true
     }
 }
 
@@ -545,7 +1146,7 @@ priv fn execute_correctness_scenarios(
     handle: gw.proxy.Handle,
     h_pri: UpstreamHandle,
     h_fb: UpstreamHandle,
-    slow_clients: u64,
+    slow_n: u64,
     mut report: CorrectnessReport,
 ) needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } {
     let budget = handle.budget()
@@ -553,7 +1154,7 @@ priv fn execute_correctness_scenarios(
     defer budget.release()
     defer metrics.release()
 
-    // Scenario 1: Pre-commit 429 failover -> ONE clean 200 SSE stream from fallback.
+    // Scenario 1: Pre-commit 429 failover -> ONE clean 200 SSE stream from fallback (with exact stream_id).
     let fb_before_429 = h_fb.stats().healthy_requests
     if (try run_load_batch(LoadBatchConfig {
         target_port: proxy_port,
@@ -649,22 +1250,56 @@ priv fn execute_correctness_scenarios(
             && metrics.snapshot().ambiguous_post_blocked >= amb_blocked_before + 2u64
     }
 
-    // Scenario 6: Slow downstream clients -> backpressure engages cleanly & GlobalQueueBudget
-    // NEVER exceeds configured cap and returns to 0 after drain!
-    let slow_n = if slow_clients == 0u64 { 16u64 } else if slow_clients > 64u64 { 64u64 } else { slow_clients }
+    // Scenario 6: Bodyless 304 preserves upstream headers & 400 with body classifies as failure.
+    let succ_before = metrics.snapshot().succeeded_streams
+    let fail_before = metrics.snapshot().failed_streams
+    let ok_304: bool = match (try run_load_batch(LoadBatchConfig {
+        target_port: proxy_port,
+        path: "/v1/bodyless-304",
+        method: http.Method.Get,
+        concurrency: 1u64,
+        workers: 1u32,
+        expected_chunks: 0u32,
+        chunk_bytes: 0u64,
+    })) {
+        .Ok(r304) => r304.last_status == 304u16 && r304.last_etag == "\"v304-upstream\""
+        .Err(_) => false
+    }
+    let ok_400: bool = match (try run_load_batch(LoadBatchConfig {
+        target_port: proxy_port,
+        path: "/v1/error-400-body",
+        method: http.Method.Get,
+        concurrency: 1u64,
+        workers: 1u32,
+        expected_chunks: 0u32,
+        chunk_bytes: 0u64,
+    })) {
+        .Ok(r400) => r400.last_status == 400u16
+        .Err(_) => false
+    }
+    sleep_ms(20u64)
+    let m_after = metrics.snapshot()
+    report.bodyless_headers_and_error_status_ok = ok_304
+        && ok_400
+        && m_after.succeeded_streams == succ_before + 1u64
+        && m_after.failed_streams >= fail_before + 1u64
+
+    // Scenario 7: Exact requested slow downstream clients -> genuine backpressure pause -> drain -> resume!
+    report.slow_client_count = slow_n
+    let bp_before = budget.backpressure_events()
     if (try run_load_batch(LoadBatchConfig {
         target_port: proxy_port,
         path: "/v1/healthy-sse",
         concurrency: slow_n,
         workers: 2u32,
-        expected_chunks: 12u32,
+        expected_chunks: 16u32,
         chunk_bytes: 4_096u64,
         ttft_ms: 0u64,
         chunk_delay_ms: 0u64,
-        read_delay_ms: 12u64,
+        read_delay_ms: 15u64,
         slow_clients: slow_n,
         sample_peak_fds: true,
-        timeout_ms: 20_000u64,
+        timeout_ms: 45_000u64,
     })) is .Ok(rslow) {
         if rslow.peak_open_fds > report.fds_peak {
             report.fds_peak = rslow.peak_open_fds
@@ -673,18 +1308,23 @@ priv fn execute_correctness_scenarios(
         let peak_q = budget.peak()
         let end_q = budget.used()
         let limit_q = budget.limit()
+        let bp_delta = budget.backpressure_events() - bp_before
+        report.slow_client_backpressure_events = bp_delta
         report.slow_client_peak_queue_bytes = peak_q
         report.slow_client_queue_limit_bytes = limit_q
         report.slow_client_end_queue_bytes = end_q
+        let bp_engaged = !use_dual || bp_delta > 0u64
         report.slow_client_backpressure_ok = rslow.succeeded_streams == slow_n
             && rslow.failed_streams == 0u64
             && rslow.corrupted_streams == 0u64
+            && rslow.total_chunks_verified == slow_n * 16u64
+            && bp_engaged
             && peak_q <= limit_q
             && end_q == 0u64
             && budget.underflow_guards() == 0u64
     }
 
-    // Scenario 7: Mid-stream client disconnect cancels upstream promptly and leaks 0 slots/bytes!
+    // Scenario 8: Mid-stream client disconnect cancels upstream promptly and leaks 0 slots/bytes!
     let up_cancel_before = h_pri.stats().peer_cancelled_streams
     let px_cancel_before = metrics.snapshot().client_disconnect_cancels
     if (try run_load_batch(LoadBatchConfig {
@@ -699,7 +1339,6 @@ priv fn execute_correctness_scenarios(
         cancel_after_chunks: 2u32,
         timeout_ms: 15_000u64,
     })) is .Ok(rcan) {
-        // Wait briefly for TCP FIN propagation through proxy -> upstream.
         let dl = std.perf.now_ns() + 1_000_000_000u64
         while std.perf.now_ns() < dl {
             if metrics.snapshot().active_streams == 0u64
@@ -745,11 +1384,12 @@ priv fn run_ambiguous_opt_in_check(
         }
         scope {
             let t_srv = fork {
-                if (try ch.recv()) is .Ok(s) {
-                    match (try s.run()) {
-                        .Ok(()) => ()
-                        .Err(err) => { let _ = err }
+                match (try ch.recv()) {
+                    .Ok(s) => match (try s.run()) {
+                        .Ok(()) => true
+                        .Err(_) => false
                     }
+                    .Err(_) => false
                 }
             }
             let _ = handle.wait_ready(2_000_000_000u64)
@@ -770,8 +1410,11 @@ priv fn run_ambiguous_opt_in_check(
                 .Err(_) => false
             }
             handle.shutdown()
-            let _ = std.tasks.Task.join<(), std.tasks.NoError>(move t_srv)
-            ok
+            let srv_ok = match std.tasks.Task.join<bool, std.tasks.NoError>(move t_srv) {
+                .Ok(v) => v
+                .Err { .. } => false
+            }
+            ok && srv_ok
         }
     } else {
         let bound: Option<(gw.proxy.PipeServer, gw.proxy.Handle)> =
@@ -821,8 +1464,11 @@ priv fn run_ambiguous_opt_in_check(
                 .Err(_) => false
             }
             handle.shutdown()
-            let _ = std.tasks.Task.join<bool, std.tasks.NoError>(move t_srv)
-            ok
+            let srv_ok = match std.tasks.Task.join<bool, std.tasks.NoError>(move t_srv) {
+                .Ok(v) => v
+                .Err { .. } => false
+            }
+            ok && srv_ok
         }
     }
 }
@@ -842,6 +1488,9 @@ pub struct StageBenchSummary {
     pub failed_streams: u64 = 0u64
     pub corrupted_streams: u64 = 0u64
     pub chunks_verified: u64 = 0u64
+    pub expected_streams: u64 = 0u64
+    pub expected_chunks: u64 = 0u64
+    pub complete: bool = false
     pub ttft_p50_ns: u64 = 0u64
     pub ttft_p95_ns: u64 = 0u64
     pub ttft_p99_ns: u64 = 0u64
@@ -855,6 +1504,7 @@ pub struct StageBenchSummary {
     pub upstream_reuses: u64 = 0u64
     pub fds_before: u64 = 0u64
     pub fds_peak: u64 = 0u64
+    pub fds_peak_sampled: bool = false
     pub fds_after: u64 = 0u64
     pub rss_kib: u64 = 0u64
     pub hwm_kib: u64 = 0u64
@@ -883,7 +1533,7 @@ priv fn run_bench_stage_direct(
 {
     let shards = cli.shards
     let per_shard_cap = (concurrency / shards.to_u64()) + 1024u64
-    let fds_before = count_open_fds()
+    let fds_before = count_open_fds()?
     let (up, h_up) = SyntheticUpstream.bind(
         0u16,
         UpstreamConfig {
@@ -896,6 +1546,7 @@ priv fn run_bench_stage_direct(
             tag: "direct",
         },
     )?
+    defer h_up.release()
     let up_port = h_up.port()
     let ch: std.sync.Channel<SyntheticUpstream> = std.sync.Channel.new<SyntheticUpstream>(1u64)
     defer ch.close_drain(|move u: SyntheticUpstream| { u.close() })
@@ -904,11 +1555,16 @@ priv fn run_bench_stage_direct(
         .Err(err) => match move err { .Full { item } | .Closed { item } => item.close() }
     }
 
+    let expected_streams = concurrency * cli.rounds.to_u64()
+    let expected_chunks = expected_streams * cli.chunks.to_u64()
     let summary = StageBenchSummary {
         label: "direct",
         concurrency,
         rounds: cli.rounds,
+        expected_streams,
+        expected_chunks,
         fds_before,
+        fds_peak_sampled: cli.sample_peak_fds,
     }
     let ttft_p50s: Vec<u64> = []
     let ttft_p95s: Vec<u64> = []
@@ -917,42 +1573,42 @@ priv fn run_bench_stage_direct(
     let tot_p95s: Vec<u64> = []
     let tot_p99s: Vec<u64> = []
 
-    scope {
+    let stage_err: Option<std.sys.IoError> = scope {
         let t_up = fork {
-            if (try ch.recv()) is .Ok(u) {
-                match (try u.run()) {
-                    .Ok(()) => ()
-                    .Err(err) => { let _ = err }
+            match (try ch.recv()) {
+                .Ok(u) => match (try u.run()) {
+                    .Ok(()) => Option<std.sys.IoError>.None
+                    .Err(err) => Option<std.sys.IoError>.Some(err)
                 }
+                .Err(_) => Option<std.sys.IoError>.Some(std.sys.io(std.sys.IoKind.Invalid, "upstream channel closed"))
             }
         }
         let _ = h_up.wait_ready(2_000_000_000u64)
 
-        // Warmup 1 small burst so listener/pool threads are hot.
-        match (try run_load_batch(LoadBatchConfig {
-            target_port: up_port,
-            concurrency: if concurrency < 8u64 { concurrency } else { 8u64 },
-            workers: 1u32,
-            expected_chunks: cli.chunks,
-            chunk_bytes: cli.chunk_bytes,
-            ttft_ms: cli.ttft_ms,
-            chunk_delay_ms: cli.chunk_delay_ms,
-        })) {
-            .Ok(_) => ()
-            .Err(err) => { let _ = err }
-        }
-
-        for _r in 0u32..cli.rounds {
-            if (try run_load_batch(LoadBatchConfig {
+        let run_err: Option<std.sys.IoError> = try {
+            // Warmup 1 small burst so listener/pool threads are hot.
+            let _ = run_load_batch(LoadBatchConfig {
                 target_port: up_port,
-                concurrency,
-                workers: shards,
+                concurrency: if concurrency < 8u64 { concurrency } else { 8u64 },
+                workers: 1u32,
                 expected_chunks: cli.chunks,
                 chunk_bytes: cli.chunk_bytes,
                 ttft_ms: cli.ttft_ms,
                 chunk_delay_ms: cli.chunk_delay_ms,
-                timeout_ms: 45_000u64,
-            })) is .Ok(batch) {
+            })?
+
+            for _r in 0u32..cli.rounds {
+                let batch = run_load_batch(LoadBatchConfig {
+                    target_port: up_port,
+                    concurrency,
+                    workers: shards,
+                    expected_chunks: cli.chunks,
+                    chunk_bytes: cli.chunk_bytes,
+                    ttft_ms: cli.ttft_ms,
+                    chunk_delay_ms: cli.chunk_delay_ms,
+                    sample_peak_fds: cli.sample_peak_fds,
+                    timeout_ms: 45_000u64,
+                })?
                 summary.total_streams += batch.total_streams
                 summary.succeeded_streams += batch.succeeded_streams
                 summary.failed_streams += batch.failed_streams
@@ -968,13 +1624,21 @@ priv fn run_bench_stage_direct(
                     summary.fds_peak = batch.peak_open_fds
                 }
             }
+            Option<std.sys.IoError>.None
+        } catch {
+            std.sys.IoError { kind, path } => Option<std.sys.IoError>.Some(std.sys.IoError { kind, path })
         }
 
         h_up.shutdown()
-        let _ = std.tasks.Task.join<(), std.tasks.NoError>(move t_up)
+        let up_err = match std.tasks.Task.join<Option<std.sys.IoError>, std.tasks.NoError>(move t_up) {
+            .Ok(e) => e
+            .Err { .. } => Option<std.sys.IoError>.Some(std.sys.io(std.sys.IoKind.Invalid, "upstream join failed"))
+        }
+        if run_err is .Some(e) { .Some(e) } else { up_err }
     }
-    h_up.release()
-    sleep_ms(30u64)
+    if stage_err is .Some(err) {
+        fail err
+    }
 
     summary.ttft_p50_ns = percentile_u64(ttft_p50s.view_of(), 50u64)
     summary.ttft_p95_ns = percentile_u64(ttft_p95s.view_of(), 50u64)
@@ -982,10 +1646,16 @@ priv fn run_bench_stage_direct(
     summary.total_p50_ns = percentile_u64(tot_p50s.view_of(), 50u64)
     summary.total_p95_ns = percentile_u64(tot_p95s.view_of(), 50u64)
     summary.total_p99_ns = percentile_u64(tot_p99s.view_of(), 50u64)
-    summary.fds_after = count_open_fds()
+    summary.fds_after = wait_fds_recover(fds_before, 1_000u64)?
     let (rss, hwm) = read_proc_rss_kib()
     summary.rss_kib = rss
     summary.hwm_kib = hwm
+    summary.complete = summary.total_streams == expected_streams
+        && summary.succeeded_streams == expected_streams
+        && summary.failed_streams == 0u64
+        && summary.corrupted_streams == 0u64
+        && summary.chunks_verified == expected_chunks
+        && summary.fds_after <= fds_before
     summary
 }
 
@@ -999,7 +1669,7 @@ priv fn run_bench_stage_proxy(
 {
     let shards = cli.shards
     let per_shard_cap = (concurrency / shards.to_u64()) + 1024u64
-    let fds_before = count_open_fds()
+    let fds_before = count_open_fds()?
 
     let (up, h_up) = SyntheticUpstream.bind(
         0u16,
@@ -1046,11 +1716,16 @@ priv fn run_bench_stage_proxy(
         .None,
     )
 
+    let expected_streams = concurrency * cli.rounds.to_u64()
+    let expected_chunks = expected_streams * cli.chunks.to_u64()
     let summary = StageBenchSummary {
         label: if use_dual { "dual" } else { "pipe" },
         concurrency,
         rounds: cli.rounds,
+        expected_streams,
+        expected_chunks,
         fds_before,
+        fds_peak_sampled: cli.sample_peak_fds,
     }
     let ttft_p50s: Vec<u64> = []
     let ttft_p95s: Vec<u64> = []
@@ -1061,6 +1736,7 @@ priv fn run_bench_stage_proxy(
 
     if use_dual {
         let (srv, handle) = gw.proxy.DualReactorServer.bind(http.LOOPBACK, 0u16, proxy_cfg, routes)?
+        defer handle.release()
         let px_port = handle.port()
         let px_ch: std.sync.Channel<gw.proxy.DualReactorServer> = std.sync.Channel.new<gw.proxy.DualReactorServer>(1u64)
         defer px_ch.close_drain(|move s: gw.proxy.DualReactorServer| { s.close() })
@@ -1068,50 +1744,51 @@ priv fn run_bench_stage_proxy(
             .Ok(()) => ()
             .Err(err) => match move err { .Full { item } | .Closed { item } => item.close() }
         }
-        scope {
+        let stage_err: Option<std.sys.IoError> = scope {
             let t_up = fork {
-                if (try up_ch.recv()) is .Ok(u) {
-                    match (try u.run()) {
-                        .Ok(()) => ()
-                        .Err(err) => { let _ = err }
+                match (try up_ch.recv()) {
+                    .Ok(u) => match (try u.run()) {
+                        .Ok(()) => Option<std.sys.IoError>.None
+                        .Err(err) => Option<std.sys.IoError>.Some(err)
                     }
+                    .Err(_) => Option<std.sys.IoError>.Some(std.sys.io(std.sys.IoKind.Invalid, "upstream channel closed"))
                 }
             }
             let t_px = fork {
-                if (try px_ch.recv()) is .Ok(s) {
-                    match (try s.run()) {
-                        .Ok(()) => ()
-                        .Err(err) => { let _ = err }
+                match (try px_ch.recv()) {
+                    .Ok(s) => match (try s.run()) {
+                        .Ok(()) => Option<std.sys.IoError>.None
+                        .Err(err) => Option<std.sys.IoError>.Some(err)
                     }
+                    .Err(_) => Option<std.sys.IoError>.Some(std.sys.io(std.sys.IoKind.Invalid, "proxy channel closed"))
                 }
             }
             let _ = h_up.wait_ready(2_000_000_000u64)
             let _ = handle.wait_ready(2_000_000_000u64)
 
-            match (try run_load_batch(LoadBatchConfig {
-                target_port: px_port,
-                concurrency: if concurrency < 8u64 { concurrency } else { 8u64 },
-                workers: 1u32,
-                expected_chunks: cli.chunks,
-                chunk_bytes: cli.chunk_bytes,
-                ttft_ms: cli.ttft_ms,
-                chunk_delay_ms: cli.chunk_delay_ms,
-            })) {
-                .Ok(_) => ()
-                .Err(err) => { let _ = err }
-            }
-
-            for _r in 0u32..cli.rounds {
-                if (try run_load_batch(LoadBatchConfig {
+            let run_err: Option<std.sys.IoError> = try {
+                let _ = run_load_batch(LoadBatchConfig {
                     target_port: px_port,
-                    concurrency,
-                    workers: shards,
+                    concurrency: if concurrency < 8u64 { concurrency } else { 8u64 },
+                    workers: 1u32,
                     expected_chunks: cli.chunks,
                     chunk_bytes: cli.chunk_bytes,
                     ttft_ms: cli.ttft_ms,
                     chunk_delay_ms: cli.chunk_delay_ms,
-                    timeout_ms: 45_000u64,
-                })) is .Ok(batch) {
+                })?
+
+                for _r in 0u32..cli.rounds {
+                    let batch = run_load_batch(LoadBatchConfig {
+                        target_port: px_port,
+                        concurrency,
+                        workers: shards,
+                        expected_chunks: cli.chunks,
+                        chunk_bytes: cli.chunk_bytes,
+                        ttft_ms: cli.ttft_ms,
+                        chunk_delay_ms: cli.chunk_delay_ms,
+                        sample_peak_fds: cli.sample_peak_fds,
+                        timeout_ms: 45_000u64,
+                    })?
                     summary.total_streams += batch.total_streams
                     summary.succeeded_streams += batch.succeeded_streams
                     summary.failed_streams += batch.failed_streams
@@ -1127,12 +1804,25 @@ priv fn run_bench_stage_proxy(
                         summary.fds_peak = batch.peak_open_fds
                     }
                 }
+                Option<std.sys.IoError>.None
+            } catch {
+                std.sys.IoError { kind, path } => Option<std.sys.IoError>.Some(std.sys.IoError { kind, path })
             }
 
             handle.shutdown()
             h_up.shutdown()
-            let _ = std.tasks.Task.join<(), std.tasks.NoError>(move t_px)
-            let _ = std.tasks.Task.join<(), std.tasks.NoError>(move t_up)
+            let px_err = match std.tasks.Task.join<Option<std.sys.IoError>, std.tasks.NoError>(move t_px) {
+                .Ok(e) => e
+                .Err { .. } => Option<std.sys.IoError>.Some(std.sys.io(std.sys.IoKind.Invalid, "proxy join failed"))
+            }
+            let up_err = match std.tasks.Task.join<Option<std.sys.IoError>, std.tasks.NoError>(move t_up) {
+                .Ok(e) => e
+                .Err { .. } => Option<std.sys.IoError>.Some(std.sys.io(std.sys.IoKind.Invalid, "upstream join failed"))
+            }
+            if run_err is .Some(e) { .Some(e) } else if px_err is .Some(e) { .Some(e) } else { up_err }
+        }
+        if stage_err is .Some(err) {
+            fail err
         }
         let b = handle.budget()
         let m = handle.metrics()
@@ -1144,9 +1834,9 @@ priv fn run_bench_stage_proxy(
         summary.upstream_reuses = snap.upstream_reuses
         b.release()
         m.release()
-        handle.release()
     } else {
         let (srv, handle) = gw.proxy.PipeServer.bind(http.LOOPBACK, 0u16, proxy_cfg, routes)?
+        defer handle.release()
         let px_port = handle.port()
         let px_ch: std.sync.Channel<gw.proxy.PipeServer> = std.sync.Channel.new<gw.proxy.PipeServer>(1u64)
         defer px_ch.close_drain(|move s: gw.proxy.PipeServer| { s.close() })
@@ -1154,57 +1844,54 @@ priv fn run_bench_stage_proxy(
             .Ok(()) => ()
             .Err(err) => match move err { .Full { item } | .Closed { item } => item.close() }
         }
-        scope {
+        let stage_err: Option<std.sys.IoError> = scope {
             let t_up = fork {
-                if (try up_ch.recv()) is .Ok(u) {
-                    match (try u.run()) {
-                        .Ok(()) => ()
-                        .Err(err) => { let _ = err }
+                match (try up_ch.recv()) {
+                    .Ok(u) => match (try u.run()) {
+                        .Ok(()) => Option<std.sys.IoError>.None
+                        .Err(err) => Option<std.sys.IoError>.Some(err)
                     }
+                    .Err(_) => Option<std.sys.IoError>.Some(std.sys.io(std.sys.IoKind.Invalid, "upstream channel closed"))
                 }
             }
             let t_px = fork {
                 match (try px_ch.recv()) {
                     .Ok(s) => try {
                         s.run()?
-                        true
+                        Option<std.sys.IoError>.None
                     } catch {
-                        std.sys.IoError { .. } => false
-                        rc => {
-                            let _ = rc
-                            false
-                        }
+                        std.sys.IoError { kind, path } => Option<std.sys.IoError>.Some(std.sys.IoError { kind, path })
+                        rc => Option<std.sys.IoError>.Some(std.sys.io(std.sys.IoKind.Invalid, std.text.show(rc)))
                     }
-                    .Err(_) => false
+                    .Err(_) => Option<std.sys.IoError>.Some(std.sys.io(std.sys.IoKind.Invalid, "proxy channel closed"))
                 }
             }
             let _ = h_up.wait_ready(2_000_000_000u64)
             let _ = handle.wait_ready(2_000_000_000u64)
 
-            match (try run_load_batch(LoadBatchConfig {
-                target_port: px_port,
-                concurrency: if concurrency < 8u64 { concurrency } else { 8u64 },
-                workers: 1u32,
-                expected_chunks: cli.chunks,
-                chunk_bytes: cli.chunk_bytes,
-                ttft_ms: cli.ttft_ms,
-                chunk_delay_ms: cli.chunk_delay_ms,
-            })) {
-                .Ok(_) => ()
-                .Err(err) => { let _ = err }
-            }
-
-            for _r in 0u32..cli.rounds {
-                if (try run_load_batch(LoadBatchConfig {
+            let run_err: Option<std.sys.IoError> = try {
+                let _ = run_load_batch(LoadBatchConfig {
                     target_port: px_port,
-                    concurrency,
-                    workers: shards,
+                    concurrency: if concurrency < 8u64 { concurrency } else { 8u64 },
+                    workers: 1u32,
                     expected_chunks: cli.chunks,
                     chunk_bytes: cli.chunk_bytes,
                     ttft_ms: cli.ttft_ms,
                     chunk_delay_ms: cli.chunk_delay_ms,
-                    timeout_ms: 45_000u64,
-                })) is .Ok(batch) {
+                })?
+
+                for _r in 0u32..cli.rounds {
+                    let batch = run_load_batch(LoadBatchConfig {
+                        target_port: px_port,
+                        concurrency,
+                        workers: shards,
+                        expected_chunks: cli.chunks,
+                        chunk_bytes: cli.chunk_bytes,
+                        ttft_ms: cli.ttft_ms,
+                        chunk_delay_ms: cli.chunk_delay_ms,
+                        sample_peak_fds: cli.sample_peak_fds,
+                        timeout_ms: 45_000u64,
+                    })?
                     summary.total_streams += batch.total_streams
                     summary.succeeded_streams += batch.succeeded_streams
                     summary.failed_streams += batch.failed_streams
@@ -1220,12 +1907,25 @@ priv fn run_bench_stage_proxy(
                         summary.fds_peak = batch.peak_open_fds
                     }
                 }
+                Option<std.sys.IoError>.None
+            } catch {
+                std.sys.IoError { kind, path } => Option<std.sys.IoError>.Some(std.sys.IoError { kind, path })
             }
 
             handle.shutdown()
             h_up.shutdown()
-            let _ = std.tasks.Task.join<bool, std.tasks.NoError>(move t_px)
-            let _ = std.tasks.Task.join<(), std.tasks.NoError>(move t_up)
+            let px_err = match std.tasks.Task.join<Option<std.sys.IoError>, std.tasks.NoError>(move t_px) {
+                .Ok(e) => e
+                .Err { .. } => Option<std.sys.IoError>.Some(std.sys.io(std.sys.IoKind.Invalid, "proxy join failed"))
+            }
+            let up_err = match std.tasks.Task.join<Option<std.sys.IoError>, std.tasks.NoError>(move t_up) {
+                .Ok(e) => e
+                .Err { .. } => Option<std.sys.IoError>.Some(std.sys.io(std.sys.IoKind.Invalid, "upstream join failed"))
+            }
+            if run_err is .Some(e) { .Some(e) } else if px_err is .Some(e) { .Some(e) } else { up_err }
+        }
+        if stage_err is .Some(err) {
+            fail err
         }
         let b = handle.budget()
         let m = handle.metrics()
@@ -1235,10 +1935,7 @@ priv fn run_bench_stage_proxy(
         summary.end_queue_bytes = b.used()
         b.release()
         m.release()
-        handle.release()
     }
-
-    sleep_ms(30u64)
 
     summary.ttft_p50_ns = percentile_u64(ttft_p50s.view_of(), 50u64)
     summary.ttft_p95_ns = percentile_u64(ttft_p95s.view_of(), 50u64)
@@ -1246,10 +1943,17 @@ priv fn run_bench_stage_proxy(
     summary.total_p50_ns = percentile_u64(tot_p50s.view_of(), 50u64)
     summary.total_p95_ns = percentile_u64(tot_p95s.view_of(), 50u64)
     summary.total_p99_ns = percentile_u64(tot_p99s.view_of(), 50u64)
-    summary.fds_after = count_open_fds()
+    summary.fds_after = wait_fds_recover(fds_before, 1_000u64)?
     let (rss, hwm) = read_proc_rss_kib()
     summary.rss_kib = rss
     summary.hwm_kib = hwm
+    summary.complete = summary.total_streams == expected_streams
+        && summary.succeeded_streams == expected_streams
+        && summary.failed_streams == 0u64
+        && summary.corrupted_streams == 0u64
+        && summary.chunks_verified == expected_chunks
+        && summary.end_queue_bytes == 0u64
+        && summary.fds_after <= fds_before
     summary
 }
 
@@ -1261,10 +1965,12 @@ priv fn print_correctness_report(r: CorrectnessReport) needs { std.sys.Stdio } f
     out.push("  post_commit_no_retry          : ${r.post_commit_no_retry_ok}\n")
     out.push("  ambiguous_post_default_blocked: ${r.ambiguous_post_default_blocked_ok}\n")
     out.push("  ambiguous_post_opt_in_retry   : ${r.ambiguous_post_opt_in_retry_ok}\n")
-    out.push("  slow_client_backpressure      : ${r.slow_client_backpressure_ok} (peak=${r.slow_client_peak_queue_bytes}/${r.slow_client_queue_limit_bytes}B, end=${r.slow_client_end_queue_bytes}B)\n")
+    out.push("  bodyless_304_and_error_400    : ${r.bodyless_headers_and_error_status_ok}\n")
+    out.push("  slow_client_backpressure      : ${r.slow_client_backpressure_ok} (clients=${r.slow_client_count}, pauses=${r.slow_client_backpressure_events}, peak=${r.slow_client_peak_queue_bytes}/${r.slow_client_queue_limit_bytes}B, end=${r.slow_client_end_queue_bytes}B)\n")
     out.push("  mid_stream_client_cancel      : ${r.mid_stream_cancel_ok}\n")
+    out.push("  pre_header_client_cancel      : ${r.pre_header_cancel_ok}\n")
     out.push("  fd_recovery                   : ${r.fd_recovery_ok} (before=${r.fds_before}, peak=${r.fds_peak}, after=${r.fds_after})\n")
-    out.push("  tls_smoke                     : ${r.tls_smoke_ok}\n")
+    out.push("  tls_verified                  : ${r.tls_verified_ok}\n")
     std.sys.Stdio.write_out(out)?
 }
 
@@ -1273,12 +1979,13 @@ priv fn print_stage_line(s: StageBenchSummary, direct: Option<StageBenchSummary>
         .Some(d) => " overhead_ttft_p50=${format_delta_us(s.ttft_p50_ns, d.ttft_p50_ns)} overhead_total_p50=${format_delta_us(s.total_p50_ns, d.total_p50_ns)}"
         .None => ""
     }
-    let out = "  [${s.label}] conc=${s.concurrency} rounds=${s.rounds} ok=${s.succeeded_streams}/${s.total_streams} err=${s.failed_streams} corrupt=${s.corrupted_streams} chunks=${s.chunks_verified}".clone()
+    let fd_peak_str = if s.fds_peak_sampled { "${s.fds_peak}" } else { "-" }
+    let out = "  [${s.label}] conc=${s.concurrency} rounds=${s.rounds} ok=${s.succeeded_streams}/${s.expected_streams} err=${s.failed_streams} corrupt=${s.corrupted_streams} chunks=${s.chunks_verified}/${s.expected_chunks} complete=${s.complete}".clone()
     out.push(" ttft(p50=${format_us(s.ttft_p50_ns)},p95=${format_us(s.ttft_p95_ns)},p99=${format_us(s.ttft_p99_ns)})")
     out.push(" total(p50=${format_us(s.total_p50_ns)},p95=${format_us(s.total_p95_ns)},p99=${format_us(s.total_p99_ns)})")
     out.push(delta_str)
     out.push(" peak_active=${s.peak_active_streams} queue_peak=${s.peak_queue_bytes}B queue_end=${s.end_queue_bytes}B")
-    out.push(" dials=${s.upstream_dials} reuses=${s.upstream_reuses} fds=${s.fds_before}/${s.fds_peak}/${s.fds_after} rss=${s.rss_kib}KiB hwm=${s.hwm_kib}KiB\n")
+    out.push(" dials=${s.upstream_dials} reuses=${s.upstream_reuses} fds=${s.fds_before}/${fd_peak_str}/${s.fds_after} rss=${s.rss_kib}KiB hwm=${s.hwm_kib}KiB\n")
     std.sys.Stdio.write_out(out)?
 }
 
@@ -1358,7 +2065,7 @@ pub fn main() -> u8 fails { std.sys.IoError } {
                     let direct_opt: Option<StageBenchSummary> = match (try run_bench_stage_direct(conc, cli)) {
                         .Ok(d) => {
                             print_stage_line(d, .None)?
-                            if d.failed_streams > 0u64 || d.corrupted_streams > 0u64 { all_ok = false }
+                            if !d.complete { all_ok = false }
                             .Some(d)
                         }
                         .Err(_) => {
@@ -1372,7 +2079,7 @@ pub fn main() -> u8 fails { std.sys.IoError } {
                         match p_opt {
                             .Some(p) => {
                                 print_stage_line(p, direct_opt)?
-                                if p.failed_streams > 0u64 || p.corrupted_streams > 0u64 { all_ok = false }
+                                if !p.complete { all_ok = false }
                             }
                             .None => {
                                 std.sys.Stdio.eprintln("pipe bench failed at concurrency ${conc}")
@@ -1385,7 +2092,7 @@ pub fn main() -> u8 fails { std.sys.IoError } {
                         match d_opt {
                             .Some(du) => {
                                 print_stage_line(du, direct_opt)?
-                                if du.failed_streams > 0u64 || du.corrupted_streams > 0u64 || du.end_queue_bytes != 0u64 {
+                                if !du.complete {
                                     all_ok = false
                                 }
                             }

@@ -26,6 +26,7 @@ test "spike cli parser preserves no-args banner mode and validates options" {
         "--chunks", "8",
         "--slow-clients", "16",
         "--shards", "2",
+        "--sample-peak-fds",
     ]
     let parsed = match parse_cli_args(args.view_of()) {
         .Ok(c) => c
@@ -43,19 +44,65 @@ test "spike cli parser preserves no-args banner mode and validates options" {
     assert parsed.chunks == 8u32
     assert parsed.slow_clients == 16u64
     assert parsed.shards == 2u32
+    assert parsed.sample_peak_fds
 
     let bad: Vec<str> = ["--candidate", "bogus"]
     assert parse_cli_args(bad.view_of()).is_err()
 }
 
-test "deterministic SSE chunk checksum verifies sequence order and detects corruption" {
-    let payload = format_sse_chunk_data("fallback", 42u64, 3u32, 128u64)
-    assert verify_sse_chunk_data(payload, 3u32) == .Some("fallback")
-    assert verify_sse_chunk_data(payload, 2u32) is .None
-    assert verify_sse_chunk_data("${payload}X", 3u32) is .None
+test "deterministic SSE chunk checksum verifies stream identity, sequence order, and strict [DONE] framing" {
+    let p0 = format_sse_chunk_data("fallback", 42u64, 0u32, 128u64)
+    let p1 = format_sse_chunk_data("fallback", 42u64, 1u32, 128u64)
+    let swapped = format_sse_chunk_data("fallback", 99u64, 1u32, 128u64)
+
+    // Positive match for exact stream_id and sequence.
+    assert verify_sse_chunk_for_stream(p0, 42u64, 0u32) == .Some("fallback")
+    assert verify_sse_chunk_for_stream(p1, 42u64, 1u32) == .Some("fallback")
+
+    // Negative: swapped stream_id MUST be rejected as corrupt even with valid checksum & seq!
+    assert verify_sse_chunk_for_stream(swapped, 42u64, 1u32) is .None
+    assert verify_sse_chunk_for_stream(p1, 42u64, 0u32) is .None
+    assert verify_sse_chunk_for_stream("${p1}X", 42u64, 1u32) is .None
+
+    // Strict [DONE] framing & cross-stream misdelivery checks via live SseStreamVerifier:
+    let v_good = SseStreamVerifier { expected_stream_id: 42u64, expected_chunks: 2u32 }
+    assert v_good.on_frame(p0) == .Some("fallback")
+    assert v_good.on_frame(p1) == .Some("fallback")
+    assert v_good.on_frame("[DONE]") is .None
+    assert v_good.is_intact()
+
+    // Duplicate [DONE] rejected:
+    let v_dup = SseStreamVerifier { expected_stream_id: 42u64, expected_chunks: 2u32 }
+    let _ = v_dup.on_frame(p0)
+    let _ = v_dup.on_frame(p1)
+    let _ = v_dup.on_frame("[DONE]")
+    let _ = v_dup.on_frame("[DONE]")
+    assert v_dup.corrupted && !v_dup.is_intact()
+
+    // Trailing chunk after [DONE] rejected:
+    let v_trail = SseStreamVerifier { expected_stream_id: 42u64, expected_chunks: 2u32 }
+    let _ = v_trail.on_frame(p0)
+    let _ = v_trail.on_frame(p1)
+    let _ = v_trail.on_frame("[DONE]")
+    let _ = v_trail.on_frame(p1)
+    assert v_trail.corrupted && !v_trail.is_intact()
+
+    // Early [DONE] rejected:
+    let v_early = SseStreamVerifier { expected_stream_id: 42u64, expected_chunks: 2u32 }
+    let _ = v_early.on_frame(p0)
+    let _ = v_early.on_frame("[DONE]")
+    let _ = v_early.on_frame(p1)
+    assert v_early.corrupted && !v_early.is_intact()
+
+    // Cross-stream misdelivery inside live verifier rejected:
+    let v_swap = SseStreamVerifier { expected_stream_id: 42u64, expected_chunks: 2u32 }
+    let _ = v_swap.on_frame(p0)
+    let _ = v_swap.on_frame(swapped)
+    let _ = v_swap.on_frame("[DONE]")
+    assert v_swap.corrupted && !v_swap.is_intact()
 }
 
-test "candidate B dual-reactor passes all 9 live correctness scenarios and CI-scale concurrent SSE" {
+test "candidate B dual-reactor passes all live correctness scenarios, TLS 1.3 HTTPS, pre-header cancel, backpressure pauses, and CI-scale concurrent SSE" {
     provide {
         std.tasks.Tasks = std.tasks.PoolTasks,
         std.sys.Net.Live,
@@ -66,22 +113,27 @@ test "candidate B dual-reactor passes all 9 live correctness scenarios and CI-sc
         std.sys.SystemFs,
         http.LiteralLookup,
     } {
-        let rep = run_correctness_suite(true, 2u32, 24u64)?
+        let rep = run_correctness_suite(true, 2u32, 32u64)?
         assert rep.failover_429_ok
         assert rep.failover_503_ok
         assert rep.failover_connect_post_ok
         assert rep.post_commit_no_retry_ok
         assert rep.ambiguous_post_default_blocked_ok
         assert rep.ambiguous_post_opt_in_retry_ok
+        assert rep.bodyless_headers_and_error_status_ok
         assert rep.slow_client_backpressure_ok
+        assert rep.slow_client_count == 32u64
+        assert rep.slow_client_backpressure_events > 0u64
         assert rep.slow_client_peak_queue_bytes <= rep.slow_client_queue_limit_bytes
         assert rep.slow_client_end_queue_bytes == 0u64
         assert rep.mid_stream_cancel_ok
+        assert rep.pre_header_cancel_ok
         assert rep.fd_recovery_ok
-        assert rep.tls_smoke_ok
+        assert rep.fds_after <= rep.fds_before
+        assert rep.tls_verified_ok
         assert rep.all_passed(true)
 
-        // CI-friendly 64-stream concurrent SSE integrity + zero-leak check.
+        // CI-friendly 64-stream concurrent SSE integrity + completeness + zero-leak check.
         let cli = CliConfig {
             show_banner_only: false,
             candidate: .Dual,
@@ -92,11 +144,14 @@ test "candidate B dual-reactor passes all 9 live correctness scenarios and CI-sc
             shards: 2u32,
         }
         let stage = run_bench_stage_proxy(true, 64u64, cli)?
+        assert stage.complete
         assert stage.succeeded_streams == 128u64
+        assert stage.expected_streams == 128u64
         assert stage.failed_streams == 0u64
         assert stage.corrupted_streams == 0u64
         assert stage.chunks_verified == 1024u64
         assert stage.end_queue_bytes == 0u64
+        assert stage.fds_after <= stage.fds_before
     }
 }
 
@@ -130,6 +185,7 @@ test "candidate A pipe wrapper passes pre-commit 429/503 failover and reproduces
         assert rep.slow_client_backpressure_ok
         assert rep.mid_stream_cancel_ok
         assert rep.fd_recovery_ok
-        assert rep.tls_smoke_ok
+        assert rep.fds_after <= rep.fds_before
+        assert rep.tls_verified_ok
     }
 }

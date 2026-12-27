@@ -33,6 +33,9 @@ pub const DEFAULT_IDLE_TIMEOUT_MS: u64 = 30_000u64
 /// Default bounded channel capacity (power of two for lock-free ring buffer fast path).
 pub const DEFAULT_CHANNEL_CAPACITY: u64 = 8_192u64
 
+/// Upper bound on local per-shard channel spill vectors before admission backpressure engages.
+pub const DEFAULT_MAX_SPILL_ITEMS: u64 = 4_096u64
+
 /// Response header emitted when an ambiguous non-idempotent POST failure blocks retry.
 pub const AMBIGUOUS_BILLING_HEADER: str = "X-Gateway-Ambiguous-Billing"
 
@@ -399,6 +402,27 @@ pub fn StreamQueueLease.stream_room(lease: StreamQueueLease, queued_bytes: u64) 
     }
 }
 
+/// Reserves exact `bytes` against both per-stream `cap_bytes` and global `budget` BEFORE
+/// enqueueing downstream response head or framing bytes. Never accepts a partial grant.
+pub fn StreamQueueLease.reserve_exact_tx(
+    mut lease: StreamQueueLease,
+    budget: GlobalQueueBudget,
+    bytes: u64,
+) -> bool {
+    if bytes == 0u64 {
+        return true
+    }
+    let held = lease.tx_reserved + lease.in_flight_credit
+    if bytes > lease.cap_bytes || held > lease.cap_bytes - bytes {
+        return false
+    }
+    if !budget.try_reserve(bytes) {
+        return false
+    }
+    lease.tx_reserved += bytes
+    true
+}
+
 /// Reserves read credit for one upstream `submit_read` bounded by both `cap_bytes` and `budget`.
 /// Returns the granted byte count (`0` means backpressure engaged).
 pub fn StreamQueueLease.reserve_read_credit(
@@ -411,7 +435,8 @@ pub fn StreamQueueLease.reserve_read_credit(
     if lease.in_flight_credit > 0u64 {
         return 0u64
     }
-    let room = lease.stream_room(queued_bytes)
+    let effective_tx = if queued_bytes > lease.tx_reserved { queued_bytes } else { lease.tx_reserved }
+    let room = lease.stream_room(effective_tx)
     if room == 0u64 {
         return 0u64
     }
@@ -424,11 +449,13 @@ pub fn StreamQueueLease.reserve_read_credit(
 
 /// Converts an in-flight read credit into `tx_reserved` once `received_bytes` arrives from upstream,
 /// immediately releasing any unused credit slack back to `budget`.
+/// Returns `false` (releasing unused credit) if `received_bytes` exceeded pre-reserved credit and
+/// the exact delta cannot be charged to `budget` — callers MUST abort rather than push unbudgeted bytes.
 pub fn StreamQueueLease.settle_read_arrival(
     mut lease: StreamQueueLease,
     budget: GlobalQueueBudget,
     received_bytes: u64,
-) {
+) -> bool {
     let credit = lease.in_flight_credit
     lease.in_flight_credit = 0u64
     if credit >= received_bytes {
@@ -437,30 +464,45 @@ pub fn StreamQueueLease.settle_read_arrival(
             budget.release_bytes(unused)
         }
         lease.tx_reserved += received_bytes
+        true
     } else {
-        // Upstream delivered more than pre-reserved (defensive fallback); charge delta if headroom allows.
+        // Strict ceiling guard: exact delta must fit both per-stream cap and global budget.
         let extra = received_bytes - credit
-        let got = budget.try_reserve_up_to(extra, 1u64)
-        lease.tx_reserved += credit + got
+        let projected = lease.tx_reserved + received_bytes
+        if projected > lease.cap_bytes || !budget.try_reserve(extra) {
+            if credit > 0u64 {
+                budget.release_bytes(credit)
+            }
+            return false
+        }
+        lease.tx_reserved += received_bytes
+        true
     }
 }
 
 /// Reconciles `tx_reserved` against the exact downstream `Reactor.stream_queued(conn)` byte count,
 /// releasing flushed bytes immediately back to `budget`.
+/// Returns `false` if `actual_queued > tx_reserved` and the exact shortfall cannot be reserved;
+/// callers MUST close/abort the stream so `tx_reserved < actual_queued` can never persist.
 pub fn StreamQueueLease.reconcile_downstream_queued(
     mut lease: StreamQueueLease,
     budget: GlobalQueueBudget,
     actual_queued: u64,
-) {
-    if lease.tx_reserved > actual_queued {
+) -> bool {
+    if lease.tx_reserved >= actual_queued {
         let flushed = lease.tx_reserved - actual_queued
-        budget.release_bytes(flushed)
-        lease.tx_reserved = actual_queued
-    } else if actual_queued > lease.tx_reserved {
-        // Account for response-head bytes queued before the first body chunk.
+        if flushed > 0u64 {
+            budget.release_bytes(flushed)
+            lease.tx_reserved = actual_queued
+        }
+        true
+    } else {
         let delta = actual_queued - lease.tx_reserved
-        let got = budget.try_reserve_up_to(delta, 1u64)
-        lease.tx_reserved += got
+        if actual_queued > lease.cap_bytes || !budget.try_reserve(delta) {
+            return false
+        }
+        lease.tx_reserved = actual_queued
+        true
     }
 }
 
@@ -987,6 +1029,20 @@ pub fn AttemptGuard.mark_succeeded(mut guard: AttemptGuard, now_ns: u64) {
     guard.record.outcome = .Some(gw.core.TerminalOutcome.Succeeded)
 }
 
+/// Records completion of an upstream HTTP response at `now_ns`, classifying `2xx`/`3xx` as
+/// `Succeeded` and `4xx`/`5xx` (or `< 200`) as `ProviderError`. Returns `true` iff succeeded.
+pub fn AttemptGuard.mark_completed_status(mut guard: AttemptGuard, status: u16, now_ns: u64) -> bool {
+    guard.record.finished_ns = .Some(now_ns)
+    guard.record.http_status = .Some(status)
+    let ok = status >= 200u16 && status < 400u16
+    guard.record.outcome = .Some(if ok {
+        gw.core.TerminalOutcome.Succeeded
+    } else {
+        gw.core.TerminalOutcome.ProviderError
+    })
+    ok
+}
+
 /// Marks the active attempt as terminated by client disconnect at `now_ns`.
 pub fn AttemptGuard.mark_client_disconnected(mut guard: AttemptGuard, now_ns: u64) {
     guard.record.finished_ns = .Some(now_ns)
@@ -1009,14 +1065,23 @@ pub struct UpstreamTarget {
 }
 
 /// Builds the full upstream URL for `target` and inbound `req_target` (path + optional `?query`).
+/// When `path_override` is set without its own `?query`, preserves any `?query` from `req_target`.
 pub fn UpstreamTarget.build_url(target: UpstreamTarget, req_target: str) -> str {
     match target.path_override {
         .Some(over) => {
-            if std.text.starts_with(over, "/") {
+            let base_path = if std.text.starts_with(over, "/") {
                 "${target.base_url}${over}"
             } else {
                 "${target.base_url}/${over}"
             }
+            if !std.text.contains(over, "?") {
+                if (try req_target.find("?")).ok() is .Some(qpos) {
+                    let raw: [u8] = req_target
+                    let qstr = (try std.bytes.to_str(raw[qpos..raw.len()])).ok() ?? ""
+                    return "${base_path}${qstr}"
+                }
+            }
+            base_path
         }
         .None => {
             if std.text.starts_with(req_target, "/") {
@@ -1125,4 +1190,30 @@ pub fn request_target_string(request: http.Request) -> str {
         let query = (try std.bytes.to_str(query_bytes)).ok() ?? ""
         if query.len() == 0u64 { path } else { "${path}?${query}" }
     }
+}
+
+/// Computes a conservative upper bound on the serialized HTTP/1.1 wire bytes of an `Outcome.Sse`
+/// response head so `GlobalQueueBudget` charges the head strictly BEFORE downstream queueing.
+pub fn estimate_sse_head_wire_bytes(status: u16, headers: http.ClientHeaders) -> u64 {
+    let _ = status
+    // Status line (<= 64) + Date (<= 40) + Connection: close (19) + Transfer-Encoding (28)
+    // + default Content-Type (48) + final CRLF (2) + margin (128).
+    let total: u64 = 329u64
+    let entries: [http.ClientHeader] = headers.entries()
+    for i in 0u64..entries.len() {
+        total += entries[i].name.len() + entries[i].value.len() + 4u64
+    }
+    total
+}
+
+/// Constructs a bodyless HTTP response (e.g. `204`, `304`, or `HEAD`) preserving all validated
+/// non-hop-by-hop headers from `headers`.
+pub fn build_bodyless_response(status: u16, headers: http.ClientHeaders) -> http.Response {
+    let hb = http.HeaderBuf.new()
+    let entries: [http.ClientHeader] = headers.entries()
+    for i in 0u64..entries.len() {
+        let val = (try std.bytes.to_str(entries[i].value.view_of())).ok() ?? ""
+        let _ = hb.push(entries[i].name, val)
+    }
+    http.Response.with_headers(http.Response.status(status), move hb)
 }
