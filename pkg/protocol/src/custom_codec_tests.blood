@@ -133,7 +133,7 @@ test "AcmeInference declarative custom adapter proves zero-recompile URL, auth, 
     assert err == gw.core.GatewayError.UpstreamError {
         provider: "acme-inference",
         status: 429u16,
-        message: "[ACME_THROTTLE] slow down",
+        message: "[error_code:ACME_THROTTLE] slow down",
         retryable: true,
     }
 
@@ -236,7 +236,7 @@ test "Custom adapter enforces effective capabilities, applies static defaults wh
         error: gw.core.GatewayError.UpstreamError {
             provider: "acme-inference",
             status: 429u16,
-            message: "[STREAM_LIMIT] stream quota exceeded",
+            message: "[error_code:STREAM_LIMIT] stream quota exceeded",
             retryable: true,
         },
     }]
@@ -1019,4 +1019,79 @@ test "Custom SSE and NDJSON streams preserve same-frame UsageUpdate before termi
     assert !out.contains("ghost")
     assert !out.contains("\"finish_reason\":\"stop\"")
     assert !out.contains("[DONE]")
+}
+
+test "Custom SSE and NDJSON preserve accumulated usage across empty accounting objects, keep explicit zero counters, and are chunking-invariant over malformed trailing records" {
+    let base_nd = acme_inference_adapter_spec(.Ndjson)
+    let fr_map = base_nd.response.finish_reason_map.clone()
+    fr_map.insert("FATAL", .Error)
+    let spec_nd = CustomAdapterSpec {
+        response: CustomResponseMapping { finish_reason_map: fr_map.clone(), ..base_nd.response.clone() },
+        ..base_nd
+    }
+    let base_sse = acme_inference_adapter_spec(.SseJson { done_sentinel: .Some("[END_ACME]") })
+    let spec_sse = CustomAdapterSpec {
+        response: CustomResponseMapping { finish_reason_map: fr_map, ..base_sse.response.clone() },
+        ..base_sse
+    }
+
+    // 1. 150-token frame followed by FATAL frame carrying empty accounting:{} keeps last_usage == 150
+    let ok_150 = r#"{"chunk":{"delta":"hi"},"accounting":{"in_tok":100,"out_tok":50}}"#
+    let err_empty_acc = r#"{"termination":"FATAL","accounting":{}}"#
+    let p_nd = ProviderStreamDecoder.new(.Custom { adapter_name: "acme-inference" }, "acme-nova-3", .Some(spec_nd.clone()))?
+    let e_nd = DownstreamSseEncoder.new(.OpenAiChatSse, 1_700_000_000u64, true)
+    let _ = translate_stream_chunk(mut p_nd, mut e_nd, "$ok_150\n$err_empty_acc\n")?
+    let _ = finish_stream_translation(mut p_nd, mut e_nd)?
+    assert e_nd.last_usage() is .Some(u) && u.total_tokens()? == 150u64
+
+    let p_ss = ProviderStreamDecoder.new(.Custom { adapter_name: "acme-inference" }, "acme-nova-3", .Some(spec_sse.clone()))?
+    let e_ss = DownstreamSseEncoder.new(.OpenAiChatSse, 1_700_000_000u64, true)
+    let _ = translate_stream_chunk(mut p_ss, mut e_ss, "data: $ok_150\n\ndata: $err_empty_acc\n\n")?
+    let _ = finish_stream_translation(mut p_ss, mut e_ss)?
+    assert e_ss.last_usage() is .Some(u) && u.total_tokens()? == 150u64
+
+    // Explicit zero counters still emit UsageUpdate(0, 0)
+    let d_zero = CustomStreamDecoder.new(spec_nd.clone(), "acme-nova-3")?
+    let zevs = d_zero.feed("{\"termination\":\"FATAL\",\"accounting\":{\"in_tok\":0,\"out_tok\":0}}\n")?
+    assert zevs.len() == 2u64
+    assert zevs[0] is .UsageUpdate { usage: gw.core.TokenUsage { prompt_tokens: 0u64, completion_tokens: 0u64, .. } }
+    assert zevs[1] is .ErrorEvent { .. }
+
+    // 2. Chunking invariance: single-chunk vs two-chunk `<terminal 150-token record>\n{bad}\n` in NDJSON
+    let term_rec = r#"{"fault":{"http_code":503,"code":"ACME_BUSY","detail":"busy"},"accounting":{"in_tok":100,"out_tok":50}}"#
+    let single_nd = "$term_rec\n{bad}\n"
+    let dn1 = CustomStreamDecoder.new(spec_nd.clone(), "acme-nova-3")?
+    let en1 = dn1.feed(single_nd)?
+    assert dn1.finish()?.is_empty()
+
+    let dn2 = CustomStreamDecoder.new(spec_nd, "acme-nova-3")?
+    let en2 = dn2.feed("$term_rec\n")?
+    assert dn2.feed("{bad}\n")?.is_empty()
+    assert dn2.finish()?.is_empty()
+
+    assert en1 == en2
+    assert en1.len() == 2u64
+    assert en1[0] is .UsageUpdate { usage: gw.core.TokenUsage { prompt_tokens: 100u64, completion_tokens: 50u64, .. } }
+    assert en1[1] is .ErrorEvent { error: gw.core.GatewayError.UpstreamError { status: 503u16, .. } }
+
+    // 3. Chunking invariance in Custom SSE when invalid trailing UTF-8 follows terminal record in same chunk
+    let bad_sse_tail = std.bytes.Bytes.new()
+    bad_sse_tail.push_str("data: ")
+    bad_sse_tail.push_byte(0xFFu8)
+    bad_sse_tail.push_str("\n\n")
+    let sse_head = "data: $term_rec\n\n"
+    let sse_comb = std.bytes.Bytes.new()
+    sse_comb.push_str(sse_head)
+    sse_comb.push_bytes(bad_sse_tail.view_of())
+
+    let ds1 = CustomStreamDecoder.new(spec_sse.clone(), "acme-nova-3")?
+    let es1 = ds1.feed(sse_comb.view_of())?
+    assert ds1.finish()?.is_empty()
+
+    let ds2 = CustomStreamDecoder.new(spec_sse, "acme-nova-3")?
+    let es2 = ds2.feed(sse_head)?
+    assert ds2.feed(bad_sse_tail.view_of())?.is_empty()
+    assert ds2.finish()?.is_empty()
+    assert es1 == es2
+    assert es1.len() == 2u64
 }

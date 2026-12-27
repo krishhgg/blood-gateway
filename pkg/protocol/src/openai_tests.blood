@@ -1110,7 +1110,7 @@ test "OpenAI Responses rejects top-level error envelopes, missing status, and in
         gw.core.GatewayError.UpstreamError {
             provider: "openai",
             status: 502u16,
-            message: "[server_error] upstream generation failed",
+            message: "[error_code:server_error] upstream generation failed",
             ..
         },
     )
@@ -1200,7 +1200,7 @@ test "OpenAI Responses validates output item statuses across incomplete/complete
     {
         assert provider == "openai"
         assert status == 502u16
-        assert message == "[overloaded] busy"
+        assert message == "[error_code:overloaded] busy"
         assert message.contains("overloaded") && message.contains("busy")
     } else {
         assert false
@@ -1210,7 +1210,7 @@ test "OpenAI Responses validates output item statuses across incomplete/complete
     {
         assert provider == "openai"
         assert status == 502u16
-        assert message == "[overloaded] busy"
+        assert message == "[error_code:overloaded] busy"
         assert message.contains("overloaded") && message.contains("busy")
     } else {
         assert false
@@ -1572,11 +1572,184 @@ test "Structured error.code survives Responses->Responses translation even when 
         assert doc.root().get("message") is .Some(mv) && mv.as_str() == .Some(expected_msg.clone())
     }
 
-    // Direct non-streaming decode_openai_error unconditionally formats [code] message
+    // Direct non-streaming decode_openai_error uses bijective [error_code:...] encoding
     let d1 = decode_openai_error("openai", 502u16, r#"{"error":{"code":"quota_exceeded","message":"request failed with quota_exceeded"}}"#)
-    assert d1 is gw.core.GatewayError.UpstreamError { message: "[quota_exceeded] request failed with quota_exceeded", .. }
+    assert d1 is gw.core.GatewayError.UpstreamError { message: "[error_code:quota_exceeded] request failed with quota_exceeded", .. }
     let d2 = decode_openai_error("openai", 502u16, r#"{"error":{"code":"quota_exceeded"}}"#)
-    assert d2 is gw.core.GatewayError.UpstreamError { message: "[quota_exceeded]", .. }
+    assert d2 is gw.core.GatewayError.UpstreamError { message: "[error_code:quota_exceeded]", .. }
     let d3 = decode_openai_error("openai", 502u16, r#"{"error":{"message":"plain failure: retry later"}}"#)
     assert d3 is gw.core.GatewayError.UpstreamError { message: "plain failure: retry later", .. }
+}
+
+test "Empty usage objects never erase accumulated 150-token usage in Chat/Responses while explicit zero counters still emit UsageUpdate" {
+    // 1. OpenAI Chat: 150-token chunk followed by error frame with empty usage:{} keeps last_usage == 150
+    let chat_empty_usage = "data: {\"id\":\"c_eu\",\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":50,\"total_tokens\":150}}\n\ndata: {\"error\":{\"message\":\"boom\"},\"usage\":{}}\n\n"
+    let pc = ProviderStreamDecoder.new(.OpenAi, "gpt-4o", .None)?
+    let ec = DownstreamSseEncoder.new(.OpenAiChatSse, 1_700_000_000u64, true)
+    let _ = translate_stream_chunk(mut pc, mut ec, chat_empty_usage)?
+    let _ = finish_stream_translation(mut pc, mut ec)?
+    assert ec.last_usage() is .Some(u) && u.prompt_tokens == 100u64 && u.completion_tokens == 50u64 && u.total_tokens()? == 150u64
+
+    // Explicit zero counts on Chat STILL emit UsageUpdate(0, 0)
+    let chat_zero = "data: {\"id\":\"c_z\",\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"error\"}],\"usage\":{\"prompt_tokens\":0,\"completion_tokens\":0}}\n\n"
+    let cz = OpenAiStreamDecoder.new("openai")
+    let zevs = cz.feed(chat_zero)?
+    assert zevs.len() == 2u64
+    assert zevs[0] is .UsageUpdate { usage: gw.core.TokenUsage { prompt_tokens: 0u64, completion_tokens: 0u64, .. } }
+    assert zevs[1] is .ErrorEvent { .. }
+
+    // 2. OpenAI Responses: 150-token usage followed by response.failed with response.usage:{} keeps last_usage == 150
+    let resp_empty_usage = "event: response.in_progress\ndata: {\"type\":\"response.in_progress\",\"response\":{\"id\":\"r_eu\",\"status\":\"in_progress\",\"usage\":{\"input_tokens\":100,\"output_tokens\":50}}}\n\nevent: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"id\":\"r_eu\",\"status\":\"failed\",\"error\":{\"code\":\"overloaded\",\"message\":\"busy\"},\"usage\":{}}}\n\n"
+    let pr = ProviderStreamDecoder.openai_responses("openai")
+    let er = DownstreamSseEncoder.new(.OpenAiResponsesSse, 1_700_000_000u64, true)
+    let _ = translate_stream_chunk(mut pr, mut er, resp_empty_usage)?
+    let _ = finish_stream_translation(mut pr, mut er)?
+    assert er.last_usage() is .Some(u) && u.total_tokens()? == 150u64
+
+    // Explicit zero counts on Responses STILL emit UsageUpdate(0, 0)
+    let resp_zero = "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"id\":\"r_z\",\"status\":\"failed\",\"error\":{\"message\":\"boom\"},\"usage\":{\"input_tokens\":0,\"output_tokens\":0}}}\n\n"
+    let rz = OpenAiResponsesStreamDecoder.new("openai")
+    let rzevs = rz.feed(resp_zero)?
+    assert rzevs.len() == 2u64
+    assert rzevs[0] is .UsageUpdate { usage: gw.core.TokenUsage { prompt_tokens: 0u64, completion_tokens: 0u64, .. } }
+    assert rzevs[1] is .ErrorEvent { .. }
+}
+
+test "Bijective upstream error.code encoding prevents fabricated codes, handles adversarial markers, and preserves exact escaping across all encoders" {
+    let cases: Vec<(str, str, str)> = [
+        (
+            r#"{"message":"[bracket] retry later"}"#,
+            "upstream_error",
+            "[bracket] retry later",
+        ),
+        (
+            r#"{"code":"bracket","message":"retry later"}"#,
+            "bracket",
+            "retry later",
+        ),
+        (
+            r#"{"message":"[error_code:spoof] retry later"}"#,
+            "upstream_error",
+            "[error_code:spoof] retry later",
+        ),
+        (
+            r#"{"message":"\\[error_code:spoof] retry later"}"#,
+            "upstream_error",
+            "\\[error_code:spoof] retry later",
+        ),
+        (
+            r#"{"code":"quota_exceeded","message":"request failed with quota_exceeded"}"#,
+            "quota_exceeded",
+            "request failed with quota_exceeded",
+        ),
+        (
+            r#"{"code":"a]b\\c","message":"msg"}"#,
+            "a]b\\c",
+            "msg",
+        ),
+    ]
+
+    for (err_json, expected_code, expected_msg) in cases {
+        let sse_in = "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"id\":\"r_bij\",\"status\":\"failed\",\"error\":$err_json}}\n\n"
+        // Responses -> Responses preserves exact code and exact message
+        let pdec = ProviderStreamDecoder.openai_responses("openai")
+        let penc = DownstreamSseEncoder.new(.OpenAiResponsesSse, 1_700_000_000u64, true)
+        let sse_out = "${translate_stream_chunk(mut pdec, mut penc, sse_in)?}${finish_stream_translation(mut pdec, mut penc)?}"
+        let fr = SseFramer.new()
+        let frames = fr.feed(sse_out)?
+        fr.finish()?
+        assert frames.len() == 1u64
+        let doc = std.json.Doc.parse(frames[0].data)?
+        assert doc.root().get("code") is .Some(cv) && cv.as_str() == .Some(expected_code.clone())
+        assert doc.root().get("message") is .Some(mv) && mv.as_str() == .Some(expected_msg.clone())
+    }
+
+    // Adversarial code-less marker decoded into Chat SSE and Anthropic SSE emits verbatim without spurious backslash
+    let spoof_sse = "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"id\":\"r_sp\",\"status\":\"failed\",\"error\":{\"message\":\"[error_code:spoof] retry later\"}}}\n\n"
+    let dc = ProviderStreamDecoder.openai_responses("openai")
+    let ec = DownstreamSseEncoder.new(.OpenAiChatSse, 1_700_000_000u64, true)
+    let chat_out = "${translate_stream_chunk(mut dc, mut ec, spoof_sse)?}${finish_stream_translation(mut dc, mut ec)?}"
+    let cf = SseFramer.new()
+    let cframes = cf.feed(chat_out)?
+    cf.finish()?
+    let cdoc = std.json.Doc.parse(cframes[0].data)?
+    assert cdoc.root().get("error") is .Some(ce)
+        && ce.get("message") is .Some(cm)
+        && cm.as_str() == .Some("upstream provider 'openai' returned HTTP 502: [error_code:spoof] retry later")
+
+    let da = ProviderStreamDecoder.openai_responses("openai")
+    let ea = DownstreamSseEncoder.new(.AnthropicSse, 1_700_000_000u64, true)
+    let anth_out = "${translate_stream_chunk(mut da, mut ea, spoof_sse)?}${finish_stream_translation(mut da, mut ea)?}"
+    let af = SseFramer.new()
+    let aframes = af.feed(anth_out)?
+    af.finish()?
+    let adoc = std.json.Doc.parse(aframes[0].data)?
+    assert adoc.root().get("error") is .Some(ae)
+        && ae.get("message") is .Some(am)
+        && am.as_str() == .Some("upstream provider 'openai' returned HTTP 502: [error_code:spoof] retry later")
+
+    // Direct bijection property check on encode/decode pair
+    let raw_pairs: Vec<(Option<str>, str)> = [
+        (.None, "[bracket] retry later"),
+        (.Some("bracket"), "retry later"),
+        (.None, "[error_code:spoof] retry later"),
+        (.None, "\\[error_code:spoof] retry later"),
+        (.None, "\\\\[error_code:spoof] retry later"),
+        (.Some("a]b\\c"), "msg"),
+        (.Some("code_only"), ""),
+    ]
+    for (c_opt, msg) in raw_pairs {
+        let enc = encode_upstream_error_diagnostic(c_opt.clone(), msg.clone())
+        let (dec_c, dec_m) = decode_upstream_error_diagnostic(enc)
+        assert dec_c == c_opt
+        assert dec_m == msg
+    }
+}
+
+test "SSE decoders are chunking-invariant when malformed trailing UTF-8 follows a terminal event in the same chunk" {
+    let valid_part = "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"id\":\"r_ci\",\"status\":\"failed\",\"error\":{\"code\":\"quota_exceeded\",\"message\":\"balance exhausted\"},\"usage\":{\"input_tokens\":100,\"output_tokens\":50}}}\n\n"
+    let bad_tail = std.bytes.Bytes.new()
+    bad_tail.push_str("data: ")
+    bad_tail.push_byte(0xFFu8)
+    bad_tail.push_byte(0xFEu8)
+    bad_tail.push_str("\n\n")
+
+    let combined = std.bytes.Bytes.new()
+    combined.push_str(valid_part)
+    combined.push_bytes(bad_tail.view_of())
+
+    // Single-chunk delivery
+    let d1 = OpenAiResponsesStreamDecoder.new("openai")
+    let ev1 = d1.feed(combined.view_of())?
+    let fin1 = d1.finish()?
+
+    // Two-chunk delivery
+    let d2 = OpenAiResponsesStreamDecoder.new("openai")
+    let ev2 = d2.feed(valid_part)?
+    let ev2_tail = d2.feed(bad_tail.view_of())?
+    let fin2 = d2.finish()?
+    for e in move ev2_tail { ev2.push(move e) }
+
+    assert ev1 == ev2
+    assert fin1.is_empty() && fin2.is_empty()
+    assert ev1.len() == 2u64
+    assert ev1[0] is .UsageUpdate { usage: gw.core.TokenUsage { prompt_tokens: 100u64, completion_tokens: 50u64, .. } }
+    assert ev1[1] is .ErrorEvent { .. }
+
+    // Same chunking invariance for OpenAI Chat SSE
+    let chat_valid = "data: {\"id\":\"c_ci\",\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"error\"}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":50}}\n\n"
+    let chat_comb = std.bytes.Bytes.new()
+    chat_comb.push_str(chat_valid)
+    chat_comb.push_bytes(bad_tail.view_of())
+
+    let c1 = OpenAiStreamDecoder.new("openai")
+    let ce1 = c1.feed(chat_comb.view_of())?
+    assert c1.finish()?.is_empty()
+
+    let c2 = OpenAiStreamDecoder.new("openai")
+    let ce2 = c2.feed(chat_valid)?
+    assert c2.feed(bad_tail.view_of())?.is_empty()
+    assert c2.finish()?.is_empty()
+    assert ce1 == ce2
+    assert ce1.len() == 2u64
 }
