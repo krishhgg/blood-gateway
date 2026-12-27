@@ -1,0 +1,2136 @@
+/// Repositories for authoritative State DB entities (`orgs`, `projects`, `users`,
+/// `virtual_keys`, `providers`, `routes`, `pricing_revisions`, `cache_entries`,
+/// `datasets`, `dataset_items`, `prompts`, `prompt_versions`, `eval_runs`,
+/// `eval_results`, and `fixtures`).
+///
+/// Every function requires only `sql.Db` so it composes seamlessly with:
+/// - two-file `bsqlite` (`gateway-state.db`) and PostgreSQL 16 pools,
+/// - `sql.ReadOnly` for read-only paths, and
+/// - `provide { sql.InTx(tx.id()) }` / `begin_write_tx` for multi-statement atomic transactions.
+/// Routine read queries never open write transactions.
+namespace gw.store
+
+/// Computes the 64-character lowercase hexadecimal SHA-256 digest of a virtual API key.
+/// Only this digest (plus a non-secret prefix) is ever persisted in `virtual_keys`.
+pub fn hash_virtual_key_sha256(plaintext: str) -> str {
+    std.enc.hex_32(std.crypto.sha256(plaintext))
+}
+
+/// Returns true when `digest` is a 64-character lowercase hexadecimal SHA-256 string.
+pub fn is_valid_sha256_hex(digest: str) -> bool {
+    if digest.len() != 64u64 {
+        return false
+    }
+    for i in 0u64..64u64 {
+        let b = digest.byte(i)
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+// --- Enum codecs shared by state entities ---
+
+priv fn role_to_str(role: gw.core.Role) -> str {
+    match role {
+        .Viewer => "viewer"
+        .Developer => "developer"
+        .ProjectAdmin => "project_admin"
+        .OrgAdmin => "org_admin"
+    }
+}
+
+priv fn role_from_str(s: str) -> gw.core.Role fails { Error } {
+    match s {
+        "viewer" => .Viewer
+        "developer" => .Developer
+        "project_admin" => .ProjectAdmin
+        "org_admin" => .OrgAdmin
+        _ => fail Error.InvalidData { field: "role", message: "unknown role '$s'" }
+    }
+}
+
+priv fn provider_kind_to_str(kind: gw.core.ProviderKind) -> str {
+    match kind {
+        .OpenAi => "openai"
+        .Anthropic => "anthropic"
+        .Gemini => "gemini"
+        .Ollama => "ollama"
+        .OpenAiCompatible => "openai-compatible"
+        .Custom { adapter_name } => "custom:$adapter_name"
+    }
+}
+
+priv fn provider_kind_from_str(s: str) -> gw.core.ProviderKind fails { Error } {
+    match s {
+        "openai" => .OpenAi
+        "anthropic" => .Anthropic
+        "gemini" => .Gemini
+        "ollama" => .Ollama
+        "openai-compatible" => .OpenAiCompatible
+        _ => {
+            if std.text.starts_with(s, "custom:") && s.len() > 7u64 {
+                .Custom { adapter_name: s[7u64..s.len()].clone() }
+            } else {
+                fail Error.InvalidData { field: "kind", message: "unknown provider kind '$s'" }
+            }
+        }
+    }
+}
+
+/// Cache storage modality distinguishing exact hash lookup from semantic vector lookup.
+@derive(Copy, Eq, Hash, Show)
+pub enum CacheKind {
+    Exact
+    Semantic
+}
+
+priv fn cache_kind_to_str(k: CacheKind) -> str {
+    match k {
+        .Exact => "exact"
+        .Semantic => "semantic"
+    }
+}
+
+priv fn cache_kind_from_str(s: str) -> CacheKind fails { Error } {
+    match s {
+        "exact" => .Exact
+        "semantic" => .Semantic
+        _ => fail Error.InvalidData { field: "cache_kind", message: "unknown cache kind '$s'" }
+    }
+}
+
+priv fn opt_u64_to_i64(val: Option<u64>, field: str) -> Option<i64> fails { Error } {
+    match val {
+        .None => .None
+        .Some(v) => {
+            if v > std.i64.MAX.to_u64() {
+                fail Error.InvalidData { field: field.clone(), message: "value exceeds i64::MAX" }
+            }
+            .Some(v.to_i64())
+        }
+    }
+}
+
+priv fn opt_i64_to_u64(val: Option<i64>, field: str) -> Option<u64> fails { Error } {
+    match val {
+        .None => .None
+        .Some(v) => {
+            if v < 0i64 {
+                fail Error.InvalidData { field: field.clone(), message: "value must be non-negative" }
+            }
+            .Some(v.to_u64())
+        }
+    }
+}
+
+priv fn req_u64_to_i64(val: u64, field: str) -> i64 fails { Error } {
+    if val > std.i64.MAX.to_u64() {
+        fail Error.InvalidData { field: field.clone(), message: "value exceeds i64::MAX" }
+    }
+    val.to_i64()
+}
+
+priv fn req_i64_to_u64(val: i64, field: str) -> u64 fails { Error } {
+    if val < 0i64 {
+        fail Error.InvalidData { field: field.clone(), message: "value must be non-negative" }
+    }
+    val.to_u64()
+}
+
+// --- Tenants: Orgs, Projects, Users ---
+
+/// Persisted organization record.
+@derive(Eq, Show)
+pub struct OrgRecord {
+    pub org_id: gw.core.OrgId
+    pub name: str
+    pub created_at_ms: i64
+    pub updated_at_ms: i64
+}
+
+@derive(sql.Row)
+priv struct OrgRow {
+    priv org_id: str
+    priv name: str
+    priv created_at_ms: i64
+    priv updated_at_ms: i64
+}
+
+priv fn decode_org_row(row: OrgRow) -> OrgRecord fails { Error } {
+    let org_id = gw.core.OrgId.from_str(row.org_id) catch { err => fail map_id_error(err) }
+    OrgRecord {
+        org_id,
+        name: row.name.clone(),
+        created_at_ms: row.created_at_ms,
+        updated_at_ms: row.updated_at_ms,
+    }
+}
+
+/// Inserts or updates an organization record.
+pub fn upsert_org(rec: OrgRecord) needs { sql.Db } fails { Error } {
+    if rec.name.is_empty() {
+        fail Error.InvalidData { field: "name", message: "organization name must not be empty" }
+    }
+    let org_id = rec.org_id.value().to_owned()
+    let _ = sql"""
+        INSERT INTO orgs (org_id, name, created_at_ms, updated_at_ms)
+        VALUES ($org_id, ${rec.name}, ${rec.created_at_ms}, ${rec.updated_at_ms})
+        ON CONFLICT (org_id) DO UPDATE SET
+            name = excluded.name,
+            updated_at_ms = excluded.updated_at_ms
+        """.exec() catch {
+        err => fail map_sql_error(err, "upsert_org")
+    }
+}
+
+/// Fetches a single organization by `org_id`.
+pub fn get_org(org_id: gw.core.OrgId) -> Option<OrgRecord> needs { sql.Db } fails { Error } {
+    let id = org_id.value().to_owned()
+    let maybe = sql"""
+        SELECT org_id, name, created_at_ms, updated_at_ms
+        FROM orgs
+        WHERE org_id = $id
+        """.query_opt<OrgRow>() catch {
+        err => fail map_sql_error(err, "get_org")
+    }
+    match maybe {
+        .Some(row) => .Some(decode_org_row(row)?)
+        .None => .None
+    }
+}
+
+/// Lists all organizations in deterministic `org_id` order.
+pub fn list_orgs() -> Vec<OrgRecord> needs { sql.Db } fails { Error } {
+    let rows = sql"""
+        SELECT org_id, name, created_at_ms, updated_at_ms
+        FROM orgs
+        ORDER BY org_id ASC
+        """.query_as<OrgRow>() catch {
+        err => fail map_sql_error(err, "list_orgs")
+    }
+    let out: Vec<OrgRecord> = Vec.with_capacity<OrgRecord>(rows.len())
+    for row in rows {
+        out.push(decode_org_row(row)?)
+    }
+    out
+}
+
+/// Persisted project record scoped to an organization.
+@derive(Eq, Show)
+pub struct ProjectRecord {
+    pub org_id: gw.core.OrgId
+    pub project_id: gw.core.ProjectId
+    pub name: str
+    pub created_at_ms: i64
+    pub updated_at_ms: i64
+}
+
+@derive(sql.Row)
+priv struct ProjectRow {
+    priv org_id: str
+    priv project_id: str
+    priv name: str
+    priv created_at_ms: i64
+    priv updated_at_ms: i64
+}
+
+priv fn decode_project_row(row: ProjectRow) -> ProjectRecord fails { Error } {
+    let org_id = gw.core.OrgId.from_str(row.org_id) catch { err => fail map_id_error(err) }
+    let project_id = gw.core.ProjectId.from_str(row.project_id) catch { err => fail map_id_error(err) }
+    ProjectRecord {
+        org_id,
+        project_id,
+        name: row.name.clone(),
+        created_at_ms: row.created_at_ms,
+        updated_at_ms: row.updated_at_ms,
+    }
+}
+
+/// Inserts or updates a tenant-scoped project record.
+pub fn upsert_project(rec: ProjectRecord) needs { sql.Db } fails { Error } {
+    if rec.name.is_empty() {
+        fail Error.InvalidData { field: "name", message: "project name must not be empty" }
+    }
+    let org_id = rec.org_id.value().to_owned()
+    let project_id = rec.project_id.value().to_owned()
+    let _ = sql"""
+        INSERT INTO projects (org_id, project_id, name, created_at_ms, updated_at_ms)
+        VALUES ($org_id, $project_id, ${rec.name}, ${rec.created_at_ms}, ${rec.updated_at_ms})
+        ON CONFLICT (org_id, project_id) DO UPDATE SET
+            name = excluded.name,
+            updated_at_ms = excluded.updated_at_ms
+        """.exec() catch {
+        err => fail map_sql_error(err, "upsert_project")
+    }
+}
+
+/// Fetches a project scoped to `(org_id, project_id)`.
+pub fn get_project(
+    org_id: gw.core.OrgId,
+    project_id: gw.core.ProjectId,
+) -> Option<ProjectRecord> needs { sql.Db } fails { Error } {
+    let oid = org_id.value().to_owned()
+    let pid = project_id.value().to_owned()
+    let maybe = sql"""
+        SELECT org_id, project_id, name, created_at_ms, updated_at_ms
+        FROM projects
+        WHERE org_id = $oid AND project_id = $pid
+        """.query_opt<ProjectRow>() catch {
+        err => fail map_sql_error(err, "get_project")
+    }
+    match maybe {
+        .Some(row) => .Some(decode_project_row(row)?)
+        .None => .None
+    }
+}
+
+/// Lists all projects belonging to `org_id`.
+pub fn list_projects(org_id: gw.core.OrgId) -> Vec<ProjectRecord> needs { sql.Db } fails { Error } {
+    let oid = org_id.value().to_owned()
+    let rows = sql"""
+        SELECT org_id, project_id, name, created_at_ms, updated_at_ms
+        FROM projects
+        WHERE org_id = $oid
+        ORDER BY project_id ASC
+        """.query_as<ProjectRow>() catch {
+        err => fail map_sql_error(err, "list_projects")
+    }
+    let out: Vec<ProjectRecord> = Vec.with_capacity<ProjectRecord>(rows.len())
+    for row in rows {
+        out.push(decode_project_row(row)?)
+    }
+    out
+}
+
+/// Atomically creates an organization and its initial project inside a single write transaction.
+pub fn create_org_with_project(
+    org: OrgRecord,
+    project: ProjectRecord,
+) needs { sql.Db } fails { Error } {
+    if org.org_id != project.org_id {
+        fail Error.InvalidData {
+            field: "org_id",
+            message: "project.org_id must match org.org_id",
+        }
+    }
+    let tx = begin_write_tx("create_org_with_project")?
+    defer WriteTx.finish(move tx)
+    provide { sql.InTx(tx.id()) } {
+        upsert_org(org)?
+        upsert_project(project)?
+    }
+    tx.commit()?
+}
+
+/// Persisted user record scoped to an organization.
+@derive(Eq, Show)
+pub struct UserRecord {
+    pub org_id: gw.core.OrgId
+    pub user_id: gw.core.UserId
+    pub email: Option<str> = .None
+    pub display_name: str
+    pub role: gw.core.Role
+    pub created_at_ms: i64
+    pub updated_at_ms: i64
+}
+
+@derive(sql.Row)
+priv struct UserRow {
+    priv org_id: str
+    priv user_id: str
+    priv email: Option<str>
+    priv display_name: str
+    priv role: str
+    priv created_at_ms: i64
+    priv updated_at_ms: i64
+}
+
+priv fn decode_user_row(row: UserRow) -> UserRecord fails { Error } {
+    let org_id = gw.core.OrgId.from_str(row.org_id) catch { err => fail map_id_error(err) }
+    let user_id = gw.core.UserId.from_str(row.user_id) catch { err => fail map_id_error(err) }
+    let role = role_from_str(row.role)?
+    UserRecord {
+        org_id,
+        user_id,
+        email: row.email.clone(),
+        display_name: row.display_name.clone(),
+        role,
+        created_at_ms: row.created_at_ms,
+        updated_at_ms: row.updated_at_ms,
+    }
+}
+
+/// Inserts or updates a tenant-scoped user record.
+pub fn upsert_user(rec: UserRecord) needs { sql.Db } fails { Error } {
+    if rec.display_name.is_empty() {
+        fail Error.InvalidData { field: "display_name", message: "must not be empty" }
+    }
+    let oid = rec.org_id.value().to_owned()
+    let uid = rec.user_id.value().to_owned()
+    let role_str = role_to_str(rec.role)
+    let _ = sql"""
+        INSERT INTO users (org_id, user_id, email, display_name, role, created_at_ms, updated_at_ms)
+        VALUES ($oid, $uid, ${rec.email}, ${rec.display_name}, $role_str, ${rec.created_at_ms}, ${rec.updated_at_ms})
+        ON CONFLICT (org_id, user_id) DO UPDATE SET
+            email = excluded.email,
+            display_name = excluded.display_name,
+            role = excluded.role,
+            updated_at_ms = excluded.updated_at_ms
+        """.exec() catch {
+        err => fail map_sql_error(err, "upsert_user")
+    }
+}
+
+/// Fetches a user by `(org_id, user_id)`.
+pub fn get_user(
+    org_id: gw.core.OrgId,
+    user_id: gw.core.UserId,
+) -> Option<UserRecord> needs { sql.Db } fails { Error } {
+    let oid = org_id.value().to_owned()
+    let uid = user_id.value().to_owned()
+    let maybe = sql"""
+        SELECT org_id, user_id, email, display_name, role, created_at_ms, updated_at_ms
+        FROM users
+        WHERE org_id = $oid AND user_id = $uid
+        """.query_opt<UserRow>() catch {
+        err => fail map_sql_error(err, "get_user")
+    }
+    match maybe {
+        .Some(row) => .Some(decode_user_row(row)?)
+        .None => .None
+    }
+}
+
+/// Lists all users belonging to `org_id`.
+pub fn list_users(org_id: gw.core.OrgId) -> Vec<UserRecord> needs { sql.Db } fails { Error } {
+    let oid = org_id.value().to_owned()
+    let rows = sql"""
+        SELECT org_id, user_id, email, display_name, role, created_at_ms, updated_at_ms
+        FROM users
+        WHERE org_id = $oid
+        ORDER BY user_id ASC
+        """.query_as<UserRow>() catch {
+        err => fail map_sql_error(err, "list_users")
+    }
+    let out: Vec<UserRecord> = Vec.with_capacity<UserRecord>(rows.len())
+    for row in rows {
+        out.push(decode_user_row(row)?)
+    }
+    out
+}
+
+// --- Virtual Keys (hash + prefix only; never plaintext secrets) ---
+
+/// Persisted virtual API key metadata storing only `key_prefix` and `key_hash_sha256`.
+@derive(Eq, Show)
+pub struct VirtualKeyRecord {
+    pub key_id: gw.core.VirtualKeyId
+    pub org_id: gw.core.OrgId
+    pub project_id: Option<gw.core.ProjectId> = .None
+    pub user_id: Option<gw.core.UserId> = .None
+    pub name: str
+    pub key_prefix: str
+    pub key_hash_sha256: str
+    pub role: gw.core.Role
+    pub rate_limit_rpm: Option<u64> = .None
+    pub rate_limit_tpm: Option<u64> = .None
+    pub max_concurrency: Option<u64> = .None
+    pub allowed_models_json: str = "[]"
+    pub expires_at_ms: Option<i64> = .None
+    pub revoked_at_ms: Option<i64> = .None
+    pub created_at_ms: i64
+    pub last_used_at_ms: Option<i64> = .None
+}
+
+/// Returns true when the virtual key is neither revoked nor expired at `now_ms`.
+pub fn VirtualKeyRecord.is_active(rec: VirtualKeyRecord, now_ms: i64) -> bool {
+    if rec.revoked_at_ms is .Some(_) {
+        return false
+    }
+    if rec.expires_at_ms is .Some(exp) && now_ms >= exp {
+        return false
+    }
+    true
+}
+
+@derive(sql.Row)
+priv struct VirtualKeyRow {
+    priv key_id: str
+    priv org_id: str
+    priv project_id: Option<str>
+    priv user_id: Option<str>
+    priv name: str
+    priv key_prefix: str
+    priv key_hash_sha256: str
+    priv role: str
+    priv rate_limit_rpm: Option<i64>
+    priv rate_limit_tpm: Option<i64>
+    priv max_concurrency: Option<i64>
+    priv allowed_models_json: str
+    priv expires_at_ms: Option<i64>
+    priv revoked_at_ms: Option<i64>
+    priv created_at_ms: i64
+    priv last_used_at_ms: Option<i64>
+}
+
+priv fn decode_virtual_key_row(row: VirtualKeyRow) -> VirtualKeyRecord fails { Error } {
+    let key_id = gw.core.VirtualKeyId.from_str(row.key_id) catch { err => fail map_id_error(err) }
+    let org_id = gw.core.OrgId.from_str(row.org_id) catch { err => fail map_id_error(err) }
+    let project_id: Option<gw.core.ProjectId> = match row.project_id {
+        .Some(p) => .Some(gw.core.ProjectId.from_str(p) catch { err => fail map_id_error(err) })
+        .None => .None
+    }
+    let user_id: Option<gw.core.UserId> = match row.user_id {
+        .Some(u) => .Some(gw.core.UserId.from_str(u) catch { err => fail map_id_error(err) })
+        .None => .None
+    }
+    let role = role_from_str(row.role)?
+    VirtualKeyRecord {
+        key_id,
+        org_id,
+        project_id,
+        user_id,
+        name: row.name.clone(),
+        key_prefix: row.key_prefix.clone(),
+        key_hash_sha256: row.key_hash_sha256.clone(),
+        role,
+        rate_limit_rpm: opt_i64_to_u64(row.rate_limit_rpm, "rate_limit_rpm")?,
+        rate_limit_tpm: opt_i64_to_u64(row.rate_limit_tpm, "rate_limit_tpm")?,
+        max_concurrency: opt_i64_to_u64(row.max_concurrency, "max_concurrency")?,
+        allowed_models_json: row.allowed_models_json.clone(),
+        expires_at_ms: row.expires_at_ms,
+        revoked_at_ms: row.revoked_at_ms,
+        created_at_ms: row.created_at_ms,
+        last_used_at_ms: row.last_used_at_ms,
+    }
+}
+
+/// Inserts a new virtual key record after validating that only a SHA-256 hash and non-empty
+/// prefix are provided (rejecting malformed or plaintext hashes).
+pub fn create_virtual_key(rec: VirtualKeyRecord) needs { sql.Db } fails { Error } {
+    if rec.name.is_empty() {
+        fail Error.InvalidData { field: "name", message: "virtual key name must not be empty" }
+    }
+    if rec.key_prefix.is_empty() || rec.key_prefix.len() > 24u64 {
+        fail Error.InvalidData {
+            field: "key_prefix",
+            message: "key_prefix must be 1..=24 characters",
+        }
+    }
+    if !is_valid_sha256_hex(rec.key_hash_sha256) {
+        fail Error.InvalidData {
+            field: "key_hash_sha256",
+            message: "must be a 64-character lowercase SHA-256 hex digest",
+        }
+    }
+    let kid = rec.key_id.value().to_owned()
+    let oid = rec.org_id.value().to_owned()
+    let pid: Option<str> = match rec.project_id {
+        .Some(p) => .Some(p.value().to_owned())
+        .None => .None
+    }
+    let uid: Option<str> = match rec.user_id {
+        .Some(u) => .Some(u.value().to_owned())
+        .None => .None
+    }
+    let role_str = role_to_str(rec.role)
+    let rpm = opt_u64_to_i64(rec.rate_limit_rpm, "rate_limit_rpm")?
+    let tpm = opt_u64_to_i64(rec.rate_limit_tpm, "rate_limit_tpm")?
+    let max_conc = opt_u64_to_i64(rec.max_concurrency, "max_concurrency")?
+
+    let _ = sql"""
+        INSERT INTO virtual_keys (
+            key_id, org_id, project_id, user_id, name, key_prefix, key_hash_sha256,
+            role, rate_limit_rpm, rate_limit_tpm, max_concurrency, allowed_models_json,
+            expires_at_ms, revoked_at_ms, created_at_ms, last_used_at_ms
+        ) VALUES (
+            $kid, $oid, $pid, $uid, ${rec.name}, ${rec.key_prefix}, ${rec.key_hash_sha256},
+            $role_str, $rpm, $tpm, $max_conc, ${rec.allowed_models_json},
+            ${rec.expires_at_ms}, ${rec.revoked_at_ms}, ${rec.created_at_ms}, ${rec.last_used_at_ms}
+        )
+        """.exec() catch {
+        sql.Error.UniqueViolation => fail Error.AlreadyExists { entity: "virtual_key", id: kid }
+        err => fail map_sql_error(err, "create_virtual_key")
+    }
+}
+
+/// Looks up a virtual key by its indexed `(key_prefix, key_hash_sha256)` pair.
+pub fn lookup_virtual_key_by_prefix_hash(
+    key_prefix: str,
+    key_hash_sha256: str,
+) -> Option<VirtualKeyRecord> needs { sql.Db } fails { Error } {
+    if key_prefix.is_empty() || !is_valid_sha256_hex(key_hash_sha256) {
+        return .None
+    }
+    let maybe = sql"""
+        SELECT
+            key_id, org_id, project_id, user_id, name, key_prefix, key_hash_sha256,
+            role, rate_limit_rpm, rate_limit_tpm, max_concurrency, allowed_models_json,
+            expires_at_ms, revoked_at_ms, created_at_ms, last_used_at_ms
+        FROM virtual_keys
+        WHERE key_prefix = $key_prefix AND key_hash_sha256 = $key_hash_sha256
+        """.query_opt<VirtualKeyRow>() catch {
+        err => fail map_sql_error(err, "lookup_virtual_key_by_prefix_hash")
+    }
+    match maybe {
+        .Some(row) => .Some(decode_virtual_key_row(row)?)
+        .None => .None
+    }
+}
+
+/// Fetches a virtual key by `key_id`.
+pub fn get_virtual_key(
+    key_id: gw.core.VirtualKeyId,
+) -> Option<VirtualKeyRecord> needs { sql.Db } fails { Error } {
+    let kid = key_id.value().to_owned()
+    let maybe = sql"""
+        SELECT
+            key_id, org_id, project_id, user_id, name, key_prefix, key_hash_sha256,
+            role, rate_limit_rpm, rate_limit_tpm, max_concurrency, allowed_models_json,
+            expires_at_ms, revoked_at_ms, created_at_ms, last_used_at_ms
+        FROM virtual_keys
+        WHERE key_id = $kid
+        """.query_opt<VirtualKeyRow>() catch {
+        err => fail map_sql_error(err, "get_virtual_key")
+    }
+    match maybe {
+        .Some(row) => .Some(decode_virtual_key_row(row)?)
+        .None => .None
+    }
+}
+
+/// Revokes an active virtual key, returning true when a key transitioned from active to revoked.
+pub fn revoke_virtual_key(
+    key_id: gw.core.VirtualKeyId,
+    revoked_at_ms: i64,
+) -> bool needs { sql.Db } fails { Error } {
+    let kid = key_id.value().to_owned()
+    let changed = sql"""
+        UPDATE virtual_keys
+        SET revoked_at_ms = $revoked_at_ms
+        WHERE key_id = $kid AND revoked_at_ms IS NULL
+        """.exec() catch {
+        err => fail map_sql_error(err, "revoke_virtual_key")
+    }
+    changed > 0i64
+}
+
+/// Updates `last_used_at_ms` for an authenticated virtual key.
+pub fn touch_virtual_key_last_used(
+    key_id: gw.core.VirtualKeyId,
+    used_at_ms: i64,
+) -> bool needs { sql.Db } fails { Error } {
+    let kid = key_id.value().to_owned()
+    let changed = sql"""
+        UPDATE virtual_keys
+        SET last_used_at_ms = $used_at_ms
+        WHERE key_id = $kid
+        """.exec() catch {
+        err => fail map_sql_error(err, "touch_virtual_key_last_used")
+    }
+    changed > 0i64
+}
+
+/// Lists virtual keys belonging to `org_id`, optionally excluding revoked keys.
+pub fn list_virtual_keys(
+    org_id: gw.core.OrgId,
+    include_revoked: bool = false,
+) -> Vec<VirtualKeyRecord> needs { sql.Db } fails { Error } {
+    let oid = org_id.value().to_owned()
+    let revoked_clause = if include_revoked {
+        sql.frag("")
+    } else {
+        sql.is_null(sql.ident("revoked_at_ms"))
+    }
+    let filter = sql.where_all([
+        sql.eq(sql.ident("org_id"), oid),
+        revoked_clause,
+    ])
+    let rows = sql"""
+        SELECT
+            key_id, org_id, project_id, user_id, name, key_prefix, key_hash_sha256,
+            role, rate_limit_rpm, rate_limit_tpm, max_concurrency, allowed_models_json,
+            expires_at_ms, revoked_at_ms, created_at_ms, last_used_at_ms
+        FROM virtual_keys
+        $filter
+        ORDER BY created_at_ms ASC, key_id ASC
+        """.query_as<VirtualKeyRow>() catch {
+        err => fail map_sql_error(err, "list_virtual_keys")
+    }
+    let out: Vec<VirtualKeyRecord> = Vec.with_capacity<VirtualKeyRecord>(rows.len())
+    for row in rows {
+        out.push(decode_virtual_key_row(row)?)
+    }
+    out
+}
+
+// --- Providers & Routes ---
+
+/// Persisted upstream AI provider deployment configuration.
+@derive(Eq, Show)
+pub struct ProviderRecord {
+    pub provider_id: gw.core.ProviderId
+    pub kind: gw.core.ProviderKind
+    pub display_name: str
+    pub base_url: str
+    pub capabilities_json: str = "{}"
+    pub enabled: bool = true
+    pub deadlines: gw.core.DeadlinePolicy = gw.core.DeadlinePolicy.default()
+    pub created_at_ms: i64
+    pub updated_at_ms: i64
+}
+
+@derive(sql.Row)
+priv struct ProviderRow {
+    priv provider_id: str
+    priv kind: str
+    priv display_name: str
+    priv base_url: str
+    priv capabilities_json: str
+    priv enabled: bool
+    priv timeout_connect_ms: i64
+    priv timeout_ttft_ms: i64
+    priv timeout_idle_ms: i64
+    priv timeout_total_ms: i64
+    priv created_at_ms: i64
+    priv updated_at_ms: i64
+}
+
+priv fn decode_provider_row(row: ProviderRow) -> ProviderRecord fails { Error } {
+    let provider_id = gw.core.ProviderId.from_str(row.provider_id) catch { err => fail map_id_error(err) }
+    let kind = provider_kind_from_str(row.kind)?
+    let deadlines = gw.core.DeadlinePolicy {
+        connect_ms: req_i64_to_u64(row.timeout_connect_ms, "timeout_connect_ms")?,
+        ttft_ms: req_i64_to_u64(row.timeout_ttft_ms, "timeout_ttft_ms")?,
+        idle_ms: req_i64_to_u64(row.timeout_idle_ms, "timeout_idle_ms")?,
+        total_ms: req_i64_to_u64(row.timeout_total_ms, "timeout_total_ms")?,
+    }
+    ProviderRecord {
+        provider_id,
+        kind,
+        display_name: row.display_name.clone(),
+        base_url: row.base_url.clone(),
+        capabilities_json: row.capabilities_json.clone(),
+        enabled: row.enabled,
+        deadlines,
+        created_at_ms: row.created_at_ms,
+        updated_at_ms: row.updated_at_ms,
+    }
+}
+
+/// Inserts or updates a provider configuration after validating its deadline policy.
+pub fn upsert_provider(rec: ProviderRecord) needs { sql.Db } fails { Error } {
+    if rec.display_name.is_empty() {
+        fail Error.InvalidData { field: "display_name", message: "must not be empty" }
+    }
+    if rec.base_url.is_empty() {
+        fail Error.InvalidData { field: "base_url", message: "must not be empty" }
+    }
+    rec.deadlines.validate() catch {
+        err => fail map_policy_error(err)
+    }
+    let pid = rec.provider_id.value().to_owned()
+    let kind_str = provider_kind_to_str(rec.kind)
+    let c_ms = req_u64_to_i64(rec.deadlines.connect_ms, "connect_ms")?
+    let t_ms = req_u64_to_i64(rec.deadlines.ttft_ms, "ttft_ms")?
+    let i_ms = req_u64_to_i64(rec.deadlines.idle_ms, "idle_ms")?
+    let tot_ms = req_u64_to_i64(rec.deadlines.total_ms, "total_ms")?
+
+    let _ = sql"""
+        INSERT INTO providers (
+            provider_id, kind, display_name, base_url, capabilities_json, enabled,
+            timeout_connect_ms, timeout_ttft_ms, timeout_idle_ms, timeout_total_ms,
+            created_at_ms, updated_at_ms
+        ) VALUES (
+            $pid, $kind_str, ${rec.display_name}, ${rec.base_url}, ${rec.capabilities_json}, ${rec.enabled},
+            $c_ms, $t_ms, $i_ms, $tot_ms,
+            ${rec.created_at_ms}, ${rec.updated_at_ms}
+        )
+        ON CONFLICT (provider_id) DO UPDATE SET
+            kind = excluded.kind,
+            display_name = excluded.display_name,
+            base_url = excluded.base_url,
+            capabilities_json = excluded.capabilities_json,
+            enabled = excluded.enabled,
+            timeout_connect_ms = excluded.timeout_connect_ms,
+            timeout_ttft_ms = excluded.timeout_ttft_ms,
+            timeout_idle_ms = excluded.timeout_idle_ms,
+            timeout_total_ms = excluded.timeout_total_ms,
+            updated_at_ms = excluded.updated_at_ms
+        """.exec() catch {
+        err => fail map_sql_error(err, "upsert_provider")
+    }
+}
+
+/// Fetches a provider configuration by `provider_id`.
+pub fn get_provider(
+    provider_id: gw.core.ProviderId,
+) -> Option<ProviderRecord> needs { sql.Db } fails { Error } {
+    let pid = provider_id.value().to_owned()
+    let maybe = sql"""
+        SELECT
+            provider_id, kind, display_name, base_url, capabilities_json, enabled,
+            timeout_connect_ms, timeout_ttft_ms, timeout_idle_ms, timeout_total_ms,
+            created_at_ms, updated_at_ms
+        FROM providers
+        WHERE provider_id = $pid
+        """.query_opt<ProviderRow>() catch {
+        err => fail map_sql_error(err, "get_provider")
+    }
+    match maybe {
+        .Some(row) => .Some(decode_provider_row(row)?)
+        .None => .None
+    }
+}
+
+/// Lists configured providers, optionally filtered to enabled deployments only.
+pub fn list_providers(enabled_only: bool = false) -> Vec<ProviderRecord> needs { sql.Db } fails { Error } {
+    let filter = if enabled_only {
+        let flag = true
+        sql.where_clause(sql.eq(sql.ident("enabled"), flag))
+    } else {
+        sql.frag("")
+    }
+    let rows = sql"""
+        SELECT
+            provider_id, kind, display_name, base_url, capabilities_json, enabled,
+            timeout_connect_ms, timeout_ttft_ms, timeout_idle_ms, timeout_total_ms,
+            created_at_ms, updated_at_ms
+        FROM providers
+        $filter
+        ORDER BY provider_id ASC
+        """.query_as<ProviderRow>() catch {
+        err => fail map_sql_error(err, "list_providers")
+    }
+    let out: Vec<ProviderRecord> = Vec.with_capacity<ProviderRecord>(rows.len())
+    for row in rows {
+        out.push(decode_provider_row(row)?)
+    }
+    out
+}
+
+/// Deletes a provider by `provider_id`.
+pub fn delete_provider(provider_id: gw.core.ProviderId) -> bool needs { sql.Db } fails { Error } {
+    let pid = provider_id.value().to_owned()
+    let deleted = sql"DELETE FROM providers WHERE provider_id = $pid".exec() catch {
+        err => fail map_sql_error(err, "delete_provider")
+    }
+    deleted > 0i64
+}
+
+/// Persisted logical model route with primary target and fallback metadata.
+@derive(Eq, Show)
+pub struct RouteRecord {
+    pub route_id: gw.core.RouteId
+    pub org_id: Option<gw.core.OrgId> = .None
+    pub project_id: Option<gw.core.ProjectId> = .None
+    pub model_alias: str
+    pub primary_provider_id: gw.core.ProviderId
+    pub primary_model: str
+    pub fallback_targets_json: str = "[]"
+    pub strategy: str = "priority"
+    pub enabled: bool = true
+    pub created_at_ms: i64
+    pub updated_at_ms: i64
+}
+
+@derive(sql.Row)
+priv struct RouteRow {
+    priv route_id: str
+    priv org_id: Option<str>
+    priv project_id: Option<str>
+    priv model_alias: str
+    priv primary_provider_id: str
+    priv primary_model: str
+    priv fallback_targets_json: str
+    priv strategy: str
+    priv enabled: bool
+    priv created_at_ms: i64
+    priv updated_at_ms: i64
+}
+
+priv fn decode_route_row(row: RouteRow) -> RouteRecord fails { Error } {
+    let route_id = gw.core.RouteId.from_str(row.route_id) catch { err => fail map_id_error(err) }
+    let org_id: Option<gw.core.OrgId> = match row.org_id {
+        .Some(o) => .Some(gw.core.OrgId.from_str(o) catch { err => fail map_id_error(err) })
+        .None => .None
+    }
+    let project_id: Option<gw.core.ProjectId> = match row.project_id {
+        .Some(p) => .Some(gw.core.ProjectId.from_str(p) catch { err => fail map_id_error(err) })
+        .None => .None
+    }
+    let primary_provider_id = gw.core.ProviderId.from_str(row.primary_provider_id) catch {
+        err => fail map_id_error(err)
+    }
+    RouteRecord {
+        route_id,
+        org_id,
+        project_id,
+        model_alias: row.model_alias.clone(),
+        primary_provider_id,
+        primary_model: row.primary_model.clone(),
+        fallback_targets_json: row.fallback_targets_json.clone(),
+        strategy: row.strategy.clone(),
+        enabled: row.enabled,
+        created_at_ms: row.created_at_ms,
+        updated_at_ms: row.updated_at_ms,
+    }
+}
+
+/// Inserts or updates a model route record.
+pub fn upsert_route(rec: RouteRecord) needs { sql.Db } fails { Error } {
+    if rec.model_alias.is_empty() {
+        fail Error.InvalidData { field: "model_alias", message: "must not be empty" }
+    }
+    if rec.primary_model.is_empty() {
+        fail Error.InvalidData { field: "primary_model", message: "must not be empty" }
+    }
+    let rid = rec.route_id.value().to_owned()
+    let oid: Option<str> = match rec.org_id {
+        .Some(o) => .Some(o.value().to_owned())
+        .None => .None
+    }
+    let pid: Option<str> = match rec.project_id {
+        .Some(p) => .Some(p.value().to_owned())
+        .None => .None
+    }
+    let prov = rec.primary_provider_id.value().to_owned()
+
+    let _ = sql"""
+        INSERT INTO routes (
+            route_id, org_id, project_id, model_alias, primary_provider_id,
+            primary_model, fallback_targets_json, strategy, enabled,
+            created_at_ms, updated_at_ms
+        ) VALUES (
+            $rid, $oid, $pid, ${rec.model_alias}, $prov,
+            ${rec.primary_model}, ${rec.fallback_targets_json}, ${rec.strategy}, ${rec.enabled},
+            ${rec.created_at_ms}, ${rec.updated_at_ms}
+        )
+        ON CONFLICT (route_id) DO UPDATE SET
+            org_id = excluded.org_id,
+            project_id = excluded.project_id,
+            model_alias = excluded.model_alias,
+            primary_provider_id = excluded.primary_provider_id,
+            primary_model = excluded.primary_model,
+            fallback_targets_json = excluded.fallback_targets_json,
+            strategy = excluded.strategy,
+            enabled = excluded.enabled,
+            updated_at_ms = excluded.updated_at_ms
+        """.exec() catch {
+        err => fail map_sql_error(err, "upsert_route")
+    }
+}
+
+/// Fetches a route by `route_id`.
+pub fn get_route(route_id: gw.core.RouteId) -> Option<RouteRecord> needs { sql.Db } fails { Error } {
+    let rid = route_id.value().to_owned()
+    let maybe = sql"""
+        SELECT
+            route_id, org_id, project_id, model_alias, primary_provider_id,
+            primary_model, fallback_targets_json, strategy, enabled,
+            created_at_ms, updated_at_ms
+        FROM routes
+        WHERE route_id = $rid
+        """.query_opt<RouteRow>() catch {
+        err => fail map_sql_error(err, "get_route")
+    }
+    match maybe {
+        .Some(row) => .Some(decode_route_row(row)?)
+        .None => .None
+    }
+}
+
+/// Lists routes optionally filtered by `org_id` and `enabled_only`.
+pub fn list_routes(
+    org_id: Option<gw.core.OrgId> = .None,
+    enabled_only: bool = false,
+) -> Vec<RouteRecord> needs { sql.Db } fails { Error } {
+    let oid_opt: Option<str> = match org_id {
+        .Some(o) => .Some(o.value().to_owned())
+        .None => .None
+    }
+    let enabled_clause = if enabled_only {
+        let flag = true
+        sql.eq(sql.ident("enabled"), flag)
+    } else {
+        sql.frag("")
+    }
+    let filter = sql.where_all([
+        sql.opt(oid_opt, |o| sql.eq(sql.ident("org_id"), o)),
+        enabled_clause,
+    ])
+    let rows = sql"""
+        SELECT
+            route_id, org_id, project_id, model_alias, primary_provider_id,
+            primary_model, fallback_targets_json, strategy, enabled,
+            created_at_ms, updated_at_ms
+        FROM routes
+        $filter
+        ORDER BY route_id ASC
+        """.query_as<RouteRow>() catch {
+        err => fail map_sql_error(err, "list_routes")
+    }
+    let out: Vec<RouteRecord> = Vec.with_capacity<RouteRecord>(rows.len())
+    for row in rows {
+        out.push(decode_route_row(row)?)
+    }
+    out
+}
+
+/// Deletes a route by `route_id`.
+pub fn delete_route(route_id: gw.core.RouteId) -> bool needs { sql.Db } fails { Error } {
+    let rid = route_id.value().to_owned()
+    let deleted = sql"DELETE FROM routes WHERE route_id = $rid".exec() catch {
+        err => fail map_sql_error(err, "delete_route")
+    }
+    deleted > 0i64
+}
+
+// --- Pricing Revisions (`gw.core.PricingRevision`) ---
+
+@derive(sql.Row)
+priv struct PricingRevisionRow {
+    priv revision_id: str
+    priv provider: str
+    priv model: str
+    priv effective_from_ms: i64
+    priv input_per_million_nano: i64
+    priv output_per_million_nano: i64
+    priv cached_input_per_million_nano: i64
+    priv reasoning_per_million_nano: i64
+    priv image_per_unit_nano: i64
+    priv audio_in_per_million_nano: i64
+    priv audio_out_per_million_nano: i64
+    priv embedding_per_million_nano: i64
+}
+
+priv fn decode_pricing_row(row: PricingRevisionRow) -> gw.core.PricingRevision {
+    gw.core.PricingRevision {
+        revision_id: row.revision_id.clone(),
+        provider: row.provider.clone(),
+        model: row.model.clone(),
+        effective_from_ms: row.effective_from_ms,
+        input_per_million: gw.core.NanoUsd.from_nanos(row.input_per_million_nano),
+        output_per_million: gw.core.NanoUsd.from_nanos(row.output_per_million_nano),
+        cached_input_per_million: gw.core.NanoUsd.from_nanos(row.cached_input_per_million_nano),
+        reasoning_per_million: gw.core.NanoUsd.from_nanos(row.reasoning_per_million_nano),
+        image_per_unit: gw.core.NanoUsd.from_nanos(row.image_per_unit_nano),
+        audio_in_per_million: gw.core.NanoUsd.from_nanos(row.audio_in_per_million_nano),
+        audio_out_per_million: gw.core.NanoUsd.from_nanos(row.audio_out_per_million_nano),
+        embedding_per_million: gw.core.NanoUsd.from_nanos(row.embedding_per_million_nano),
+    }
+}
+
+/// Inserts an immutable versioned `gw.core.PricingRevision` after validating all rates.
+pub fn insert_pricing_revision(
+    rev: gw.core.PricingRevision,
+    created_at_ms: i64,
+) needs { sql.Db } fails { Error } {
+    rev.validate() catch {
+        gw.core.InvalidPricingError { field } => {
+            fail Error.InvalidData { field, message: "invalid pricing revision field" }
+        }
+        gw.core.NegativeAmount { amount } => {
+            fail Error.InvalidAmount { amount, message: "pricing rate must be non-negative" }
+        }
+    }
+    let _ = sql"""
+        INSERT INTO pricing_revisions (
+            revision_id, provider, model, effective_from_ms,
+            input_per_million_nano, output_per_million_nano, cached_input_per_million_nano,
+            reasoning_per_million_nano, image_per_unit_nano, audio_in_per_million_nano,
+            audio_out_per_million_nano, embedding_per_million_nano, created_at_ms
+        ) VALUES (
+            ${rev.revision_id}, ${rev.provider}, ${rev.model}, ${rev.effective_from_ms},
+            ${rev.input_per_million.amount}, ${rev.output_per_million.amount}, ${rev.cached_input_per_million.amount},
+            ${rev.reasoning_per_million.amount}, ${rev.image_per_unit.amount}, ${rev.audio_in_per_million.amount},
+            ${rev.audio_out_per_million.amount}, ${rev.embedding_per_million.amount}, $created_at_ms
+        )
+        """.exec() catch {
+        sql.Error.UniqueViolation => {
+            fail Error.AlreadyExists { entity: "pricing_revision", id: rev.revision_id.clone() }
+        }
+        err => fail map_sql_error(err, "insert_pricing_revision")
+    }
+}
+
+/// Fetches a pricing revision by `revision_id`.
+pub fn get_pricing_revision(
+    revision_id: str,
+) -> Option<gw.core.PricingRevision> needs { sql.Db } fails { Error } {
+    let maybe = sql"""
+        SELECT
+            revision_id, provider, model, effective_from_ms,
+            input_per_million_nano, output_per_million_nano, cached_input_per_million_nano,
+            reasoning_per_million_nano, image_per_unit_nano, audio_in_per_million_nano,
+            audio_out_per_million_nano, embedding_per_million_nano
+        FROM pricing_revisions
+        WHERE revision_id = $revision_id
+        """.query_opt<PricingRevisionRow>() catch {
+        err => fail map_sql_error(err, "get_pricing_revision")
+    }
+    match maybe {
+        .Some(row) => .Some(decode_pricing_row(row))
+        .None => .None
+    }
+}
+
+/// Returns the most recent pricing revision effective at or before `at_ms` for `(provider, model)`.
+pub fn get_effective_pricing(
+    provider: str,
+    model: str,
+    at_ms: i64,
+) -> Option<gw.core.PricingRevision> needs { sql.Db } fails { Error } {
+    let maybe = sql"""
+        SELECT
+            revision_id, provider, model, effective_from_ms,
+            input_per_million_nano, output_per_million_nano, cached_input_per_million_nano,
+            reasoning_per_million_nano, image_per_unit_nano, audio_in_per_million_nano,
+            audio_out_per_million_nano, embedding_per_million_nano
+        FROM pricing_revisions
+        WHERE provider = $provider
+          AND model = $model
+          AND effective_from_ms <= $at_ms
+        ORDER BY effective_from_ms DESC, revision_id DESC
+        LIMIT 1
+        """.query_opt<PricingRevisionRow>() catch {
+        err => fail map_sql_error(err, "get_effective_pricing")
+    }
+    match maybe {
+        .Some(row) => .Some(decode_pricing_row(row))
+        .None => .None
+    }
+}
+
+/// Lists pricing revisions optionally filtered by `provider` and/or `model`.
+pub fn list_pricing_revisions(
+    provider: Option<str> = .None,
+    model: Option<str> = .None,
+) -> Vec<gw.core.PricingRevision> needs { sql.Db } fails { Error } {
+    let filter = sql.where_all([
+        sql.opt(provider, |p| sql.eq(sql.ident("provider"), p)),
+        sql.opt(model, |m| sql.eq(sql.ident("model"), m)),
+    ])
+    let rows = sql"""
+        SELECT
+            revision_id, provider, model, effective_from_ms,
+            input_per_million_nano, output_per_million_nano, cached_input_per_million_nano,
+            reasoning_per_million_nano, image_per_unit_nano, audio_in_per_million_nano,
+            audio_out_per_million_nano, embedding_per_million_nano
+        FROM pricing_revisions
+        $filter
+        ORDER BY provider ASC, model ASC, effective_from_ms DESC
+        """.query_as<PricingRevisionRow>() catch {
+        err => fail map_sql_error(err, "list_pricing_revisions")
+    }
+    let out: Vec<gw.core.PricingRevision> = Vec.with_capacity<gw.core.PricingRevision>(rows.len())
+    for row in rows {
+        out.push(decode_pricing_row(row))
+    }
+    out
+}
+
+// --- Exact & Semantic Cache Entries ---
+
+/// Tenant- and model-isolated exact or semantic response cache entry.
+@derive(Eq, Show)
+pub struct CacheEntryRecord {
+    pub cache_key: str
+    pub org_id: gw.core.OrgId
+    pub project_id: Option<gw.core.ProjectId> = .None
+    pub model: str
+    pub cache_kind: CacheKind
+    pub request_hash: str
+    pub embedding_blob: Option<Vec<u8>> = .None
+    pub embedding_dims: u32 = 0u32
+    pub response_body: str
+    pub metadata_json: str = "{}"
+    pub hit_count: u64 = 0u64
+    pub created_at_ms: i64
+    pub expires_at_ms: i64
+    pub last_hit_at_ms: Option<i64> = .None
+}
+
+@derive(sql.Row)
+priv struct CacheEntryRow {
+    priv cache_key: str
+    priv org_id: str
+    priv project_id: str
+    priv model: str
+    priv cache_kind: str
+    priv request_hash: str
+    priv embedding_blob: Option<Vec<u8>>
+    priv embedding_dims: i64
+    priv response_body: str
+    priv metadata_json: str
+    priv hit_count: i64
+    priv created_at_ms: i64
+    priv expires_at_ms: i64
+    priv last_hit_at_ms: Option<i64>
+}
+
+priv fn decode_cache_row(row: CacheEntryRow) -> CacheEntryRecord fails { Error } {
+    let org_id = gw.core.OrgId.from_str(row.org_id) catch { err => fail map_id_error(err) }
+    let project_id: Option<gw.core.ProjectId> = if row.project_id.is_empty() {
+        .None
+    } else {
+        .Some(gw.core.ProjectId.from_str(row.project_id) catch { err => fail map_id_error(err) })
+    }
+    let kind = cache_kind_from_str(row.cache_kind)?
+    let dims = req_i64_to_u64(row.embedding_dims, "embedding_dims")?
+    if dims > std.u32.MAX.to_u64() {
+        fail Error.InvalidData { field: "embedding_dims", message: "exceeds u32::MAX" }
+    }
+    CacheEntryRecord {
+        cache_key: row.cache_key.clone(),
+        org_id,
+        project_id,
+        model: row.model.clone(),
+        cache_kind: kind,
+        request_hash: row.request_hash.clone(),
+        embedding_blob: row.embedding_blob.clone(),
+        embedding_dims: dims.to_u32(),
+        response_body: row.response_body.clone(),
+        metadata_json: row.metadata_json.clone(),
+        hit_count: req_i64_to_u64(row.hit_count, "hit_count")?,
+        created_at_ms: row.created_at_ms,
+        expires_at_ms: row.expires_at_ms,
+        last_hit_at_ms: row.last_hit_at_ms,
+    }
+}
+
+priv fn project_scope_sentinel(project_id: Option<gw.core.ProjectId>) -> str {
+    match project_id {
+        .Some(p) => p.value().to_owned()
+        .None => ""
+    }
+}
+
+/// Inserts or updates a tenant-isolated exact or semantic cache entry.
+pub fn put_cache_entry(entry: CacheEntryRecord) needs { sql.Db } fails { Error } {
+    if entry.cache_key.is_empty() {
+        fail Error.InvalidData { field: "cache_key", message: "must not be empty" }
+    }
+    if entry.model.is_empty() {
+        fail Error.InvalidData { field: "model", message: "must not be empty" }
+    }
+    if entry.request_hash.is_empty() {
+        fail Error.InvalidData { field: "request_hash", message: "must not be empty" }
+    }
+    if entry.expires_at_ms <= entry.created_at_ms {
+        fail Error.InvalidData { field: "expires_at_ms", message: "must be > created_at_ms" }
+    }
+    let oid = entry.org_id.value().to_owned()
+    let pid = project_scope_sentinel(entry.project_id)
+    let kind_str = cache_kind_to_str(entry.cache_kind)
+    let dims = entry.embedding_dims.to_i64()
+    let hits = req_u64_to_i64(entry.hit_count, "hit_count")?
+
+    let _ = sql"""
+        INSERT INTO cache_entries (
+            cache_key, org_id, project_id, model, cache_kind, request_hash,
+            embedding_blob, embedding_dims, response_body, metadata_json,
+            hit_count, created_at_ms, expires_at_ms, last_hit_at_ms
+        ) VALUES (
+            ${entry.cache_key}, $oid, $pid, ${entry.model}, $kind_str, ${entry.request_hash},
+            ${entry.embedding_blob}, $dims, ${entry.response_body}, ${entry.metadata_json},
+            $hits, ${entry.created_at_ms}, ${entry.expires_at_ms}, ${entry.last_hit_at_ms}
+        )
+        ON CONFLICT (cache_key) DO UPDATE SET
+            embedding_blob = excluded.embedding_blob,
+            embedding_dims = excluded.embedding_dims,
+            response_body = excluded.response_body,
+            metadata_json = excluded.metadata_json,
+            expires_at_ms = excluded.expires_at_ms
+        """.exec() catch {
+        err => fail map_sql_error(err, "put_cache_entry")
+    }
+}
+
+/// Looks up a non-expired exact cache entry strictly isolated by `(org_id, project_id, model, request_hash)`.
+pub fn get_exact_cache_entry(
+    org_id: gw.core.OrgId,
+    project_id: Option<gw.core.ProjectId>,
+    model: str,
+    request_hash: str,
+    now_ms: i64,
+) -> Option<CacheEntryRecord> needs { sql.Db } fails { Error } {
+    let oid = org_id.value().to_owned()
+    let pid = project_scope_sentinel(project_id)
+    let kind_str = cache_kind_to_str(.Exact)
+    let maybe = sql"""
+        SELECT
+            cache_key, org_id, project_id, model, cache_kind, request_hash,
+            embedding_blob, embedding_dims, response_body, metadata_json,
+            hit_count, created_at_ms, expires_at_ms, last_hit_at_ms
+        FROM cache_entries
+        WHERE org_id = $oid
+          AND project_id = $pid
+          AND model = $model
+          AND cache_kind = $kind_str
+          AND request_hash = $request_hash
+          AND expires_at_ms > $now_ms
+        ORDER BY created_at_ms DESC
+        LIMIT 1
+        """.query_opt<CacheEntryRow>() catch {
+        err => fail map_sql_error(err, "get_exact_cache_entry")
+    }
+    match maybe {
+        .Some(row) => .Some(decode_cache_row(row)?)
+        .None => .None
+    }
+}
+
+/// Lists non-expired semantic cache candidates strictly isolated by `(org_id, project_id, model)`.
+pub fn list_semantic_cache_entries(
+    org_id: gw.core.OrgId,
+    project_id: Option<gw.core.ProjectId>,
+    model: str,
+    now_ms: i64,
+    limit: i64 = 128i64,
+) -> Vec<CacheEntryRecord> needs { sql.Db } fails { Error } {
+    let oid = org_id.value().to_owned()
+    let pid = project_scope_sentinel(project_id)
+    let kind_str = cache_kind_to_str(.Semantic)
+    let clamped_limit = if limit <= 0i64 { 1i64 } else { limit }
+    let rows = sql"""
+        SELECT
+            cache_key, org_id, project_id, model, cache_kind, request_hash,
+            embedding_blob, embedding_dims, response_body, metadata_json,
+            hit_count, created_at_ms, expires_at_ms, last_hit_at_ms
+        FROM cache_entries
+        WHERE org_id = $oid
+          AND project_id = $pid
+          AND model = $model
+          AND cache_kind = $kind_str
+          AND expires_at_ms > $now_ms
+        ORDER BY created_at_ms DESC
+        LIMIT $clamped_limit
+        """.query_as<CacheEntryRow>() catch {
+        err => fail map_sql_error(err, "list_semantic_cache_entries")
+    }
+    let out: Vec<CacheEntryRecord> = Vec.with_capacity<CacheEntryRecord>(rows.len())
+    for row in rows {
+        out.push(decode_cache_row(row)?)
+    }
+    out
+}
+
+/// Increments `hit_count` and stamps `last_hit_at_ms` for a cache entry.
+pub fn record_cache_hit(
+    cache_key: str,
+    hit_at_ms: i64,
+) -> bool needs { sql.Db } fails { Error } {
+    let changed = sql"""
+        UPDATE cache_entries
+        SET hit_count = hit_count + 1,
+            last_hit_at_ms = $hit_at_ms
+        WHERE cache_key = $cache_key
+        """.exec() catch {
+        err => fail map_sql_error(err, "record_cache_hit")
+    }
+    changed > 0i64
+}
+
+/// Deletes all cache entries whose `expires_at_ms <= now_ms`.
+pub fn prune_expired_cache_entries(now_ms: i64) -> i64 needs { sql.Db } fails { Error } {
+    sql"DELETE FROM cache_entries WHERE expires_at_ms <= $now_ms".exec() catch {
+        err => fail map_sql_error(err, "prune_expired_cache_entries")
+    }
+}
+
+// --- Datasets & Dataset Items ---
+
+/// Persisted evaluation dataset header.
+@derive(Eq, Show)
+pub struct DatasetRecord {
+    pub dataset_id: gw.core.DatasetId
+    pub org_id: gw.core.OrgId
+    pub project_id: Option<gw.core.ProjectId> = .None
+    pub name: str
+    pub description: str = ""
+    pub version: u64 = 1u64
+    pub created_at_ms: i64
+    pub updated_at_ms: i64
+}
+
+/// Persisted single evaluation test case inside a dataset.
+@derive(Eq, Show)
+pub struct DatasetItemRecord {
+    pub item_id: str
+    pub dataset_id: gw.core.DatasetId
+    pub item_index: u64
+    pub input_json: str
+    pub expected_json: Option<str> = .None
+    pub metadata_json: str = "{}"
+    pub created_at_ms: i64
+}
+
+@derive(sql.Row)
+priv struct DatasetRow {
+    priv dataset_id: str
+    priv org_id: str
+    priv project_id: Option<str>
+    priv name: str
+    priv description: str
+    priv version: i64
+    priv created_at_ms: i64
+    priv updated_at_ms: i64
+}
+
+@derive(sql.Row)
+priv struct DatasetItemRow {
+    priv item_id: str
+    priv dataset_id: str
+    priv item_index: i64
+    priv input_json: str
+    priv expected_json: Option<str>
+    priv metadata_json: str
+    priv created_at_ms: i64
+}
+
+priv fn decode_dataset_row(row: DatasetRow) -> DatasetRecord fails { Error } {
+    let dataset_id = gw.core.DatasetId.from_str(row.dataset_id) catch { err => fail map_id_error(err) }
+    let org_id = gw.core.OrgId.from_str(row.org_id) catch { err => fail map_id_error(err) }
+    let project_id: Option<gw.core.ProjectId> = match row.project_id {
+        .Some(p) => .Some(gw.core.ProjectId.from_str(p) catch { err => fail map_id_error(err) })
+        .None => .None
+    }
+    DatasetRecord {
+        dataset_id,
+        org_id,
+        project_id,
+        name: row.name.clone(),
+        description: row.description.clone(),
+        version: req_i64_to_u64(row.version, "version")?,
+        created_at_ms: row.created_at_ms,
+        updated_at_ms: row.updated_at_ms,
+    }
+}
+
+priv fn decode_dataset_item_row(row: DatasetItemRow) -> DatasetItemRecord fails { Error } {
+    let dataset_id = gw.core.DatasetId.from_str(row.dataset_id) catch { err => fail map_id_error(err) }
+    DatasetItemRecord {
+        item_id: row.item_id.clone(),
+        dataset_id,
+        item_index: req_i64_to_u64(row.item_index, "item_index")?,
+        input_json: row.input_json.clone(),
+        expected_json: row.expected_json.clone(),
+        metadata_json: row.metadata_json.clone(),
+        created_at_ms: row.created_at_ms,
+    }
+}
+
+/// Inserts or updates a dataset header.
+pub fn upsert_dataset(rec: DatasetRecord) needs { sql.Db } fails { Error } {
+    if rec.name.is_empty() {
+        fail Error.InvalidData { field: "name", message: "dataset name must not be empty" }
+    }
+    let did = rec.dataset_id.value().to_owned()
+    let oid = rec.org_id.value().to_owned()
+    let pid: Option<str> = match rec.project_id {
+        .Some(p) => .Some(p.value().to_owned())
+        .None => .None
+    }
+    let ver = req_u64_to_i64(rec.version, "version")?
+
+    let _ = sql"""
+        INSERT INTO datasets (
+            dataset_id, org_id, project_id, name, description, version, created_at_ms, updated_at_ms
+        ) VALUES (
+            $did, $oid, $pid, ${rec.name}, ${rec.description}, $ver, ${rec.created_at_ms}, ${rec.updated_at_ms}
+        )
+        ON CONFLICT (dataset_id) DO UPDATE SET
+            name = excluded.name,
+            description = excluded.description,
+            version = excluded.version,
+            updated_at_ms = excluded.updated_at_ms
+        """.exec() catch {
+        err => fail map_sql_error(err, "upsert_dataset")
+    }
+}
+
+/// Fetches a dataset header by `dataset_id`.
+pub fn get_dataset(
+    dataset_id: gw.core.DatasetId,
+) -> Option<DatasetRecord> needs { sql.Db } fails { Error } {
+    let did = dataset_id.value().to_owned()
+    let maybe = sql"""
+        SELECT dataset_id, org_id, project_id, name, description, version, created_at_ms, updated_at_ms
+        FROM datasets
+        WHERE dataset_id = $did
+        """.query_opt<DatasetRow>() catch {
+        err => fail map_sql_error(err, "get_dataset")
+    }
+    match maybe {
+        .Some(row) => .Some(decode_dataset_row(row)?)
+        .None => .None
+    }
+}
+
+/// Lists datasets belonging to `org_id`.
+pub fn list_datasets(org_id: gw.core.OrgId) -> Vec<DatasetRecord> needs { sql.Db } fails { Error } {
+    let oid = org_id.value().to_owned()
+    let rows = sql"""
+        SELECT dataset_id, org_id, project_id, name, description, version, created_at_ms, updated_at_ms
+        FROM datasets
+        WHERE org_id = $oid
+        ORDER BY created_at_ms ASC, dataset_id ASC
+        """.query_as<DatasetRow>() catch {
+        err => fail map_sql_error(err, "list_datasets")
+    }
+    let out: Vec<DatasetRecord> = Vec.with_capacity<DatasetRecord>(rows.len())
+    for row in rows {
+        out.push(decode_dataset_row(row)?)
+    }
+    out
+}
+
+/// Inserts or updates an item inside a dataset.
+pub fn upsert_dataset_item(rec: DatasetItemRecord) needs { sql.Db } fails { Error } {
+    if rec.item_id.is_empty() {
+        fail Error.InvalidData { field: "item_id", message: "must not be empty" }
+    }
+    let did = rec.dataset_id.value().to_owned()
+    let idx = req_u64_to_i64(rec.item_index, "item_index")?
+    let _ = sql"""
+        INSERT INTO dataset_items (
+            item_id, dataset_id, item_index, input_json, expected_json, metadata_json, created_at_ms
+        ) VALUES (
+            ${rec.item_id}, $did, $idx, ${rec.input_json}, ${rec.expected_json}, ${rec.metadata_json}, ${rec.created_at_ms}
+        )
+        ON CONFLICT (item_id) DO UPDATE SET
+            item_index = excluded.item_index,
+            input_json = excluded.input_json,
+            expected_json = excluded.expected_json,
+            metadata_json = excluded.metadata_json
+        """.exec() catch {
+        err => fail map_sql_error(err, "upsert_dataset_item")
+    }
+}
+
+/// Lists all items for `dataset_id` in deterministic `item_index` order.
+pub fn list_dataset_items(
+    dataset_id: gw.core.DatasetId,
+) -> Vec<DatasetItemRecord> needs { sql.Db } fails { Error } {
+    let did = dataset_id.value().to_owned()
+    let rows = sql"""
+        SELECT item_id, dataset_id, item_index, input_json, expected_json, metadata_json, created_at_ms
+        FROM dataset_items
+        WHERE dataset_id = $did
+        ORDER BY item_index ASC, item_id ASC
+        """.query_as<DatasetItemRow>() catch {
+        err => fail map_sql_error(err, "list_dataset_items")
+    }
+    let out: Vec<DatasetItemRecord> = Vec.with_capacity<DatasetItemRecord>(rows.len())
+    for row in rows {
+        out.push(decode_dataset_item_row(row)?)
+    }
+    out
+}
+
+// --- Prompts & Prompt Versions ---
+
+/// Persisted prompt template header.
+@derive(Eq, Show)
+pub struct PromptRecord {
+    pub prompt_id: gw.core.PromptId
+    pub org_id: gw.core.OrgId
+    pub project_id: Option<gw.core.ProjectId> = .None
+    pub name: str
+    pub description: str = ""
+    pub created_at_ms: i64
+    pub updated_at_ms: i64
+}
+
+/// Persisted immutable prompt version snapshot.
+@derive(Eq, Show)
+pub struct PromptVersionRecord {
+    pub prompt_id: gw.core.PromptId
+    pub version: u64
+    pub template_text: str
+    pub variables_json: str = "[]"
+    pub checksum_sha256: str
+    pub created_by: Option<str> = .None
+    pub created_at_ms: i64
+}
+
+@derive(sql.Row)
+priv struct PromptRow {
+    priv prompt_id: str
+    priv org_id: str
+    priv project_id: Option<str>
+    priv name: str
+    priv description: str
+    priv created_at_ms: i64
+    priv updated_at_ms: i64
+}
+
+@derive(sql.Row)
+priv struct PromptVersionRow {
+    priv prompt_id: str
+    priv version: i64
+    priv template_text: str
+    priv variables_json: str
+    priv checksum_sha256: str
+    priv created_by: Option<str>
+    priv created_at_ms: i64
+}
+
+priv fn decode_prompt_row(row: PromptRow) -> PromptRecord fails { Error } {
+    let prompt_id = gw.core.PromptId.from_str(row.prompt_id) catch { err => fail map_id_error(err) }
+    let org_id = gw.core.OrgId.from_str(row.org_id) catch { err => fail map_id_error(err) }
+    let project_id: Option<gw.core.ProjectId> = match row.project_id {
+        .Some(p) => .Some(gw.core.ProjectId.from_str(p) catch { err => fail map_id_error(err) })
+        .None => .None
+    }
+    PromptRecord {
+        prompt_id,
+        org_id,
+        project_id,
+        name: row.name.clone(),
+        description: row.description.clone(),
+        created_at_ms: row.created_at_ms,
+        updated_at_ms: row.updated_at_ms,
+    }
+}
+
+priv fn decode_prompt_version_row(row: PromptVersionRow) -> PromptVersionRecord fails { Error } {
+    let prompt_id = gw.core.PromptId.from_str(row.prompt_id) catch { err => fail map_id_error(err) }
+    PromptVersionRecord {
+        prompt_id,
+        version: req_i64_to_u64(row.version, "version")?,
+        template_text: row.template_text.clone(),
+        variables_json: row.variables_json.clone(),
+        checksum_sha256: row.checksum_sha256.clone(),
+        created_by: row.created_by.clone(),
+        created_at_ms: row.created_at_ms,
+    }
+}
+
+/// Inserts or updates a prompt header.
+pub fn upsert_prompt(rec: PromptRecord) needs { sql.Db } fails { Error } {
+    if rec.name.is_empty() {
+        fail Error.InvalidData { field: "name", message: "prompt name must not be empty" }
+    }
+    let prid = rec.prompt_id.value().to_owned()
+    let oid = rec.org_id.value().to_owned()
+    let pid: Option<str> = match rec.project_id {
+        .Some(p) => .Some(p.value().to_owned())
+        .None => .None
+    }
+    let _ = sql"""
+        INSERT INTO prompts (prompt_id, org_id, project_id, name, description, created_at_ms, updated_at_ms)
+        VALUES ($prid, $oid, $pid, ${rec.name}, ${rec.description}, ${rec.created_at_ms}, ${rec.updated_at_ms})
+        ON CONFLICT (prompt_id) DO UPDATE SET
+            name = excluded.name,
+            description = excluded.description,
+            updated_at_ms = excluded.updated_at_ms
+        """.exec() catch {
+        err => fail map_sql_error(err, "upsert_prompt")
+    }
+}
+
+/// Fetches a prompt header by `prompt_id`.
+pub fn get_prompt(
+    prompt_id: gw.core.PromptId,
+) -> Option<PromptRecord> needs { sql.Db } fails { Error } {
+    let prid = prompt_id.value().to_owned()
+    let maybe = sql"""
+        SELECT prompt_id, org_id, project_id, name, description, created_at_ms, updated_at_ms
+        FROM prompts
+        WHERE prompt_id = $prid
+        """.query_opt<PromptRow>() catch {
+        err => fail map_sql_error(err, "get_prompt")
+    }
+    match maybe {
+        .Some(row) => .Some(decode_prompt_row(row)?)
+        .None => .None
+    }
+}
+
+/// Inserts an immutable prompt version snapshot.
+pub fn insert_prompt_version(rec: PromptVersionRecord) needs { sql.Db } fails { Error } {
+    if rec.version == 0u64 {
+        fail Error.InvalidData { field: "version", message: "prompt version must be >= 1" }
+    }
+    if !is_valid_sha256_hex(rec.checksum_sha256) {
+        fail Error.InvalidData {
+            field: "checksum_sha256",
+            message: "must be a 64-character lowercase SHA-256 hex digest",
+        }
+    }
+    let prid = rec.prompt_id.value().to_owned()
+    let ver = req_u64_to_i64(rec.version, "version")?
+    let _ = sql"""
+        INSERT INTO prompt_versions (
+            prompt_id, version, template_text, variables_json, checksum_sha256, created_by, created_at_ms
+        ) VALUES (
+            $prid, $ver, ${rec.template_text}, ${rec.variables_json}, ${rec.checksum_sha256},
+            ${rec.created_by}, ${rec.created_at_ms}
+        )
+        """.exec() catch {
+        sql.Error.UniqueViolation => {
+            fail Error.AlreadyExists { entity: "prompt_version", id: "$prid:v${rec.version}" }
+        }
+        err => fail map_sql_error(err, "insert_prompt_version")
+    }
+}
+
+/// Fetches a specific prompt version by `(prompt_id, version)`.
+pub fn get_prompt_version(
+    prompt_id: gw.core.PromptId,
+    version: u64,
+) -> Option<PromptVersionRecord> needs { sql.Db } fails { Error } {
+    let prid = prompt_id.value().to_owned()
+    let ver = req_u64_to_i64(version, "version")?
+    let maybe = sql"""
+        SELECT prompt_id, version, template_text, variables_json, checksum_sha256, created_by, created_at_ms
+        FROM prompt_versions
+        WHERE prompt_id = $prid AND version = $ver
+        """.query_opt<PromptVersionRow>() catch {
+        err => fail map_sql_error(err, "get_prompt_version")
+    }
+    match maybe {
+        .Some(row) => .Some(decode_prompt_version_row(row)?)
+        .None => .None
+    }
+}
+
+/// Lists all versions of `prompt_id` in ascending version order.
+pub fn list_prompt_versions(
+    prompt_id: gw.core.PromptId,
+) -> Vec<PromptVersionRecord> needs { sql.Db } fails { Error } {
+    let prid = prompt_id.value().to_owned()
+    let rows = sql"""
+        SELECT prompt_id, version, template_text, variables_json, checksum_sha256, created_by, created_at_ms
+        FROM prompt_versions
+        WHERE prompt_id = $prid
+        ORDER BY version ASC
+        """.query_as<PromptVersionRow>() catch {
+        err => fail map_sql_error(err, "list_prompt_versions")
+    }
+    let out: Vec<PromptVersionRecord> = Vec.with_capacity<PromptVersionRecord>(rows.len())
+    for row in rows {
+        out.push(decode_prompt_version_row(row)?)
+    }
+    out
+}
+
+// --- Evaluation Runs & Results ---
+
+/// Persisted evaluation run summary.
+@derive(Eq, Show)
+pub struct EvalRunRecord {
+    pub eval_run_id: gw.core.EvalRunId
+    pub org_id: gw.core.OrgId
+    pub project_id: Option<gw.core.ProjectId> = .None
+    pub dataset_id: gw.core.DatasetId
+    pub prompt_id: Option<gw.core.PromptId> = .None
+    pub prompt_version: Option<u64> = .None
+    pub model: str
+    pub status: str
+    pub total_items: u64 = 0u64
+    pub passed_items: u64 = 0u64
+    pub failed_items: u64 = 0u64
+    pub total_cost: gw.core.NanoUsd = gw.core.NanoUsd.zero()
+    pub started_at_ms: i64
+    pub finished_at_ms: Option<i64> = .None
+    pub metadata_json: str = "{}"
+}
+
+/// Persisted per-item evaluation outcome.
+@derive(Eq, Show)
+pub struct EvalResultRecord {
+    pub result_id: str
+    pub eval_run_id: gw.core.EvalRunId
+    pub item_id: str
+    pub trace_id: Option<gw.core.TraceId> = .None
+    pub passed: bool
+    pub score: f64
+    pub output_json: str
+    pub error_message: Option<str> = .None
+    pub latency_ns: u64 = 0u64
+    pub cost: gw.core.NanoUsd = gw.core.NanoUsd.zero()
+    pub created_at_ms: i64
+}
+
+@derive(sql.Row)
+priv struct EvalRunRow {
+    priv eval_run_id: str
+    priv org_id: str
+    priv project_id: Option<str>
+    priv dataset_id: str
+    priv prompt_id: Option<str>
+    priv prompt_version: Option<i64>
+    priv model: str
+    priv status: str
+    priv total_items: i64
+    priv passed_items: i64
+    priv failed_items: i64
+    priv total_cost_nano: i64
+    priv started_at_ms: i64
+    priv finished_at_ms: Option<i64>
+    priv metadata_json: str
+}
+
+@derive(sql.Row)
+priv struct EvalResultRow {
+    priv result_id: str
+    priv eval_run_id: str
+    priv item_id: str
+    priv trace_id: Option<str>
+    priv passed: bool
+    priv score: f64
+    priv output_json: str
+    priv error_message: Option<str>
+    priv latency_ns: i64
+    priv cost_nano: i64
+    priv created_at_ms: i64
+}
+
+priv fn decode_eval_run_row(row: EvalRunRow) -> EvalRunRecord fails { Error } {
+    let eval_run_id = gw.core.EvalRunId.from_str(row.eval_run_id) catch { err => fail map_id_error(err) }
+    let org_id = gw.core.OrgId.from_str(row.org_id) catch { err => fail map_id_error(err) }
+    let project_id: Option<gw.core.ProjectId> = match row.project_id {
+        .Some(p) => .Some(gw.core.ProjectId.from_str(p) catch { err => fail map_id_error(err) })
+        .None => .None
+    }
+    let dataset_id = gw.core.DatasetId.from_str(row.dataset_id) catch { err => fail map_id_error(err) }
+    let prompt_id: Option<gw.core.PromptId> = match row.prompt_id {
+        .Some(p) => .Some(gw.core.PromptId.from_str(p) catch { err => fail map_id_error(err) })
+        .None => .None
+    }
+    EvalRunRecord {
+        eval_run_id,
+        org_id,
+        project_id,
+        dataset_id,
+        prompt_id,
+        prompt_version: opt_i64_to_u64(row.prompt_version, "prompt_version")?,
+        model: row.model.clone(),
+        status: row.status.clone(),
+        total_items: req_i64_to_u64(row.total_items, "total_items")?,
+        passed_items: req_i64_to_u64(row.passed_items, "passed_items")?,
+        failed_items: req_i64_to_u64(row.failed_items, "failed_items")?,
+        total_cost: gw.core.NanoUsd.from_nanos(row.total_cost_nano),
+        started_at_ms: row.started_at_ms,
+        finished_at_ms: row.finished_at_ms,
+        metadata_json: row.metadata_json.clone(),
+    }
+}
+
+priv fn decode_eval_result_row(row: EvalResultRow) -> EvalResultRecord fails { Error } {
+    let eval_run_id = gw.core.EvalRunId.from_str(row.eval_run_id) catch { err => fail map_id_error(err) }
+    let trace_id: Option<gw.core.TraceId> = match row.trace_id {
+        .Some(t) => .Some(gw.core.TraceId.from_str(t) catch { err => fail map_id_error(err) })
+        .None => .None
+    }
+    EvalResultRecord {
+        result_id: row.result_id.clone(),
+        eval_run_id,
+        item_id: row.item_id.clone(),
+        trace_id,
+        passed: row.passed,
+        score: row.score,
+        output_json: row.output_json.clone(),
+        error_message: row.error_message.clone(),
+        latency_ns: req_i64_to_u64(row.latency_ns, "latency_ns")?,
+        cost: gw.core.NanoUsd.from_nanos(row.cost_nano),
+        created_at_ms: row.created_at_ms,
+    }
+}
+
+/// Creates a new evaluation run record.
+pub fn create_eval_run(rec: EvalRunRecord) needs { sql.Db } fails { Error } {
+    let erid = rec.eval_run_id.value().to_owned()
+    let oid = rec.org_id.value().to_owned()
+    let pid: Option<str> = match rec.project_id {
+        .Some(p) => .Some(p.value().to_owned())
+        .None => .None
+    }
+    let did = rec.dataset_id.value().to_owned()
+    let prid: Option<str> = match rec.prompt_id {
+        .Some(p) => .Some(p.value().to_owned())
+        .None => .None
+    }
+    let pver = opt_u64_to_i64(rec.prompt_version, "prompt_version")?
+    let tot = req_u64_to_i64(rec.total_items, "total_items")?
+    let pas = req_u64_to_i64(rec.passed_items, "passed_items")?
+    let fal = req_u64_to_i64(rec.failed_items, "failed_items")?
+
+    let _ = sql"""
+        INSERT INTO eval_runs (
+            eval_run_id, org_id, project_id, dataset_id, prompt_id, prompt_version,
+            model, status, total_items, passed_items, failed_items, total_cost_nano,
+            started_at_ms, finished_at_ms, metadata_json
+        ) VALUES (
+            $erid, $oid, $pid, $did, $prid, $pver,
+            ${rec.model}, ${rec.status}, $tot, $pas, $fal, ${rec.total_cost.amount},
+            ${rec.started_at_ms}, ${rec.finished_at_ms}, ${rec.metadata_json}
+        )
+        """.exec() catch {
+        sql.Error.UniqueViolation => fail Error.AlreadyExists { entity: "eval_run", id: erid }
+        err => fail map_sql_error(err, "create_eval_run")
+    }
+}
+
+/// Updates an evaluation run's completion status and aggregate counters.
+pub fn update_eval_run_summary(
+    eval_run_id: gw.core.EvalRunId,
+    status: str,
+    total_items: u64,
+    passed_items: u64,
+    failed_items: u64,
+    total_cost: gw.core.NanoUsd,
+    finished_at_ms: Option<i64>,
+) -> bool needs { sql.Db } fails { Error } {
+    let erid = eval_run_id.value().to_owned()
+    let tot = req_u64_to_i64(total_items, "total_items")?
+    let pas = req_u64_to_i64(passed_items, "passed_items")?
+    let fal = req_u64_to_i64(failed_items, "failed_items")?
+    let changed = sql"""
+        UPDATE eval_runs
+        SET status = $status,
+            total_items = $tot,
+            passed_items = $pas,
+            failed_items = $fal,
+            total_cost_nano = ${total_cost.amount},
+            finished_at_ms = $finished_at_ms
+        WHERE eval_run_id = $erid
+        """.exec() catch {
+        err => fail map_sql_error(err, "update_eval_run_summary")
+    }
+    changed > 0i64
+}
+
+/// Fetches an evaluation run by `eval_run_id`.
+pub fn get_eval_run(
+    eval_run_id: gw.core.EvalRunId,
+) -> Option<EvalRunRecord> needs { sql.Db } fails { Error } {
+    let erid = eval_run_id.value().to_owned()
+    let maybe = sql"""
+        SELECT
+            eval_run_id, org_id, project_id, dataset_id, prompt_id, prompt_version,
+            model, status, total_items, passed_items, failed_items, total_cost_nano,
+            started_at_ms, finished_at_ms, metadata_json
+        FROM eval_runs
+        WHERE eval_run_id = $erid
+        """.query_opt<EvalRunRow>() catch {
+        err => fail map_sql_error(err, "get_eval_run")
+    }
+    match maybe {
+        .Some(row) => .Some(decode_eval_run_row(row)?)
+        .None => .None
+    }
+}
+
+/// Lists evaluation runs for `org_id` ordered most-recent first.
+pub fn list_eval_runs(org_id: gw.core.OrgId) -> Vec<EvalRunRecord> needs { sql.Db } fails { Error } {
+    let oid = org_id.value().to_owned()
+    let rows = sql"""
+        SELECT
+            eval_run_id, org_id, project_id, dataset_id, prompt_id, prompt_version,
+            model, status, total_items, passed_items, failed_items, total_cost_nano,
+            started_at_ms, finished_at_ms, metadata_json
+        FROM eval_runs
+        WHERE org_id = $oid
+        ORDER BY started_at_ms DESC, eval_run_id DESC
+        """.query_as<EvalRunRow>() catch {
+        err => fail map_sql_error(err, "list_eval_runs")
+    }
+    let out: Vec<EvalRunRecord> = Vec.with_capacity<EvalRunRecord>(rows.len())
+    for row in rows {
+        out.push(decode_eval_run_row(row)?)
+    }
+    out
+}
+
+/// Inserts a per-item evaluation result row.
+pub fn insert_eval_result(rec: EvalResultRecord) needs { sql.Db } fails { Error } {
+    if rec.result_id.is_empty() {
+        fail Error.InvalidData { field: "result_id", message: "must not be empty" }
+    }
+    let erid = rec.eval_run_id.value().to_owned()
+    let tid: Option<str> = match rec.trace_id {
+        .Some(t) => .Some(t.value().to_owned())
+        .None => .None
+    }
+    let lat = req_u64_to_i64(rec.latency_ns, "latency_ns")?
+    let _ = sql"""
+        INSERT INTO eval_results (
+            result_id, eval_run_id, item_id, trace_id, passed, score,
+            output_json, error_message, latency_ns, cost_nano, created_at_ms
+        ) VALUES (
+            ${rec.result_id}, $erid, ${rec.item_id}, $tid, ${rec.passed}, ${rec.score},
+            ${rec.output_json}, ${rec.error_message}, $lat, ${rec.cost.amount}, ${rec.created_at_ms}
+        )
+        """.exec() catch {
+        err => fail map_sql_error(err, "insert_eval_result")
+    }
+}
+
+/// Lists all item results belonging to `eval_run_id`.
+pub fn list_eval_results(
+    eval_run_id: gw.core.EvalRunId,
+) -> Vec<EvalResultRecord> needs { sql.Db } fails { Error } {
+    let erid = eval_run_id.value().to_owned()
+    let rows = sql"""
+        SELECT
+            result_id, eval_run_id, item_id, trace_id, passed, score,
+            output_json, error_message, latency_ns, cost_nano, created_at_ms
+        FROM eval_results
+        WHERE eval_run_id = $erid
+        ORDER BY created_at_ms ASC, result_id ASC
+        """.query_as<EvalResultRow>() catch {
+        err => fail map_sql_error(err, "list_eval_results")
+    }
+    let out: Vec<EvalResultRecord> = Vec.with_capacity<EvalResultRecord>(rows.len())
+    for row in rows {
+        out.push(decode_eval_result_row(row)?)
+    }
+    out
+}
+
+// --- Deterministic Replay Fixtures ---
+
+/// Persisted deterministic HTTP/SSE replay fixture record.
+@derive(Eq, Show)
+pub struct FixtureRecord {
+    pub fixture_id: str
+    pub org_id: gw.core.OrgId
+    pub project_id: Option<gw.core.ProjectId> = .None
+    pub name: str
+    pub provider: str
+    pub model: str
+    pub request_match_json: str
+    pub response_payload: str
+    pub is_sse: bool = false
+    pub created_at_ms: i64
+    pub updated_at_ms: i64
+}
+
+@derive(sql.Row)
+priv struct FixtureRow {
+    priv fixture_id: str
+    priv org_id: str
+    priv project_id: Option<str>
+    priv name: str
+    priv provider: str
+    priv model: str
+    priv request_match_json: str
+    priv response_payload: str
+    priv is_sse: bool
+    priv created_at_ms: i64
+    priv updated_at_ms: i64
+}
+
+priv fn decode_fixture_row(row: FixtureRow) -> FixtureRecord fails { Error } {
+    let org_id = gw.core.OrgId.from_str(row.org_id) catch { err => fail map_id_error(err) }
+    let project_id: Option<gw.core.ProjectId> = match row.project_id {
+        .Some(p) => .Some(gw.core.ProjectId.from_str(p) catch { err => fail map_id_error(err) })
+        .None => .None
+    }
+    FixtureRecord {
+        fixture_id: row.fixture_id.clone(),
+        org_id,
+        project_id,
+        name: row.name.clone(),
+        provider: row.provider.clone(),
+        model: row.model.clone(),
+        request_match_json: row.request_match_json.clone(),
+        response_payload: row.response_payload.clone(),
+        is_sse: row.is_sse,
+        created_at_ms: row.created_at_ms,
+        updated_at_ms: row.updated_at_ms,
+    }
+}
+
+/// Inserts or updates a deterministic replay fixture.
+pub fn upsert_fixture(rec: FixtureRecord) needs { sql.Db } fails { Error } {
+    if rec.fixture_id.is_empty() {
+        fail Error.InvalidData { field: "fixture_id", message: "must not be empty" }
+    }
+    let oid = rec.org_id.value().to_owned()
+    let pid: Option<str> = match rec.project_id {
+        .Some(p) => .Some(p.value().to_owned())
+        .None => .None
+    }
+    let _ = sql"""
+        INSERT INTO fixtures (
+            fixture_id, org_id, project_id, name, provider, model,
+            request_match_json, response_payload, is_sse, created_at_ms, updated_at_ms
+        ) VALUES (
+            ${rec.fixture_id}, $oid, $pid, ${rec.name}, ${rec.provider}, ${rec.model},
+            ${rec.request_match_json}, ${rec.response_payload}, ${rec.is_sse},
+            ${rec.created_at_ms}, ${rec.updated_at_ms}
+        )
+        ON CONFLICT (fixture_id) DO UPDATE SET
+            name = excluded.name,
+            provider = excluded.provider,
+            model = excluded.model,
+            request_match_json = excluded.request_match_json,
+            response_payload = excluded.response_payload,
+            is_sse = excluded.is_sse,
+            updated_at_ms = excluded.updated_at_ms
+        """.exec() catch {
+        err => fail map_sql_error(err, "upsert_fixture")
+    }
+}
+
+/// Fetches a fixture by `fixture_id`.
+pub fn get_fixture(fixture_id: str) -> Option<FixtureRecord> needs { sql.Db } fails { Error } {
+    let maybe = sql"""
+        SELECT
+            fixture_id, org_id, project_id, name, provider, model,
+            request_match_json, response_payload, is_sse, created_at_ms, updated_at_ms
+        FROM fixtures
+        WHERE fixture_id = $fixture_id
+        """.query_opt<FixtureRow>() catch {
+        err => fail map_sql_error(err, "get_fixture")
+    }
+    match maybe {
+        .Some(row) => .Some(decode_fixture_row(row)?)
+        .None => .None
+    }
+}
+
+/// Lists fixtures for `org_id` optionally filtered by `provider` and `model`.
+pub fn list_fixtures(
+    org_id: gw.core.OrgId,
+    provider: Option<str> = .None,
+    model: Option<str> = .None,
+) -> Vec<FixtureRecord> needs { sql.Db } fails { Error } {
+    let oid = org_id.value().to_owned()
+    let filter = sql.where_all([
+        sql.eq(sql.ident("org_id"), oid),
+        sql.opt(provider, |p| sql.eq(sql.ident("provider"), p)),
+        sql.opt(model, |m| sql.eq(sql.ident("model"), m)),
+    ])
+    let rows = sql"""
+        SELECT
+            fixture_id, org_id, project_id, name, provider, model,
+            request_match_json, response_payload, is_sse, created_at_ms, updated_at_ms
+        FROM fixtures
+        $filter
+        ORDER BY fixture_id ASC
+        """.query_as<FixtureRow>() catch {
+        err => fail map_sql_error(err, "list_fixtures")
+    }
+    let out: Vec<FixtureRecord> = Vec.with_capacity<FixtureRecord>(rows.len())
+    for row in rows {
+        out.push(decode_fixture_row(row)?)
+    }
+    out
+}
+
+/// Deletes a fixture by `fixture_id`.
+pub fn delete_fixture(fixture_id: str) -> bool needs { sql.Db } fails { Error } {
+    let deleted = sql"DELETE FROM fixtures WHERE fixture_id = $fixture_id".exec() catch {
+        err => fail map_sql_error(err, "delete_fixture")
+    }
+    deleted > 0i64
+}

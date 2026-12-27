@@ -1,0 +1,1098 @@
+/// Telemetry DB repositories (`traces`, `spans`, `attempts`, `tool_calls`, `usage_rollups`).
+///
+/// Designed for non-blocking concurrent dashboard reads (no routine read ever opens a write
+/// transaction) and batched transactional ingestion via `insert_telemetry_batch` /
+/// `TelemetryWriter`. Hourly and daily `usage_rollups` are maintained automatically so
+/// aggregate token/cost/latency metrics survive raw payload scrubbing and trace TTL pruning.
+namespace gw.store
+
+/// Milliseconds per hour for hourly usage rollup bucketing.
+pub const MS_PER_HOUR: i64 = 3_600_000i64
+
+/// Milliseconds per day for daily usage rollup bucketing and retention TTLs.
+pub const MS_PER_DAY: i64 = 86_400_000i64
+
+/// Input envelope for persisting a trace alongside optional raw request/response payloads.
+@derive(Eq, Show)
+pub struct TraceInsert {
+    pub trace: gw.core.TraceRecord
+    pub request_payload: Option<str> = .None
+    pub response_payload: Option<str> = .None
+    pub created_at_ms: i64
+}
+
+/// Persisted trace record with payload visibility and scrubbing flags.
+@derive(Eq, Show)
+pub struct StoredTrace {
+    pub trace: gw.core.TraceRecord
+    pub request_payload: Option<str>
+    pub response_payload: Option<str>
+    pub payload_scrubbed: bool
+    pub created_at_ms: i64
+}
+
+/// Input envelope for persisting an upstream routing attempt linked to a trace.
+@derive(Eq, Show)
+pub struct AttemptInsert {
+    pub trace_id: gw.core.TraceId
+    pub org_id: Option<gw.core.OrgId> = .None
+    pub attempt: gw.core.AttemptRecord
+    pub created_at_ms: i64
+}
+
+/// Persisted span record with scrubbing metadata.
+@derive(Eq, Show)
+pub struct StoredSpan {
+    pub span: gw.core.SpanRecord
+    pub payload_scrubbed: bool
+    pub created_at_ms: i64
+}
+
+/// Persisted agent tool call record with scrubbing metadata.
+@derive(Eq, Show)
+pub struct StoredToolCall {
+    pub tool_call: gw.core.ToolCallRecord
+    pub payload_scrubbed: bool
+    pub created_at_ms: i64
+}
+
+/// Hourly or daily aggregate usage rollup row surviving payload scrubbing.
+@derive(Eq, Show)
+pub struct UsageRollupRecord {
+    pub bucket_start_ms: i64
+    pub granularity: str
+    pub org_id: str
+    pub project_id: str
+    pub provider_id: str
+    pub model: str
+    pub request_count: u64
+    pub error_count: u64
+    pub prompt_tokens: u64
+    pub completion_tokens: u64
+    pub cached_prompt_tokens: u64
+    pub reasoning_tokens: u64
+    pub total_cost: gw.core.NanoUsd
+    pub total_latency_ns: u64
+    pub updated_at_ms: i64
+}
+
+/// Multi-dimensional filter for dashboard trace search queries.
+@derive(Eq, Show)
+pub struct TraceFilter {
+    pub org_id: Option<gw.core.OrgId> = .None
+    pub project_id: Option<gw.core.ProjectId> = .None
+    pub user_id: Option<gw.core.UserId> = .None
+    pub session_id: Option<str> = .None
+    pub provider_id: Option<gw.core.ProviderId> = .None
+    pub model: Option<str> = .None
+    pub status_code: Option<u16> = .None
+    pub outcome: Option<gw.core.TerminalOutcome> = .None
+    pub from_ms: Option<i64> = .None
+    pub to_ms: Option<i64> = .None
+    pub limit: i64 = 100i64
+    pub offset: i64 = 0i64
+}
+
+/// Complete trace detail view combining the trace, ordered spans, upstream attempts,
+/// and agent tool-call timeline.
+@derive(Eq, Show)
+pub struct TraceWaterfall {
+    pub trace: StoredTrace
+    pub spans: Vec<StoredSpan>
+    pub attempts: Vec<gw.core.AttemptRecord>
+    pub tool_calls: Vec<StoredToolCall>
+}
+
+// --- Enum codecs ---
+
+priv fn auth_mode_to_str(mode: gw.core.AuthMode) -> str {
+    match mode {
+        .Passthrough => "passthrough"
+        .VirtualKey => "virtual_key"
+        .LocalOpen => "local_open"
+    }
+}
+
+priv fn auth_mode_from_str(s: str) -> gw.core.AuthMode fails { Error } {
+    match s {
+        "passthrough" => .Passthrough
+        "virtual_key" => .VirtualKey
+        "local_open" => .LocalOpen
+        _ => fail Error.InvalidData { field: "auth_mode", message: "unknown auth mode '$s'" }
+    }
+}
+
+priv fn outcome_to_str(outcome: gw.core.TerminalOutcome) -> str {
+    match outcome {
+        .Succeeded => "succeeded"
+        .ProviderError => "provider_error"
+        .GatewayRejected => "gateway_rejected"
+        .TimedOut => "timed_out"
+        .ClientDisconnected => "client_disconnected"
+        .Cancelled => "cancelled"
+    }
+}
+
+priv fn outcome_from_str(s: str) -> gw.core.TerminalOutcome fails { Error } {
+    match s {
+        "succeeded" => .Succeeded
+        "provider_error" => .ProviderError
+        "gateway_rejected" => .GatewayRejected
+        "timed_out" => .TimedOut
+        "client_disconnected" => .ClientDisconnected
+        "cancelled" => .Cancelled
+        _ => fail Error.InvalidData { field: "outcome", message: "unknown outcome '$s'" }
+    }
+}
+
+priv fn usage_source_to_str(src: gw.core.UsageSource) -> str {
+    match src {
+        .Reported => "reported"
+        .Estimated => "estimated"
+        .PartialStream => "partial_stream"
+    }
+}
+
+priv fn usage_source_from_str(s: str) -> gw.core.UsageSource fails { Error } {
+    match s {
+        "reported" => .Reported
+        "estimated" => .Estimated
+        "partial_stream" => .PartialStream
+        _ => fail Error.InvalidData { field: "usage_source", message: "unknown usage source '$s'" }
+    }
+}
+
+priv fn retention_class_to_str(cls: gw.core.RetentionClass) -> str {
+    match cls {
+        .HotTelemetry => "hot_telemetry"
+        .RedactedPayload => "redacted_payload"
+        .AuditLedger => "audit_ledger"
+        .EvalArtifact => "eval_artifact"
+    }
+}
+
+priv fn retention_class_from_str(s: str) -> gw.core.RetentionClass fails { Error } {
+    match s {
+        "hot_telemetry" => .HotTelemetry
+        "redacted_payload" => .RedactedPayload
+        "audit_ledger" => .AuditLedger
+        "eval_artifact" => .EvalArtifact
+        _ => fail Error.InvalidData { field: "retention_class", message: "unknown retention class '$s'" }
+    }
+}
+
+priv fn commit_state_to_str(st: gw.core.CommitState) -> str {
+    match st {
+        .PreCommit => "pre_commit"
+        .HeadersCommitted => "headers_committed"
+        .BodyCommitted => "body_committed"
+    }
+}
+
+priv fn commit_state_from_str(s: str) -> gw.core.CommitState fails { Error } {
+    match s {
+        "pre_commit" => .PreCommit
+        "headers_committed" => .HeadersCommitted
+        "body_committed" => .BodyCommitted
+        _ => fail Error.InvalidData { field: "commit_state", message: "unknown commit state '$s'" }
+    }
+}
+
+priv fn floor_bucket_ms(ts_ms: i64, unit_ms: i64) -> i64 {
+    let rem = ts_ms % unit_ms
+    if rem < 0i64 {
+        ts_ms - (rem + unit_ms)
+    } else {
+        ts_ms - rem
+    }
+}
+
+priv fn decode_tenant_context(
+    org_id: Option<str>,
+    project_id: Option<str>,
+    user_id: Option<str>,
+    key_id: Option<str>,
+    session_id: Option<str>,
+    auth_mode: str,
+) -> gw.core.TenantContext fails { Error } {
+    let oid: Option<gw.core.OrgId> = match org_id {
+        .Some(v) => .Some(gw.core.OrgId.from_str(v) catch { err => fail map_id_error(err) })
+        .None => .None
+    }
+    let pid: Option<gw.core.ProjectId> = match project_id {
+        .Some(v) => .Some(gw.core.ProjectId.from_str(v) catch { err => fail map_id_error(err) })
+        .None => .None
+    }
+    let uid: Option<gw.core.UserId> = match user_id {
+        .Some(v) => .Some(gw.core.UserId.from_str(v) catch { err => fail map_id_error(err) })
+        .None => .None
+    }
+    let kid: Option<gw.core.VirtualKeyId> = match key_id {
+        .Some(v) => .Some(gw.core.VirtualKeyId.from_str(v) catch { err => fail map_id_error(err) })
+        .None => .None
+    }
+    gw.core.TenantContext {
+        org_id: oid,
+        project_id: pid,
+        user_id: uid,
+        key_id: kid,
+        session_id: session_id.clone(),
+        auth_mode: auth_mode_from_str(auth_mode)?,
+    }
+}
+
+// --- Row decoders ---
+
+@derive(sql.Row)
+priv struct TraceRow {
+    priv trace_id: str
+    priv request_id: str
+    priv org_id: Option<str>
+    priv project_id: Option<str>
+    priv user_id: Option<str>
+    priv key_id: Option<str>
+    priv session_id: Option<str>
+    priv auth_mode: str
+    priv route_id: Option<str>
+    priv provider_id: Option<str>
+    priv model: str
+    priv started_at_ms: i64
+    priv finished_at_ms: Option<i64>
+    priv ttft_ns: Option<i64>
+    priv latency_ns: Option<i64>
+    priv outcome: str
+    priv status_code: i64
+    priv prompt_tokens: i64
+    priv completion_tokens: i64
+    priv cached_prompt_tokens: i64
+    priv reasoning_tokens: i64
+    priv audio_input_tokens: i64
+    priv audio_output_tokens: i64
+    priv image_units: i64
+    priv embedding_tokens: i64
+    priv usage_source: str
+    priv cost_nano: i64
+    priv retention_class: str
+    priv redacted: bool
+    priv request_payload: Option<str>
+    priv response_payload: Option<str>
+    priv payload_scrubbed: bool
+    priv created_at_ms: i64
+}
+
+@derive(sql.Row)
+priv struct SpanRow {
+    priv span_id: str
+    priv trace_id: str
+    priv parent_span_id: Option<str>
+    priv org_id: Option<str>
+    priv project_id: Option<str>
+    priv user_id: Option<str>
+    priv key_id: Option<str>
+    priv session_id: Option<str>
+    priv auth_mode: str
+    priv name: str
+    priv started_at_ms: i64
+    priv finished_at_ms: Option<i64>
+    priv duration_ns: Option<i64>
+    priv outcome: Option<str>
+    priv attributes_json: str
+    priv retention_class: str
+    priv redacted: bool
+    priv payload_scrubbed: bool
+    priv created_at_ms: i64
+}
+
+@derive(sql.Row)
+priv struct AttemptRow {
+    priv attempt_id: str
+    priv request_id: str
+    priv attempt_index: i64
+    priv provider_id: str
+    priv deployment_id: str
+    priv model: str
+    priv started_ns: i64
+    priv ttft_ns: Option<i64>
+    priv finished_ns: Option<i64>
+    priv status_code: Option<i64>
+    priv commit_state: str
+    priv outcome: Option<str>
+    priv ambiguous_billing: bool
+}
+
+@derive(sql.Row)
+priv struct ToolCallRow {
+    priv trace_id: str
+    priv span_id: str
+    priv org_id: Option<str>
+    priv project_id: Option<str>
+    priv user_id: Option<str>
+    priv key_id: Option<str>
+    priv session_id: Option<str>
+    priv auth_mode: str
+    priv tool_call_id: str
+    priv tool_name: str
+    priv arguments_json: str
+    priv result_content: Option<str>
+    priv is_error: bool
+    priv started_at_ms: i64
+    priv finished_at_ms: Option<i64>
+    priv retention_class: str
+    priv redacted: bool
+    priv payload_scrubbed: bool
+    priv created_at_ms: i64
+}
+
+@derive(sql.Row)
+priv struct UsageRollupRow {
+    priv bucket_start_ms: i64
+    priv granularity: str
+    priv org_id: str
+    priv project_id: str
+    priv provider_id: str
+    priv model: str
+    priv request_count: i64
+    priv error_count: i64
+    priv prompt_tokens: i64
+    priv completion_tokens: i64
+    priv cached_prompt_tokens: i64
+    priv reasoning_tokens: i64
+    priv total_cost_nano: i64
+    priv total_latency_ns: i64
+    priv updated_at_ms: i64
+}
+
+priv fn decode_trace_row(row: TraceRow) -> StoredTrace fails { Error } {
+    let trace_id = gw.core.TraceId.from_str(row.trace_id) catch { err => fail map_id_error(err) }
+    let request_id = gw.core.RequestId.from_str(row.request_id) catch { err => fail map_id_error(err) }
+    let tenant = decode_tenant_context(
+        row.org_id,
+        row.project_id,
+        row.user_id,
+        row.key_id,
+        row.session_id,
+        row.auth_mode,
+    )?
+    let route_id: Option<gw.core.RouteId> = match row.route_id {
+        .Some(v) => .Some(gw.core.RouteId.from_str(v) catch { err => fail map_id_error(err) })
+        .None => .None
+    }
+    let provider_id: Option<gw.core.ProviderId> = match row.provider_id {
+        .Some(v) => .Some(gw.core.ProviderId.from_str(v) catch { err => fail map_id_error(err) })
+        .None => .None
+    }
+    if row.status_code < 0i64 || row.status_code > 65535i64 {
+        fail Error.InvalidData { field: "status_code", message: "out of u16 range" }
+    }
+    let usage = gw.core.TokenUsage {
+        prompt_tokens: req_i64_to_u64(row.prompt_tokens, "prompt_tokens")?,
+        completion_tokens: req_i64_to_u64(row.completion_tokens, "completion_tokens")?,
+        cached_prompt_tokens: req_i64_to_u64(row.cached_prompt_tokens, "cached_prompt_tokens")?,
+        reasoning_tokens: req_i64_to_u64(row.reasoning_tokens, "reasoning_tokens")?,
+        audio_input_tokens: req_i64_to_u64(row.audio_input_tokens, "audio_input_tokens")?,
+        audio_output_tokens: req_i64_to_u64(row.audio_output_tokens, "audio_output_tokens")?,
+        image_units: req_i64_to_u64(row.image_units, "image_units")?,
+        embedding_tokens: req_i64_to_u64(row.embedding_tokens, "embedding_tokens")?,
+        source: usage_source_from_str(row.usage_source)?,
+    }
+    let trace = gw.core.TraceRecord {
+        trace_id,
+        request_id,
+        tenant,
+        route_id,
+        provider_id,
+        model: row.model.clone(),
+        started_at_ms: row.started_at_ms,
+        finished_at_ms: row.finished_at_ms,
+        ttft_ns: opt_i64_to_u64(row.ttft_ns, "ttft_ns")?,
+        latency_ns: opt_i64_to_u64(row.latency_ns, "latency_ns")?,
+        outcome: outcome_from_str(row.outcome)?,
+        http_status: row.status_code.to_u16(),
+        usage,
+        cost: gw.core.NanoUsd.from_nanos(row.cost_nano),
+        retention_class: retention_class_from_str(row.retention_class)?,
+        redacted: row.redacted,
+    }
+    StoredTrace {
+        trace,
+        request_payload: row.request_payload.clone(),
+        response_payload: row.response_payload.clone(),
+        payload_scrubbed: row.payload_scrubbed,
+        created_at_ms: row.created_at_ms,
+    }
+}
+
+priv fn decode_span_row(row: SpanRow) -> StoredSpan fails { Error } {
+    let span_id = gw.core.SpanId.from_str(row.span_id) catch { err => fail map_id_error(err) }
+    let trace_id = gw.core.TraceId.from_str(row.trace_id) catch { err => fail map_id_error(err) }
+    let parent_span_id: Option<gw.core.SpanId> = match row.parent_span_id {
+        .Some(v) => .Some(gw.core.SpanId.from_str(v) catch { err => fail map_id_error(err) })
+        .None => .None
+    }
+    let tenant = decode_tenant_context(
+        row.org_id,
+        row.project_id,
+        row.user_id,
+        row.key_id,
+        row.session_id,
+        row.auth_mode,
+    )?
+    let outcome: Option<gw.core.TerminalOutcome> = match row.outcome {
+        .Some(v) => .Some(outcome_from_str(v)?)
+        .None => .None
+    }
+    let span = gw.core.SpanRecord {
+        span_id,
+        trace_id,
+        parent_span_id,
+        tenant,
+        name: row.name.clone(),
+        started_at_ms: row.started_at_ms,
+        finished_at_ms: row.finished_at_ms,
+        duration_ns: opt_i64_to_u64(row.duration_ns, "duration_ns")?,
+        outcome,
+        attributes_json: row.attributes_json.clone(),
+        retention_class: retention_class_from_str(row.retention_class)?,
+        redacted: row.redacted,
+    }
+    StoredSpan {
+        span,
+        payload_scrubbed: row.payload_scrubbed,
+        created_at_ms: row.created_at_ms,
+    }
+}
+
+priv fn decode_attempt_row(row: AttemptRow) -> gw.core.AttemptRecord fails { Error } {
+    let attempt_id = gw.core.AttemptId.from_str(row.attempt_id) catch { err => fail map_id_error(err) }
+    let request_id = gw.core.RequestId.from_str(row.request_id) catch { err => fail map_id_error(err) }
+    let provider_id = gw.core.ProviderId.from_str(row.provider_id) catch { err => fail map_id_error(err) }
+    let idx = req_i64_to_u64(row.attempt_index, "attempt_index")?
+    if idx > std.u32.MAX.to_u64() {
+        fail Error.InvalidData { field: "attempt_index", message: "out of u32 range" }
+    }
+    let http_status: Option<u16> = match row.status_code {
+        .Some(code) => {
+            if code < 0i64 || code > 65535i64 {
+                fail Error.InvalidData { field: "status_code", message: "out of u16 range" }
+            }
+            .Some(code.to_u16())
+        }
+        .None => .None
+    }
+    let outcome: Option<gw.core.TerminalOutcome> = match row.outcome {
+        .Some(v) => .Some(outcome_from_str(v)?)
+        .None => .None
+    }
+    gw.core.AttemptRecord {
+        attempt_id,
+        request_id,
+        attempt_index: idx.to_u32(),
+        provider_id,
+        deployment_id: row.deployment_id.clone(),
+        model: row.model.clone(),
+        started_ns: req_i64_to_u64(row.started_ns, "started_ns")?,
+        ttft_ns: opt_i64_to_u64(row.ttft_ns, "ttft_ns")?,
+        finished_ns: opt_i64_to_u64(row.finished_ns, "finished_ns")?,
+        http_status,
+        commit_state: commit_state_from_str(row.commit_state)?,
+        outcome,
+        ambiguous_billing: row.ambiguous_billing,
+    }
+}
+
+priv fn decode_tool_call_row(row: ToolCallRow) -> StoredToolCall fails { Error } {
+    let trace_id = gw.core.TraceId.from_str(row.trace_id) catch { err => fail map_id_error(err) }
+    let span_id = gw.core.SpanId.from_str(row.span_id) catch { err => fail map_id_error(err) }
+    let tenant = decode_tenant_context(
+        row.org_id,
+        row.project_id,
+        row.user_id,
+        row.key_id,
+        row.session_id,
+        row.auth_mode,
+    )?
+    let tool_call = gw.core.ToolCallRecord {
+        trace_id,
+        span_id,
+        tenant,
+        tool_call_id: row.tool_call_id.clone(),
+        tool_name: row.tool_name.clone(),
+        arguments_json: row.arguments_json.clone(),
+        result_content: row.result_content.clone(),
+        is_error: row.is_error,
+        started_at_ms: row.started_at_ms,
+        finished_at_ms: row.finished_at_ms,
+        retention_class: retention_class_from_str(row.retention_class)?,
+        redacted: row.redacted,
+    }
+    StoredToolCall {
+        tool_call,
+        payload_scrubbed: row.payload_scrubbed,
+        created_at_ms: row.created_at_ms,
+    }
+}
+
+priv fn decode_usage_rollup_row(row: UsageRollupRow) -> UsageRollupRecord fails { Error } {
+    UsageRollupRecord {
+        bucket_start_ms: row.bucket_start_ms,
+        granularity: row.granularity.clone(),
+        org_id: row.org_id.clone(),
+        project_id: row.project_id.clone(),
+        provider_id: row.provider_id.clone(),
+        model: row.model.clone(),
+        request_count: req_i64_to_u64(row.request_count, "request_count")?,
+        error_count: req_i64_to_u64(row.error_count, "error_count")?,
+        prompt_tokens: req_i64_to_u64(row.prompt_tokens, "prompt_tokens")?,
+        completion_tokens: req_i64_to_u64(row.completion_tokens, "completion_tokens")?,
+        cached_prompt_tokens: req_i64_to_u64(row.cached_prompt_tokens, "cached_prompt_tokens")?,
+        reasoning_tokens: req_i64_to_u64(row.reasoning_tokens, "reasoning_tokens")?,
+        total_cost: gw.core.NanoUsd.from_nanos(row.total_cost_nano),
+        total_latency_ns: req_i64_to_u64(row.total_latency_ns, "total_latency_ns")?,
+        updated_at_ms: row.updated_at_ms,
+    }
+}
+
+// --- Rollup maintenance & telemetry inserts ---
+
+priv struct RollupDelta {
+    priv bucket_start_ms: i64
+    priv granularity: str
+    priv org_id: str
+    priv project_id: str
+    priv provider_id: str
+    priv model: str
+    priv error_inc: i64
+    priv prompt_tokens: i64
+    priv completion_tokens: i64
+    priv cached_prompt_tokens: i64
+    priv reasoning_tokens: i64
+    priv cost_nano: i64
+    priv latency_ns: i64
+    priv updated_at_ms: i64
+}
+
+priv fn upsert_rollup_bucket(delta: RollupDelta) needs { sql.Db } fails { Error } {
+    let _ = sql"""
+        INSERT INTO usage_rollups (
+            bucket_start_ms, granularity, org_id, project_id, provider_id, model,
+            request_count, error_count, prompt_tokens, completion_tokens,
+            cached_prompt_tokens, reasoning_tokens, total_cost_nano,
+            total_latency_ns, updated_at_ms
+        ) VALUES (
+            ${delta.bucket_start_ms}, ${delta.granularity}, ${delta.org_id}, ${delta.project_id},
+            ${delta.provider_id}, ${delta.model},
+            1, ${delta.error_inc}, ${delta.prompt_tokens}, ${delta.completion_tokens},
+            ${delta.cached_prompt_tokens}, ${delta.reasoning_tokens}, ${delta.cost_nano},
+            ${delta.latency_ns}, ${delta.updated_at_ms}
+        )
+        ON CONFLICT (bucket_start_ms, granularity, org_id, project_id, provider_id, model)
+        DO UPDATE SET
+            request_count = usage_rollups.request_count + excluded.request_count,
+            error_count = usage_rollups.error_count + excluded.error_count,
+            prompt_tokens = usage_rollups.prompt_tokens + excluded.prompt_tokens,
+            completion_tokens = usage_rollups.completion_tokens + excluded.completion_tokens,
+            cached_prompt_tokens = usage_rollups.cached_prompt_tokens + excluded.cached_prompt_tokens,
+            reasoning_tokens = usage_rollups.reasoning_tokens + excluded.reasoning_tokens,
+            total_cost_nano = usage_rollups.total_cost_nano + excluded.total_cost_nano,
+            total_latency_ns = usage_rollups.total_latency_ns + excluded.total_latency_ns,
+            updated_at_ms = excluded.updated_at_ms
+        """.exec() catch {
+        err => fail map_sql_error(err, "upsert_rollup_bucket")
+    }
+}
+
+/// Inserts a trace and updates its corresponding hourly and daily `usage_rollups` aggregates.
+pub fn insert_trace(item: TraceInsert) needs { sql.Db } fails { Error } {
+    let t = item.trace
+    let tid = t.trace_id.value().to_owned()
+    let rid = t.request_id.value().to_owned()
+    let oid: Option<str> = match t.tenant.org_id {
+        .Some(v) => .Some(v.value().to_owned())
+        .None => .None
+    }
+    let pid: Option<str> = match t.tenant.project_id {
+        .Some(v) => .Some(v.value().to_owned())
+        .None => .None
+    }
+    let uid: Option<str> = match t.tenant.user_id {
+        .Some(v) => .Some(v.value().to_owned())
+        .None => .None
+    }
+    let kid: Option<str> = match t.tenant.key_id {
+        .Some(v) => .Some(v.value().to_owned())
+        .None => .None
+    }
+    let route_id: Option<str> = match t.route_id {
+        .Some(v) => .Some(v.value().to_owned())
+        .None => .None
+    }
+    let prov_id: Option<str> = match t.provider_id {
+        .Some(v) => .Some(v.value().to_owned())
+        .None => .None
+    }
+    let auth_str = auth_mode_to_str(t.tenant.auth_mode)
+    let out_str = outcome_to_str(t.outcome)
+    let src_str = usage_source_to_str(t.usage.source)
+    let ret_str = retention_class_to_str(t.retention_class)
+    let ttft = opt_u64_to_i64(t.ttft_ns, "ttft_ns")?
+    let lat = opt_u64_to_i64(t.latency_ns, "latency_ns")?
+    let status = t.http_status.to_i64()
+    let prompt_tok = req_u64_to_i64(t.usage.prompt_tokens, "prompt_tokens")?
+    let comp_tok = req_u64_to_i64(t.usage.completion_tokens, "completion_tokens")?
+    let cached_tok = req_u64_to_i64(t.usage.cached_prompt_tokens, "cached_prompt_tokens")?
+    let reason_tok = req_u64_to_i64(t.usage.reasoning_tokens, "reasoning_tokens")?
+    let audio_in = req_u64_to_i64(t.usage.audio_input_tokens, "audio_input_tokens")?
+    let audio_out = req_u64_to_i64(t.usage.audio_output_tokens, "audio_output_tokens")?
+    let imgs = req_u64_to_i64(t.usage.image_units, "image_units")?
+    let emb = req_u64_to_i64(t.usage.embedding_tokens, "embedding_tokens")?
+    let scrubbed = false
+
+    let _ = sql"""
+        INSERT INTO traces (
+            trace_id, request_id, org_id, project_id, user_id, key_id, session_id, auth_mode,
+            route_id, provider_id, model, started_at_ms, finished_at_ms, ttft_ns, latency_ns,
+            outcome, status_code, prompt_tokens, completion_tokens, cached_prompt_tokens,
+            reasoning_tokens, audio_input_tokens, audio_output_tokens, image_units,
+            embedding_tokens, usage_source, cost_nano, retention_class, redacted,
+            request_payload, response_payload, payload_scrubbed, created_at_ms
+        ) VALUES (
+            $tid, $rid, $oid, $pid, $uid, $kid, ${t.tenant.session_id}, $auth_str,
+            $route_id, $prov_id, ${t.model}, ${t.started_at_ms}, ${t.finished_at_ms}, $ttft, $lat,
+            $out_str, $status, $prompt_tok, $comp_tok, $cached_tok,
+            $reason_tok, $audio_in, $audio_out, $imgs,
+            $emb, $src_str, ${t.cost.amount}, $ret_str, ${t.redacted},
+            ${item.request_payload}, ${item.response_payload}, $scrubbed, ${item.created_at_ms}
+        )
+        """.exec() catch {
+        err => fail map_sql_error(err, "insert_trace")
+    }
+
+    // Roll up hourly and daily aggregates so they survive raw payload scrubbing and TTL pruning.
+    let rollup_org = match oid {
+        .Some(v) => v
+        .None => "_anonymous"
+    }
+    let rollup_proj = match pid {
+        .Some(v) => v
+        .None => ""
+    }
+    let rollup_prov = match prov_id {
+        .Some(v) => v
+        .None => ""
+    }
+    let error_inc: i64 = if t.outcome.is_success() { 0i64 } else { 1i64 }
+    let lat_inc: i64 = match lat {
+        .Some(v) => v
+        .None => 0i64
+    }
+    let hour_bucket = floor_bucket_ms(item.created_at_ms, MS_PER_HOUR)
+    let day_bucket = floor_bucket_ms(item.created_at_ms, MS_PER_DAY)
+
+    upsert_rollup_bucket(RollupDelta {
+        bucket_start_ms: hour_bucket,
+        granularity: "hourly",
+        org_id: rollup_org.clone(),
+        project_id: rollup_proj.clone(),
+        provider_id: rollup_prov.clone(),
+        model: t.model.clone(),
+        error_inc,
+        prompt_tokens: prompt_tok,
+        completion_tokens: comp_tok,
+        cached_prompt_tokens: cached_tok,
+        reasoning_tokens: reason_tok,
+        cost_nano: t.cost.amount,
+        latency_ns: lat_inc,
+        updated_at_ms: item.created_at_ms,
+    })?
+    upsert_rollup_bucket(RollupDelta {
+        bucket_start_ms: day_bucket,
+        granularity: "daily",
+        org_id: rollup_org,
+        project_id: rollup_proj,
+        provider_id: rollup_prov,
+        model: t.model.clone(),
+        error_inc,
+        prompt_tokens: prompt_tok,
+        completion_tokens: comp_tok,
+        cached_prompt_tokens: cached_tok,
+        reasoning_tokens: reason_tok,
+        cost_nano: t.cost.amount,
+        latency_ns: lat_inc,
+        updated_at_ms: item.created_at_ms,
+    })?
+}
+
+/// Inserts a single span row linked to an existing trace.
+pub fn insert_span(span: gw.core.SpanRecord, created_at_ms: i64) needs { sql.Db } fails { Error } {
+    let sid = span.span_id.value().to_owned()
+    let tid = span.trace_id.value().to_owned()
+    let parent_id: Option<str> = match span.parent_span_id {
+        .Some(v) => .Some(v.value().to_owned())
+        .None => .None
+    }
+    let oid: Option<str> = match span.tenant.org_id {
+        .Some(v) => .Some(v.value().to_owned())
+        .None => .None
+    }
+    let pid: Option<str> = match span.tenant.project_id {
+        .Some(v) => .Some(v.value().to_owned())
+        .None => .None
+    }
+    let uid: Option<str> = match span.tenant.user_id {
+        .Some(v) => .Some(v.value().to_owned())
+        .None => .None
+    }
+    let kid: Option<str> = match span.tenant.key_id {
+        .Some(v) => .Some(v.value().to_owned())
+        .None => .None
+    }
+    let auth_str = auth_mode_to_str(span.tenant.auth_mode)
+    let dur = opt_u64_to_i64(span.duration_ns, "duration_ns")?
+    let out_opt: Option<str> = match span.outcome {
+        .Some(o) => .Some(outcome_to_str(o))
+        .None => .None
+    }
+    let ret_str = retention_class_to_str(span.retention_class)
+    let scrubbed = false
+
+    let _ = sql"""
+        INSERT INTO spans (
+            span_id, trace_id, parent_span_id, org_id, project_id, user_id, key_id,
+            session_id, auth_mode, name, started_at_ms, finished_at_ms, duration_ns,
+            outcome, attributes_json, retention_class, redacted, payload_scrubbed, created_at_ms
+        ) VALUES (
+            $sid, $tid, $parent_id, $oid, $pid, $uid, $kid,
+            ${span.tenant.session_id}, $auth_str, ${span.name}, ${span.started_at_ms}, ${span.finished_at_ms}, $dur,
+            $out_opt, ${span.attributes_json}, $ret_str, ${span.redacted}, $scrubbed, $created_at_ms
+        )
+        """.exec() catch {
+        err => fail map_sql_error(err, "insert_span")
+    }
+}
+
+/// Inserts an upstream routing attempt linked to a trace.
+pub fn insert_attempt(item: AttemptInsert) needs { sql.Db } fails { Error } {
+    let a = item.attempt
+    let aid = a.attempt_id.value().to_owned()
+    let tid = item.trace_id.value().to_owned()
+    let rid = a.request_id.value().to_owned()
+    let oid: Option<str> = match item.org_id {
+        .Some(v) => .Some(v.value().to_owned())
+        .None => .None
+    }
+    let prov = a.provider_id.value().to_owned()
+    let idx = a.attempt_index.to_i64()
+    let started = req_u64_to_i64(a.started_ns, "started_ns")?
+    let ttft = opt_u64_to_i64(a.ttft_ns, "ttft_ns")?
+    let finished = opt_u64_to_i64(a.finished_ns, "finished_ns")?
+    let status: Option<i64> = match a.http_status {
+        .Some(c) => .Some(c.to_i64())
+        .None => .None
+    }
+    let commit_str = commit_state_to_str(a.commit_state)
+    let out_opt: Option<str> = match a.outcome {
+        .Some(o) => .Some(outcome_to_str(o))
+        .None => .None
+    }
+
+    let _ = sql"""
+        INSERT INTO attempts (
+            attempt_id, trace_id, request_id, org_id, attempt_index, provider_id,
+            deployment_id, model, started_ns, ttft_ns, finished_ns, status_code,
+            commit_state, outcome, ambiguous_billing, created_at_ms
+        ) VALUES (
+            $aid, $tid, $rid, $oid, $idx, $prov,
+            ${a.deployment_id}, ${a.model}, $started, $ttft, $finished, $status,
+            $commit_str, $out_opt, ${a.ambiguous_billing}, ${item.created_at_ms}
+        )
+        """.exec() catch {
+        err => fail map_sql_error(err, "insert_attempt")
+    }
+}
+
+/// Inserts an agent tool-call timeline record linked to a trace and span.
+pub fn insert_tool_call(
+    call: gw.core.ToolCallRecord,
+    created_at_ms: i64,
+) needs { sql.Db } fails { Error } {
+    let tid = call.trace_id.value().to_owned()
+    let sid = call.span_id.value().to_owned()
+    let oid: Option<str> = match call.tenant.org_id {
+        .Some(v) => .Some(v.value().to_owned())
+        .None => .None
+    }
+    let pid: Option<str> = match call.tenant.project_id {
+        .Some(v) => .Some(v.value().to_owned())
+        .None => .None
+    }
+    let uid: Option<str> = match call.tenant.user_id {
+        .Some(v) => .Some(v.value().to_owned())
+        .None => .None
+    }
+    let kid: Option<str> = match call.tenant.key_id {
+        .Some(v) => .Some(v.value().to_owned())
+        .None => .None
+    }
+    let auth_str = auth_mode_to_str(call.tenant.auth_mode)
+    let ret_str = retention_class_to_str(call.retention_class)
+    let scrubbed = false
+
+    let _ = sql"""
+        INSERT INTO tool_calls (
+            trace_id, span_id, tool_call_id, org_id, project_id, user_id, key_id,
+            session_id, auth_mode, tool_name, arguments_json, result_content, is_error,
+            started_at_ms, finished_at_ms, retention_class, redacted, payload_scrubbed, created_at_ms
+        ) VALUES (
+            $tid, $sid, ${call.tool_call_id}, $oid, $pid, $uid, $kid,
+            ${call.tenant.session_id}, $auth_str, ${call.tool_name}, ${call.arguments_json},
+            ${call.result_content}, ${call.is_error}, ${call.started_at_ms}, ${call.finished_at_ms},
+            $ret_str, ${call.redacted}, $scrubbed, $created_at_ms
+        )
+        """.exec() catch {
+        err => fail map_sql_error(err, "insert_tool_call")
+    }
+}
+
+/// Persists a batch of traces, spans, attempts, and tool calls atomically in one transaction.
+/// Traces are inserted first so foreign keys on child spans, attempts, and tool calls always hold.
+pub fn insert_telemetry_batch(
+    traces: [TraceInsert],
+    spans: [(gw.core.SpanRecord, i64)],
+    attempts: [AttemptInsert],
+    tool_calls: [(gw.core.ToolCallRecord, i64)],
+) -> u64 needs { sql.Db } fails { Error } {
+    let total = traces.len() + spans.len() + attempts.len() + tool_calls.len()
+    if total == 0u64 {
+        return 0u64
+    }
+    let tx = begin_write_tx("insert_telemetry_batch")?
+    defer WriteTx.finish(move tx)
+    provide { sql.InTx(tx.id()) } {
+        for i in 0u64..traces.len() {
+            insert_trace(traces[i])?
+        }
+        for i in 0u64..spans.len() {
+            let (sp, ts) = spans[i]
+            insert_span(sp, ts)?
+        }
+        for i in 0u64..attempts.len() {
+            insert_attempt(attempts[i])?
+        }
+        for i in 0u64..tool_calls.len() {
+            let (tc, ts) = tool_calls[i]
+            insert_tool_call(tc, ts)?
+        }
+    }
+    tx.commit()?
+    total
+}
+
+// --- Read-only dashboard queries (NEVER open write transactions) ---
+
+/// Reads a single trace by `trace_id`.
+pub fn get_trace(
+    trace_id: gw.core.TraceId,
+) -> Option<StoredTrace> needs { sql.Db } fails { Error } {
+    let tid = trace_id.value().to_owned()
+    let maybe = sql"""
+        SELECT
+            trace_id, request_id, org_id, project_id, user_id, key_id, session_id, auth_mode,
+            route_id, provider_id, model, started_at_ms, finished_at_ms, ttft_ns, latency_ns,
+            outcome, status_code, prompt_tokens, completion_tokens, cached_prompt_tokens,
+            reasoning_tokens, audio_input_tokens, audio_output_tokens, image_units,
+            embedding_tokens, usage_source, cost_nano, retention_class, redacted,
+            request_payload, response_payload, payload_scrubbed, created_at_ms
+        FROM traces
+        WHERE trace_id = $tid
+        """.query_opt<TraceRow>() catch {
+        err => fail map_sql_error(err, "get_trace")
+    }
+    match maybe {
+        .Some(row) => .Some(decode_trace_row(row)?)
+        .None => .None
+    }
+}
+
+/// Searches traces by tenant, model, provider, HTTP status, outcome, session, and time window.
+pub fn search_traces(filter: TraceFilter) -> Vec<StoredTrace> needs { sql.Db } fails { Error } {
+    let oid_opt: Option<str> = match filter.org_id {
+        .Some(v) => .Some(v.value().to_owned())
+        .None => .None
+    }
+    let pid_opt: Option<str> = match filter.project_id {
+        .Some(v) => .Some(v.value().to_owned())
+        .None => .None
+    }
+    let uid_opt: Option<str> = match filter.user_id {
+        .Some(v) => .Some(v.value().to_owned())
+        .None => .None
+    }
+    let prov_opt: Option<str> = match filter.provider_id {
+        .Some(v) => .Some(v.value().to_owned())
+        .None => .None
+    }
+    let status_opt: Option<i64> = match filter.status_code {
+        .Some(c) => .Some(c.to_i64())
+        .None => .None
+    }
+    let outcome_opt: Option<str> = match filter.outcome {
+        .Some(o) => .Some(outcome_to_str(o))
+        .None => .None
+    }
+
+    let where_q = sql.where_all([
+        sql.opt(oid_opt, |v| sql.eq(sql.ident("org_id"), v)),
+        sql.opt(pid_opt, |v| sql.eq(sql.ident("project_id"), v)),
+        sql.opt(uid_opt, |v| sql.eq(sql.ident("user_id"), v)),
+        sql.opt(filter.session_id, |v| sql.eq(sql.ident("session_id"), v)),
+        sql.opt(prov_opt, |v| sql.eq(sql.ident("provider_id"), v)),
+        sql.opt(filter.model, |v| sql.eq(sql.ident("model"), v)),
+        sql.opt(status_opt, |v| sql.eq(sql.ident("status_code"), v)),
+        sql.opt(outcome_opt, |v| sql.eq(sql.ident("outcome"), v)),
+        sql.opt(filter.from_ms, |v| sql.ge(sql.ident("created_at_ms"), v)),
+        sql.opt(filter.to_ms, |v| sql.le(sql.ident("created_at_ms"), v)),
+    ])
+    let lim = if filter.limit <= 0i64 { 100i64 } else { filter.limit }
+    let off = if filter.offset < 0i64 { 0i64 } else { filter.offset }
+
+    let rows = sql"""
+        SELECT
+            trace_id, request_id, org_id, project_id, user_id, key_id, session_id, auth_mode,
+            route_id, provider_id, model, started_at_ms, finished_at_ms, ttft_ns, latency_ns,
+            outcome, status_code, prompt_tokens, completion_tokens, cached_prompt_tokens,
+            reasoning_tokens, audio_input_tokens, audio_output_tokens, image_units,
+            embedding_tokens, usage_source, cost_nano, retention_class, redacted,
+            request_payload, response_payload, payload_scrubbed, created_at_ms
+        FROM traces
+        $where_q
+        ORDER BY created_at_ms DESC, trace_id DESC
+        LIMIT $lim OFFSET $off
+        """.query_as<TraceRow>() catch {
+        err => fail map_sql_error(err, "search_traces")
+    }
+    let out: Vec<StoredTrace> = Vec.with_capacity<StoredTrace>(rows.len())
+    for row in rows {
+        out.push(decode_trace_row(row)?)
+    }
+    out
+}
+
+/// Loads the complete trace waterfall (trace + ordered spans + attempts + agent tool timeline).
+pub fn get_trace_waterfall(
+    trace_id: gw.core.TraceId,
+) -> Option<TraceWaterfall> needs { sql.Db } fails { Error } {
+    let .Some(trace) = get_trace(trace_id)? else {
+        return .None
+    }
+    let tid = trace_id.value().to_owned()
+
+    let span_rows = sql"""
+        SELECT
+            span_id, trace_id, parent_span_id, org_id, project_id, user_id, key_id,
+            session_id, auth_mode, name, started_at_ms, finished_at_ms, duration_ns,
+            outcome, attributes_json, retention_class, redacted, payload_scrubbed, created_at_ms
+        FROM spans
+        WHERE trace_id = $tid
+        ORDER BY started_at_ms ASC, span_id ASC
+        """.query_as<SpanRow>() catch {
+        err => fail map_sql_error(err, "get_trace_waterfall spans")
+    }
+    let spans: Vec<StoredSpan> = Vec.with_capacity<StoredSpan>(span_rows.len())
+    for row in span_rows {
+        spans.push(decode_span_row(row)?)
+    }
+
+    let attempt_rows = sql"""
+        SELECT
+            attempt_id, request_id, attempt_index, provider_id, deployment_id, model,
+            started_ns, ttft_ns, finished_ns, status_code, commit_state, outcome, ambiguous_billing
+        FROM attempts
+        WHERE trace_id = $tid
+        ORDER BY attempt_index ASC, attempt_id ASC
+        """.query_as<AttemptRow>() catch {
+        err => fail map_sql_error(err, "get_trace_waterfall attempts")
+    }
+    let attempts: Vec<gw.core.AttemptRecord> = Vec.with_capacity<gw.core.AttemptRecord>(attempt_rows.len())
+    for row in attempt_rows {
+        attempts.push(decode_attempt_row(row)?)
+    }
+
+    let tool_rows = sql"""
+        SELECT
+            trace_id, span_id, org_id, project_id, user_id, key_id, session_id, auth_mode,
+            tool_call_id, tool_name, arguments_json, result_content, is_error,
+            started_at_ms, finished_at_ms, retention_class, redacted, payload_scrubbed, created_at_ms
+        FROM tool_calls
+        WHERE trace_id = $tid
+        ORDER BY started_at_ms ASC, tool_call_id ASC
+        """.query_as<ToolCallRow>() catch {
+        err => fail map_sql_error(err, "get_trace_waterfall tool_calls")
+    }
+    let tool_calls: Vec<StoredToolCall> = Vec.with_capacity<StoredToolCall>(tool_rows.len())
+    for row in tool_rows {
+        tool_calls.push(decode_tool_call_row(row)?)
+    }
+
+    .Some(TraceWaterfall { trace, spans, attempts, tool_calls })
+}
+
+/// Fetches the chronological agent tool-call timeline across a `session_id`.
+pub fn get_session_tool_timeline(
+    org_id: Option<gw.core.OrgId>,
+    session_id: str,
+) -> Vec<StoredToolCall> needs { sql.Db } fails { Error } {
+    let oid_opt: Option<str> = match org_id {
+        .Some(v) => .Some(v.value().to_owned())
+        .None => .None
+    }
+    let where_q = sql.where_all([
+        sql.eq(sql.ident("session_id"), session_id),
+        sql.opt(oid_opt, |v| sql.eq(sql.ident("org_id"), v)),
+    ])
+    let rows = sql"""
+        SELECT
+            trace_id, span_id, org_id, project_id, user_id, key_id, session_id, auth_mode,
+            tool_call_id, tool_name, arguments_json, result_content, is_error,
+            started_at_ms, finished_at_ms, retention_class, redacted, payload_scrubbed, created_at_ms
+        FROM tool_calls
+        $where_q
+        ORDER BY started_at_ms ASC, tool_call_id ASC
+        """.query_as<ToolCallRow>() catch {
+        err => fail map_sql_error(err, "get_session_tool_timeline")
+    }
+    let out: Vec<StoredToolCall> = Vec.with_capacity<StoredToolCall>(rows.len())
+    for row in rows {
+        out.push(decode_tool_call_row(row)?)
+    }
+    out
+}
+
+/// Queries hourly or daily aggregate `usage_rollups` for an organization and time window.
+pub fn query_usage_rollups(
+    org_id: gw.core.OrgId,
+    granularity: str,
+    from_ms: i64,
+    to_ms: i64,
+) -> Vec<UsageRollupRecord> needs { sql.Db } fails { Error } {
+    let oid = org_id.value().to_owned()
+    let rows = sql"""
+        SELECT
+            bucket_start_ms, granularity, org_id, project_id, provider_id, model,
+            request_count, error_count, prompt_tokens, completion_tokens,
+            cached_prompt_tokens, reasoning_tokens, total_cost_nano,
+            total_latency_ns, updated_at_ms
+        FROM usage_rollups
+        WHERE org_id = $oid
+          AND granularity = $granularity
+          AND bucket_start_ms >= $from_ms
+          AND bucket_start_ms <= $to_ms
+        ORDER BY bucket_start_ms ASC, model ASC
+        """.query_as<UsageRollupRow>() catch {
+        err => fail map_sql_error(err, "query_usage_rollups")
+    }
+    let out: Vec<UsageRollupRecord> = Vec.with_capacity<UsageRollupRecord>(rows.len())
+    for row in rows {
+        out.push(decode_usage_rollup_row(row)?)
+    }
+    out
+}

@@ -1,0 +1,355 @@
+/// Data retention, raw payload scrubbing, size-cap pruning, and SQLite WAL checkpointing.
+///
+/// Sole owner of telemetry lifecycle maintenance:
+/// - Deletes expired telemetry rows older than `telemetry_ttl_days` (preserving `usage_rollups`).
+/// - Scrubs raw request/response payloads, span attributes, and tool call arguments/results
+///   older than `payload_ttl_days` while preserving metadata and `usage_rollups`.
+/// - Enforces `max_telemetry_mb` (or exact `max_telemetry_bytes`) via oldest-first pruning.
+/// - Executes `sql.sqlite.Sqlite.wal_checkpoint_mode` on `bsqlite` telemetry databases.
+namespace gw.store
+
+/// Retention and storage cap policy applied to the telemetry database.
+@derive(Copy, Eq, Show)
+pub struct RetentionPolicy {
+    /// Age threshold in days after which telemetry traces and child rows are deleted (`0` disables).
+    pub telemetry_ttl_days: u64 = 30u64
+    /// Age threshold in days after which raw payloads are scrubbed while keeping metadata (`0` disables).
+    pub payload_ttl_days: u64 = 7u64
+    /// Maximum telemetry storage footprint in MiB enforced via oldest-first pruning (`0` disables).
+    pub max_telemetry_mb: u64 = 0u64
+    /// Optional exact byte-size cap overriding `max_telemetry_mb` when set.
+    pub max_telemetry_bytes: Option<u64> = .None
+    /// Number of oldest traces deleted per iteration while trimming to the size cap.
+    pub prune_batch_size: u64 = 100u64
+    /// SQLite WAL checkpoint mode executed by `prune_telemetry_sqlite`.
+    pub checkpoint_mode: sql.sqlite.CheckpointMode = .Truncate
+}
+
+/// Validates retention policy invariants.
+pub fn RetentionPolicy.validate(policy: RetentionPolicy) fails { Error } {
+    if policy.prune_batch_size == 0u64 {
+        fail Error.InvalidConfig {
+            field: "prune_batch_size",
+            message: "must be >= 1",
+        }
+    }
+    if policy.telemetry_ttl_days > 0u64
+        && policy.payload_ttl_days > 0u64
+        && policy.payload_ttl_days > policy.telemetry_ttl_days
+    {
+        fail Error.InvalidConfig {
+            field: "payload_ttl_days",
+            message: "must not exceed telemetry_ttl_days",
+        }
+    }
+}
+
+/// Effective byte cap resolved from `max_telemetry_bytes` or `max_telemetry_mb` (`0` = disabled).
+pub fn RetentionPolicy.effective_max_bytes(policy: RetentionPolicy) -> u64 {
+    match policy.max_telemetry_bytes {
+        .Some(b) => b
+        .None => std.u64.saturating_mul(policy.max_telemetry_mb, 1_048_576u64)
+    }
+}
+
+/// Detailed summary of rows deleted, payloads scrubbed, byte footprint, and WAL checkpoint status.
+@derive(Eq, Show)
+pub struct PruneReport {
+    pub traces_deleted_ttl: u64
+    pub spans_deleted_ttl: u64
+    pub attempts_deleted_ttl: u64
+    pub tool_calls_deleted_ttl: u64
+    pub payloads_scrubbed_traces: u64
+    pub payloads_scrubbed_spans: u64
+    pub payloads_scrubbed_tool_calls: u64
+    pub traces_deleted_size_cap: u64
+    pub estimated_bytes_before: u64
+    pub estimated_bytes_after: u64
+    pub wal_checkpoint: Option<sql.sqlite.CheckpointStatus>
+}
+
+@derive(sql.Row)
+priv struct TraceIdOnlyRow {
+    priv trace_id: str
+}
+
+/// Estimates the current telemetry payload + metadata byte footprint across `traces`, `spans`,
+/// `attempts`, and `tool_calls` using dialect-neutral SQL that works identically on SQLite and
+/// PostgreSQL without requiring `VACUUM` to reflect deleted rows immediately.
+pub fn estimate_telemetry_bytes() -> u64 needs { sql.Db } fails { Error } {
+    let trace_bytes = sql"""
+        SELECT COALESCE(SUM(
+            256
+            + LENGTH(trace_id)
+            + LENGTH(request_id)
+            + LENGTH(model)
+            + COALESCE(LENGTH(request_payload), 0)
+            + COALESCE(LENGTH(response_payload), 0)
+        ), 0)
+        FROM traces
+        """.scalar<i64>() catch {
+        err => fail map_sql_error(err, "estimate_telemetry_bytes traces")
+    }
+    let span_bytes = sql"""
+        SELECT COALESCE(SUM(
+            128 + LENGTH(span_id) + LENGTH(name) + LENGTH(attributes_json)
+        ), 0)
+        FROM spans
+        """.scalar<i64>() catch {
+        err => fail map_sql_error(err, "estimate_telemetry_bytes spans")
+    }
+    let attempt_bytes = sql"""
+        SELECT COALESCE(SUM(
+            128 + LENGTH(attempt_id) + LENGTH(deployment_id) + LENGTH(model)
+        ), 0)
+        FROM attempts
+        """.scalar<i64>() catch {
+        err => fail map_sql_error(err, "estimate_telemetry_bytes attempts")
+    }
+    let tool_bytes = sql"""
+        SELECT COALESCE(SUM(
+            128
+            + LENGTH(tool_call_id)
+            + LENGTH(tool_name)
+            + LENGTH(arguments_json)
+            + COALESCE(LENGTH(result_content), 0)
+        ), 0)
+        FROM tool_calls
+        """.scalar<i64>() catch {
+        err => fail map_sql_error(err, "estimate_telemetry_bytes tool_calls")
+    }
+
+    let sum = std.u64.saturating_add(
+        req_i64_to_u64(trace_bytes, "trace_bytes")?,
+        req_i64_to_u64(span_bytes, "span_bytes")?,
+    )
+    let sum = std.u64.saturating_add(sum, req_i64_to_u64(attempt_bytes, "attempt_bytes")?)
+    std.u64.saturating_add(sum, req_i64_to_u64(tool_bytes, "tool_bytes")?)
+}
+
+priv fn cutoff_ms(now_ms: i64, days: u64) -> i64 {
+    let delta_u64 = std.u64.saturating_mul(days, MS_PER_DAY.to_u64())
+    let delta = if delta_u64 > std.i64.MAX.to_u64() {
+        std.i64.MAX
+    } else {
+        delta_u64.to_i64()
+    }
+    std.i64.saturating_sub(now_ms, delta)
+}
+
+priv fn delete_trace_ids_batch(ids: [str]) -> u64 needs { sql.Db } fails { Error } {
+    if ids.len() == 0u64 {
+        return 0u64
+    }
+    let tx = begin_write_tx("delete_trace_ids_batch")?
+    defer WriteTx.finish(move tx)
+    let removed = provide { sql.InTx(tx.id()) } {
+        let pred = sql.in_list(sql.ident("trace_id"), ids)
+        let _ = sql"DELETE FROM tool_calls WHERE $pred".exec() catch {
+            err => fail map_sql_error(err, "delete_trace_ids_batch tool_calls")
+        }
+        let _ = sql"DELETE FROM attempts WHERE $pred".exec() catch {
+            err => fail map_sql_error(err, "delete_trace_ids_batch attempts")
+        }
+        let _ = sql"DELETE FROM spans WHERE $pred".exec() catch {
+            err => fail map_sql_error(err, "delete_trace_ids_batch spans")
+        }
+        let deleted = sql"DELETE FROM traces WHERE $pred".exec() catch {
+            err => fail map_sql_error(err, "delete_trace_ids_batch traces")
+        }
+        req_i64_to_u64(deleted, "deleted")?
+    }
+    tx.commit()?
+    removed
+}
+
+/// Applies telemetry TTL deletion, raw payload scrubbing (preserving metadata and `usage_rollups`),
+/// and oldest-first size-cap pruning on the active `sql.Db` (SQLite or PostgreSQL).
+///
+/// For SQLite deployments, prefer `prune_telemetry_sqlite` which additionally runs
+/// `sql.sqlite.Sqlite.wal_checkpoint_mode`.
+pub fn prune_telemetry(
+    now_ms: i64,
+    policy: RetentionPolicy,
+) -> PruneReport needs { sql.Db } fails { Error } {
+    policy.validate()?
+
+    let bytes_before = estimate_telemetry_bytes()?
+
+    let traces_deleted_ttl: u64 = 0u64
+    let spans_deleted_ttl: u64 = 0u64
+    let attempts_deleted_ttl: u64 = 0u64
+    let tool_calls_deleted_ttl: u64 = 0u64
+
+    // 1. Delete expired telemetry rows past `telemetry_ttl_days` (preserving `usage_rollups`).
+    if policy.telemetry_ttl_days > 0u64 {
+        let ttl_cutoff = cutoff_ms(now_ms, policy.telemetry_ttl_days)
+        let tx = begin_write_tx("prune_telemetry_ttl")?
+        defer WriteTx.finish(move tx)
+        let (tc_del, att_del, sp_del, tr_del) = provide { sql.InTx(tx.id()) } {
+            let d_tc = sql"""
+                DELETE FROM tool_calls
+                WHERE created_at_ms < $ttl_cutoff
+                   OR trace_id IN (SELECT trace_id FROM traces WHERE created_at_ms < $ttl_cutoff)
+                """.exec() catch {
+                err => fail map_sql_error(err, "prune_telemetry ttl tool_calls")
+            }
+            let d_att = sql"""
+                DELETE FROM attempts
+                WHERE created_at_ms < $ttl_cutoff
+                   OR trace_id IN (SELECT trace_id FROM traces WHERE created_at_ms < $ttl_cutoff)
+                """.exec() catch {
+                err => fail map_sql_error(err, "prune_telemetry ttl attempts")
+            }
+            let d_sp = sql"""
+                DELETE FROM spans
+                WHERE created_at_ms < $ttl_cutoff
+                   OR trace_id IN (SELECT trace_id FROM traces WHERE created_at_ms < $ttl_cutoff)
+                """.exec() catch {
+                err => fail map_sql_error(err, "prune_telemetry ttl spans")
+            }
+            let d_tr = sql"""
+                DELETE FROM traces
+                WHERE created_at_ms < $ttl_cutoff
+                """.exec() catch {
+                err => fail map_sql_error(err, "prune_telemetry ttl traces")
+            }
+            (
+                req_i64_to_u64(d_tc, "d_tc")?,
+                req_i64_to_u64(d_att, "d_att")?,
+                req_i64_to_u64(d_sp, "d_sp")?,
+                req_i64_to_u64(d_tr, "d_tr")?,
+            )
+        }
+        tx.commit()?
+        tool_calls_deleted_ttl = tc_del
+        attempts_deleted_ttl = att_del
+        spans_deleted_ttl = sp_del
+        traces_deleted_ttl = tr_del
+    }
+
+    // 2. Scrub raw request/response payloads past `payload_ttl_days`, preserving metadata & rollups.
+    let payloads_scrubbed_traces: u64 = 0u64
+    let payloads_scrubbed_spans: u64 = 0u64
+    let payloads_scrubbed_tool_calls: u64 = 0u64
+    if policy.payload_ttl_days > 0u64 {
+        let payload_cutoff = cutoff_ms(now_ms, policy.payload_ttl_days)
+        let t_flag = true
+        let f_flag = false
+        let tx = begin_write_tx("prune_telemetry_scrub")?
+        defer WriteTx.finish(move tx)
+        let (s_tr, s_sp, s_tc) = provide { sql.InTx(tx.id()) } {
+            let u_tr = sql"""
+                UPDATE traces
+                SET request_payload = NULL,
+                    response_payload = NULL,
+                    payload_scrubbed = $t_flag,
+                    redacted = $t_flag
+                WHERE created_at_ms < $payload_cutoff
+                  AND payload_scrubbed = $f_flag
+                """.exec() catch {
+                err => fail map_sql_error(err, "prune_telemetry scrub traces")
+            }
+            let u_sp = sql"""
+                UPDATE spans
+                SET attributes_json = '{}',
+                    payload_scrubbed = $t_flag,
+                    redacted = $t_flag
+                WHERE created_at_ms < $payload_cutoff
+                  AND payload_scrubbed = $f_flag
+                """.exec() catch {
+                err => fail map_sql_error(err, "prune_telemetry scrub spans")
+            }
+            let u_tc = sql"""
+                UPDATE tool_calls
+                SET arguments_json = '{}',
+                    result_content = NULL,
+                    payload_scrubbed = $t_flag,
+                    redacted = $t_flag
+                WHERE created_at_ms < $payload_cutoff
+                  AND payload_scrubbed = $f_flag
+                """.exec() catch {
+                err => fail map_sql_error(err, "prune_telemetry scrub tool_calls")
+            }
+            (
+                req_i64_to_u64(u_tr, "u_tr")?,
+                req_i64_to_u64(u_sp, "u_sp")?,
+                req_i64_to_u64(u_tc, "u_tc")?,
+            )
+        }
+        tx.commit()?
+        payloads_scrubbed_traces = s_tr
+        payloads_scrubbed_spans = s_sp
+        payloads_scrubbed_tool_calls = s_tc
+    }
+
+    // 3. Enforce size cap (`max_telemetry_mb` / `max_telemetry_bytes`) via oldest-first pruning.
+    let traces_deleted_size_cap: u64 = 0u64
+    let cap_bytes = policy.effective_max_bytes()
+    let current_bytes = estimate_telemetry_bytes()?
+    if cap_bytes > 0u64 && current_bytes > cap_bytes {
+        let batch_lim = req_u64_to_i64(policy.prune_batch_size, "prune_batch_size")?
+        while current_bytes > cap_bytes {
+            let oldest = sql"""
+                SELECT trace_id
+                FROM traces
+                ORDER BY created_at_ms ASC, trace_id ASC
+                LIMIT $batch_lim
+                """.query_as<TraceIdOnlyRow>() catch {
+                err => fail map_sql_error(err, "prune_telemetry oldest traces")
+            }
+            if oldest.is_empty() {
+                break
+            }
+            let ids: Vec<str> = Vec.with_capacity<str>(oldest.len())
+            for row in oldest {
+                ids.push(row.trace_id.clone())
+            }
+            let removed = delete_trace_ids_batch(ids.view_of())?
+            traces_deleted_size_cap += removed
+            if removed == 0u64 {
+                break
+            }
+            current_bytes = estimate_telemetry_bytes()?
+        }
+    }
+
+    PruneReport {
+        traces_deleted_ttl,
+        spans_deleted_ttl,
+        attempts_deleted_ttl,
+        tool_calls_deleted_ttl,
+        payloads_scrubbed_traces,
+        payloads_scrubbed_spans,
+        payloads_scrubbed_tool_calls,
+        traces_deleted_size_cap,
+        estimated_bytes_before: bytes_before,
+        estimated_bytes_after: current_bytes,
+        wal_checkpoint: .None,
+    }
+}
+
+/// Runs `prune_telemetry` and executes `sql.sqlite.Sqlite.wal_checkpoint_mode` on the active
+/// `bsqlite` telemetry database (outside any transaction).
+pub fn prune_telemetry_sqlite(
+    now_ms: i64,
+    policy: RetentionPolicy,
+) -> PruneReport needs { sql.Db, sql.sqlite.Sqlite } fails { Error } {
+    let report = prune_telemetry(now_ms, policy)?
+    let ckpt = sql.sqlite.Sqlite.wal_checkpoint_mode(policy.checkpoint_mode) catch {
+        err => fail map_sql_error(err, "prune_telemetry_sqlite wal_checkpoint_mode")
+    }
+    PruneReport {
+        traces_deleted_ttl: report.traces_deleted_ttl,
+        spans_deleted_ttl: report.spans_deleted_ttl,
+        attempts_deleted_ttl: report.attempts_deleted_ttl,
+        tool_calls_deleted_ttl: report.tool_calls_deleted_ttl,
+        payloads_scrubbed_traces: report.payloads_scrubbed_traces,
+        payloads_scrubbed_spans: report.payloads_scrubbed_spans,
+        payloads_scrubbed_tool_calls: report.payloads_scrubbed_tool_calls,
+        traces_deleted_size_cap: report.traces_deleted_size_cap,
+        estimated_bytes_before: report.estimated_bytes_before,
+        estimated_bytes_after: report.estimated_bytes_after,
+        wal_checkpoint: .Some(ckpt),
+    }
+}
