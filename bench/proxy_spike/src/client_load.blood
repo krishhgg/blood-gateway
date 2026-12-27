@@ -1,0 +1,881 @@
+namespace gw.spike
+
+/// Configuration for one progressive async SSE load batch driven via `http.ClientReactorCore`.
+@derive(Eq, Show)
+pub struct LoadBatchConfig {
+    pub target_port: u16
+    pub path: str = "/v1/healthy-sse"
+    pub method: http.Method = http.Method.Post
+    pub request_body: str = r#"{"model":"synthetic-sse","stream":true}"#
+    pub concurrency: u64 = 64u64
+    pub workers: u32 = 4u32
+    pub expected_chunks: u32 = 10u32
+    pub chunk_bytes: u64 = 128u64
+    pub ttft_ms: u64 = 0u64
+    pub chunk_delay_ms: u64 = 0u64
+    /// Optional delay in milliseconds before each client body read (simulates slow consumers).
+    pub read_delay_ms: u64 = 0u64
+    /// Optional initial pause in milliseconds after headers arrive before slow consumers begin reading
+    /// (ensures loopback TCP buffers fill so sustained downstream socket queue occupancy is observed).
+    pub initial_stall_ms: u64 = 0u64
+    /// Optional chunk index after which the client aborts the connection mid-stream (0 = disabled).
+    pub cancel_after_chunks: u32 = 0u32
+    /// Optional delay in ms after submitting open to cancel BEFORE response headers arrive (0 = disabled).
+    pub cancel_after_open_ms: u64 = 0u64
+    /// Number of streams in this batch that should act as slow consumers (`0` = apply `read_delay_ms` to all).
+    pub slow_clients: u64 = 0u64
+    /// When true, samples `/proc/self/fd` mid-flight on worker 0 (disabled on timed latency rounds
+    /// because kernel `getdents64` on 20,000 FDs locks `files_struct` and perturbs TTFT).
+    pub sample_peak_fds: bool = false
+    pub timeout_ms: u64 = 30_000u64
+}
+
+/// Summary percentiles and integrity counters for one load batch.
+@derive(Eq, Show)
+pub struct LoadBatchResult {
+    pub total_streams: u64 = 0u64
+    pub succeeded_streams: u64 = 0u64
+    pub failed_streams: u64 = 0u64
+    pub corrupted_streams: u64 = 0u64
+    pub cancelled_streams: u64 = 0u64
+    pub total_chunks_verified: u64 = 0u64
+    pub total_bytes_received: u64 = 0u64
+    pub elapsed_ns: u64 = 0u64
+    pub ttft_p50_ns: u64 = 0u64
+    pub ttft_p95_ns: u64 = 0u64
+    pub ttft_p99_ns: u64 = 0u64
+    pub total_p50_ns: u64 = 0u64
+    pub total_p95_ns: u64 = 0u64
+    pub total_p99_ns: u64 = 0u64
+    pub last_status: u16 = 0u16
+    pub last_tag: str = ""
+    pub last_etag: str = ""
+    pub saw_ambiguous_header: bool = false
+    pub saw_billing_status_ambiguous: bool = false
+    pub peak_open_fds: u64 = 0u64
+}
+
+/// Reads the current open file descriptor count from `/proc/self/fd` on Linux, falling back to
+/// `/dev/fd` on macOS. Fails closed with `std.sys.IoError` if neither exists so FD-recovery checks
+/// cannot false-pass.
+pub fn count_open_fds() -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    match (try std.sys.Fs.list("/proc/self/fd")) {
+        .Ok(entries) => entries.len()
+        .Err(proc_err) => match (try std.sys.Fs.list("/dev/fd")) {
+            .Ok(entries) => entries.len()
+            .Err(_) => fail proc_err
+        }
+    }
+}
+
+/// Reads current RSS (`VmRSS`) and peak RSS (`VmHWM`) in KiB from `/proc/self/status` on Linux.
+pub fn read_proc_rss_kib() -> (u64, u64) needs { std.sys.Fs } {
+    let text_opt: Option<str> = try std.sys.Fs.read_text("/proc/self/status")
+    let .Some(text) = text_opt else { return (0u64, 0u64) }
+    let rss: u64 = 0u64
+    let hwm: u64 = 0u64
+    for line in std.text.split(text, "\n") {
+        if std.text.starts_with(line, "VmRSS:") {
+            rss = parse_kib_field(line)
+        } else if std.text.starts_with(line, "VmHWM:") {
+            hwm = parse_kib_field(line)
+        }
+    }
+    (rss, hwm)
+}
+
+priv fn parse_kib_field(line: str) -> u64 {
+    let raw: [u8] = line
+    let i: u64 = 0u64
+    while i < raw.len() && (raw[i] < 48u8 || raw[i] > 57u8) {
+        i += 1u64
+    }
+    let start = i
+    while i < raw.len() && raw[i] >= 48u8 && raw[i] <= 57u8 {
+        i += 1u64
+    }
+    if i <= start {
+        return 0u64
+    }
+    let num_s = (try std.bytes.to_str(raw[start..i])).ok() ?? "0"
+    (try std.num.parse_u64(num_s)).ok() ?? 0u64
+}
+
+/// Computes the `pct` (0..=100) percentile from `samples` (cloning and sorting via bottom-up merge sort).
+pub fn percentile_u64(samples: [u64], pct: u64) -> u64 {
+    let n = samples.len()
+    if n == 0u64 {
+        return 0u64
+    }
+    let sorted: Vec<u64> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        sorted.push(samples[i])
+    }
+    sort_u64_vec(mut sorted)
+    let idx = if pct >= 100u64 {
+        n - 1u64
+    } else {
+        let raw = (n * pct) / 100u64
+        if raw >= n { n - 1u64 } else { raw }
+    }
+    sorted[idx]
+}
+
+priv fn sort_u64_vec(mut values: Vec<u64>) {
+    let n = values.len()
+    if n <= 1u64 {
+        return
+    }
+    let tmp: Vec<u64> = Vec.with_capacity(n)
+    for _i in 0u64..n {
+        tmp.push(0u64)
+    }
+    let width: u64 = 1u64
+    while width < n {
+        let left: u64 = 0u64
+        while left < n {
+            let mid = if left + width < n { left + width } else { n }
+            let right = if left + width + width < n { left + width + width } else { n }
+            let i = left
+            let j = mid
+            let k = left
+            while i < mid && j < right {
+                if values[i] <= values[j] {
+                    tmp[k] = values[i]
+                    i += 1u64
+                } else {
+                    tmp[k] = values[j]
+                    j += 1u64
+                }
+                k += 1u64
+            }
+            while i < mid {
+                tmp[k] = values[i]
+                i += 1u64
+                k += 1u64
+            }
+            while j < right {
+                tmp[k] = values[j]
+                j += 1u64
+                k += 1u64
+            }
+            left += width + width
+        }
+        for idx in 0u64..n {
+            values[idx] = tmp[idx]
+        }
+        width += width
+    }
+}
+
+priv enum ClientStreamPhase {
+    Empty
+    Opening { ticket: http.ReactorTicket }
+    Reading { body: http.BodyHandle }
+}
+
+priv struct ClientStreamMeta {
+    priv stream_id: u64
+    priv start_ns: u64
+    priv ttft_ns: Option<u64>
+    priv status: u16
+    priv parser: http.SseParser
+    priv verifier: SseStreamVerifier
+    priv is_slow: bool
+    priv read_delay_ns: u64
+    priv next_read_due_ns: u64
+    priv read_in_flight: bool
+    priv last_tag: str
+    priv saw_ambiguous_header: bool
+}
+
+priv struct WorkerBatchOut {
+    priv succeeded: u64
+    priv failed: u64
+    priv corrupted: u64
+    priv cancelled: u64
+    priv chunks_verified: u64
+    priv bytes_received: u64
+    priv ttft_samples: Vec<u64>
+    priv total_samples: Vec<u64>
+    priv last_status: u16
+    priv last_tag: str
+    priv last_etag: str
+    priv saw_ambiguous_header: bool
+    priv saw_billing_status_ambiguous: bool
+    priv peak_open_fds: u64
+}
+
+priv fn c_ticket_key(slot: u32, gen: u32) -> u64 {
+    (gen.to_u64() << 32u64) | slot.to_u64()
+}
+
+priv fn put_client_phase(
+    mut phases: Vec<ClientStreamPhase>,
+    idx: u64,
+    move next: ClientStreamPhase,
+    mut core: http.ClientReactorCore,
+    now_clk: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let prev = std.mem.replace<ClientStreamPhase>(mut phases[idx], move next)
+    match move prev {
+        ClientStreamPhase.Reading { body } => {
+            let _ = core.submit_close(move body, true, now_clk)
+        }
+        ClientStreamPhase.Empty | ClientStreamPhase.Opening { .. } => ()
+    }
+}
+
+priv fn run_load_worker(
+    config: LoadBatchConfig,
+    stream_start: u64,
+    stream_count: u64,
+    slow_cutoff: u64,
+) -> WorkerBatchOut needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { std.sys.IoError } {
+    let out = WorkerBatchOut {
+        succeeded: 0u64,
+        failed: 0u64,
+        corrupted: 0u64,
+        cancelled: 0u64,
+        chunks_verified: 0u64,
+        bytes_received: 0u64,
+        ttft_samples: Vec.with_capacity(stream_count),
+        total_samples: Vec.with_capacity(stream_count),
+        last_status: 0u16,
+        last_tag: "",
+        last_etag: "",
+        saw_ambiguous_header: false,
+        saw_billing_status_ambiguous: false,
+        peak_open_fds: 0u64,
+    }
+    if stream_count == 0u64 {
+        return out
+    }
+
+    let c_cfg = http.ClientReactorConfig.default()
+        .with_allow_http(true)
+        .with_allow_private_ips(true)
+        .with_max_idle_per_host(0u64)
+        .with_max_idle_total(0u64)
+        .with_read_chunk_bytes(16_384u64)
+        .with_max_stream_body_bytes(.None)
+    let core = http.ClientReactorCore.open(c_cfg)?
+
+    let metas: Vec<ClientStreamMeta> = Vec.with_capacity(stream_count)
+    let phases: Vec<ClientStreamPhase> = Vec.new_linear<ClientStreamPhase>()
+    let ticket_to_idx: Map<u64, u64> = Map.new<u64, u64>()
+    let active_remaining: u64 = 0u64
+
+    let timeout = http.ClientTimeout {
+        connect_ms: config.timeout_ms,
+        headers_ms: config.timeout_ms,
+        total_ms: config.timeout_ms * 2u64,
+        idle_ms: config.timeout_ms,
+    }
+
+    // Open all streams in this worker concurrently via non-blocking ClientReactorCore.
+    let base_clock = std.sys.Clock.now()
+    for offset in 0u64..stream_count {
+        let sid = stream_start + offset
+        let is_slow = if config.read_delay_ms > 0u64 || config.initial_stall_ms > 0u64 {
+            config.slow_clients == 0u64 || sid < slow_cutoff
+        } else {
+            false
+        }
+        let url = if std.text.contains(config.path, "?") {
+            "http://127.0.0.1:${config.target_port}${config.path}&stream_id=${sid}"
+        } else if config.path == "/v1/healthy-sse" {
+            "http://127.0.0.1:${config.target_port}${config.path}?chunks=${config.expected_chunks}&chunk_bytes=${config.chunk_bytes}&ttft_ms=${config.ttft_ms}&chunk_delay_ms=${config.chunk_delay_ms}&stream_id=${sid}"
+        } else {
+            "http://127.0.0.1:${config.target_port}${config.path}?stream_id=${sid}"
+        }
+        let req = http.ClientRequest.new(config.method, url).with_timeout(timeout)
+        if config.request_body.len() > 0u64 && !(config.method is http.Method.Get) && !(config.method is http.Method.Head) {
+            req = req.with_json_body(config.request_body)
+        }
+        let prep_res: Result<http.PreparedOpen, http.ClientError> = try {
+            Result.Ok(c_cfg.prepare_request(move req, .None, ["127.0.0.1"])?)
+        } catch {
+            err => Result.Err(err)
+        }
+        match move prep_res {
+            .Ok(prep) => {
+                let start_ns = std.perf.now_ns()
+                let ticket = core.submit_open(move prep, base_clock)
+                if ticket.gen == 0u32 {
+                    out.failed += 1u64
+                } else {
+                    let idx = metas.len()
+                    metas.push(ClientStreamMeta {
+                        stream_id: sid,
+                        start_ns,
+                        ttft_ns: .None,
+                        status: 0u16,
+                        parser: http.SseParser.new(),
+                        verifier: SseStreamVerifier {
+                            expected_stream_id: sid,
+                            expected_chunks: config.expected_chunks,
+                        },
+                        is_slow,
+                        read_delay_ns: if is_slow { config.read_delay_ms * 1_000_000u64 } else { 0u64 },
+                        next_read_due_ns: 0u64,
+                        read_in_flight: false,
+                        last_tag: "",
+                        saw_ambiguous_header: false,
+                    })
+                    phases.push_linear(ClientStreamPhase.Opening { ticket })
+                    let _ = ticket_to_idx.put(c_ticket_key(ticket.slot, ticket.gen), idx)
+                    active_remaining += 1u64
+                }
+            }
+            .Err(_) => {
+                out.failed += 1u64
+            }
+        }
+    }
+
+    // Sample open FDs mid-flight only when explicitly requested (disabled on timed latency rounds).
+    let loop_err: Option<std.sys.IoError> = .None
+    if config.sample_peak_fds && stream_start == 0u64 {
+        match (try count_open_fds()) {
+            .Ok(n) => { out.peak_open_fds = n }
+            .Err(err) => { loop_err = .Some(err) }
+        }
+    }
+    let sampled_mid: bool = false
+    let deadline_ns = std.perf.now_ns() + config.timeout_ms * 2_000_000u64
+
+    while active_remaining > 0u64 && loop_err is .None {
+        let now_clk = std.sys.Clock.now()
+        let now_perf = std.perf.now_ns()
+        if now_perf >= deadline_ns {
+            out.failed += active_remaining
+            active_remaining = 0u64
+            break
+        }
+
+        core.dispatch_ready(now_clk)
+
+        while core.has_events() {
+            let events = core.take_events()
+            let ev_perf = std.perf.now_ns()
+            for ev in move events {
+                match move ev {
+                    http.ReactorEvent.Opened { slot, gen, response } => {
+                        let tkey = c_ticket_key(slot, gen)
+                        let (status, headers, body) = http.OpenedResponse.into_parts(move response)
+                        let .Some(idx) = ticket_to_idx.get_cloned(tkey) else {
+                            let _ = core.submit_close(move body, true, now_clk)
+                            continue
+                        }
+                        metas[idx].status = status
+                        out.last_status = status
+                        if headers.get("etag") is .Some(et) {
+                            out.last_etag = et
+                        }
+                        if config.sample_peak_fds && stream_start == 0u64 && !sampled_mid {
+                            sampled_mid = true
+                            match (try count_open_fds()) {
+                                .Ok(mid_fds) => {
+                                    if mid_fds > out.peak_open_fds {
+                                        out.peak_open_fds = mid_fds
+                                    }
+                                }
+                                .Err(err) => {
+                                    if loop_err is .None { loop_err = .Some(err) }
+                                }
+                            }
+                        }
+                        if headers.get("x-gateway-ambiguous-billing") is .Some(v) && v == "true" {
+                            metas[idx].saw_ambiguous_header = true
+                            out.saw_ambiguous_header = true
+                        }
+                        if headers.get("x-blood-gateway-billing-status") is .Some(v) && v == "ambiguous" {
+                            out.saw_billing_status_ambiguous = true
+                        }
+                        if headers.get("x-upstream-tag") is .Some(tag) {
+                            metas[idx].last_tag = tag
+                            out.last_tag = metas[idx].last_tag.clone()
+                        }
+                        if status != 200u16 {
+                            let _ = ticket_to_idx.remove(tkey)
+                            let _ = core.submit_close(move body, true, now_clk)
+                            let old_p = std.mem.replace<ClientStreamPhase>(mut phases[idx], ClientStreamPhase.Empty)
+                            match move old_p {
+                                ClientStreamPhase.Reading { body: old_b } => {
+                                    let _ = core.submit_close(move old_b, true, now_clk)
+                                }
+                                ClientStreamPhase.Empty | ClientStreamPhase.Opening { .. } => ()
+                            }
+                            out.failed += 1u64
+                            active_remaining -= 1u64
+                        } else {
+                            let should_read_now = !metas[idx].is_slow
+                            if should_read_now {
+                                match core.submit_read(body, 16_384u64, now_clk) {
+                                    .Ok(()) => {
+                                        metas[idx].read_in_flight = true
+                                        let old_p = std.mem.replace<ClientStreamPhase>(
+                                            mut phases[idx],
+                                            ClientStreamPhase.Reading { body },
+                                        )
+                                        match move old_p {
+                                            ClientStreamPhase.Reading { body: old_b } => {
+                                                let _ = core.submit_close(move old_b, true, now_clk)
+                                            }
+                                            ClientStreamPhase.Empty | ClientStreamPhase.Opening { .. } => ()
+                                        }
+                                    }
+                                    .Err(_) => {
+                                        let _ = ticket_to_idx.remove(tkey)
+                                        let _ = core.submit_close(move body, true, now_clk)
+                                        out.failed += 1u64
+                                        active_remaining -= 1u64
+                                    }
+                                }
+                            } else {
+                                metas[idx].read_in_flight = false
+                                let first_wait_ns = if config.initial_stall_ms > 0u64 {
+                                    config.initial_stall_ms * 1_000_000u64
+                                } else {
+                                    metas[idx].read_delay_ns
+                                }
+                                metas[idx].next_read_due_ns = ev_perf + first_wait_ns
+                                let old_p = std.mem.replace<ClientStreamPhase>(
+                                    mut phases[idx],
+                                    ClientStreamPhase.Reading { body },
+                                )
+                                match move old_p {
+                                    ClientStreamPhase.Reading { body: old_b } => {
+                                        let _ = core.submit_close(move old_b, true, now_clk)
+                                    }
+                                    ClientStreamPhase.Empty | ClientStreamPhase.Opening { .. } => ()
+                                }
+                            }
+                        }
+                    }
+                    http.ReactorEvent.OpenFailed { slot, gen, err: _, retryable_stale: _ } => {
+                        let tkey = c_ticket_key(slot, gen)
+                        if ticket_to_idx.remove(tkey) is .Some(idx) {
+                            let old_p = std.mem.replace<ClientStreamPhase>(mut phases[idx], ClientStreamPhase.Empty)
+                            match move old_p {
+                                ClientStreamPhase.Reading { body: old_b } => {
+                                    let _ = core.submit_close(move old_b, true, now_clk)
+                                }
+                                ClientStreamPhase.Empty | ClientStreamPhase.Opening { .. } => ()
+                            }
+                            out.failed += 1u64
+                            active_remaining -= 1u64
+                        }
+                    }
+                    http.ReactorEvent.ReadDone { slot, gen, chunk } => {
+                        let tkey = c_ticket_key(slot, gen)
+                        let .Some(idx) = ticket_to_idx.get_cloned(tkey) else { continue }
+                        metas[idx].read_in_flight = false
+                        let http.ClientBodyChunk { data, done } = move chunk
+                        let dlen = data.len()
+                        out.bytes_received += dlen
+                        if dlen > 0u64 {
+                            let parse_at: u64 = 0u64
+                            let parse_ok: bool = true
+                            loop {
+                                let step_res = try {
+                                    metas[idx].parser.step(data.view_of(), mut parse_at)?
+                                } catch {
+                                    http.BadReply { .. } => {
+                                        parse_ok = false
+                                        Option<http.SseEvent>.None
+                                    }
+                                }
+                                let .Some(sse_ev) = step_res else { break }
+                                if metas[idx].ttft_ns is .None {
+                                    metas[idx].ttft_ns = .Some(ev_perf)
+                                }
+                                if metas[idx].verifier.on_frame(sse_ev.data) is .Some(tag) {
+                                    metas[idx].last_tag = tag.clone()
+                                    out.last_tag = tag
+                                }
+                            }
+                            if !parse_ok {
+                                metas[idx].verifier.corrupted = true
+                            }
+                        }
+
+                        let cancel_now = config.cancel_after_chunks > 0u32
+                            && metas[idx].verifier.verified_chunks >= config.cancel_after_chunks
+
+                        if cancel_now {
+                            let _ = ticket_to_idx.remove(tkey)
+                            let old_p = std.mem.replace<ClientStreamPhase>(mut phases[idx], ClientStreamPhase.Empty)
+                            match move old_p {
+                                ClientStreamPhase.Reading { body } => {
+                                    let _ = core.submit_close(move body, true, now_clk)
+                                }
+                                ClientStreamPhase.Empty | ClientStreamPhase.Opening { .. } => ()
+                            }
+                            out.chunks_verified += metas[idx].verifier.verified_chunks.to_u64()
+                            out.cancelled += 1u64
+                            active_remaining -= 1u64
+                        } else if done {
+                            let _ = ticket_to_idx.remove(tkey)
+                            let old_p = std.mem.replace<ClientStreamPhase>(mut phases[idx], ClientStreamPhase.Empty)
+                            match move old_p {
+                                ClientStreamPhase.Reading { body } => {
+                                    let _ = core.submit_close(move body, false, now_clk)
+                                }
+                                ClientStreamPhase.Empty | ClientStreamPhase.Opening { .. } => ()
+                            }
+                            out.chunks_verified += metas[idx].verifier.verified_chunks.to_u64()
+                            let intact = metas[idx].verifier.is_intact()
+                            if intact {
+                                out.succeeded += 1u64
+                                let end_ns = ev_perf
+                                if metas[idx].ttft_ns is .Some(t_ns) && t_ns >= metas[idx].start_ns {
+                                    out.ttft_samples.push(t_ns - metas[idx].start_ns)
+                                }
+                                if end_ns >= metas[idx].start_ns {
+                                    out.total_samples.push(end_ns - metas[idx].start_ns)
+                                }
+                            } else if metas[idx].verifier.corrupted {
+                                out.corrupted += 1u64
+                                out.failed += 1u64
+                            } else {
+                                out.failed += 1u64
+                            }
+                            active_remaining -= 1u64
+                        } else {
+                            // Schedule next read (immediately for normal clients or post-stall drain, delayed for slow clients).
+                            if metas[idx].is_slow && metas[idx].read_delay_ns > 0u64 {
+                                metas[idx].next_read_due_ns = ev_perf + metas[idx].read_delay_ns
+                            } else {
+                                let ph = std.mem.replace<ClientStreamPhase>(mut phases[idx], ClientStreamPhase.Empty)
+                                match move ph {
+                                    ClientStreamPhase.Reading { body } => {
+                                        match core.submit_read(body, 16_384u64, now_clk) {
+                                            .Ok(()) => {
+                                                metas[idx].read_in_flight = true
+                                                put_client_phase(
+                                                    mut phases,
+                                                    idx,
+                                                    ClientStreamPhase.Reading { body },
+                                                    mut core,
+                                                    now_clk,
+                                                )
+                                            }
+                                            .Err(_) => {
+                                                let _ = ticket_to_idx.remove(tkey)
+                                                let _ = core.submit_close(move body, true, now_clk)
+                                                out.failed += 1u64
+                                                active_remaining -= 1u64
+                                            }
+                                        }
+                                    }
+                                    other => {
+                                        put_client_phase(mut phases, idx, move other, mut core, now_clk)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    http.ReactorEvent.ReadFailed { slot, gen, err: _ } => {
+                        let tkey = c_ticket_key(slot, gen)
+                        if ticket_to_idx.remove(tkey) is .Some(idx) {
+                            let old_p = std.mem.replace<ClientStreamPhase>(mut phases[idx], ClientStreamPhase.Empty)
+                            match move old_p {
+                                ClientStreamPhase.Reading { body } => {
+                                    let _ = core.submit_close(move body, true, now_clk)
+                                }
+                                ClientStreamPhase.Empty | ClientStreamPhase.Opening { .. } => ()
+                            }
+                            out.chunks_verified += metas[idx].verifier.verified_chunks.to_u64()
+                            out.failed += 1u64
+                            active_remaining -= 1u64
+                        }
+                    }
+                    http.ReactorEvent.Closed { .. } => ()
+                }
+            }
+        }
+
+        // Trigger pre-header client cancellations when cancel_after_open_ms is configured.
+        let earliest_cancel_ns: Option<u64> = .None
+        if config.cancel_after_open_ms > 0u64 && active_remaining > 0u64 {
+            let cur_p = std.perf.now_ns()
+            let cur_c = std.sys.Clock.now()
+            let threshold_ns = config.cancel_after_open_ms * 1_000_000u64
+            let n_m = metas.len()
+            for idx in 0u64..n_m {
+                let ph = std.mem.replace<ClientStreamPhase>(mut phases[idx], ClientStreamPhase.Empty)
+                match move ph {
+                    ClientStreamPhase.Opening { ticket } => {
+                        let due_ns = metas[idx].start_ns + threshold_ns
+                        if cur_p >= due_ns {
+                            let _ = ticket_to_idx.remove(c_ticket_key(ticket.slot, ticket.gen))
+                            let _ = core.submit_cancel(ticket, cur_c)
+                            out.cancelled += 1u64
+                            active_remaining -= 1u64
+                        } else {
+                            let rem = due_ns - cur_p
+                            earliest_cancel_ns = match earliest_cancel_ns {
+                                .None => .Some(rem)
+                                .Some(cur_min) => .Some(if rem < cur_min { rem } else { cur_min })
+                            }
+                            put_client_phase(
+                                mut phases,
+                                idx,
+                                ClientStreamPhase.Opening { ticket },
+                                mut core,
+                                cur_c,
+                            )
+                        }
+                    }
+                    other => {
+                        put_client_phase(mut phases, idx, move other, mut core, cur_c)
+                    }
+                }
+            }
+        }
+
+        // Trigger due reads on slow clients.
+        let earliest_slow_ns: Option<u64> = .None
+        if (config.read_delay_ms > 0u64 || config.initial_stall_ms > 0u64) && active_remaining > 0u64 {
+            let cur_p = std.perf.now_ns()
+            let cur_c = std.sys.Clock.now()
+            let n_m = metas.len()
+            for idx in 0u64..n_m {
+                if metas[idx].is_slow && !metas[idx].read_in_flight {
+                    let ph = std.mem.replace<ClientStreamPhase>(mut phases[idx], ClientStreamPhase.Empty)
+                    match move ph {
+                        ClientStreamPhase.Reading { body } => {
+                            if cur_p >= metas[idx].next_read_due_ns {
+                                // Small 4 KiB reads keep slow consumer TCP buffers backpressured cleanly.
+                                match core.submit_read(body, 4_096u64, cur_c) {
+                                    .Ok(()) => {
+                                        metas[idx].read_in_flight = true
+                                        put_client_phase(
+                                            mut phases,
+                                            idx,
+                                            ClientStreamPhase.Reading { body },
+                                            mut core,
+                                            cur_c,
+                                        )
+                                    }
+                                    .Err(_) => {
+                                        let _ = core.submit_close(move body, true, cur_c)
+                                        out.failed += 1u64
+                                        active_remaining -= 1u64
+                                    }
+                                }
+                            } else {
+                                let rem = metas[idx].next_read_due_ns - cur_p
+                                earliest_slow_ns = match earliest_slow_ns {
+                                    .None => .Some(rem)
+                                    .Some(cur_min) => .Some(if rem < cur_min { rem } else { cur_min })
+                                }
+                                put_client_phase(
+                                    mut phases,
+                                    idx,
+                                    ClientStreamPhase.Reading { body },
+                                    mut core,
+                                    cur_c,
+                                )
+                            }
+                        }
+                        other => {
+                            put_client_phase(mut phases, idx, move other, mut core, cur_c)
+                        }
+                    }
+                }
+            }
+        }
+
+        if active_remaining == 0u64 {
+            break
+        }
+        if core.has_events() {
+            continue
+        }
+        let wait_ns: Option<u64> = match earliest_slow_ns {
+            .Some(ns) => .Some(if ns < 5_000_000u64 { ns } else { 5_000_000u64 })
+            .None => match earliest_cancel_ns {
+                .Some(ns) => .Some(if ns < 5_000_000u64 { ns } else { 5_000_000u64 })
+                .None => .Some(20_000_000u64)
+            }
+        }
+        match (try core.wait_poll(wait_ns)) {
+            .Ok(_) => ()
+            .Err(err) => {
+                loop_err = .Some(err)
+                break
+            }
+        }
+    }
+
+    let cleanup_clk = std.sys.Clock.now()
+    for ph in move phases {
+        match move ph {
+            ClientStreamPhase.Reading { body } => {
+                let _ = core.submit_close(move body, true, cleanup_clk)
+            }
+            ClientStreamPhase.Opening { ticket } => {
+                let _ = core.submit_cancel(ticket, cleanup_clk)
+            }
+            ClientStreamPhase.Empty => ()
+        }
+    }
+    core.shutdown()
+    if loop_err is .Some(err) {
+        fail err
+    }
+    out
+}
+
+/// Runs a progressive concurrent SSE load batch across up to `config.workers` tasks (<= 4) and
+/// returns monotonic `std.perf.now_ns()` latency percentiles and integrity counts.
+pub fn run_load_batch(config: LoadBatchConfig)
+    -> LoadBatchResult
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs }
+    fails { std.sys.IoError }
+{
+    let workers = if config.workers == 0u32 { 1u32 } else if config.workers > 4u32 { 4u32 } else { config.workers }
+    let w_u64 = workers.to_u64()
+    let eff_workers = if config.concurrency < w_u64 { config.concurrency } else { w_u64 }
+    let start_ns = std.perf.now_ns()
+
+    if eff_workers <= 1u64 {
+        let slow_cut = if config.slow_clients > 0u64 { config.slow_clients } else { config.concurrency }
+        let single = run_load_worker(config, 0u64, config.concurrency, slow_cut)?
+        let elapsed_ns = std.perf.now_ns() - start_ns
+        let peak_fds = if config.sample_peak_fds { single.peak_open_fds } else { 0u64 }
+        return LoadBatchResult {
+            total_streams: config.concurrency,
+            succeeded_streams: single.succeeded,
+            failed_streams: single.failed,
+            corrupted_streams: single.corrupted,
+            cancelled_streams: single.cancelled,
+            total_chunks_verified: single.chunks_verified,
+            total_bytes_received: single.bytes_received,
+            elapsed_ns,
+            ttft_p50_ns: percentile_u64(single.ttft_samples.view_of(), 50u64),
+            ttft_p95_ns: percentile_u64(single.ttft_samples.view_of(), 95u64),
+            ttft_p99_ns: percentile_u64(single.ttft_samples.view_of(), 99u64),
+            total_p50_ns: percentile_u64(single.total_samples.view_of(), 50u64),
+            total_p95_ns: percentile_u64(single.total_samples.view_of(), 95u64),
+            total_p99_ns: percentile_u64(single.total_samples.view_of(), 99u64),
+            last_status: single.last_status,
+            last_tag: single.last_tag,
+            last_etag: single.last_etag,
+            saw_ambiguous_header: single.saw_ambiguous_header,
+            saw_billing_status_ambiguous: single.saw_billing_status_ambiguous,
+            peak_open_fds: peak_fds,
+        }
+    }
+
+    let base_per = config.concurrency / eff_workers
+    let rem = config.concurrency % eff_workers
+    let slow_cut = if config.slow_clients > 0u64 { config.slow_clients } else { config.concurrency }
+
+    let (results, first_err): (Vec<WorkerBatchOut>, Option<std.sys.IoError>) = scope {
+        let tasks: Vec<std.tasks.Task<Result<WorkerBatchOut, std.sys.IoError>, std.tasks.NoError>> =
+            Vec.new_linear<std.tasks.Task<Result<WorkerBatchOut, std.sys.IoError>, std.tasks.NoError>>()
+        let cursor: u64 = 0u64
+        for w in 0u64..eff_workers {
+            let count = base_per + (if w < rem { 1u64 } else { 0u64 })
+            let s_start = cursor
+            cursor += count
+            let t = fork {
+                let w_cfg = config.clone()
+                try {
+                    Result<WorkerBatchOut, std.sys.IoError>.Ok(
+                        run_load_worker(w_cfg, s_start, count, slow_cut)?,
+                    )
+                } catch {
+                    std.sys.IoError { kind, path } => Result<WorkerBatchOut, std.sys.IoError>.Err(
+                        std.sys.IoError { kind, path },
+                    )
+                }
+            }
+            tasks.push_linear(move t)
+        }
+        let collected: Vec<WorkerBatchOut> = []
+        let err_out: Option<std.sys.IoError> = .None
+        for t in move tasks {
+            match std.tasks.Task.join<Result<WorkerBatchOut, std.sys.IoError>, std.tasks.NoError>(move t) {
+                .Ok(.Ok(part)) => collected.push(move part)
+                .Ok(.Err(e)) => {
+                    if err_out is .None { err_out = .Some(e) }
+                }
+                .Err { .. } => {
+                    if err_out is .None {
+                        err_out = .Some(std.sys.io(std.sys.IoKind.Invalid, "load worker task failed or cancelled"))
+                    }
+                }
+            }
+        }
+        (collected, err_out)
+    }
+    if first_err is .Some(err) {
+        fail err
+    }
+    if results.len() != eff_workers {
+        fail std.sys.io(std.sys.IoKind.Invalid, "incomplete worker results from load batch")
+    }
+
+    let elapsed_ns = std.perf.now_ns() - start_ns
+    let all_ttft: Vec<u64> = Vec.with_capacity(config.concurrency)
+    let all_total: Vec<u64> = Vec.with_capacity(config.concurrency)
+    let out = LoadBatchResult {
+        total_streams: config.concurrency,
+        elapsed_ns,
+        peak_open_fds: 0u64,
+    }
+    for part in move results {
+        out.succeeded_streams += part.succeeded
+        out.failed_streams += part.failed
+        out.corrupted_streams += part.corrupted
+        out.cancelled_streams += part.cancelled
+        out.total_chunks_verified += part.chunks_verified
+        out.total_bytes_received += part.bytes_received
+        if part.last_status != 0u16 {
+            out.last_status = part.last_status
+        }
+        if part.last_tag.len() > 0u64 {
+            out.last_tag = part.last_tag
+        }
+        if part.last_etag.len() > 0u64 {
+            out.last_etag = part.last_etag
+        }
+        if part.saw_ambiguous_header {
+            out.saw_ambiguous_header = true
+        }
+        if part.saw_billing_status_ambiguous {
+            out.saw_billing_status_ambiguous = true
+        }
+        if part.peak_open_fds > out.peak_open_fds {
+            out.peak_open_fds = part.peak_open_fds
+        }
+        for i in 0u64..part.ttft_samples.len() {
+            all_ttft.push(part.ttft_samples[i])
+        }
+        for i in 0u64..part.total_samples.len() {
+            all_total.push(part.total_samples[i])
+        }
+    }
+    out.ttft_p50_ns = percentile_u64(all_ttft.view_of(), 50u64)
+    out.ttft_p95_ns = percentile_u64(all_ttft.view_of(), 95u64)
+    out.ttft_p99_ns = percentile_u64(all_ttft.view_of(), 99u64)
+    out.total_p50_ns = percentile_u64(all_total.view_of(), 50u64)
+    out.total_p95_ns = percentile_u64(all_total.view_of(), 95u64)
+    out.total_p99_ns = percentile_u64(all_total.view_of(), 99u64)
+    out
+}
+
+/// Sleeps for `ms` milliseconds using a 0-FD `std.sync.WaitFlag`.
+pub fn sleep_ms(ms: u64) {
+    if ms == 0u64 {
+        return
+    }
+    let flag = std.sync.WaitFlag.new()
+    let _ = flag.wait_timeout(ms * 1_000_000u64)
+    flag.close()
+}

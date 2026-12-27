@@ -1,0 +1,3387 @@
+namespace gw.proxy
+
+// ---------------------------------------------------------------------------
+// Candidate B: Sharded SO_REUSEPORT http.Reactor + http.ClientReactorCore
+// bridged via bounded lock-free Channels + explicit Wakers + atomic stop flag.
+// ---------------------------------------------------------------------------
+
+priv enum OutboundCmd {
+    Open {
+        conn: http.ConnId
+        attempt_seq: u64
+        cancelled: std.sync.Shared<std.sync.Atomic<bool>>
+        method: http.Method
+        url: str
+        headers: Vec<(str, str)>
+        body: Vec<u8>
+        timeout: http.ClientTimeout
+    }
+    Read {
+        ticket: http.ReactorTicket
+        max_bytes: u64
+    }
+    CancelAttempt {
+        conn: http.ConnId
+        attempt_seq: u64
+        ticket: Option<http.ReactorTicket>
+    }
+    Close {
+        ticket: http.ReactorTicket
+        abort: bool
+    }
+}
+
+priv enum InboundEvent {
+    Opened {
+        conn: http.ConnId
+        attempt_seq: u64
+        ticket: http.ReactorTicket
+        status: u16
+        headers: http.ClientHeaders
+        has_body: bool
+        declared_content_length: Option<u64> = .None
+    }
+    OpenFailed {
+        conn: http.ConnId
+        attempt_seq: u64
+        ticket: http.ReactorTicket
+        err: http.ClientError
+    }
+    Chunk {
+        conn: http.ConnId
+        attempt_seq: u64
+        ticket: http.ReactorTicket
+        data: Vec<u8>
+        done: bool
+    }
+    ReadFailed {
+        conn: http.ConnId
+        attempt_seq: u64
+        ticket: http.ReactorTicket
+        err: http.ClientError
+    }
+}
+
+@derive(Copy, Eq)
+priv enum OutboundPushResult {
+    Sent
+    Spilled
+    CapExceeded
+    Closed
+}
+
+priv fn ticket_key_raw(slot: u32, gen: u32) -> u64 {
+    (gen.to_u64() << 32u64) | slot.to_u64()
+}
+
+priv fn ticket_key(ticket: http.ReactorTicket) -> u64 {
+    ticket_key_raw(ticket.slot, ticket.gen)
+}
+
+priv fn release_optional_cancel_flag(move flag: Option<std.sync.Shared<std.sync.Atomic<bool>>>) {
+    if move flag is .Some(f) {
+        std.sync.Shared.release<std.sync.Atomic<bool>>(move f)
+    }
+}
+
+priv fn outbound_cmd_release(move cmd: OutboundCmd) {
+    if move cmd is OutboundCmd.Open { cancelled, .. } {
+        std.sync.Shared.release<std.sync.Atomic<bool>>(move cancelled)
+    }
+}
+
+priv fn spill_aborts_new() -> std.sync.Shared<std.sync.Mutex<Vec<(u64, u64)>>> {
+    std.sync.Shared.new<std.sync.Mutex<Vec<(u64, u64)>>>(
+        std.sync.Mutex.new<Vec<(u64, u64)>>([]),
+    )
+}
+
+priv fn spill_aborts_release(move aborts: std.sync.Shared<std.sync.Mutex<Vec<(u64, u64)>>>) {
+    std.sync.Shared.release_mutex<Vec<(u64, u64)>>(move aborts)
+}
+
+priv fn spill_aborts_push(
+    aborts: std.sync.Shared<std.sync.Mutex<Vec<(u64, u64)>>>,
+    conn_raw: u64,
+    attempt_seq: u64,
+    max_entries: u64,
+) {
+    std.sync.Shared.with<std.sync.Mutex<Vec<(u64, u64)>>, ()>(aborts) { m =>
+        std.sync.Mutex.with<Vec<(u64, u64)>, ()>(m) { mut list =>
+            if list.len() < max_entries {
+                list.push((conn_raw, attempt_seq))
+            }
+        }
+    }
+}
+
+priv fn spill_aborts_drain(aborts: std.sync.Shared<std.sync.Mutex<Vec<(u64, u64)>>>) -> Vec<(u64, u64)> {
+    std.sync.Shared.with<std.sync.Mutex<Vec<(u64, u64)>>, Vec<(u64, u64)>>(aborts) { m =>
+        std.sync.Mutex.with<Vec<(u64, u64)>, Vec<(u64, u64)>>(m) { mut list =>
+            std.mem.replace<Vec<(u64, u64)>>(mut list, [])
+        }
+    }
+}
+
+priv fn release_optional_roots(move roots: Option<std.sync.Shared<tls.TrustStore>>) {
+    if move roots is .Some(store) {
+        std.sync.Shared.release<tls.TrustStore>(move store)
+    }
+}
+
+priv fn share_optional_roots(roots: Option<std.sync.Shared<tls.TrustStore>>) -> Option<std.sync.Shared<tls.TrustStore>> {
+    match roots {
+        .Some(store) => .Some(std.sync.Shared.share<tls.TrustStore>(store))
+        .None => .None
+    }
+}
+
+priv fn release_init_result(move res: Result<std.sys.Waker, std.sys.IoError>) {
+    if move res is .Ok(w) {
+        std.sys.Waker.release(move w)
+    }
+}
+
+priv fn send_init_result(
+    ch: std.sync.Channel<Result<std.sys.Waker, std.sys.IoError>>,
+    move res: Result<std.sys.Waker, std.sys.IoError>,
+) {
+    match ch.try_send(move res) {
+        .Ok(()) => ()
+        .Err(err) => match move err {
+            .Full { item } | .Closed { item } => release_init_result(move item)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Outbound task: single-owner ClientReactorCore + linear BodyHandle table
+// ---------------------------------------------------------------------------
+
+priv enum OutboundPhase {
+    Empty
+    Opening {
+        ticket: http.ReactorTicket
+        cancelled: std.sync.Shared<std.sync.Atomic<bool>>
+    }
+    Streaming {
+        ticket: http.ReactorTicket
+        body: http.BodyHandle
+        cancelled: std.sync.Shared<std.sync.Atomic<bool>>
+    }
+}
+
+priv fn outbound_phase_release(
+    move ph: OutboundPhase,
+    mut core: http.ClientReactorCore,
+    now_ns: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    match move ph {
+        OutboundPhase.Empty => ()
+        OutboundPhase.Opening { ticket: _, cancelled } => {
+            std.sync.Shared.release<std.sync.Atomic<bool>>(move cancelled)
+        }
+        OutboundPhase.Streaming { ticket: _, body, cancelled } => {
+            let _ = core.submit_close(move body, true, now_ns)
+            std.sync.Shared.release<std.sync.Atomic<bool>>(move cancelled)
+        }
+    }
+}
+
+@derive(Copy)
+priv struct OutboundMeta {
+    priv conn: http.ConnId
+    priv attempt_seq: u64
+    priv method: http.Method
+}
+
+priv struct OutboundTable {
+    priv metas: Vec<OutboundMeta>
+    priv phases: Vec<OutboundPhase>
+    priv free: Vec<u64>
+    priv ticket_to_idx: Map<u64, u64>
+    priv attempt_to_idx: Map<u64, u64>
+    priv cancelled_attempts: Set<u64>
+}
+
+priv fn outbound_table_new() -> OutboundTable {
+    OutboundTable {
+        metas: [],
+        phases: Vec.new_linear<OutboundPhase>(),
+        free: [],
+        ticket_to_idx: Map.new<u64, u64>(),
+        attempt_to_idx: Map.new<u64, u64>(),
+        cancelled_attempts: Set.new<u64>(),
+    }
+}
+
+priv fn outbound_table_alloc(
+    mut table: OutboundTable,
+    mut core: http.ClientReactorCore,
+    ticket: http.ReactorTicket,
+    meta: OutboundMeta,
+    move cancelled: std.sync.Shared<std.sync.Atomic<bool>>,
+    now_ns: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let idx: u64 = match (try table.free.pop()) {
+        .Ok(slot_idx) => {
+            table.metas[slot_idx] = meta
+            let prev = std.mem.replace<OutboundPhase>(
+                mut table.phases[slot_idx],
+                OutboundPhase.Opening { ticket, cancelled: move cancelled },
+            )
+            outbound_phase_release(move prev, mut core, now_ns)
+            slot_idx
+        }
+        .Err(_) => {
+            let next_i = table.metas.len()
+            table.metas.push(meta)
+            table.phases.push_linear(OutboundPhase.Opening { ticket, cancelled: move cancelled })
+            next_i
+        }
+    }
+    let _ = table.ticket_to_idx.put(ticket_key(ticket), idx)
+    let _ = table.attempt_to_idx.put(meta.attempt_seq, idx)
+}
+
+priv fn outbound_table_take_phase(mut table: OutboundTable, idx: u64) -> OutboundPhase from {} {
+    std.mem.replace<OutboundPhase>(mut table.phases[idx], OutboundPhase.Empty)
+}
+
+priv fn outbound_table_put_phase(
+    mut table: OutboundTable,
+    mut core: http.ClientReactorCore,
+    idx: u64,
+    move next: OutboundPhase,
+    now_ns: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let prev = std.mem.replace<OutboundPhase>(mut table.phases[idx], move next)
+    outbound_phase_release(move prev, mut core, now_ns)
+}
+
+priv fn outbound_table_cancel_attempt(
+    mut table: OutboundTable,
+    mut core: http.ClientReactorCore,
+    attempt_seq: u64,
+    ticket_opt: Option<http.ReactorTicket>,
+    now_ns: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    if attempt_seq > 0u64 {
+        if table.attempt_to_idx.remove(attempt_seq) is .Some(idx) {
+            let phase = outbound_table_take_phase(mut table, idx)
+            match move phase {
+                OutboundPhase.Empty => ()
+                OutboundPhase.Opening { ticket: tk, cancelled } => {
+                    let _ = table.ticket_to_idx.remove(ticket_key(tk))
+                    let _ = core.submit_cancel(tk, now_ns)
+                    std.sync.Shared.release<std.sync.Atomic<bool>>(move cancelled)
+                    table.free.push(idx)
+                }
+                OutboundPhase.Streaming { ticket: tk, body, cancelled } => {
+                    let _ = table.ticket_to_idx.remove(ticket_key(tk))
+                    let _ = core.submit_close(move body, true, now_ns)
+                    std.sync.Shared.release<std.sync.Atomic<bool>>(move cancelled)
+                    table.free.push(idx)
+                }
+            }
+            return
+        }
+    }
+    if ticket_opt is .Some(tk) {
+        let tkey = ticket_key(tk)
+        if table.ticket_to_idx.remove(tkey) is .Some(idx) {
+            let meta = table.metas[idx]
+            let _ = table.attempt_to_idx.remove(meta.attempt_seq)
+            let phase = outbound_table_take_phase(mut table, idx)
+            match move phase {
+                OutboundPhase.Empty => ()
+                OutboundPhase.Opening { ticket: ot, cancelled } => {
+                    let _ = core.submit_cancel(ot, now_ns)
+                    std.sync.Shared.release<std.sync.Atomic<bool>>(move cancelled)
+                    table.free.push(idx)
+                }
+                OutboundPhase.Streaming { ticket: _, body, cancelled } => {
+                    let _ = core.submit_close(move body, true, now_ns)
+                    std.sync.Shared.release<std.sync.Atomic<bool>>(move cancelled)
+                    table.free.push(idx)
+                }
+            }
+        } else {
+            let _ = core.submit_cancel(tk, now_ns)
+        }
+        return
+    }
+    if attempt_seq > 0u64 {
+        if table.cancelled_attempts.len() >= DEFAULT_MAX_SPILL_ITEMS * 4u64 {
+            table.cancelled_attempts.clear()
+        }
+        let _ = table.cancelled_attempts.insert(attempt_seq)
+    }
+}
+
+/// Out-of-band atomic cancel sweep independent of command channel or 4,096-slot spill capacity:
+/// tears down every active attempt (Opening, WaitingHead, AND Streaming/BodyIdle) whose per-attempt
+/// `CancelToken` has been flagged cancelled by the inbound reactor.
+priv fn outbound_table_sweep_cancelled(
+    mut table: OutboundTable,
+    mut core: http.ClientReactorCore,
+    now_ns: u64,
+) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let swept: u64 = 0u64
+    let n = table.phases.len_linear()
+    for idx in 0u64..n {
+        let phase = outbound_table_take_phase(mut table, idx)
+        match move phase {
+            OutboundPhase.Empty => ()
+            OutboundPhase.Opening { ticket: tk, cancelled } => {
+                if shard_stop_is_set(cancelled) {
+                    let meta = table.metas[idx]
+                    let _ = table.ticket_to_idx.remove(ticket_key(tk))
+                    let _ = table.attempt_to_idx.remove(meta.attempt_seq)
+                    let _ = core.submit_cancel(tk, now_ns)
+                    std.sync.Shared.release<std.sync.Atomic<bool>>(move cancelled)
+                    table.free.push(idx)
+                    swept += 1u64
+                } else {
+                    outbound_table_put_phase(
+                        mut table,
+                        mut core,
+                        idx,
+                        OutboundPhase.Opening { ticket: tk, cancelled: move cancelled },
+                        now_ns,
+                    )
+                }
+            }
+            OutboundPhase.Streaming { ticket: tk, body, cancelled } => {
+                if shard_stop_is_set(cancelled) {
+                    let meta = table.metas[idx]
+                    let _ = table.ticket_to_idx.remove(ticket_key(tk))
+                    let _ = table.attempt_to_idx.remove(meta.attempt_seq)
+                    let _ = core.submit_close(move body, true, now_ns)
+                    std.sync.Shared.release<std.sync.Atomic<bool>>(move cancelled)
+                    table.free.push(idx)
+                    swept += 1u64
+                } else {
+                    outbound_table_put_phase(
+                        mut table,
+                        mut core,
+                        idx,
+                        OutboundPhase.Streaming { ticket: tk, body: move body, cancelled: move cancelled },
+                        now_ns,
+                    )
+                }
+            }
+        }
+    }
+    swept
+}
+
+priv fn outbound_table_close_all(
+    move table: OutboundTable,
+    mut core: http.ClientReactorCore,
+    now_ns: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let OutboundTable {
+        metas: _,
+        phases,
+        free: _,
+        ticket_to_idx: _,
+        attempt_to_idx: _,
+        cancelled_attempts: _,
+    } = move table
+    for ph in move phases {
+        outbound_phase_release(move ph, mut core, now_ns)
+    }
+}
+
+priv fn outbound_flush_outbox(
+    ch: std.sync.Channel<InboundEvent>,
+    mut outbox: Vec<InboundEvent>,
+    mut sent_any: bool,
+) -> bool {
+    if outbox.len() == 0u64 {
+        return true
+    }
+    let old = std.mem.replace<Vec<InboundEvent>>(mut outbox, [])
+    let blocked: bool = false
+    let closed: bool = false
+    for ev in move old {
+        if closed {
+            ()
+        } else if blocked {
+            outbox.push(move ev)
+        } else {
+            match ch.try_send(move ev) {
+                .Ok(()) => { sent_any = true }
+                .Err(err) => match move err {
+                    .Full { item } => {
+                        blocked = true
+                        outbox.push(move item)
+                    }
+                    .Closed { item: _ } => {
+                        closed = true
+                    }
+                }
+            }
+        }
+    }
+    !closed
+}
+
+priv fn outbound_push_event_capped(
+    ch: std.sync.Channel<InboundEvent>,
+    mut outbox: Vec<InboundEvent>,
+    move event: InboundEvent,
+    metrics: Metrics,
+    max_spill: u64,
+    mut sent_any: bool,
+) -> OutboundPushResult {
+    if outbox.len() == 0u64 {
+        match ch.try_send(move event) {
+            .Ok(()) => {
+                sent_any = true
+                OutboundPushResult.Sent
+            }
+            .Err(err) => match move err {
+                .Full { item } => {
+                    metrics.on_channel_spill()
+                    if max_spill == 0u64 {
+                        OutboundPushResult.CapExceeded
+                    } else {
+                        outbox.push(move item)
+                        OutboundPushResult.Spilled
+                    }
+                }
+                .Closed { item: _ } => OutboundPushResult.Closed
+            }
+        }
+    } else {
+        if outbox.len() >= max_spill {
+            if !outbound_flush_outbox(ch, mut outbox, mut sent_any) {
+                return OutboundPushResult.Closed
+            }
+        }
+        if outbox.len() == 0u64 {
+            match ch.try_send(move event) {
+                .Ok(()) => {
+                    sent_any = true
+                    OutboundPushResult.Sent
+                }
+                .Err(err) => match move err {
+                    .Full { item } => {
+                        metrics.on_channel_spill()
+                        if max_spill == 0u64 {
+                            OutboundPushResult.CapExceeded
+                        } else {
+                            outbox.push(move item)
+                            OutboundPushResult.Spilled
+                        }
+                    }
+                    .Closed { item: _ } => OutboundPushResult.Closed
+                }
+            }
+        } else if outbox.len() < max_spill {
+            outbox.push(move event)
+            OutboundPushResult.Spilled
+        } else {
+            metrics.on_channel_spill()
+            OutboundPushResult.CapExceeded
+        }
+    }
+}
+
+priv fn has_http_representation(status: u16) -> bool {
+    status >= 200u16 && status != 204u16 && status != 205u16 && status != 304u16
+}
+
+priv fn is_https_url(url: str) -> bool {
+    let b: [u8] = url
+    if b.len() < 8u64 {
+        return false
+    }
+    (b[0] == 104u8 || b[0] == 72u8)
+        && (b[1] == 116u8 || b[1] == 84u8)
+        && (b[2] == 116u8 || b[2] == 84u8)
+        && (b[3] == 112u8 || b[3] == 80u8)
+        && (b[4] == 115u8 || b[4] == 83u8)
+        && b[5] == 58u8
+        && b[6] == 47u8
+        && b[7] == 47u8
+}
+
+priv fn outbound_resolve_roots_for_url(
+    mut cached_roots: Option<std.sync.Shared<tls.TrustStore>>,
+    method: http.Method,
+    url: str,
+) -> Option<tls.TrustStore> needs { std.sys.TlsRoots } fails { http.ClientError } {
+    if !is_https_url(url) {
+        return .None
+    }
+    if cached_roots is .Some(shared) {
+        let cloned = std.sync.Shared.with<tls.TrustStore, tls.TrustStore>(shared) { store => store.clone() }
+        return .Some(move cloned)
+    }
+    let loaded: tls.TrustStore = try {
+        tls.TrustStore.system()?
+    } catch {
+        err => fail http.ClientError.Request {
+            method,
+            url: url.clone(),
+            kind: http.RequestError.Tls {
+                kind: http.TlsErrorKind.Handshake,
+                detail: std.text.show(err),
+            },
+        }
+    }
+    let cloned = loaded.clone()
+    let prev = std.mem.replace<Option<std.sync.Shared<tls.TrustStore>>>(
+        mut cached_roots,
+        .Some(std.sync.Shared.new<tls.TrustStore>(move loaded)),
+    )
+    release_optional_roots(move prev)
+    .Some(move cloned)
+}
+
+priv fn outbound_build_client_request(
+    method: http.Method,
+    url: str,
+    headers: Vec<(str, str)>,
+    body: Vec<u8>,
+    timeout: http.ClientTimeout,
+) -> http.ClientRequest {
+    let req = http.ClientRequest.new(method, url).with_timeout(timeout)
+    for i in 0u64..headers.len() {
+        let name = headers[i].0
+        let val = headers[i].1
+        if (try req.with_header(name, val)) is .Ok(u2) {
+            req = move u2
+        } else {
+            req = http.ClientRequest.new(method, url).with_timeout(timeout)
+            break
+        }
+    }
+    if body.len() > 0u64 {
+        req = req.with_bytes_body(body.clone())
+    }
+    move req
+}
+
+priv fn outbound_handle_reactor_event(
+    move ev: http.ReactorEvent,
+    mut core: http.ClientReactorCore,
+    mut table: OutboundTable,
+    metrics: Metrics,
+    ev_ch: std.sync.Channel<InboundEvent>,
+    mut outbox: Vec<InboundEvent>,
+    spill_aborts: std.sync.Shared<std.sync.Mutex<Vec<(u64, u64)>>>,
+    max_spill_aborts: u64,
+    dispatch_ns: u64,
+    mut sent_any: bool,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    match move ev {
+        http.ReactorEvent.Opened { slot: eslot, gen: egen, response } => {
+            let tkey = ticket_key_raw(eslot, egen)
+            let ticket = http.ReactorTicket { slot: eslot, gen: egen }
+            let (status, headers, body) = http.OpenedResponse.into_parts(move response)
+            let raw_cl = parse_valid_content_length(headers)
+            strip_hop_by_hop_headers(mut headers)
+            let .Some(idx) = table.ticket_to_idx.get_cloned(tkey) else {
+                let _ = core.submit_close(move body, true, dispatch_ns)
+                return true
+            }
+            let meta = table.metas[idx]
+            let prev_phase = outbound_table_take_phase(mut table, idx)
+            let (already_cancelled, cancel_opt): (bool, Option<std.sync.Shared<std.sync.Atomic<bool>>>) = match move prev_phase {
+                OutboundPhase.Opening { ticket: _, cancelled } => {
+                    let is_can = shard_stop_is_set(cancelled)
+                    (is_can, .Some(move cancelled))
+                }
+                OutboundPhase.Streaming { ticket: _, body: old_b, cancelled } => {
+                    let _ = core.submit_close(move old_b, true, dispatch_ns)
+                    let is_can = shard_stop_is_set(cancelled)
+                    (is_can, .Some(move cancelled))
+                }
+                OutboundPhase.Empty => (false, .None)
+            }
+            if already_cancelled {
+                let _ = table.ticket_to_idx.remove(tkey)
+                let _ = table.attempt_to_idx.remove(meta.attempt_seq)
+                let _ = core.submit_close(move body, true, dispatch_ns)
+                release_optional_cancel_flag(move cancel_opt)
+                table.free.push(idx)
+                return true
+            }
+            let has_body = has_http_representation(status) && !(meta.method is http.Method.Head)
+            let declared_cl: Option<u64> = if meta.method is http.Method.Head && has_http_representation(status) {
+                raw_cl
+            } else {
+                .None
+            }
+            if !has_body {
+                let _ = table.ticket_to_idx.remove(tkey)
+                let _ = table.attempt_to_idx.remove(meta.attempt_seq)
+                let _ = core.submit_close(move body, false, dispatch_ns)
+                release_optional_cancel_flag(move cancel_opt)
+                table.free.push(idx)
+                match outbound_push_event_capped(
+                    ev_ch,
+                    mut outbox,
+                    InboundEvent.Opened {
+                        conn: meta.conn,
+                        attempt_seq: meta.attempt_seq,
+                        ticket,
+                        status,
+                        headers: move headers,
+                        has_body: false,
+                        declared_content_length: declared_cl,
+                    },
+                    metrics,
+                    DEFAULT_MAX_SPILL_ITEMS,
+                    mut sent_any,
+                ) {
+                    .Sent | .Spilled => true
+                    .CapExceeded => {
+                        spill_aborts_push(spill_aborts, meta.conn.raw(), meta.attempt_seq, max_spill_aborts)
+                        sent_any = true
+                        true
+                    }
+                    .Closed => false
+                }
+            } else {
+                // Head-before-body accounting: never issue speculative body reads before inbound
+                // reserves and commits the filtered response head within per_stream_cap & GlobalQueueBudget.
+                let live_cancel = match move cancel_opt {
+                    .Some(f) => move f
+                    .None => std.sync.Shared.new<std.sync.Atomic<bool>>(std.sync.Atomic.new<bool>(false))
+                }
+                outbound_table_put_phase(
+                    mut table,
+                    mut core,
+                    idx,
+                    OutboundPhase.Streaming { ticket, body, cancelled: move live_cancel },
+                    dispatch_ns,
+                )
+                match outbound_push_event_capped(
+                    ev_ch,
+                    mut outbox,
+                    InboundEvent.Opened {
+                        conn: meta.conn,
+                        attempt_seq: meta.attempt_seq,
+                        ticket,
+                        status,
+                        headers: move headers,
+                        has_body: true,
+                        declared_content_length: .None,
+                    },
+                    metrics,
+                    DEFAULT_MAX_SPILL_ITEMS,
+                    mut sent_any,
+                ) {
+                    .Sent | .Spilled => true
+                    .CapExceeded => {
+                        outbound_table_cancel_attempt(mut table, mut core, meta.attempt_seq, .Some(ticket), dispatch_ns)
+                        spill_aborts_push(spill_aborts, meta.conn.raw(), meta.attempt_seq, max_spill_aborts)
+                        sent_any = true
+                        true
+                    }
+                    .Closed => false
+                }
+            }
+        }
+        http.ReactorEvent.OpenFailed { slot: eslot, gen: egen, err, retryable_stale: _ } => {
+            let tkey = ticket_key_raw(eslot, egen)
+            let ticket = http.ReactorTicket { slot: eslot, gen: egen }
+            if table.ticket_to_idx.remove(tkey) is .Some(idx) {
+                let meta = table.metas[idx]
+                let _ = table.attempt_to_idx.remove(meta.attempt_seq)
+                outbound_table_put_phase(mut table, mut core, idx, OutboundPhase.Empty, dispatch_ns)
+                table.free.push(idx)
+                return match outbound_push_event_capped(
+                    ev_ch,
+                    mut outbox,
+                    InboundEvent.OpenFailed {
+                        conn: meta.conn,
+                        attempt_seq: meta.attempt_seq,
+                        ticket,
+                        err: move err,
+                    },
+                    metrics,
+                    DEFAULT_MAX_SPILL_ITEMS,
+                    mut sent_any,
+                ) {
+                    .Sent | .Spilled => true
+                    .CapExceeded => {
+                        spill_aborts_push(spill_aborts, meta.conn.raw(), meta.attempt_seq, max_spill_aborts)
+                        sent_any = true
+                        true
+                    }
+                    .Closed => false
+                }
+            }
+            true
+        }
+        http.ReactorEvent.ReadDone { slot: eslot, gen: egen, chunk } => {
+            let tkey = ticket_key_raw(eslot, egen)
+            let ticket = http.ReactorTicket { slot: eslot, gen: egen }
+            let .Some(idx) = table.ticket_to_idx.get_cloned(tkey) else { return true }
+            let meta = table.metas[idx]
+            let http.ClientBodyChunk { data, done } = move chunk
+            if done {
+                let _ = table.ticket_to_idx.remove(tkey)
+                let _ = table.attempt_to_idx.remove(meta.attempt_seq)
+                let ph = outbound_table_take_phase(mut table, idx)
+                match move ph {
+                    OutboundPhase.Streaming { ticket: _, body, cancelled } => {
+                        let _ = core.submit_close(move body, false, dispatch_ns)
+                        std.sync.Shared.release<std.sync.Atomic<bool>>(move cancelled)
+                    }
+                    OutboundPhase.Opening { ticket: _, cancelled } => {
+                        std.sync.Shared.release<std.sync.Atomic<bool>>(move cancelled)
+                    }
+                    OutboundPhase.Empty => ()
+                }
+                table.free.push(idx)
+            }
+            match outbound_push_event_capped(
+                ev_ch,
+                mut outbox,
+                InboundEvent.Chunk {
+                    conn: meta.conn,
+                    attempt_seq: meta.attempt_seq,
+                    ticket,
+                    data: move data,
+                    done,
+                },
+                metrics,
+                DEFAULT_MAX_SPILL_ITEMS,
+                mut sent_any,
+            ) {
+                .Sent | .Spilled => true
+                .CapExceeded => {
+                    if !done {
+                        outbound_table_cancel_attempt(mut table, mut core, meta.attempt_seq, .Some(ticket), dispatch_ns)
+                    }
+                    spill_aborts_push(spill_aborts, meta.conn.raw(), meta.attempt_seq, max_spill_aborts)
+                    sent_any = true
+                    true
+                }
+                .Closed => false
+            }
+        }
+        http.ReactorEvent.ReadFailed { slot: eslot, gen: egen, err } => {
+            let tkey = ticket_key_raw(eslot, egen)
+            let ticket = http.ReactorTicket { slot: eslot, gen: egen }
+            if table.ticket_to_idx.remove(tkey) is .Some(idx) {
+                let meta = table.metas[idx]
+                let _ = table.attempt_to_idx.remove(meta.attempt_seq)
+                let ph = outbound_table_take_phase(mut table, idx)
+                outbound_phase_release(move ph, mut core, dispatch_ns)
+                table.free.push(idx)
+                return match outbound_push_event_capped(
+                    ev_ch,
+                    mut outbox,
+                    InboundEvent.ReadFailed {
+                        conn: meta.conn,
+                        attempt_seq: meta.attempt_seq,
+                        ticket,
+                        err: move err,
+                    },
+                    metrics,
+                    DEFAULT_MAX_SPILL_ITEMS,
+                    mut sent_any,
+                ) {
+                    .Sent | .Spilled => true
+                    .CapExceeded => {
+                        spill_aborts_push(spill_aborts, meta.conn.raw(), meta.attempt_seq, max_spill_aborts)
+                        sent_any = true
+                        true
+                    }
+                    .Closed => false
+                }
+            }
+            true
+        }
+        http.ReactorEvent.Closed { .. } => true
+    }
+}
+
+priv fn shard_stop_is_set(flag: std.sync.Shared<std.sync.Atomic<bool>>) -> bool {
+    std.sync.Shared.with<std.sync.Atomic<bool>, bool>(flag) { a => a.load(std.sync.Ordering.Acquire) }
+}
+
+priv fn shard_stop_signal(flag: std.sync.Shared<std.sync.Atomic<bool>>) {
+    std.sync.Shared.with<std.sync.Atomic<bool>, ()>(flag) { a => a.store(true, std.sync.Ordering.Release) }
+}
+
+priv fn cancel_sweep_take(flag: std.sync.Shared<std.sync.Atomic<bool>>) -> bool {
+    std.sync.Shared.with<std.sync.Atomic<bool>, bool>(flag) { a =>
+        a.swap(false, std.sync.Ordering.AcqRel)
+    }
+}
+
+priv fn run_outbound_loop(
+    config: TransportConfig,
+    metrics: Metrics,
+    handle: Handle,
+    shard_stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    cancel_sweep_needed: std.sync.Shared<std.sync.Atomic<bool>>,
+    spill_aborts: std.sync.Shared<std.sync.Mutex<Vec<(u64, u64)>>>,
+    cmd_ch: std.sync.Channel<OutboundCmd>,
+    ev_ch: std.sync.Channel<InboundEvent>,
+    out_init_ch: std.sync.Channel<Result<std.sys.Waker, std.sys.IoError>>,
+    in_init_ch: std.sync.Channel<Result<std.sys.Waker, std.sys.IoError>>,
+    move initial_roots: Option<std.sync.Shared<tls.TrustStore>>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { std.sys.IoError } {
+    let cached_roots: Option<std.sync.Shared<tls.TrustStore>> = move initial_roots
+    defer release_optional_roots(move cached_roots)
+    let max_spill_aborts = config.max_conns_per_shard + 256u64
+
+    let sent_out_init: bool = false
+    defer {
+        if !sent_out_init {
+            send_init_result(
+                out_init_ch,
+                Result<std.sys.Waker, std.sys.IoError>.Err(
+                    std.sys.io(std.sys.IoKind.Invalid, "outbound shard exited before completing handshake"),
+                ),
+            )
+        }
+        shard_stop_signal(shard_stop)
+    }
+
+    let client_cfg = config.to_client_reactor_config()
+    let core = match (try http.ClientReactorCore.open(client_cfg)) {
+        .Ok(c) => move c
+        .Err(err) => {
+            sent_out_init = true
+            send_init_result(
+                out_init_ch,
+                Result<std.sys.Waker, std.sys.IoError>.Err(std.sys.IoError { kind: err.kind, path: err.path.clone() }),
+            )
+            fail err
+        }
+    }
+    let out_waker = match (try core.waker(std.sys.WAKE_TOKEN)) {
+        .Ok(w) => move w
+        .Err(err) => {
+            sent_out_init = true
+            send_init_result(
+                out_init_ch,
+                Result<std.sys.Waker, std.sys.IoError>.Err(std.sys.IoError { kind: err.kind, path: err.path.clone() }),
+            )
+            core.shutdown()
+            fail err
+        }
+    }
+    sent_out_init = true
+    send_init_result(out_init_ch, Result<std.sys.Waker, std.sys.IoError>.Ok(out_waker.share()))
+    std.sys.Waker.release(move out_waker)
+
+    let in_waker = match (try in_init_ch.recv()) {
+        .Ok(.Ok(w)) => move w
+        .Ok(.Err(_)) | .Err(_) => {
+            core.shutdown()
+            return
+        }
+    }
+    defer {
+        shard_stop_signal(shard_stop)
+        in_waker.wake()
+        std.sys.Waker.release(move in_waker)
+    }
+
+    let table = outbound_table_new()
+    let outbox: Vec<InboundEvent> = []
+    let running: bool = true
+    let loop_err: Option<std.sys.IoError> = .None
+
+    while running {
+        if shard_stop_is_set(shard_stop) || handle.is_stopping() {
+            break
+        }
+        let now_ns = std.sys.Clock.now()
+        let sent_any: bool = false
+
+        // 0. Always sweep out-of-band atomic cancellations first, independent of command spill.
+        if cancel_sweep_take(cancel_sweep_needed) {
+            let _ = outbound_table_sweep_cancelled(mut table, mut core, now_ns)
+        }
+
+        // 1. Flush any previously spilled outbound->inbound events first.
+        if !outbound_flush_outbox(ev_ch, mut outbox, mut sent_any) {
+            running = false
+            break
+        }
+
+        // 2. Drain inbound->outbound commands (bounded by spill cap so outbox cannot grow unbounded).
+        while running && outbox.len() < DEFAULT_MAX_SPILL_ITEMS {
+            if shard_stop_is_set(shard_stop) {
+                running = false
+                break
+            }
+            match cmd_ch.try_recv() {
+                .Ok(cmd) => match move cmd {
+                    OutboundCmd.Open { conn, attempt_seq, cancelled, method, url, headers, body, timeout } => {
+                        let already_cancelled = shard_stop_is_set(cancelled)
+                        if already_cancelled || table.cancelled_attempts.remove(attempt_seq) {
+                            std.sync.Shared.release<std.sync.Atomic<bool>>(move cancelled)
+                            continue
+                        }
+                        let req = outbound_build_client_request(method, url, headers, body, timeout)
+                        let prep_res: Result<http.PreparedOpen, http.ClientError> = try {
+                            let roots_opt = outbound_resolve_roots_for_url(mut cached_roots, method, url)?
+                            Result.Ok(client_cfg.resolve_request(move req, move roots_opt)?)
+                        } catch {
+                            err => Result.Err(err)
+                        }
+                        match move prep_res {
+                            .Ok(prep) => {
+                                let ticket = core.submit_open(move prep, now_ns)
+                                if ticket.gen == 0u32 {
+                                    std.sync.Shared.release<std.sync.Atomic<bool>>(move cancelled)
+                                    // Synchronous open failure (slot/policy refusal): extract the
+                                    // zero-gen failure while preserving EVERY unrelated completion!
+                                    let sync_err: Option<http.ClientError> = .None
+                                    let sync_evs = core.take_events()
+                                    for ev in move sync_evs {
+                                        match move ev {
+                                            http.ReactorEvent.OpenFailed { slot: 0u32, gen: 0u32, err, retryable_stale: _ } if sync_err is .None => {
+                                                sync_err = .Some(move err)
+                                            }
+                                            other => {
+                                                if !outbound_handle_reactor_event(
+                                                    move other,
+                                                    mut core,
+                                                    mut table,
+                                                    metrics,
+                                                    ev_ch,
+                                                    mut outbox,
+                                                    spill_aborts,
+                                                    max_spill_aborts,
+                                                    now_ns,
+                                                    mut sent_any,
+                                                ) {
+                                                    running = false
+                                                }
+                                            }
+                                        }
+                                    }
+                                    let final_err = sync_err ?? http.ClientError.Request {
+                                        method,
+                                        url: "",
+                                        kind: http.RequestError.Connect { detail: "client reactor open rejected" },
+                                    }
+                                    match outbound_push_event_capped(
+                                        ev_ch,
+                                        mut outbox,
+                                        InboundEvent.OpenFailed { conn, attempt_seq, ticket, err: move final_err },
+                                        metrics,
+                                        DEFAULT_MAX_SPILL_ITEMS,
+                                        mut sent_any,
+                                    ) {
+                                        .Sent | .Spilled => ()
+                                        .CapExceeded => {
+                                            spill_aborts_push(spill_aborts, conn.raw(), attempt_seq, max_spill_aborts)
+                                            sent_any = true
+                                        }
+                                        .Closed => { running = false }
+                                    }
+                                } else {
+                                    let meta = OutboundMeta { conn, attempt_seq, method }
+                                    outbound_table_alloc(mut table, mut core, ticket, meta, move cancelled, now_ns)
+                                }
+                            }
+                            .Err(err) => {
+                                std.sync.Shared.release<std.sync.Atomic<bool>>(move cancelled)
+                                match outbound_push_event_capped(
+                                    ev_ch,
+                                    mut outbox,
+                                    InboundEvent.OpenFailed {
+                                        conn,
+                                        attempt_seq,
+                                        ticket: http.ReactorTicket { slot: 0u32, gen: 0u32 },
+                                        err: move err,
+                                    },
+                                    metrics,
+                                    DEFAULT_MAX_SPILL_ITEMS,
+                                    mut sent_any,
+                                ) {
+                                    .Sent | .Spilled => ()
+                                    .CapExceeded => {
+                                        spill_aborts_push(spill_aborts, conn.raw(), attempt_seq, max_spill_aborts)
+                                        sent_any = true
+                                    }
+                                    .Closed => { running = false }
+                                }
+                            }
+                        }
+                    }
+                    OutboundCmd.Read { ticket, max_bytes } => {
+                        let tkey = ticket_key(ticket)
+                        if table.ticket_to_idx.get_cloned(tkey) is .Some(idx) {
+                            let phase = outbound_table_take_phase(mut table, idx)
+                            match move phase {
+                                OutboundPhase.Streaming { ticket: tk, body, cancelled } => {
+                                    if shard_stop_is_set(cancelled) {
+                                        let meta = table.metas[idx]
+                                        let _ = table.ticket_to_idx.remove(tkey)
+                                        let _ = table.attempt_to_idx.remove(meta.attempt_seq)
+                                        let _ = core.submit_close(move body, true, now_ns)
+                                        std.sync.Shared.release<std.sync.Atomic<bool>>(move cancelled)
+                                        table.free.push(idx)
+                                    } else if tk == ticket {
+                                        let read_res = core.submit_read(body, max_bytes, now_ns)
+                                        match read_res {
+                                            .Ok(()) => {
+                                                outbound_table_put_phase(
+                                                    mut table,
+                                                    mut core,
+                                                    idx,
+                                                    OutboundPhase.Streaming {
+                                                        ticket: tk,
+                                                        body,
+                                                        cancelled: move cancelled,
+                                                    },
+                                                    now_ns,
+                                                )
+                                            }
+                                            .Err(err) => {
+                                                let _ = table.ticket_to_idx.remove(tkey)
+                                                let meta = table.metas[idx]
+                                                let _ = table.attempt_to_idx.remove(meta.attempt_seq)
+                                                let _ = core.submit_close(move body, true, now_ns)
+                                                std.sync.Shared.release<std.sync.Atomic<bool>>(move cancelled)
+                                                table.free.push(idx)
+                                                match outbound_push_event_capped(
+                                                    ev_ch,
+                                                    mut outbox,
+                                                    InboundEvent.ReadFailed {
+                                                        conn: meta.conn,
+                                                        attempt_seq: meta.attempt_seq,
+                                                        ticket: tk,
+                                                        err: move err,
+                                                    },
+                                                    metrics,
+                                                    DEFAULT_MAX_SPILL_ITEMS,
+                                                    mut sent_any,
+                                                ) {
+                                                    .Sent | .Spilled => ()
+                                                    .CapExceeded => {
+                                                        spill_aborts_push(spill_aborts, meta.conn.raw(), meta.attempt_seq, max_spill_aborts)
+                                                        sent_any = true
+                                                    }
+                                                    .Closed => { running = false }
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        outbound_table_put_phase(
+                                            mut table,
+                                            mut core,
+                                            idx,
+                                            OutboundPhase.Streaming {
+                                                ticket: tk,
+                                                body,
+                                                cancelled: move cancelled,
+                                            },
+                                            now_ns,
+                                        )
+                                    }
+                                }
+                                other => outbound_table_put_phase(mut table, mut core, idx, move other, now_ns)
+                            }
+                        }
+                    }
+                    OutboundCmd.CancelAttempt { conn: _, attempt_seq, ticket } => {
+                        outbound_table_cancel_attempt(mut table, mut core, attempt_seq, ticket, now_ns)
+                    }
+                    OutboundCmd.Close { ticket, abort } => {
+                        let tkey = ticket_key(ticket)
+                        if table.ticket_to_idx.remove(tkey) is .Some(idx) {
+                            let meta = table.metas[idx]
+                            let _ = table.attempt_to_idx.remove(meta.attempt_seq)
+                            let phase = outbound_table_take_phase(mut table, idx)
+                            match move phase {
+                                OutboundPhase.Empty => ()
+                                OutboundPhase.Opening { ticket: tk, cancelled } => {
+                                    let _ = core.submit_cancel(tk, now_ns)
+                                    std.sync.Shared.release<std.sync.Atomic<bool>>(move cancelled)
+                                    table.free.push(idx)
+                                }
+                                OutboundPhase.Streaming { ticket: _, body, cancelled } => {
+                                    let _ = core.submit_close(move body, abort, now_ns)
+                                    std.sync.Shared.release<std.sync.Atomic<bool>>(move cancelled)
+                                    table.free.push(idx)
+                                }
+                            }
+                        }
+                    }
+                }
+                .Err(std.sync.TryRecvError.Empty) => break
+                .Err(std.sync.TryRecvError.Closed) => {
+                    running = false
+                    break
+                }
+            }
+        }
+        if !running || shard_stop_is_set(shard_stop) {
+            break
+        }
+
+        // 2b. Re-sweep any atomic cancellations toggled while draining commands.
+        if cancel_sweep_take(cancel_sweep_needed) {
+            let _ = outbound_table_sweep_cancelled(mut table, mut core, std.sys.Clock.now())
+        }
+
+        // 3. Dispatch socket/timer readiness and drain all completion events.
+        let dispatch_ns = std.sys.Clock.now()
+        core.dispatch_ready(dispatch_ns)
+        while running && core.has_events() {
+            let events = core.take_events()
+            for ev in move events {
+                if !outbound_handle_reactor_event(
+                    move ev,
+                    mut core,
+                    mut table,
+                    metrics,
+                    ev_ch,
+                    mut outbox,
+                    spill_aborts,
+                    max_spill_aborts,
+                    dispatch_ns,
+                    mut sent_any,
+                ) {
+                    running = false
+                }
+            }
+        }
+
+        if cancel_sweep_take(cancel_sweep_needed) {
+            let _ = outbound_table_sweep_cancelled(mut table, mut core, std.sys.Clock.now())
+        }
+
+        // 4. Coalesced single wakeup to inbound reactor if any events were pushed.
+        if sent_any {
+            in_waker.wake()
+        }
+        if !running || shard_stop_is_set(shard_stop) || handle.is_stopping() {
+            break
+        }
+
+        // 5. Block on outbound Poller until socket readiness, timer expiry, or inbound Waker.
+        if core.has_events() || shard_stop_is_set(cancel_sweep_needed) {
+            continue
+        }
+        let wait_ns: Option<u64> = if outbox.len() > 0u64 {
+            in_waker.wake()
+            .Some(100_000u64)
+        } else {
+            let cur_ns = std.sys.Clock.now()
+            let max_slice = 50_000_000u64
+            match core.next_deadline_ns() {
+                .Some(due) => {
+                    let rem = if due <= cur_ns { 100_000u64 } else { due - cur_ns }
+                    .Some(if rem < max_slice { rem } else { max_slice })
+                }
+                .None => .Some(max_slice)
+            }
+        }
+        match (try core.wait_poll(wait_ns)) {
+            .Ok(_) => ()
+            .Err(err) => {
+                loop_err = .Some(err)
+                break
+            }
+        }
+    }
+
+    outbox.clear()
+    metrics.add_upstream_pool_stats(core.dials(), core.reuses())
+    outbound_table_close_all(move table, mut core, std.sys.Clock.now())
+    core.shutdown()
+    if loop_err is .Some(err) {
+        fail err
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Inbound task: http.Reactor + deferred WorkerLane bridge + exact GlobalQueueBudget
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv enum InboundPhase {
+    WaitingHead
+    WaitingHeadBudget
+    ApplyingHead
+    CommittingHead
+    Streaming
+    WaitingReplyBudget
+    ApplyingReply
+    FlushingReply
+}
+
+priv struct InboundStream {
+    priv conn: http.ConnId
+    priv attempt_seq: u64
+    priv cancel_slot: Option<u64> = .None
+    priv ticket: Option<http.ReactorTicket>
+    priv method: http.Method
+    priv request_target: str
+    priv headers: Vec<(str, str)>
+    priv body_bytes: Vec<u8>
+    priv plan: RoutePlan
+    priv guard: AttemptGuard
+    priv lease: StreamQueueLease
+    priv phase: InboundPhase
+    priv response_status: u16 = 0u16
+    priv pending_head: Option<http.ResponseHead> = .None
+    priv pending_head_bytes: u64 = 0u64
+    priv pending_reply: Option<http.Response> = .None
+    priv pending_reply_bytes: u64 = 0u64
+    priv reply_succeeded: bool = false
+    priv last_observed_queued: u64 = 0u64
+    priv read_in_flight: bool = false
+    priv upstream_eof: bool = false
+    priv abort_downstream: bool = false
+    priv in_pump: bool = false
+    priv pending_chunks: Vec<Vec<u8>> = []
+}
+
+priv struct InboundNetBudgetState {
+    priv budget: GlobalQueueBudget
+    priv per_stream_cap: u64
+    priv last_recv_fd: Option<i32> = .None
+    priv tracked_fds: Set<i32>
+    priv untracked_reserved: Map<i32, u64>
+}
+
+priv struct InboundNetBudget {
+    priv inner: std.sync.Shared<std.sync.Mutex<InboundNetBudgetState>>
+}
+
+priv fn inbound_net_budget_new(budget: GlobalQueueBudget, per_stream_cap: u64) -> InboundNetBudget {
+    let st = InboundNetBudgetState {
+        budget: budget.share(),
+        per_stream_cap,
+        last_recv_fd: .None,
+        tracked_fds: Set.new<i32>(),
+        untracked_reserved: Map.new<i32, u64>(),
+    }
+    InboundNetBudget {
+        inner: std.sync.Shared.new<std.sync.Mutex<InboundNetBudgetState>>(
+            std.sync.Mutex.new<InboundNetBudgetState>(move st),
+        ),
+    }
+}
+
+priv fn inbound_net_budget_release(move nb: InboundNetBudget) {
+    let InboundNetBudget { inner } = move nb
+    std.sync.Shared.release_with<std.sync.Mutex<InboundNetBudgetState>>(move inner) { move m =>
+        let InboundNetBudgetState { budget, untracked_reserved, .. } =
+            std.sync.Mutex.into_inner<InboundNetBudgetState>(move m)
+        let keys: Vec<i32> = []
+        for k in untracked_reserved.keys_view() {
+            keys.push(k)
+        }
+        for k in keys {
+            if untracked_reserved.remove(k) is .Some(rem) && rem > 0u64 {
+                budget.release_bytes(rem)
+            }
+        }
+        budget.release()
+    }
+}
+
+priv fn inbound_net_on_accept(nb: InboundNetBudget, raw: i32) {
+    std.sync.Shared.with<std.sync.Mutex<InboundNetBudgetState>, ()>(nb.inner) { m =>
+        std.sync.Mutex.with<InboundNetBudgetState, ()>(m) { mut st =>
+            let _ = st.tracked_fds.remove(raw)
+            if st.last_recv_fd == .Some(raw) {
+                st.last_recv_fd = .None
+            }
+            if st.untracked_reserved.remove(raw) is .Some(rem) && rem > 0u64 {
+                st.budget.release_bytes(rem)
+            }
+        }
+    }
+}
+
+priv fn inbound_net_on_recv(nb: InboundNetBudget, raw: i32) {
+    std.sync.Shared.with<std.sync.Mutex<InboundNetBudgetState>, ()>(nb.inner) { m =>
+        std.sync.Mutex.with<InboundNetBudgetState, ()>(m) { mut st =>
+            if !st.tracked_fds.contains(raw) {
+                st.last_recv_fd = .Some(raw)
+            }
+        }
+    }
+}
+
+priv fn inbound_net_mark_tracked(nb: InboundNetBudget) {
+    std.sync.Shared.with<std.sync.Mutex<InboundNetBudgetState>, ()>(nb.inner) { m =>
+        std.sync.Mutex.with<InboundNetBudgetState, ()>(m) { mut st =>
+            if st.last_recv_fd is .Some(raw) {
+                st.last_recv_fd = .None
+                let _ = st.tracked_fds.insert(raw)
+                if st.untracked_reserved.remove(raw) is .Some(rem) && rem > 0u64 {
+                    st.budget.release_bytes(rem)
+                }
+            }
+        }
+    }
+}
+
+priv fn inbound_net_before_untracked_write(nb: InboundNetBudget, raw: i32, remaining: u64) -> (bool, bool) {
+    std.sync.Shared.with<std.sync.Mutex<InboundNetBudgetState>, (bool, bool)>(nb.inner) { m =>
+        std.sync.Mutex.with<InboundNetBudgetState, (bool, bool)>(m) { mut st =>
+            if st.tracked_fds.contains(raw) {
+                return (true, true)
+            }
+            let cur = st.untracked_reserved.get_cloned(raw) ?? 0u64
+            let need = if remaining > cur { remaining - cur } else { 0u64 }
+            if remaining > st.per_stream_cap || (need > 0u64 && !st.budget.try_reserve(need)) {
+                if cur > 0u64 {
+                    st.budget.release_bytes(cur)
+                    let _ = st.untracked_reserved.remove(raw)
+                }
+                return (false, false)
+            }
+            if need > 0u64 {
+                let _ = st.untracked_reserved.put(raw, cur + need)
+            }
+            (false, true)
+        }
+    }
+}
+
+priv fn inbound_net_after_untracked_write(nb: InboundNetBudget, raw: i32, sent: u64) {
+    if sent == 0u64 {
+        return
+    }
+    std.sync.Shared.with<std.sync.Mutex<InboundNetBudgetState>, ()>(nb.inner) { m =>
+        std.sync.Mutex.with<InboundNetBudgetState, ()>(m) { mut st =>
+            let cur = st.untracked_reserved.get_cloned(raw) ?? 0u64
+            let rel = if sent > cur { cur } else { sent }
+            if rel > 0u64 {
+                st.budget.release_bytes(rel)
+            }
+            let left = cur - rel
+            if left == 0u64 {
+                let _ = st.untracked_reserved.remove(raw)
+            } else {
+                let _ = st.untracked_reserved.put(raw, left)
+            }
+        }
+    }
+}
+
+priv fn inbound_net_release_untracked(nb: InboundNetBudget, raw: i32) {
+    std.sync.Shared.with<std.sync.Mutex<InboundNetBudgetState>, ()>(nb.inner) { m =>
+        std.sync.Mutex.with<InboundNetBudgetState, ()>(m) { mut st =>
+            if st.untracked_reserved.remove(raw) is .Some(rem) && rem > 0u64 {
+                st.budget.release_bytes(rem)
+            }
+        }
+    }
+}
+
+priv fn inbound_net_on_close(nb: InboundNetBudget, raw: i32) {
+    std.sync.Shared.with<std.sync.Mutex<InboundNetBudgetState>, ()>(nb.inner) { m =>
+        std.sync.Mutex.with<InboundNetBudgetState, ()>(m) { mut st =>
+            let _ = st.tracked_fds.remove(raw)
+            if st.last_recv_fd == .Some(raw) {
+                st.last_recv_fd = .None
+            }
+            if st.untracked_reserved.remove(raw) is .Some(rem) && rem > 0u64 {
+                st.budget.release_bytes(rem)
+            }
+        }
+    }
+}
+
+/// Transport-level `GlobalQueueBudget` guard wrapping `std.sys.Net` for the inbound `http.Reactor`.
+/// Any untracked response serialized directly by `http.Reactor` (parser `400 Bad Request`, `408`,
+/// `413`, `414`, `431`, `501 CONNECT`, `OPTIONS *`, `100 Continue`, or unmatched routes) MUST
+/// reserve its exact serialized wire bytes against `per_stream_queue_cap_bytes` and
+/// `GlobalQueueBudget` BEFORE a single byte is written to the socket, closing the socket without
+/// writing unbudgeted bytes when the ceiling cannot cover it.
+priv layer BudgetedInboundNet(nb: InboundNetBudget): std.sys.Net needs { std.sys.Net } {
+    fn accept_nonblocking(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
+        let fd = std.sys.Net.accept_nonblocking(listener)?
+        inbound_net_on_accept(nb, fd.borrow().raw_fd())
+        move fd
+    }
+
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        let n = std.sys.Net.recv_upto(fd, mut into, max_bytes)?
+        inbound_net_on_recv(nb, fd.borrow().raw_fd())
+        n
+    }
+
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
+        if from > tx.len() {
+            fail std.sys.io(std.sys.IoKind.Invalid, "send_from offset out of bounds")
+        }
+        if from == tx.len() {
+            return 0u64
+        }
+        let raw = fd.borrow().raw_fd()
+        let remaining = tx.len() - from
+        let (is_tracked, permitted) = inbound_net_before_untracked_write(nb, raw, remaining)
+        if is_tracked {
+            return std.sys.Net.send_from(fd, tx, from)?
+        }
+        if !permitted {
+            fail std.sys.io(
+                std.sys.IoKind.Other { code: std.os.ECONNRESET },
+                "unbudgeted response exceeds global queue ceiling",
+            )
+        }
+        match (try std.sys.Net.send_from(fd, tx, from)) {
+            .Ok(n) => {
+                inbound_net_after_untracked_write(nb, raw, n)
+                n
+            }
+            .Err(err) => {
+                if !(err.kind is std.sys.IoKind.WouldBlock) {
+                    inbound_net_release_untracked(nb, raw)
+                }
+                fail err
+            }
+        }
+    }
+
+    fn send(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        if bytes.len() == 0u64 {
+            return
+        }
+        let raw = fd.borrow().raw_fd()
+        let (is_tracked, permitted) = inbound_net_before_untracked_write(nb, raw, bytes.len())
+        if is_tracked {
+            std.sys.Net.send(fd, bytes)?
+            return
+        }
+        if !permitted {
+            fail std.sys.io(
+                std.sys.IoKind.Other { code: std.os.ECONNRESET },
+                "unbudgeted response exceeds global queue ceiling",
+            )
+        }
+        match (try std.sys.Net.send(fd, bytes)) {
+            .Ok(()) => {
+                inbound_net_after_untracked_write(nb, raw, bytes.len())
+            }
+            .Err(err) => {
+                inbound_net_release_untracked(nb, raw)
+                fail err
+            }
+        }
+    }
+
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        let raw = fd.borrow().raw_fd()
+        inbound_net_on_close(nb, raw)
+        std.sys.Net.close(move fd)?
+    }
+    ..
+}
+
+priv struct InboundBridgeState {
+    priv config: TransportConfig
+    priv routes: RouteTable
+    priv budget: GlobalQueueBudget
+    priv metrics: Metrics
+    priv cancel_sweep_needed: std.sync.Shared<std.sync.Atomic<bool>>
+    priv needs_out_wake: bool = false
+    priv max_spill: u64 = DEFAULT_MAX_SPILL_ITEMS
+    priv cmd_outbox: Vec<OutboundCmd>
+    priv cancel_flags: Vec<Option<std.sync.Shared<std.sync.Atomic<bool>>>>
+    priv cancel_free: Vec<u64>
+    priv next_req_seq: u64 = 1u64
+    priv next_attempt_seq: u64 = 1u64
+    priv streams: Map<u64, InboundStream>
+    priv pump_queue: Vec<u64>
+    priv pending_chunk_events: u64 = 0u64
+    priv ready_outcomes: Vec<http.OffloadResult<http.Outcome>>
+    priv paused_on_global: u64 = 0u64
+    priv reactor_id: Option<u64> = .None
+}
+
+priv fn inbound_alloc_cancel_slot(
+    mut st: InboundBridgeState,
+    move flag: std.sync.Shared<std.sync.Atomic<bool>>,
+) -> u64 {
+    match (try st.cancel_free.pop()) {
+        .Ok(idx) => {
+            let prev = std.mem.replace<Option<std.sync.Shared<std.sync.Atomic<bool>>>>(
+                mut st.cancel_flags[idx],
+                .Some(move flag),
+            )
+            release_optional_cancel_flag(move prev)
+            idx
+        }
+        .Err(_) => {
+            let idx = st.cancel_flags.len_linear()
+            st.cancel_flags.push_linear(.Some(move flag))
+            idx
+        }
+    }
+}
+
+priv fn inbound_release_stream_cancel(mut st: InboundBridgeState, mut stream: InboundStream, mark_cancelled: bool) {
+    if stream.cancel_slot is .Some(idx) {
+        stream.cancel_slot = .None
+        let flag = std.mem.replace<Option<std.sync.Shared<std.sync.Atomic<bool>>>>(
+            mut st.cancel_flags[idx],
+            .None,
+        )
+        if mark_cancelled {
+            if move flag is .Some(f) {
+                shard_stop_signal(f)
+                std.sync.Shared.release<std.sync.Atomic<bool>>(move f)
+            }
+            shard_stop_signal(st.cancel_sweep_needed)
+            st.needs_out_wake = true
+        } else {
+            release_optional_cancel_flag(move flag)
+        }
+        st.cancel_free.push(idx)
+    } else if mark_cancelled {
+        shard_stop_signal(st.cancel_sweep_needed)
+        st.needs_out_wake = true
+    }
+}
+
+priv fn inbound_mark_pump(mut st: InboundBridgeState, raw: u64, mut stream: InboundStream) {
+    if !stream.in_pump {
+        stream.in_pump = true
+        st.pump_queue.push(raw)
+    }
+}
+
+priv fn inbound_clear_observed_queued(mut st: InboundBridgeState, mut stream: InboundStream) {
+    if stream.last_observed_queued > 0u64 {
+        st.metrics.update_downstream_queued(stream.last_observed_queued, 0u64)
+        stream.last_observed_queued = 0u64
+    }
+}
+
+priv struct InboundBridge {
+    priv inner: std.sync.Shared<std.sync.Mutex<InboundBridgeState>>
+}
+
+priv fn inbound_bridge_new(
+    config: TransportConfig,
+    routes: RouteTable,
+    budget: GlobalQueueBudget,
+    metrics: Metrics,
+    cancel_sweep_needed: std.sync.Shared<std.sync.Atomic<bool>>,
+    max_spill: u64 = DEFAULT_MAX_SPILL_ITEMS,
+) -> InboundBridge {
+    let st = InboundBridgeState {
+        config: config.clone(),
+        routes: routes.clone(),
+        budget: budget.share(),
+        metrics: metrics.share(),
+        cancel_sweep_needed: std.sync.Shared.share<std.sync.Atomic<bool>>(cancel_sweep_needed),
+        needs_out_wake: false,
+        max_spill,
+        cmd_outbox: Vec.new_linear<OutboundCmd>(),
+        cancel_flags: Vec.new_linear<Option<std.sync.Shared<std.sync.Atomic<bool>>>>(),
+        cancel_free: [],
+        next_req_seq: 1u64,
+        next_attempt_seq: 1u64,
+        streams: Map.new<u64, InboundStream>(),
+        pump_queue: [],
+        pending_chunk_events: 0u64,
+        ready_outcomes: [],
+        paused_on_global: 0u64,
+        reactor_id: .None,
+    }
+    InboundBridge {
+        inner: std.sync.Shared.new<std.sync.Mutex<InboundBridgeState>>(
+            std.sync.Mutex.new<InboundBridgeState>(move st),
+        ),
+    }
+}
+
+priv fn inbound_bridge_drop_state(move st: InboundBridgeState) {
+    let InboundBridgeState {
+        budget,
+        metrics,
+        cancel_sweep_needed,
+        cmd_outbox,
+        cancel_flags,
+        streams,
+        ..
+    } = move st
+    for cmd in move cmd_outbox {
+        outbound_cmd_release(move cmd)
+    }
+    for flag in move cancel_flags {
+        if move flag is .Some(f) {
+            shard_stop_signal(f)
+            std.sync.Shared.release<std.sync.Atomic<bool>>(move f)
+        }
+    }
+    shard_stop_signal(cancel_sweep_needed)
+    std.sync.Shared.release<std.sync.Atomic<bool>>(move cancel_sweep_needed)
+    let keys: Vec<u64> = []
+    for k in streams.keys_view() {
+        keys.push(k)
+    }
+    for k in keys {
+        if streams.remove(k) is .Some(s) {
+            if s.last_observed_queued > 0u64 {
+                metrics.update_downstream_queued(s.last_observed_queued, 0u64)
+            }
+            s.lease.release_all(budget)
+            metrics.on_stream_close(false)
+        }
+    }
+    budget.release()
+    metrics.release()
+}
+
+priv fn inbound_take_out_wake(bridge: InboundBridge) -> bool {
+    std.sync.Shared.with<std.sync.Mutex<InboundBridgeState>, bool>(bridge.inner) { m =>
+        std.sync.Mutex.with<InboundBridgeState, bool>(m) { mut st =>
+            let need = st.needs_out_wake
+            st.needs_out_wake = false
+            need
+        }
+    }
+}
+
+priv fn inbound_bridge_release(move bridge: InboundBridge) {
+    let InboundBridge { inner } = move bridge
+    std.sync.Shared.release_with<std.sync.Mutex<InboundBridgeState>>(move inner) { move m =>
+        let st = std.sync.Mutex.into_inner<InboundBridgeState>(move m)
+        inbound_bridge_drop_state(move st)
+    }
+}
+
+priv fn inbound_reclaim_dropped_read(mut st: InboundBridgeState, ticket: http.ReactorTicket) {
+    let keys: Vec<u64> = []
+    for k in st.streams.keys_view() {
+        keys.push(k)
+    }
+    for k in keys {
+        if st.streams.remove(k) is .Some(stream) {
+            let matched = stream.ticket == .Some(ticket)
+            if matched && stream.read_in_flight {
+                stream.read_in_flight = false
+                if stream.lease.in_flight_credit > 0u64 {
+                    st.budget.release_bytes(stream.lease.in_flight_credit)
+                    stream.lease.in_flight_credit = 0u64
+                }
+                st.paused_on_global += 1u64
+                inbound_mark_pump(mut st, k, mut stream)
+            }
+            let _ = st.streams.put(k, move stream)
+            if matched {
+                return
+            }
+        }
+    }
+}
+
+priv fn inbound_handle_dropped_cmd(mut st: InboundBridgeState, move cmd: OutboundCmd) {
+    match move cmd {
+        OutboundCmd.Open { conn, attempt_seq, cancelled, .. } => {
+            shard_stop_signal(cancelled)
+            std.sync.Shared.release<std.sync.Atomic<bool>>(move cancelled)
+            let raw = conn.raw()
+            if st.streams.remove(raw) is .Some(stream) {
+                if stream.attempt_seq == attempt_seq {
+                    inbound_finish_with_reply(mut st, move stream, http.Response.status(503u16), false)
+                } else {
+                    let _ = st.streams.put(raw, move stream)
+                }
+            }
+        }
+        OutboundCmd.Read { ticket, max_bytes: _ } => {
+            inbound_reclaim_dropped_read(mut st, ticket)
+        }
+        OutboundCmd.CancelAttempt { .. } | OutboundCmd.Close { .. } => ()
+    }
+}
+
+priv fn inbound_try_send_cmd(mut st: InboundBridgeState, move cmd: OutboundCmd) -> bool {
+    if st.cmd_outbox.len_linear() < st.max_spill {
+        st.cmd_outbox.push_linear(move cmd)
+        return true
+    }
+    // Hard spill cap enforced strictly: never let cmd_outbox exceed st.max_spill.
+    st.metrics.on_channel_spill()
+    let is_teardown = cmd is OutboundCmd.CancelAttempt { .. } || cmd is OutboundCmd.Close { .. }
+    if is_teardown && st.max_spill > 0u64 {
+        // Evict one queued Read (reclaiming its in-flight credit cleanly) to make room for teardown.
+        let evicted_ticket: Option<http.ReactorTicket> = .None
+        let old = std.mem.replace<Vec<OutboundCmd>>(mut st.cmd_outbox, Vec.new_linear<OutboundCmd>())
+        for item in move old {
+            if evicted_ticket is .None {
+                match move item {
+                    OutboundCmd.Read { ticket, max_bytes: _ } => {
+                        evicted_ticket = .Some(ticket)
+                    }
+                    other => st.cmd_outbox.push_linear(move other)
+                }
+            } else {
+                st.cmd_outbox.push_linear(move item)
+            }
+        }
+        if evicted_ticket is .Some(tk) {
+            inbound_reclaim_dropped_read(mut st, tk)
+            st.cmd_outbox.push_linear(move cmd)
+            return true
+        }
+    }
+    outbound_cmd_release(move cmd)
+    false
+}
+
+priv fn inbound_cancel_attempt(mut st: InboundBridgeState, conn: http.ConnId, attempt_seq: u64, ticket: Option<http.ReactorTicket>) {
+    // Always arm the out-of-band atomic cancel sweep and outbound wake regardless of whether
+    // cmd_ch or the 4,096-slot cmd_outbox spill queue is 100% saturated.
+    shard_stop_signal(st.cancel_sweep_needed)
+    st.needs_out_wake = true
+    // Drop any unsent Open for this attempt still sitting in the local outbox before sending Cancel.
+    let had_unsent_open: bool = false
+    if st.cmd_outbox.len_linear() > 0u64 {
+        let old = std.mem.replace<Vec<OutboundCmd>>(mut st.cmd_outbox, Vec.new_linear<OutboundCmd>())
+        for c in move old {
+            match move c {
+                OutboundCmd.Open { attempt_seq: aseq, cancelled, .. } if aseq == attempt_seq => {
+                    shard_stop_signal(cancelled)
+                    std.sync.Shared.release<std.sync.Atomic<bool>>(move cancelled)
+                    had_unsent_open = true
+                }
+                other => st.cmd_outbox.push_linear(move other)
+            }
+        }
+    }
+    if !had_unsent_open {
+        let _ = inbound_try_send_cmd(mut st, OutboundCmd.CancelAttempt { conn, attempt_seq, ticket })
+    }
+}
+
+priv fn inbound_drain_cmds_to_channel(
+    bridge: InboundBridge,
+    cmd_ch: std.sync.Channel<OutboundCmd>,
+    metrics: Metrics,
+) -> bool {
+    let batch: Vec<OutboundCmd> = std.sync.Shared.with<std.sync.Mutex<InboundBridgeState>, Vec<OutboundCmd>>(bridge.inner) { m =>
+        std.sync.Mutex.with<InboundBridgeState, Vec<OutboundCmd>>(m) { mut st =>
+            std.mem.replace<Vec<OutboundCmd>>(mut st.cmd_outbox, Vec.new_linear<OutboundCmd>())
+        }
+    }
+    let sent_any: bool = false
+    let spilled: Vec<OutboundCmd> = Vec.new_linear<OutboundCmd>()
+    let blocked: bool = false
+    let ch_closed: bool = false
+    for cmd in move batch {
+        if ch_closed {
+            outbound_cmd_release(move cmd)
+        } else if blocked {
+            spilled.push_linear(move cmd)
+        } else {
+            match cmd_ch.try_send(move cmd) {
+                .Ok(()) => { sent_any = true }
+                .Err(err) => match move err {
+                    .Full { item } => {
+                        metrics.on_channel_spill()
+                        blocked = true
+                        spilled.push_linear(move item)
+                    }
+                    .Closed { item } => {
+                        outbound_cmd_release(move item)
+                        ch_closed = true
+                    }
+                }
+            }
+        }
+    }
+    if spilled.len_linear() > 0u64 {
+        let spill_slot: Vec<OutboundCmd> = move spilled
+        std.sync.Shared.with<std.sync.Mutex<InboundBridgeState>, ()>(bridge.inner) { m =>
+            std.sync.Mutex.with<InboundBridgeState, ()>(m) { mut st =>
+                let to_prepend = std.mem.replace<Vec<OutboundCmd>>(mut spill_slot, Vec.new_linear<OutboundCmd>())
+                let rest = std.mem.replace<Vec<OutboundCmd>>(mut st.cmd_outbox, Vec.new_linear<OutboundCmd>())
+                for item in move to_prepend {
+                    if st.cmd_outbox.len_linear() < st.max_spill {
+                        st.cmd_outbox.push_linear(move item)
+                    } else {
+                        st.metrics.on_channel_spill()
+                        inbound_handle_dropped_cmd(mut st, move item)
+                    }
+                }
+                for item in move rest {
+                    if st.cmd_outbox.len_linear() < st.max_spill {
+                        st.cmd_outbox.push_linear(move item)
+                    } else {
+                        st.metrics.on_channel_spill()
+                        inbound_handle_dropped_cmd(mut st, move item)
+                    }
+                }
+            }
+        }
+        for leftover in move spill_slot {
+            outbound_cmd_release(move leftover)
+        }
+    } else {
+        for leftover in move spilled {
+            outbound_cmd_release(move leftover)
+        }
+    }
+    sent_any
+}
+
+priv fn inbound_dispatch_attempt(
+    mut st: InboundBridgeState,
+    mut stream: InboundStream,
+    target_idx: u64,
+) -> bool {
+    inbound_release_stream_cancel(mut st, mut stream, true)
+    let target = stream.plan.targets[target_idx].clone()
+    let url = target.build_url(stream.request_target)
+    let aseq = st.next_attempt_seq
+    st.next_attempt_seq += 1u64
+    let cancel_flag = std.sync.Shared.new<std.sync.Atomic<bool>>(std.sync.Atomic.new<bool>(false))
+    let inbound_ref = std.sync.Shared.share<std.sync.Atomic<bool>>(cancel_flag)
+    let cslot = inbound_alloc_cancel_slot(mut st, move inbound_ref)
+    stream.attempt_seq = aseq
+    stream.cancel_slot = .Some(cslot)
+    stream.ticket = .None
+    stream.read_in_flight = false
+    if !inbound_try_send_cmd(
+        mut st,
+        OutboundCmd.Open {
+            conn: stream.conn,
+            attempt_seq: aseq,
+            cancelled: move cancel_flag,
+            method: stream.method,
+            url,
+            headers: stream.headers.clone(),
+            body: stream.body_bytes.clone(),
+            timeout: st.config.to_client_timeout(),
+        },
+    ) {
+        inbound_release_stream_cancel(mut st, mut stream, true)
+        return false
+    }
+    true
+}
+
+priv fn inbound_build_error_reply(status: u16, ambiguous_billing: bool) -> http.Response {
+    if ambiguous_billing {
+        let base = http.Response.text(
+            status,
+            "upstream connection failed after request transmission (ambiguous billing)",
+        )
+        let with_legacy = http.Response.with_header(move base, AMBIGUOUS_BILLING_HEADER, "true")
+        http.Response.with_header(move with_legacy, BILLING_STATUS_HEADER, "ambiguous")
+    } else {
+        http.Response.status(status)
+    }
+}
+
+/// Charges ALL bodyless (`204`, `304`, `HEAD`) and generated error replies strictly against both
+/// `per_stream_queue_cap_bytes` and `GlobalQueueBudget` BEFORE enqueueing downstream, retaining the
+/// reservation until downstream socket flush or connection close.
+priv fn inbound_finish_with_reply(
+    mut st: InboundBridgeState,
+    move stream: InboundStream,
+    move resp: http.Response,
+    succeeded: bool,
+) {
+    inbound_release_stream_cancel(mut st, mut stream, false)
+    stream.ticket = .None
+    let raw = stream.conn.raw()
+    let head_only = stream.method is http.Method.Head
+    let eff_resp: http.Response = move resp
+    let eff_succeeded: bool = succeeded
+    let reply_bytes = estimate_reply_wire_bytes_for(eff_resp, head_only)
+
+    if reply_bytes > stream.lease.cap_bytes || reply_bytes > st.budget.limit() {
+        let fallback_status = if eff_resp.status == 503u16 { 503u16 } else { 502u16 }
+        eff_resp = http.Response.status(fallback_status)
+        eff_succeeded = false
+        reply_bytes = estimate_reply_wire_bytes_for(eff_resp, head_only)
+        if reply_bytes > stream.lease.cap_bytes || reply_bytes > st.budget.limit() {
+            // Extreme sub-header ceiling: abort with 0 downstream bytes rather than bypass GlobalQueueBudget!
+            inbound_clear_observed_queued(mut st, mut stream)
+            stream.lease.release_all(st.budget)
+            st.metrics.on_stream_close(false)
+            st.ready_outcomes.push(http.OffloadResult {
+                conn: stream.conn,
+                value: http.Outcome.Abort,
+            })
+            return
+        }
+    }
+
+    stream.reply_succeeded = eff_succeeded
+    if stream.lease.reserve_exact_tx(st.budget, reply_bytes) {
+        stream.phase = InboundPhase.FlushingReply
+        st.ready_outcomes.push(http.OffloadResult {
+            conn: stream.conn,
+            value: http.Outcome.Reply(move eff_resp),
+        })
+    } else {
+        stream.phase = InboundPhase.WaitingReplyBudget
+        stream.pending_reply = .Some(move eff_resp)
+        stream.pending_reply_bytes = reply_bytes
+        st.paused_on_global += 1u64
+    }
+    inbound_mark_pump(mut st, raw, mut stream)
+    let _ = st.streams.put(raw, move stream)
+}
+
+priv fn inbound_abort_from_spill(mut st: InboundBridgeState, raw: u64, attempt_seq: u64) {
+    let .Some(stream) = st.streams.remove(raw) else { return }
+    if stream.attempt_seq != attempt_seq {
+        let _ = st.streams.put(raw, move stream)
+        return
+    }
+    inbound_release_stream_cancel(mut st, mut stream, true)
+    if stream.phase is InboundPhase.WaitingHead || stream.phase is InboundPhase.WaitingHeadBudget {
+        stream.lease.release_all(st.budget)
+        inbound_finish_with_reply(mut st, move stream, http.Response.status(503u16), false)
+    } else {
+        stream.read_in_flight = false
+        if stream.lease.in_flight_credit > 0u64 {
+            st.budget.release_bytes(stream.lease.in_flight_credit)
+            stream.lease.in_flight_credit = 0u64
+        }
+        stream.ticket = .None
+        stream.abort_downstream = true
+        st.pending_chunk_events += 1u64
+        inbound_mark_pump(mut st, raw, mut stream)
+        let _ = st.streams.put(raw, move stream)
+    }
+}
+
+priv fn inbound_handle_event(mut st: InboundBridgeState, move ev: InboundEvent, perf_ns: u64) {
+    match move ev {
+        InboundEvent.Opened { conn, attempt_seq, ticket, status, headers, has_body, declared_content_length } => {
+            let raw = conn.raw()
+            let .Some(stream) = st.streams.remove(raw) else {
+                if has_body {
+                    shard_stop_signal(st.cancel_sweep_needed)
+                    st.needs_out_wake = true
+                    let _ = inbound_try_send_cmd(mut st, OutboundCmd.Close { ticket, abort: true })
+                }
+                return
+            }
+            if stream.attempt_seq != attempt_seq {
+                if has_body {
+                    shard_stop_signal(st.cancel_sweep_needed)
+                    st.needs_out_wake = true
+                    let _ = inbound_try_send_cmd(mut st, OutboundCmd.Close { ticket, abort: true })
+                }
+                let _ = st.streams.put(raw, move stream)
+                return
+            }
+
+            match stream.guard.on_upstream_status(status) {
+                FailoverDecision.RetryFallback { .. } => {
+                    if has_body {
+                        inbound_release_stream_cancel(mut st, mut stream, true)
+                        let _ = inbound_try_send_cmd(mut st, OutboundCmd.Close { ticket, abort: true })
+                    } else {
+                        inbound_release_stream_cancel(mut st, mut stream, false)
+                    }
+                    let next_idx = stream.guard.attempts_dispatched.to_u64()
+                    if next_idx < stream.plan.targets.len() {
+                        let next_target = stream.plan.targets[next_idx].clone()
+                        stream.guard.advance_to_fallback(
+                            next_target.provider_id,
+                            next_target.deployment_id,
+                            perf_ns,
+                        )
+                        st.metrics.on_failover()
+                        if inbound_dispatch_attempt(mut st, mut stream, next_idx) {
+                            let _ = st.streams.put(raw, move stream)
+                        } else {
+                            let _ = stream.guard.mark_completed_status(503u16, perf_ns)
+                            inbound_finish_with_reply(mut st, move stream, http.Response.status(503u16), false)
+                        }
+                    } else {
+                        let _ = stream.guard.mark_completed_status(status, perf_ns)
+                        inbound_finish_with_reply(mut st, move stream, http.Response.status(status), false)
+                    }
+                }
+                FailoverDecision.Commit | FailoverDecision.TerminalError { .. } => {
+                    if has_body {
+                        // Head-before-body strict ceiling: reserve exact wire bytes of the filtered
+                        // response head BEFORE committing Outcome.Sse and BEFORE requesting body reads.
+                        // Keep stream.cancel_slot alive throughout Streaming/BodyIdle for out-of-band cancel!
+                        let head_bytes = estimate_sse_head_wire_bytes(status, headers)
+                        if head_bytes > stream.lease.cap_bytes || head_bytes > st.budget.limit() {
+                            inbound_release_stream_cancel(mut st, mut stream, true)
+                            let _ = inbound_try_send_cmd(mut st, OutboundCmd.Close { ticket, abort: true })
+                            let _ = stream.guard.mark_completed_status(503u16, perf_ns)
+                            inbound_finish_with_reply(mut st, move stream, http.Response.status(503u16), false)
+                            return
+                        }
+                        stream.response_status = status
+                        stream.ticket = .Some(ticket)
+                        let head = http.ResponseHead { status, headers: move headers }
+                        if stream.lease.reserve_exact_tx(st.budget, head_bytes) {
+                            stream.phase = InboundPhase.CommittingHead
+                            let sse_cfg = http.SseConfig {
+                                max_queue_bytes: st.config.per_stream_queue_cap_bytes,
+                                heartbeat_ms: 0u64,
+                                write_timeout_ms: st.config.idle_timeout_ms,
+                            }
+                            st.ready_outcomes.push(http.OffloadResult {
+                                conn,
+                                value: http.Outcome.Sse {
+                                    head: move head,
+                                    config: sse_cfg,
+                                    flight: http.FlightId.new(attempt_seq),
+                                },
+                            })
+                        } else {
+                            // Transient global saturation: pause pre-commit head admission until
+                            // concurrent slow streams flush bytes back to GlobalQueueBudget.
+                            stream.phase = InboundPhase.WaitingHeadBudget
+                            stream.pending_head = .Some(move head)
+                            stream.pending_head_bytes = head_bytes
+                            st.paused_on_global += 1u64
+                        }
+                        inbound_mark_pump(mut st, raw, mut stream)
+                        let _ = st.streams.put(raw, move stream)
+                    } else {
+                        inbound_release_stream_cancel(mut st, mut stream, false)
+                        let ok = stream.guard.mark_completed_status(status, perf_ns)
+                        let reply = build_bodyless_response_for(
+                            status,
+                            headers,
+                            stream.method is http.Method.Head,
+                            declared_content_length,
+                        )
+                        inbound_finish_with_reply(mut st, move stream, move reply, ok)
+                    }
+                }
+            }
+        }
+        InboundEvent.OpenFailed { conn, attempt_seq, ticket: _, err } => {
+            let raw = conn.raw()
+            let .Some(stream) = st.streams.remove(raw) else { return }
+            if stream.attempt_seq != attempt_seq {
+                let _ = st.streams.put(raw, move stream)
+                return
+            }
+            inbound_release_stream_cancel(mut st, mut stream, false)
+            let kind = classify_client_error(stream.method, err, false)
+            match stream.guard.on_upstream_failure(kind) {
+                FailoverDecision.RetryFallback { reason } => {
+                    if reason is FailoverReason.AmbiguousPostOverride {
+                        st.metrics.on_ambiguous_post_retried()
+                    }
+                    let next_idx = stream.guard.attempts_dispatched.to_u64()
+                    if next_idx < stream.plan.targets.len() {
+                        let next_target = stream.plan.targets[next_idx].clone()
+                        stream.guard.advance_to_fallback(
+                            next_target.provider_id,
+                            next_target.deployment_id,
+                            perf_ns,
+                        )
+                        st.metrics.on_failover()
+                        if inbound_dispatch_attempt(mut st, mut stream, next_idx) {
+                            let _ = st.streams.put(raw, move stream)
+                        } else {
+                            inbound_finish_with_reply(mut st, move stream, http.Response.status(503u16), false)
+                        }
+                    } else {
+                        inbound_finish_with_reply(mut st, move stream, inbound_build_error_reply(502u16, false), false)
+                    }
+                }
+                FailoverDecision.TerminalError { status, ambiguous_billing } => {
+                    if ambiguous_billing {
+                        st.metrics.on_ambiguous_post_blocked()
+                    }
+                    inbound_finish_with_reply(
+                        mut st,
+                        move stream,
+                        inbound_build_error_reply(status, ambiguous_billing),
+                        false,
+                    )
+                }
+                FailoverDecision.Commit => {
+                    inbound_finish_with_reply(mut st, move stream, http.Response.status(502u16), false)
+                }
+            }
+        }
+        InboundEvent.Chunk { conn, attempt_seq, ticket: _, data, done } => {
+            let raw = conn.raw()
+            let .Some(stream) = st.streams.remove(raw) else { return }
+            if stream.attempt_seq != attempt_seq {
+                let _ = st.streams.put(raw, move stream)
+                return
+            }
+            stream.read_in_flight = false
+            let dlen = data.len()
+            if !stream.lease.settle_read_arrival(st.budget, dlen) {
+                // Strict ceiling violation: abort downstream rather than enqueue unbudgeted bytes.
+                inbound_release_stream_cancel(mut st, mut stream, true)
+                if stream.ticket is .Some(tk) {
+                    inbound_cancel_attempt(mut st, conn, stream.attempt_seq, .Some(tk))
+                    stream.ticket = .None
+                }
+                stream.abort_downstream = true
+                st.pending_chunk_events += 1u64
+                inbound_mark_pump(mut st, raw, mut stream)
+                let _ = st.streams.put(raw, move stream)
+                return
+            }
+            if dlen > 0u64 {
+                stream.guard.on_body_byte_sent(perf_ns)
+                st.metrics.add_bytes_forwarded(dlen)
+                stream.pending_chunks.push(move data)
+            }
+            if done {
+                inbound_release_stream_cancel(mut st, mut stream, false)
+                stream.upstream_eof = true
+                stream.ticket = .None
+            }
+            st.pending_chunk_events += 1u64
+            inbound_mark_pump(mut st, raw, mut stream)
+            let _ = st.streams.put(raw, move stream)
+        }
+        InboundEvent.ReadFailed { conn, attempt_seq, ticket: _, err: _ } => {
+            let raw = conn.raw()
+            let .Some(stream) = st.streams.remove(raw) else { return }
+            if stream.attempt_seq != attempt_seq {
+                let _ = st.streams.put(raw, move stream)
+                return
+            }
+            inbound_release_stream_cancel(mut st, mut stream, false)
+            stream.read_in_flight = false
+            if stream.lease.in_flight_credit > 0u64 {
+                st.budget.release_bytes(stream.lease.in_flight_credit)
+                stream.lease.in_flight_credit = 0u64
+            }
+            // Post-commit error: AttemptGuard forbids retry; abort stream cleanly.
+            let _ = stream.guard.on_upstream_failure(.PostCommitError)
+            st.metrics.on_post_commit_abort()
+            stream.ticket = .None
+            stream.abort_downstream = true
+            st.pending_chunk_events += 1u64
+            inbound_mark_pump(mut st, raw, mut stream)
+            let _ = st.streams.put(raw, move stream)
+        }
+    }
+}
+
+priv fn inbound_extract_forwarded_headers(request: http.Request) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if request.header("content-type") is .Some(v) {
+        out.push(("Content-Type", v))
+    }
+    if request.header("authorization") is .Some(v) {
+        out.push(("Authorization", v))
+    }
+    if request.header("x-stream-id") is .Some(v) {
+        out.push(("X-Stream-Id", v))
+    }
+    if request.header("accept") is .Some(v) {
+        out.push(("Accept", v))
+    }
+    out
+}
+
+priv layer DualBridgeWorkerLane(bridge: InboundBridge, net_budget: InboundNetBudget): http.WorkerLane {
+    fn is_active() -> bool { true }
+    fn is_closed() -> bool { false }
+    fn max_response_bytes() -> u64 {
+        std.sync.Shared.with<std.sync.Mutex<InboundBridgeState>, u64>(bridge.inner) { m =>
+            std.sync.Mutex.with<InboundBridgeState, u64>(m) { st => st.config.per_stream_queue_cap_bytes }
+        }
+    }
+
+    fn claim_reactor(reactor_id: u64, move wake: http.OffloadWake) -> bool {
+        wake.release()
+        std.sync.Shared.with<std.sync.Mutex<InboundBridgeState>, bool>(bridge.inner) { m =>
+            std.sync.Mutex.with<InboundBridgeState, bool>(m) { mut st =>
+                match st.reactor_id {
+                    .None => {
+                        st.reactor_id = .Some(reactor_id)
+                        true
+                    }
+                    .Some(cur) => cur == reactor_id
+                }
+            }
+        }
+    }
+
+    fn release_reactor(reactor_id: u64) {
+        std.sync.Shared.with<std.sync.Mutex<InboundBridgeState>, ()>(bridge.inner) { m =>
+            std.sync.Mutex.with<InboundBridgeState, ()>(m) { mut st =>
+                if st.reactor_id == .Some(reactor_id) {
+                    st.reactor_id = .None
+                }
+            }
+        }
+    }
+
+    fn try_submit(
+        _reactor_id: u64,
+        conn: http.ConnId,
+        _meta: http.RequestMeta,
+        move req: http.Request,
+        move _body: http.CompletedBody,
+    ) -> Result<(), (http.Overloaded, http.Request)> {
+        // Every request entering try_submit is routed through GlobalQueueBudget (including empty
+        // routes, max_conns_per_shard, max_spill, and dispatch failures) — never returning
+        // http.Overloaded which would serialize an unbudgeted 503 directly into Reactor's c.tx.
+        inbound_net_mark_tracked(net_budget)
+        let req_target = request_target_string(req)
+        let method = req.method()
+        let headers = inbound_extract_forwarded_headers(req)
+        let body_bytes: Vec<u8> = []
+        let body_slice = req.body_bytes()
+        if body_slice.len() > 0u64 {
+            body_bytes.push_bytes(body_slice)
+        }
+        let now_ns = std.perf.now_ns()
+
+        std.sync.Shared.with<std.sync.Mutex<InboundBridgeState>, ()>(bridge.inner) { m =>
+            std.sync.Mutex.with<InboundBridgeState, ()>(m) { mut st =>
+                let plan = st.routes.resolve(req_target)
+                let req_seq = st.next_req_seq
+                st.next_req_seq += 1u64
+                let overloaded = st.streams.len() >= st.config.max_conns_per_shard
+                    || st.cmd_outbox.len_linear() >= st.max_spill
+                    || plan.targets.len() == 0u64
+                if overloaded {
+                    let guard = AttemptGuard.new(
+                        req_seq,
+                        method,
+                        "unrouted",
+                        "none",
+                        "synthetic-sse",
+                        now_ns,
+                        plan.policy,
+                        0u32,
+                    )
+                    let reject_stream = InboundStream {
+                        conn,
+                        attempt_seq: 0u64,
+                        ticket: .None,
+                        method,
+                        request_target: req_target.clone(),
+                        headers: [],
+                        body_bytes: [],
+                        plan,
+                        guard,
+                        lease: StreamQueueLease.new(st.config.per_stream_queue_cap_bytes),
+                        phase: InboundPhase.WaitingHead,
+                    }
+                    st.metrics.on_stream_open()
+                    inbound_finish_with_reply(mut st, move reject_stream, http.Response.status(503u16), false)
+                    return
+                }
+                let prov = plan.targets[0].provider_id.clone()
+                let dep = plan.targets[0].deployment_id.clone()
+                let guard = AttemptGuard.new(
+                    req_seq,
+                    method,
+                    prov,
+                    dep,
+                    "synthetic-sse",
+                    now_ns,
+                    plan.policy,
+                    plan.targets.len().to_u32(),
+                )
+                let stream = InboundStream {
+                    conn,
+                    attempt_seq: 0u64,
+                    ticket: .None,
+                    method,
+                    request_target: req_target.clone(),
+                    headers: headers.clone(),
+                    body_bytes: body_bytes.clone(),
+                    plan,
+                    guard,
+                    lease: StreamQueueLease.new(st.config.per_stream_queue_cap_bytes),
+                    phase: InboundPhase.WaitingHead,
+                }
+                st.metrics.on_stream_open()
+                if !inbound_dispatch_attempt(mut st, mut stream, 0u64) {
+                    inbound_finish_with_reply(mut st, move stream, http.Response.status(503u16), false)
+                    return
+                }
+                let _ = st.streams.put(conn.raw(), move stream)
+            }
+        }
+        Result.Ok(())
+    }
+
+    fn drain_into(_reactor_id: u64, mut out: Vec<http.OffloadResult<http.Outcome>>) -> u64 {
+        std.sync.Shared.with<std.sync.Mutex<InboundBridgeState>, u64>(bridge.inner) { m =>
+            std.sync.Mutex.with<InboundBridgeState, u64>(m) { mut st =>
+                let items = std.mem.replace<Vec<http.OffloadResult<http.Outcome>>>(mut st.ready_outcomes, [])
+                let count = items.len()
+                for item in move items {
+                    out.push(move item)
+                }
+                count
+            }
+        }
+    }
+
+    fn in_flight() -> u64 {
+        std.sync.Shared.with<std.sync.Mutex<InboundBridgeState>, u64>(bridge.inner) { m =>
+            std.sync.Mutex.with<InboundBridgeState, u64>(m) { st => st.streams.len() }
+        }
+    }
+}
+
+priv layer DualBridgeExchange(bridge: InboundBridge): http.Exchange {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let wp = http.RoutePolicy { body_plan: http.BodyPlan.Worker { max_bytes: .None } }
+        b.add(http.Method.Get, "/*rest", 1u32, wp)?
+        b.add(http.Method.Post, "/*rest", 2u32, wp)?
+        b.add(http.Method.Put, "/*rest", 3u32, wp)?
+        b.add(http.Method.Delete, "/*rest", 4u32, wp)?
+        b.add(http.Method.Patch, "/*rest", 5u32, wp)?
+    }
+
+    fn handle(_meta: http.RequestMeta, mut _req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        http.Outcome.Reply(http.Response.status(503u16))
+    }
+
+    fn on_send(_meta: http.RequestMeta, mut head: http.ResponseHead) {
+        // Ensure every Outcome.Reply uses PushPull(finish: .Close) so Reactor.stream_queued(conn)
+        // stays observable until flush completes and Exchange.on_close releases GlobalQueueBudget
+        // only AFTER downstream bytes leave the socket queue.
+        let set_ok = (try head.headers.set("Connection", "close")).is_ok()
+        assert set_ok
+    }
+
+    fn on_close(meta: http.RequestMeta, reason: http.StreamCloseReason) {
+        let now_ns = std.perf.now_ns()
+        std.sync.Shared.with<std.sync.Mutex<InboundBridgeState>, ()>(bridge.inner) { m =>
+            std.sync.Mutex.with<InboundBridgeState, ()>(m) { mut st =>
+                let raw = meta.conn_id.raw()
+                let .Some(stream) = st.streams.remove(raw) else { return }
+                inbound_clear_observed_queued(mut st, mut stream)
+                stream.lease.release_all(st.budget)
+                if stream.phase is InboundPhase.FlushingReply || stream.phase is InboundPhase.ApplyingReply {
+                    inbound_release_stream_cancel(mut st, mut stream, false)
+                    let ok = stream.reply_succeeded && !(reason is http.StreamCloseReason.PeerClosed)
+                    st.metrics.on_stream_close(ok)
+                } else {
+                    inbound_release_stream_cancel(mut st, mut stream, true)
+                    // Always cancel by (conn, attempt_seq) even when stream.ticket is still .None
+                    // (e.g. client disconnected before upstream headers arrived).
+                    inbound_cancel_attempt(mut st, stream.conn, stream.attempt_seq, stream.ticket)
+                    if reason is http.StreamCloseReason.PeerClosed {
+                        stream.guard.mark_client_disconnected(now_ns)
+                        st.metrics.on_client_disconnect_cancel()
+                    }
+                    st.metrics.on_stream_close(false)
+                }
+            }
+        }
+    }
+}
+
+priv fn pump_downstream_streams(
+    mut reactor: http.Reactor,
+    transport: http.SocketTransport,
+    bridge: InboundBridge,
+    now_ms: u64,
+    perf_ns: u64,
+) needs { std.sys.Net, std.sys.Poll } {
+    std.sync.Shared.with<std.sync.Mutex<InboundBridgeState>, ()>(bridge.inner) { m =>
+        std.sync.Mutex.with<InboundBridgeState, ()>(m) { mut st =>
+            st.pending_chunk_events = 0u64
+            if st.pump_queue.len() == 0u64 {
+                return
+            }
+            let batch = std.mem.replace<Vec<u64>>(mut st.pump_queue, [])
+            st.paused_on_global = 0u64
+            let chunk_sz = st.config.effective_read_chunk_bytes()
+            let base_min = if chunk_sz < 1_024u64 { chunk_sz } else { 1_024u64 }
+            let quarter_limit = st.budget.limit() / 4u64
+            let min_chunk = if quarter_limit > 0u64 && quarter_limit < base_min {
+                quarter_limit
+            } else {
+                base_min
+            }
+
+            for k in batch {
+                let .Some(stream) = st.streams.remove(k) else { continue }
+                stream.in_pump = false
+                let conn = stream.conn
+
+                if stream.phase is InboundPhase.WaitingHead {
+                    if !reactor.is_stream_alive(conn) {
+                        inbound_clear_observed_queued(mut st, mut stream)
+                        inbound_release_stream_cancel(mut st, mut stream, true)
+                        stream.lease.release_all(st.budget)
+                        inbound_cancel_attempt(mut st, conn, stream.attempt_seq, stream.ticket)
+                        st.metrics.on_client_disconnect_cancel()
+                        st.metrics.on_stream_close(false)
+                        continue
+                    }
+                    let _ = st.streams.put(k, move stream)
+                    continue
+                }
+
+                if stream.phase is InboundPhase.WaitingHeadBudget {
+                    if !reactor.is_stream_alive(conn) {
+                        inbound_clear_observed_queued(mut st, mut stream)
+                        inbound_release_stream_cancel(mut st, mut stream, true)
+                        stream.lease.release_all(st.budget)
+                        inbound_cancel_attempt(mut st, conn, stream.attempt_seq, stream.ticket)
+                        st.metrics.on_client_disconnect_cancel()
+                        st.metrics.on_stream_close(false)
+                        continue
+                    }
+                    if stream.lease.reserve_exact_tx(st.budget, stream.pending_head_bytes) {
+                        let head_opt = std.mem.replace<Option<http.ResponseHead>>(mut stream.pending_head, .None)
+                        stream.pending_head_bytes = 0u64
+                        if move head_opt is .Some(head) {
+                            let sse_cfg = http.SseConfig {
+                                max_queue_bytes: st.config.per_stream_queue_cap_bytes,
+                                heartbeat_ms: 0u64,
+                                write_timeout_ms: st.config.idle_timeout_ms,
+                            }
+                            stream.phase = InboundPhase.ApplyingHead
+                            st.ready_outcomes.push(http.OffloadResult {
+                                conn,
+                                value: http.Outcome.Sse {
+                                    head: move head,
+                                    config: sse_cfg,
+                                    flight: http.FlightId.new(stream.attempt_seq),
+                                },
+                            })
+                            inbound_mark_pump(mut st, k, mut stream)
+                            let _ = st.streams.put(k, move stream)
+                            continue
+                        }
+                    } else {
+                        st.paused_on_global += 1u64
+                        inbound_mark_pump(mut st, k, mut stream)
+                        let _ = st.streams.put(k, move stream)
+                        continue
+                    }
+                }
+
+                if stream.phase is InboundPhase.WaitingReplyBudget {
+                    if !reactor.is_stream_alive(conn) {
+                        inbound_clear_observed_queued(mut st, mut stream)
+                        stream.lease.release_all(st.budget)
+                        st.metrics.on_client_disconnect_cancel()
+                        st.metrics.on_stream_close(false)
+                        continue
+                    }
+                    if stream.lease.reserve_exact_tx(st.budget, stream.pending_reply_bytes) {
+                        let reply_opt = std.mem.replace<Option<http.Response>>(mut stream.pending_reply, .None)
+                        stream.pending_reply_bytes = 0u64
+                        if move reply_opt is .Some(reply) {
+                            stream.phase = InboundPhase.ApplyingReply
+                            st.ready_outcomes.push(http.OffloadResult {
+                                conn,
+                                value: http.Outcome.Reply(move reply),
+                            })
+                            inbound_mark_pump(mut st, k, mut stream)
+                            let _ = st.streams.put(k, move stream)
+                            continue
+                        }
+                    } else {
+                        st.paused_on_global += 1u64
+                        inbound_mark_pump(mut st, k, mut stream)
+                        let _ = st.streams.put(k, move stream)
+                        continue
+                    }
+                }
+
+                if stream.phase is InboundPhase.ApplyingReply {
+                    stream.phase = InboundPhase.FlushingReply
+                }
+
+                if stream.phase is InboundPhase.FlushingReply {
+                    match reactor.stream_queued(conn) {
+                        .None => {
+                            inbound_clear_observed_queued(mut st, mut stream)
+                            stream.lease.release_all(st.budget)
+                            st.metrics.on_stream_close(stream.reply_succeeded)
+                        }
+                        .Some(queued) => {
+                            st.metrics.update_downstream_queued(stream.last_observed_queued, queued)
+                            stream.last_observed_queued = queued
+                            if !stream.lease.reconcile_downstream_queued(st.budget, queued) {
+                                let _ = reactor.close_stream_sockets(transport, conn)
+                                inbound_clear_observed_queued(mut st, mut stream)
+                                stream.lease.release_all(st.budget)
+                                st.metrics.on_stream_close(false)
+                            } else {
+                                inbound_mark_pump(mut st, k, mut stream)
+                                let _ = st.streams.put(k, move stream)
+                            }
+                        }
+                    }
+                    continue
+                }
+
+                if stream.phase is InboundPhase.ApplyingHead {
+                    // Outcome.Sse was enqueued during the prior pump; dispatch_exchange_sockets
+                    // just applied it in Step 2 of this turn, so promote to Streaming now.
+                    stream.phase = InboundPhase.Streaming
+                }
+
+                if stream.phase is InboundPhase.CommittingHead {
+                    stream.phase = InboundPhase.Streaming
+                }
+
+                // 1. Push any arrived upstream chunks directly onto Reactor's SSE socket buffer.
+                let push_dead: bool = false
+                if stream.pending_chunks.len() > 0u64 {
+                    let chunks = std.mem.replace<Vec<Vec<u8>>>(mut stream.pending_chunks, [])
+                    for ch in move chunks {
+                        if push_dead {
+                            continue
+                        }
+                        if ch.len() == 0u64 {
+                            continue
+                        }
+                        match reactor.push_sse_raw_sockets(transport, conn, ch.view_of(), now_ms) {
+                            http.SsePush.Sent | http.SsePush.Queued => ()
+                            http.SsePush.Overflow | http.SsePush.Stale | http.SsePush.Closed => {
+                                push_dead = true
+                            }
+                        }
+                    }
+                }
+
+                if push_dead {
+                    inbound_clear_observed_queued(mut st, mut stream)
+                    inbound_release_stream_cancel(mut st, mut stream, true)
+                    stream.lease.release_all(st.budget)
+                    inbound_cancel_attempt(mut st, conn, stream.attempt_seq, stream.ticket)
+                    st.metrics.on_client_disconnect_cancel()
+                    st.metrics.on_stream_close(false)
+                    continue
+                }
+
+                // 2. Reconcile exact Reactor.stream_queued(conn) against GlobalQueueBudget.
+                let .Some(queued) = reactor.stream_queued(conn) else {
+                    inbound_clear_observed_queued(mut st, mut stream)
+                    inbound_release_stream_cancel(mut st, mut stream, true)
+                    stream.lease.release_all(st.budget)
+                    inbound_cancel_attempt(mut st, conn, stream.attempt_seq, stream.ticket)
+                    st.metrics.on_client_disconnect_cancel()
+                    st.metrics.on_stream_close(false)
+                    continue
+                }
+                st.metrics.update_downstream_queued(stream.last_observed_queued, queued)
+                stream.last_observed_queued = queued
+                if !stream.lease.reconcile_downstream_queued(st.budget, queued) {
+                    // Strict ceiling invariant violated; close immediately so tx_reserved < queued
+                    // can never persist.
+                    let _ = reactor.close_stream_sockets(transport, conn)
+                    inbound_clear_observed_queued(mut st, mut stream)
+                    inbound_release_stream_cancel(mut st, mut stream, true)
+                    stream.lease.release_all(st.budget)
+                    inbound_cancel_attempt(mut st, conn, stream.attempt_seq, stream.ticket)
+                    st.metrics.on_stream_close(false)
+                    continue
+                }
+
+                // 3. Handle post-commit upstream abort or clean EOF drain.
+                if stream.abort_downstream {
+                    let _ = reactor.close_stream_sockets(transport, conn)
+                    inbound_clear_observed_queued(mut st, mut stream)
+                    inbound_release_stream_cancel(mut st, mut stream, true)
+                    stream.lease.release_all(st.budget)
+                    st.metrics.on_stream_close(false)
+                    continue
+                }
+                if stream.upstream_eof && queued == 0u64 {
+                    let _ = reactor.close_stream_sockets(transport, conn)
+                    inbound_clear_observed_queued(mut st, mut stream)
+                    inbound_release_stream_cancel(mut st, mut stream, false)
+                    stream.lease.release_all(st.budget)
+                    let ok = stream.guard.mark_completed_status(stream.response_status, perf_ns)
+                    st.metrics.on_stream_close(ok)
+                    continue
+                }
+
+                // 4. Issue next credit-gated upstream Read when per-stream and global caps allow.
+                if !stream.read_in_flight && !stream.upstream_eof {
+                    if stream.ticket is .Some(tk) {
+                        let room = stream.lease.stream_room(queued)
+                        if room > 0u64 {
+                            let granted = stream.lease.reserve_read_credit(
+                                st.budget,
+                                queued,
+                                chunk_sz,
+                                min_chunk,
+                            )
+                            if granted > 0u64 {
+                                if inbound_try_send_cmd(
+                                    mut st,
+                                    OutboundCmd.Read { ticket: tk, max_bytes: granted },
+                                ) {
+                                    stream.read_in_flight = true
+                                } else {
+                                    // Command spill cap hit: release credit immediately and retry next turn.
+                                    st.budget.release_bytes(granted)
+                                    stream.lease.in_flight_credit = 0u64
+                                    st.paused_on_global += 1u64
+                                }
+                            } else {
+                                st.paused_on_global += 1u64
+                            }
+                        }
+                    }
+                }
+
+                // 5. Re-enqueue ONLY if this stream still has pending downstream bytes to reconcile
+                //    or is paused waiting on per-stream/global queue credit; otherwise O(0) until
+                //    the next InboundEvent arrives.
+                if queued > 0u64
+                    || (!stream.read_in_flight && !stream.upstream_eof)
+                    || stream.pending_chunks.len() > 0u64
+                {
+                    inbound_mark_pump(mut st, k, mut stream)
+                }
+
+                let _ = st.streams.put(k, move stream)
+            }
+        }
+    }
+}
+
+priv fn send_shard_init_status(
+    ch: std.sync.Channel<Result<(), std.sys.IoError>>,
+    move res: Result<(), std.sys.IoError>,
+) {
+    let _ = ch.try_send(move res)
+}
+
+priv fn dual_record_fatal_error(
+    slot: std.sync.Shared<std.sync.Mutex<Option<std.sys.IoError>>>,
+    err: std.sys.IoError,
+) {
+    std.sync.Shared.with<std.sync.Mutex<Option<std.sys.IoError>>, ()>(slot) { m =>
+        std.sync.Mutex.with<Option<std.sys.IoError>, ()>(m) { mut cur =>
+            if cur is .None {
+                cur = .Some(std.sys.IoError { kind: err.kind, path: err.path.clone() })
+            }
+        }
+    }
+}
+
+priv fn dual_take_fatal_error(
+    slot: std.sync.Shared<std.sync.Mutex<Option<std.sys.IoError>>>,
+) -> Option<std.sys.IoError> {
+    std.sync.Shared.with<std.sync.Mutex<Option<std.sys.IoError>>, Option<std.sys.IoError>>(slot) { m =>
+        std.sync.Mutex.with<Option<std.sys.IoError>, Option<std.sys.IoError>>(m) { mut cur =>
+            std.mem.replace<Option<std.sys.IoError>>(mut cur, .None)
+        }
+    }
+}
+
+priv fn run_dual_shard(
+    move listener: std.os.Fd,
+    config: TransportConfig,
+    routes: RouteTable,
+    handle: Handle,
+    move roots: Option<std.sync.Shared<tls.TrustStore>>,
+    init_report_ch: std.sync.Channel<Result<(), std.sys.IoError>>,
+    mark_handle_ready: bool,
+    fail_init: bool,
+    fail_runtime_delay_ms: Option<u64> = .None,
+) needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { std.sys.IoError } {
+    defer std.sys.Net.close_quiet(move listener)
+    let lraw = listener.borrow().raw_fd()
+
+    let reported_init: bool = false
+    defer {
+        if !reported_init {
+            send_shard_init_status(
+                init_report_ch,
+                Result<(), std.sys.IoError>.Err(
+                    std.sys.io(std.sys.IoKind.Invalid, "dual shard exited before completing initialization"),
+                ),
+            )
+        }
+    }
+
+    if fail_init {
+        release_optional_roots(move roots)
+        let err = std.sys.io(std.sys.IoKind.Invalid, "injected shard initialization failure")
+        reported_init = true
+        send_shard_init_status(
+            init_report_ch,
+            Result<(), std.sys.IoError>.Err(std.sys.IoError { kind: err.kind, path: err.path.clone() }),
+        )
+        fail err
+    }
+
+    let cmd_ch: std.sync.Channel<OutboundCmd> = std.sync.Channel.new<OutboundCmd>(DEFAULT_CHANNEL_CAPACITY)
+    defer cmd_ch.close_drain(|move cmd: OutboundCmd| { outbound_cmd_release(move cmd) })
+    let ev_ch: std.sync.Channel<InboundEvent> = std.sync.Channel.new<InboundEvent>(DEFAULT_CHANNEL_CAPACITY)
+    defer ev_ch.close_drain(|move _: InboundEvent| {})
+
+    let out_init_ch: std.sync.Channel<Result<std.sys.Waker, std.sys.IoError>> =
+        std.sync.Channel.new<Result<std.sys.Waker, std.sys.IoError>>(1u64)
+    defer out_init_ch.close_drain(|move r: Result<std.sys.Waker, std.sys.IoError>| { release_init_result(move r) })
+    let in_init_ch: std.sync.Channel<Result<std.sys.Waker, std.sys.IoError>> =
+        std.sync.Channel.new<Result<std.sys.Waker, std.sys.IoError>>(1u64)
+    defer in_init_ch.close_drain(|move r: Result<std.sys.Waker, std.sys.IoError>| { release_init_result(move r) })
+
+    let roots_ch: std.sync.Channel<std.sync.Shared<tls.TrustStore>> =
+        std.sync.Channel.new<std.sync.Shared<tls.TrustStore>>(1u64)
+    defer roots_ch.close_drain(|move s: std.sync.Shared<tls.TrustStore>| { std.sync.Shared.release<tls.TrustStore>(move s) })
+    if move roots is .Some(store) {
+        match roots_ch.try_send(move store) {
+            .Ok(()) => ()
+            .Err(err) => match move err {
+                .Full { item } | .Closed { item } => std.sync.Shared.release<tls.TrustStore>(move item)
+            }
+        }
+    }
+
+    let shard_stop: std.sync.Shared<std.sync.Atomic<bool>> =
+        std.sync.Shared.new<std.sync.Atomic<bool>>(std.sync.Atomic.new<bool>(false))
+    defer std.sync.Shared.release<std.sync.Atomic<bool>>(move shard_stop)
+
+    let cancel_sweep_needed: std.sync.Shared<std.sync.Atomic<bool>> =
+        std.sync.Shared.new<std.sync.Atomic<bool>>(std.sync.Atomic.new<bool>(false))
+    defer std.sync.Shared.release<std.sync.Atomic<bool>>(move cancel_sweep_needed)
+
+    let spill_aborts = spill_aborts_new()
+    defer spill_aborts_release(move spill_aborts)
+
+    let http_cfg = http.Config {
+        idle_ms: config.idle_timeout_ms,
+        write_ms: config.idle_timeout_ms,
+        ..http.Config {}
+    }
+
+    let (in_err, out_err): (Option<std.sys.IoError>, Option<std.sys.IoError>) = scope {
+        let t_out = fork {
+            let s_cfg = config.clone()
+            let s_metrics = handle.metrics()
+            let s_handle = handle.share()
+            let s_stop = std.sync.Shared.share<std.sync.Atomic<bool>>(shard_stop)
+            let s_sweep = std.sync.Shared.share<std.sync.Atomic<bool>>(cancel_sweep_needed)
+            let s_aborts = std.sync.Shared.share<std.sync.Mutex<Vec<(u64, u64)>>>(spill_aborts)
+            let s_roots: Option<std.sync.Shared<tls.TrustStore>> = match roots_ch.try_recv() {
+                .Ok(r) => .Some(move r)
+                .Err(_) => .None
+            }
+            defer s_metrics.release()
+            defer s_handle.release()
+            defer std.sync.Shared.release<std.sync.Atomic<bool>>(move s_stop)
+            defer std.sync.Shared.release<std.sync.Atomic<bool>>(move s_sweep)
+            defer spill_aborts_release(move s_aborts)
+            try {
+                run_outbound_loop(
+                    s_cfg,
+                    s_metrics,
+                    s_handle,
+                    s_stop,
+                    s_sweep,
+                    s_aborts,
+                    cmd_ch,
+                    ev_ch,
+                    out_init_ch,
+                    in_init_ch,
+                    move s_roots,
+                )?
+                Option<std.sys.IoError>.None
+            } catch {
+                std.sys.IoError { kind, path } => {
+                    s_handle.shutdown()
+                    Option<std.sys.IoError>.Some(std.sys.IoError { kind, path })
+                }
+            }
+        }
+
+        let in_res: Option<std.sys.IoError> = try {
+            let sent_in_init: bool = false
+            defer {
+                if !sent_in_init {
+                    send_init_result(
+                        in_init_ch,
+                        Result<std.sys.Waker, std.sys.IoError>.Err(
+                            std.sys.io(std.sys.IoKind.Invalid, "inbound shard exited before completing handshake"),
+                        ),
+                    )
+                }
+                shard_stop_signal(shard_stop)
+            }
+
+            let budget = handle.budget()
+            let metrics = handle.metrics()
+            defer budget.release()
+            defer metrics.release()
+
+            let bridge = inbound_bridge_new(config, routes, budget, metrics, cancel_sweep_needed)
+            defer inbound_bridge_release(move bridge)
+
+            let net_budget = inbound_net_budget_new(budget, config.per_stream_queue_cap_bytes)
+            defer inbound_net_budget_release(move net_budget)
+
+            let reactor = match (try http.Reactor.open(http_cfg, lraw, config.max_conns_per_shard)) {
+                .Ok(r) => move r
+                .Err(err) => {
+                    sent_in_init = true
+                    send_init_result(
+                        in_init_ch,
+                        Result<std.sys.Waker, std.sys.IoError>.Err(
+                            std.sys.IoError { kind: err.kind, path: err.path.clone() },
+                        ),
+                    )
+                    fail err
+                }
+            }
+            let transport = http.SocketTransport { listener: lraw }
+            let session = http.ExchangeSession.new()
+            defer session.close()
+
+            provide {
+                BudgetedInboundNet(net_budget),
+                DualBridgeExchange(bridge),
+                DualBridgeWorkerLane(bridge, net_budget),
+                http.SseHub.None,
+                http.PipeLane.None,
+            } {
+                defer reactor.close_sockets(transport)
+
+                let in_waker = match (try reactor.waker()) {
+                    .Ok(w) => move w
+                    .Err(err) => {
+                        sent_in_init = true
+                        send_init_result(
+                            in_init_ch,
+                            Result<std.sys.Waker, std.sys.IoError>.Err(
+                                std.sys.IoError { kind: err.kind, path: err.path.clone() },
+                            ),
+                        )
+                        fail err
+                    }
+                }
+                handle_add_waker(handle, in_waker.share())
+                sent_in_init = true
+                send_init_result(in_init_ch, Result<std.sys.Waker, std.sys.IoError>.Ok(in_waker.share()))
+                std.sys.Waker.release(move in_waker)
+
+                let out_waker = match (try out_init_ch.recv()) {
+                    .Ok(.Ok(w)) => move w
+                    .Ok(.Err(e)) => fail e
+                    .Err(_) => fail std.sys.io(std.sys.IoKind.Invalid, "outbound shard handshake channel closed")
+                }
+                defer {
+                    // Guaranteed non-blocking shutdown: flip atomic stop flag and wake outbound Poller
+                    // directly — never depends on cmd_ch capacity!
+                    shard_stop_signal(shard_stop)
+                    out_waker.wake()
+                    std.sys.Waker.release(move out_waker)
+                }
+
+                let date_cache = http.DateCache.new()
+                let router = http.compile_exchange()?
+                let rid = reactor.id()
+                defer http.WorkerLane.release_reactor(rid)
+
+                // Both inbound reactor and outbound client reactor have initialized and exchanged
+                // wakers — report shard readiness before entering the serve loop!
+                let ready_ms = std.sys.Clock.now() / 1_000_000u64
+                reported_init = true
+                if mark_handle_ready {
+                    handle_mark_ready(handle)
+                } else {
+                    send_shard_init_status(init_report_ch, Result<(), std.sys.IoError>.Ok(()))
+                }
+
+                while !reactor.is_drained() && !std.tasks.scope_cancelled() {
+                    if (handle.is_stopping() || shard_stop_is_set(shard_stop)) && !reactor.is_draining() {
+                        let stop_ms = std.sys.Clock.now() / 1_000_000u64
+                        reactor.begin_drain_sockets(transport, stop_ms, 500u64)
+                    }
+                    if reactor.is_drained() {
+                        break
+                    }
+
+                    let wait_cap: Option<u64> = std.sync.Shared.with<std.sync.Mutex<InboundBridgeState>, Option<u64>>(bridge.inner) { m =>
+                        std.sync.Mutex.with<InboundBridgeState, Option<u64>>(m) { st =>
+                            if st.ready_outcomes.len() > 0u64
+                                || st.cmd_outbox.len_linear() > 0u64
+                                || st.pending_chunk_events > 0u64
+                                || st.needs_out_wake
+                            {
+                                .Some(0u64)
+                            } else if st.paused_on_global > 0u64 {
+                                .Some(1u64)
+                            } else {
+                                .Some(50u64)
+                            }
+                        }
+                    }
+
+                    let before_ms = std.sys.Clock.now() / 1_000_000u64
+                    if fail_runtime_delay_ms is .Some(delay_ms) {
+                        let due_ms = ready_ms + delay_ms
+                        if before_ms >= due_ms {
+                            fail std.sys.io(std.sys.IoKind.BrokenPipe, "injected dual shard runtime failure")
+                        }
+                        let rem = due_ms - before_ms
+                        wait_cap = match wait_cap {
+                            .Some(c) => .Some(if c < rem { c } else { rem })
+                            .None => .Some(rem)
+                        }
+                    }
+
+                    reactor.wait_until(before_ms, wait_cap)?
+
+                    let cur = date_cache.now()
+                    let perf_ns = std.perf.now_ns()
+                    if fail_runtime_delay_ms is .Some(delay_ms) && cur.ms >= ready_ms + delay_ms {
+                        fail std.sys.io(std.sys.IoKind.BrokenPipe, "injected dual shard runtime failure")
+                    }
+
+                    // Step 1: Drain outbound completion events & spill-cap aborts into inbound state.
+                    let aborts = spill_aborts_drain(spill_aborts)
+                    std.sync.Shared.with<std.sync.Mutex<InboundBridgeState>, ()>(bridge.inner) { m =>
+                        std.sync.Mutex.with<InboundBridgeState, ()>(m) { mut st =>
+                            for pair in aborts {
+                                inbound_abort_from_spill(mut st, pair.0, pair.1)
+                            }
+                            loop {
+                                match ev_ch.try_recv() {
+                                    .Ok(ev) => inbound_handle_event(mut st, move ev, perf_ns)
+                                    .Err(_) => break
+                                }
+                            }
+                        }
+                    }
+
+                    // Step 2: Run inbound Reactor turn (accept, parse, apply Worker outcomes, flush SSE, on_close).
+                    reactor.dispatch_exchange_sockets(transport, router, session, cur)?
+
+                    // Step 3: Push arrived SSE chunks, reconcile GlobalQueueBudget, grant Read credits.
+                    pump_downstream_streams(mut reactor, transport, bridge, cur.ms, perf_ns)
+
+                    // Step 4: Flush outbound commands outside the mutex and ring out_waker ONCE per batch
+                    // (or unconditionally if an out-of-band atomic cancellation was armed!).
+                    let sent_cmds = inbound_drain_cmds_to_channel(bridge, cmd_ch, metrics)
+                    let wake_for_cancel = inbound_take_out_wake(bridge)
+                    if sent_cmds || wake_for_cancel {
+                        out_waker.wake()
+                    }
+                }
+            }
+            Option<std.sys.IoError>.None
+        } catch {
+            std.sys.IoError { kind, path } => Option<std.sys.IoError>.Some(std.sys.IoError { kind, path })
+            rc => Option<std.sys.IoError>.Some(std.sys.io(std.sys.IoKind.Invalid, std.text.show(rc)))
+        }
+
+        shard_stop_signal(shard_stop)
+        let o_res = match std.tasks.Task.join<Option<std.sys.IoError>, std.tasks.NoError>(move t_out) {
+            .Ok(v) => v
+            .Err { .. } => Option<std.sys.IoError>.Some(
+                std.sys.io(std.sys.IoKind.Invalid, "outbound shard task terminated abnormally"),
+            )
+        }
+        (in_res, o_res)
+    }
+
+    if in_err is .Some(err) {
+        if !reported_init {
+            reported_init = true
+            send_shard_init_status(
+                init_report_ch,
+                Result<(), std.sys.IoError>.Err(std.sys.IoError { kind: err.kind, path: err.path.clone() }),
+            )
+        }
+        fail err
+    }
+    if out_err is .Some(err) {
+        if !reported_init {
+            reported_init = true
+            send_shard_init_status(
+                init_report_ch,
+                Result<(), std.sys.IoError>.Err(std.sys.IoError { kind: err.kind, path: err.path.clone() }),
+            )
+        }
+        fail err
+    }
+}
+
+/// Candidate B production-grade sharded dual-reactor streaming proxy server.
+/// Each shard pairs an `SO_REUSEPORT` `http.Reactor` (bound with `http.listen_reuseport_on`) with
+/// a dedicated `http.ClientReactorCore` over bounded channels, explicit `Waker`s, and atomic stop flags.
+pub linear struct DualReactorServer {
+    priv listeners: Vec<std.os.Fd>
+    priv config: TransportConfig
+    priv routes: RouteTable
+    priv handle: Handle
+    priv roots: Option<std.sync.Shared<tls.TrustStore>>
+    priv fail_shard_init_idx: Option<u32> = .None
+    priv fail_shard_runtime: Option<(u32, u64)> = .None
+}
+
+/// Binds `config.shards` `SO_REUSEPORT` TCP listeners on `addr:port` using `http.listen_reuseport_on`,
+/// lazily loading system TLS roots via `std.sys.TlsRoots` on outbound `https://` requests.
+pub fn DualReactorServer.bind(
+    addr: u32,
+    port: u16,
+    config: TransportConfig,
+    routes: RouteTable,
+) -> (DualReactorServer, Handle) needs { std.sys.Net } fails { std.sys.IoError, gw.core.InvalidPolicyError } {
+    DualReactorServer.bind_with_roots(addr, port, config, routes, .None)?
+}
+
+/// Binds `config.shards` `SO_REUSEPORT` TCP listeners on `addr:port` with an explicit optional
+/// shared `tls.TrustStore` for outbound HTTPS upstreams (falls back to system roots when `.None`).
+pub fn DualReactorServer.bind_with_roots(
+    addr: u32,
+    port: u16,
+    config: TransportConfig,
+    routes: RouteTable,
+    move roots: Option<std.sync.Shared<tls.TrustStore>>,
+) -> (DualReactorServer, Handle) needs { std.sys.Net } fails { std.sys.IoError, gw.core.InvalidPolicyError } {
+    dual_reactor_bind_internal(addr, port, config, routes, move roots, .None, .None)?
+}
+
+priv fn dual_reactor_bind_internal(
+    addr: u32,
+    port: u16,
+    config: TransportConfig,
+    routes: RouteTable,
+    move roots: Option<std.sync.Shared<tls.TrustStore>>,
+    fail_shard_init_idx: Option<u32>,
+    fail_shard_runtime: Option<(u32, u64)> = .None,
+) -> (DualReactorServer, Handle) needs { std.sys.Net } fails { std.sys.IoError, gw.core.InvalidPolicyError } {
+    let held_roots: Option<std.sync.Shared<tls.TrustStore>> = move roots
+    if (try config.validate()) is .Err(verr) {
+        release_optional_roots(move held_roots)
+        fail verr
+    }
+    let budget = GlobalQueueBudget.new(config.max_global_queue_bytes)
+    let metrics = Metrics.new()
+
+    let fd0 = try {
+        let f = http.listen_reuseport_on(addr, port)?
+        if (try std.sys.Net.set_nonblocking(f, true)) is .Err(nb_err) {
+            std.sys.Net.close_quiet(move f)
+            fail nb_err
+        }
+        move f
+    } catch {
+        err => {
+            release_optional_roots(move held_roots)
+            budget.release()
+            metrics.release()
+            fail err
+        }
+    }
+    let bound_port: u16 = if port == 0u16 {
+        match (try std.sys.Net.local_port(fd0)) {
+            .Ok(p) => p
+            .Err(err) => {
+                std.sys.Net.close_quiet(move fd0)
+                release_optional_roots(move held_roots)
+                budget.release()
+                metrics.release()
+                fail err
+            }
+        }
+    } else {
+        port
+    }
+
+    let handle = handle_new(bound_port, budget, metrics)
+    budget.release()
+    metrics.release()
+
+    let listeners: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+    listeners.push_linear(move fd0)
+
+    let idx: u32 = 1u32
+    while idx < config.shards {
+        let next_res: Result<std.os.Fd, std.sys.IoError> = try {
+            let fi = http.listen_reuseport_on(addr, bound_port)?
+            if (try std.sys.Net.set_nonblocking(fi, true)) is .Err(nb_err) {
+                std.sys.Net.close_quiet(move fi)
+                fail nb_err
+            }
+            Result.Ok(move fi)
+        } catch {
+            err => Result.Err(err)
+        }
+        match move next_res {
+            .Ok(fi) => listeners.push_linear(move fi)
+            .Err(err) => {
+                for l in move listeners {
+                    std.sys.Net.close_quiet(move l)
+                }
+                release_optional_roots(move held_roots)
+                handle_mark_done(handle)
+                handle.release()
+                fail err
+            }
+        }
+        idx += 1u32
+    }
+
+    let caller_handle = handle.share()
+    (
+        DualReactorServer {
+            listeners: move listeners,
+            config: config.clone(),
+            routes: routes.clone(),
+            handle: move handle,
+            roots: move held_roots,
+            fail_shard_init_idx,
+            fail_shard_runtime,
+        },
+        move caller_handle,
+    )
+}
+
+/// Closes all listening sockets without running the shard loops.
+pub fn DualReactorServer.close(move server: DualReactorServer) needs { std.sys.Net } {
+    let DualReactorServer {
+        listeners,
+        config: _,
+        routes: _,
+        handle,
+        roots,
+        fail_shard_init_idx: _,
+        fail_shard_runtime: _,
+    } = move server
+    for l in move listeners {
+        std.sys.Net.close_quiet(move l)
+    }
+    release_optional_roots(move roots)
+    handle_mark_done(handle)
+    handle.release()
+}
+
+/// Runs all `SO_REUSEPORT` dual-reactor shards until `Handle.shutdown()` completes.
+/// Coordinates startup readiness across ALL shards before marking `Handle` ready: if ANY shard
+/// fails initialization or fails unexpectedly at runtime, immediately shuts down all sibling
+/// shards, joins every task, and propagates `Err`.
+pub fn DualReactorServer.run(move server: DualReactorServer)
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { std.sys.IoError }
+{
+    let DualReactorServer { listeners, config, routes, handle, roots, fail_shard_init_idx, fail_shard_runtime } = move server
+    defer {
+        release_optional_roots(move roots)
+        handle_mark_done(handle)
+        handle.release()
+    }
+
+    let shard_count = listeners.len_linear()
+    if shard_count == 1u64 {
+        let init_ch: std.sync.Channel<Result<(), std.sys.IoError>> =
+            std.sync.Channel.new<Result<(), std.sys.IoError>>(1u64)
+        defer init_ch.close_drain(|move _: Result<(), std.sys.IoError>| {})
+        let first_io: Option<std.sys.IoError> = .None
+        let fail0 = fail_shard_init_idx == .Some(0u32)
+        let runtime0: Option<u64> = match fail_shard_runtime {
+            .Some((0u32, delay_ms)) => .Some(delay_ms)
+            _ => .None
+        }
+        for only in move listeners {
+            let s_roots = share_optional_roots(roots)
+            try {
+                run_dual_shard(move only, config, routes, handle, move s_roots, init_ch, true, fail0, runtime0)?
+            } catch {
+                std.sys.IoError { kind, path } => {
+                    handle.shutdown()
+                    if first_io is .None { first_io = .Some(std.sys.IoError { kind, path }) }
+                }
+            }
+        }
+        if first_io is .Some(err) { fail err }
+        return
+    }
+
+    let fd_ch: std.sync.Channel<(u32, std.os.Fd)> = std.sync.Channel.new<(u32, std.os.Fd)>(shard_count)
+    defer fd_ch.close_drain(|move pair: (u32, std.os.Fd)| {
+        let (_, fd) = move pair
+        std.sys.Net.close_quiet(move fd)
+    })
+    let shard_roots_ch: std.sync.Channel<std.sync.Shared<tls.TrustStore>> =
+        std.sync.Channel.new<std.sync.Shared<tls.TrustStore>>(shard_count)
+    defer shard_roots_ch.close_drain(|move s: std.sync.Shared<tls.TrustStore>| {
+        std.sync.Shared.release<tls.TrustStore>(move s)
+    })
+    let init_ch: std.sync.Channel<Result<(), std.sys.IoError>> =
+        std.sync.Channel.new<Result<(), std.sys.IoError>>(shard_count)
+    defer init_ch.close_drain(|move _: Result<(), std.sys.IoError>| {})
+
+    let sid: u32 = 0u32
+    for l in move listeners {
+        match fd_ch.try_send((sid, move l)) {
+            .Ok(()) => ()
+            .Err(err) => match move err {
+                .Full { item } | .Closed { item } => {
+                    let (_, fd) = move item
+                    std.sys.Net.close_quiet(move fd)
+                }
+            }
+        }
+        if share_optional_roots(roots) is .Some(sr) {
+            match shard_roots_ch.try_send(move sr) {
+                .Ok(()) => ()
+                .Err(err) => match move err {
+                    .Full { item } | .Closed { item } => std.sync.Shared.release<tls.TrustStore>(move item)
+                }
+            }
+        }
+        sid += 1u32
+    }
+
+    let fatal_slot = std.sync.Shared.new<std.sync.Mutex<Option<std.sys.IoError>>>(
+        std.sync.Mutex.new<Option<std.sys.IoError>>(.None),
+    )
+    defer std.sync.Shared.release_mutex<Option<std.sys.IoError>>(move fatal_slot)
+
+    let first_err: Option<std.sys.IoError> = scope {
+        let tasks: Vec<std.tasks.Task<Option<std.sys.IoError>, std.tasks.NoError>> =
+            Vec.new_linear<std.tasks.Task<Option<std.sys.IoError>, std.tasks.NoError>>()
+        for _i in 0u64..shard_count {
+            let t = fork {
+                let s_cfg = config.clone()
+                let s_routes = routes.clone()
+                let s_fatal = std.sync.Shared.share<std.sync.Mutex<Option<std.sys.IoError>>>(fatal_slot)
+                defer std.sync.Shared.release_mutex<Option<std.sys.IoError>>(move s_fatal)
+                let s_roots: Option<std.sync.Shared<tls.TrustStore>> = match shard_roots_ch.try_recv() {
+                    .Ok(r) => .Some(move r)
+                    .Err(_) => .None
+                }
+                let completed: bool = false
+                defer {
+                    if !completed && !handle.is_stopping() {
+                        dual_record_fatal_error(
+                            s_fatal,
+                            std.sys.io(std.sys.IoKind.Invalid, "dual shard task exited abnormally"),
+                        )
+                        handle.shutdown()
+                    }
+                }
+                match (try fd_ch.recv()) {
+                    .Err(_) => {
+                        completed = true
+                        release_optional_roots(move s_roots)
+                        let e = std.sys.io(std.sys.IoKind.Invalid, "shard listener channel closed")
+                        send_shard_init_status(
+                            init_ch,
+                            Result<(), std.sys.IoError>.Err(std.sys.IoError { kind: e.kind, path: e.path.clone() }),
+                        )
+                        dual_record_fatal_error(s_fatal, e)
+                        handle.shutdown()
+                        Option<std.sys.IoError>.Some(e)
+                    }
+                    .Ok((shard_idx, fd)) => {
+                        let fail_this = fail_shard_init_idx == .Some(shard_idx)
+                        let runtime_this: Option<u64> = match fail_shard_runtime {
+                            .Some((target_idx, delay_ms)) if target_idx == shard_idx => .Some(delay_ms)
+                            _ => .None
+                        }
+                        let shard_res: Option<std.sys.IoError> = try {
+                            run_dual_shard(
+                                move fd,
+                                s_cfg,
+                                s_routes,
+                                handle,
+                                move s_roots,
+                                init_ch,
+                                false,
+                                fail_this,
+                                runtime_this,
+                            )?
+                            if !handle.is_stopping() {
+                                let early = std.sys.io(
+                                    std.sys.IoKind.Invalid,
+                                    "dual shard exited unexpectedly before shutdown",
+                                )
+                                dual_record_fatal_error(s_fatal, early)
+                                handle.shutdown()
+                                Option<std.sys.IoError>.Some(early)
+                            } else {
+                                Option<std.sys.IoError>.None
+                            }
+                        } catch {
+                            std.sys.IoError { kind, path } => {
+                                let err = std.sys.IoError { kind, path }
+                                dual_record_fatal_error(s_fatal, err)
+                                handle.shutdown()
+                                Option<std.sys.IoError>.Some(err)
+                            }
+                        }
+                        completed = true
+                        shard_res
+                    }
+                }
+            }
+            tasks.push_linear(move t)
+        }
+
+        // All-shard startup barrier: wait for EVERY shard to report Ok/Err before marking Handle ready.
+        let init_err: Option<std.sys.IoError> = .None
+        for _i in 0u64..shard_count {
+            match (try init_ch.recv()) {
+                .Ok(.Ok(())) => ()
+                .Ok(.Err(e)) => {
+                    if init_err is .None {
+                        init_err = .Some(e)
+                    }
+                    // Immediately abort all already-initialized sibling shards!
+                    handle.shutdown()
+                }
+                .Err(_) => {
+                    if init_err is .None {
+                        init_err = .Some(std.sys.io(std.sys.IoKind.Invalid, "shard init channel closed"))
+                    }
+                    handle.shutdown()
+                }
+            }
+        }
+        if init_err is .None {
+            handle_mark_ready(handle)
+        } else {
+            handle.shutdown()
+        }
+
+        let err_out: Option<std.sys.IoError> = init_err
+        for t in move tasks {
+            match std.tasks.Task.join<Option<std.sys.IoError>, std.tasks.NoError>(move t) {
+                .Ok(.Some(e)) => {
+                    if err_out is .None {
+                        err_out = .Some(e)
+                    }
+                    handle.shutdown()
+                }
+                .Ok(.None) => ()
+                .Err { .. } => {
+                    if err_out is .None {
+                        err_out = .Some(std.sys.io(std.sys.IoKind.Invalid, "dual shard task terminated abnormally"))
+                    }
+                    handle.shutdown()
+                }
+            }
+        }
+        if err_out is .None {
+            err_out = dual_take_fatal_error(fatal_slot)
+        }
+        err_out
+    }
+    if first_err is .Some(err) {
+        fail err
+    }
+}
