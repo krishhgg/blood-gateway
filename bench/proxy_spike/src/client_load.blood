@@ -15,6 +15,9 @@ pub struct LoadBatchConfig {
     pub chunk_delay_ms: u64 = 0u64
     /// Optional delay in milliseconds before each client body read (simulates slow consumers).
     pub read_delay_ms: u64 = 0u64
+    /// Optional initial pause in milliseconds after headers arrive before slow consumers begin reading
+    /// (ensures loopback TCP buffers fill so sustained downstream socket queue occupancy is observed).
+    pub initial_stall_ms: u64 = 0u64
     /// Optional chunk index after which the client aborts the connection mid-stream (0 = disabled).
     pub cancel_after_chunks: u32 = 0u32
     /// Optional delay in ms after submitting open to cancel BEFORE response headers arrive (0 = disabled).
@@ -48,14 +51,21 @@ pub struct LoadBatchResult {
     pub last_tag: str = ""
     pub last_etag: str = ""
     pub saw_ambiguous_header: bool = false
+    pub saw_billing_status_ambiguous: bool = false
     pub peak_open_fds: u64 = 0u64
 }
 
-/// Reads the current open file descriptor count from `/proc/self/fd` on Linux.
-/// Propagates `std.sys.IoError` instead of silently returning `0` so FD-recovery checks cannot false-pass.
+/// Reads the current open file descriptor count from `/proc/self/fd` on Linux, falling back to
+/// `/dev/fd` on macOS. Fails closed with `std.sys.IoError` if neither exists so FD-recovery checks
+/// cannot false-pass.
 pub fn count_open_fds() -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
-    let entries = std.sys.Fs.list("/proc/self/fd")?
-    entries.len()
+    match (try std.sys.Fs.list("/proc/self/fd")) {
+        .Ok(entries) => entries.len()
+        .Err(proc_err) => match (try std.sys.Fs.list("/dev/fd")) {
+            .Ok(entries) => entries.len()
+            .Err(_) => fail proc_err
+        }
+    }
 }
 
 /// Reads current RSS (`VmRSS`) and peak RSS (`VmHWM`) in KiB from `/proc/self/status` on Linux.
@@ -192,6 +202,7 @@ priv struct WorkerBatchOut {
     priv last_tag: str
     priv last_etag: str
     priv saw_ambiguous_header: bool
+    priv saw_billing_status_ambiguous: bool
     priv peak_open_fds: u64
 }
 
@@ -234,6 +245,7 @@ priv fn run_load_worker(
         last_tag: "",
         last_etag: "",
         saw_ambiguous_header: false,
+        saw_billing_status_ambiguous: false,
         peak_open_fds: 0u64,
     }
     if stream_count == 0u64 {
@@ -265,7 +277,7 @@ priv fn run_load_worker(
     let base_clock = std.sys.Clock.now()
     for offset in 0u64..stream_count {
         let sid = stream_start + offset
-        let is_slow = if config.read_delay_ms > 0u64 {
+        let is_slow = if config.read_delay_ms > 0u64 || config.initial_stall_ms > 0u64 {
             config.slow_clients == 0u64 || sid < slow_cutoff
         } else {
             false
@@ -378,6 +390,9 @@ priv fn run_load_worker(
                             metas[idx].saw_ambiguous_header = true
                             out.saw_ambiguous_header = true
                         }
+                        if headers.get("x-blood-gateway-billing-status") is .Some(v) && v == "ambiguous" {
+                            out.saw_billing_status_ambiguous = true
+                        }
                         if headers.get("x-upstream-tag") is .Some(tag) {
                             metas[idx].last_tag = tag
                             out.last_tag = metas[idx].last_tag.clone()
@@ -420,7 +435,12 @@ priv fn run_load_worker(
                                 }
                             } else {
                                 metas[idx].read_in_flight = false
-                                metas[idx].next_read_due_ns = ev_perf + metas[idx].read_delay_ns
+                                let first_wait_ns = if config.initial_stall_ms > 0u64 {
+                                    config.initial_stall_ms * 1_000_000u64
+                                } else {
+                                    metas[idx].read_delay_ns
+                                }
+                                metas[idx].next_read_due_ns = ev_perf + first_wait_ns
                                 let old_p = std.mem.replace<ClientStreamPhase>(
                                     mut phases[idx],
                                     ClientStreamPhase.Reading { body },
@@ -524,8 +544,8 @@ priv fn run_load_worker(
                             }
                             active_remaining -= 1u64
                         } else {
-                            // Schedule next read (immediately for normal clients, delayed for slow clients).
-                            if metas[idx].is_slow {
+                            // Schedule next read (immediately for normal clients or post-stall drain, delayed for slow clients).
+                            if metas[idx].is_slow && metas[idx].read_delay_ns > 0u64 {
                                 metas[idx].next_read_due_ns = ev_perf + metas[idx].read_delay_ns
                             } else {
                                 let ph = std.mem.replace<ClientStreamPhase>(mut phases[idx], ClientStreamPhase.Empty)
@@ -618,7 +638,7 @@ priv fn run_load_worker(
 
         // Trigger due reads on slow clients.
         let earliest_slow_ns: Option<u64> = .None
-        if config.read_delay_ms > 0u64 && active_remaining > 0u64 {
+        if (config.read_delay_ms > 0u64 || config.initial_stall_ms > 0u64) && active_remaining > 0u64 {
             let cur_p = std.perf.now_ns()
             let cur_c = std.sys.Clock.now()
             let n_m = metas.len()
@@ -746,6 +766,7 @@ pub fn run_load_batch(config: LoadBatchConfig)
             last_tag: single.last_tag,
             last_etag: single.last_etag,
             saw_ambiguous_header: single.saw_ambiguous_header,
+            saw_billing_status_ambiguous: single.saw_billing_status_ambiguous,
             peak_open_fds: peak_fds,
         }
     }
@@ -826,6 +847,9 @@ pub fn run_load_batch(config: LoadBatchConfig)
         }
         if part.saw_ambiguous_header {
             out.saw_ambiguous_header = true
+        }
+        if part.saw_billing_status_ambiguous {
+            out.saw_billing_status_ambiguous = true
         }
         if part.peak_open_fds > out.peak_open_fds {
             out.peak_open_fds = part.peak_open_fds

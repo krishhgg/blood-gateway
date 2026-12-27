@@ -39,6 +39,9 @@ pub const DEFAULT_MAX_SPILL_ITEMS: u64 = 4_096u64
 /// Response header emitted when an ambiguous non-idempotent POST failure blocks retry.
 pub const AMBIGUOUS_BILLING_HEADER: str = "X-Gateway-Ambiguous-Billing"
 
+/// Standard billing-status response header emitted when an ambiguous failure blocks retry.
+pub const BILLING_STATUS_HEADER: str = "X-Blood-Gateway-Billing-Status"
+
 /// Shared transport configuration for streaming reverse-proxy implementations.
 @derive(Eq, Show)
 pub struct TransportConfig {
@@ -535,6 +538,8 @@ priv struct ProxyMetricsInner {
     priv channel_full_spills: std.sync.CachePadded<std.sync.Atomic<u64>>
     priv upstream_dials: std.sync.CachePadded<std.sync.Atomic<u64>>
     priv upstream_reuses: std.sync.CachePadded<std.sync.Atomic<u64>>
+    priv downstream_queued_bytes: std.sync.CachePadded<std.sync.Atomic<u64>>
+    priv peak_downstream_queued_bytes: std.sync.CachePadded<std.sync.Atomic<u64>>
 }
 
 /// Point-in-time snapshot of proxy runtime counters.
@@ -554,6 +559,8 @@ pub struct MetricsSnapshot {
     pub channel_full_spills: u64 = 0u64
     pub upstream_dials: u64 = 0u64
     pub upstream_reuses: u64 = 0u64
+    pub downstream_queued_bytes: u64 = 0u64
+    pub peak_downstream_queued_bytes: u64 = 0u64
 }
 
 /// Lock-free atomic metrics shared across all proxy shards.
@@ -578,6 +585,8 @@ pub fn Metrics.new() -> Metrics {
         channel_full_spills: std.sync.CachePadded.new<std.sync.Atomic<u64>>(std.sync.Atomic.new<u64>(0u64)),
         upstream_dials: std.sync.CachePadded.new<std.sync.Atomic<u64>>(std.sync.Atomic.new<u64>(0u64)),
         upstream_reuses: std.sync.CachePadded.new<std.sync.Atomic<u64>>(std.sync.Atomic.new<u64>(0u64)),
+        downstream_queued_bytes: std.sync.CachePadded.new<std.sync.Atomic<u64>>(std.sync.Atomic.new<u64>(0u64)),
+        peak_downstream_queued_bytes: std.sync.CachePadded.new<std.sync.Atomic<u64>>(std.sync.Atomic.new<u64>(0u64)),
     }
     Metrics { inner: std.sync.Shared.new<ProxyMetricsInner>(move inner) }
 }
@@ -687,6 +696,34 @@ pub fn Metrics.add_upstream_pool_stats(metrics: Metrics, dials: u64, reuses: u64
     }
 }
 
+/// Updates the aggregate observed downstream socket `tx` queue occupancy and its high-water mark.
+pub fn Metrics.update_downstream_queued(metrics: Metrics, prev_bytes: u64, cur_bytes: u64) {
+    if prev_bytes == cur_bytes {
+        return
+    }
+    std.sync.Shared.with<ProxyMetricsInner, ()>(metrics.inner) { st =>
+        if cur_bytes > prev_bytes {
+            let delta = cur_bytes - prev_bytes
+            let next = st.downstream_queued_bytes.value.fetch_add(delta, std.sync.Ordering.AcqRel) + delta
+            atomic_update_max(st.peak_downstream_queued_bytes.value, next)
+        } else {
+            let delta = prev_bytes - cur_bytes
+            let cur = st.downstream_queued_bytes.value.load(std.sync.Ordering.Acquire)
+            loop {
+                let next = if delta >= cur { 0u64 } else { cur - delta }
+                let (old, ok) = st.downstream_queued_bytes.value.compare_exchange(
+                    cur,
+                    next,
+                    std.sync.Ordering.AcqRel,
+                    std.sync.Ordering.Acquire,
+                )
+                if ok { break }
+                cur = old
+            }
+        }
+    }
+}
+
 /// Captures a consistent-enough snapshot of all proxy counters.
 pub fn Metrics.snapshot(metrics: Metrics) -> MetricsSnapshot {
     std.sync.Shared.with<ProxyMetricsInner, MetricsSnapshot>(metrics.inner) { st =>
@@ -705,6 +742,8 @@ pub fn Metrics.snapshot(metrics: Metrics) -> MetricsSnapshot {
             channel_full_spills: st.channel_full_spills.value.load(std.sync.Ordering.Acquire),
             upstream_dials: st.upstream_dials.value.load(std.sync.Ordering.Acquire),
             upstream_reuses: st.upstream_reuses.value.load(std.sync.Ordering.Acquire),
+            downstream_queued_bytes: st.downstream_queued_bytes.value.load(std.sync.Ordering.Acquire),
+            peak_downstream_queued_bytes: st.peak_downstream_queued_bytes.value.load(std.sync.Ordering.Acquire),
         }
     }
 }
@@ -748,7 +787,9 @@ pub enum AttemptFailureKind {
     ConnectError
     /// DNS resolution failed before any socket opened.
     DnsError
-    /// TLS handshake failed before any HTTP request bytes were written.
+    /// TLS error during handshake or after request transmission on an established TLS stream
+    /// (Blood 0.0.23 emits `RequestError.Tls` for post-write TLS close/truncation too, so
+    /// non-idempotent requests must treat this as ambiguous under the default policy).
     TlsError
     /// Connect/handshake phase timed out before any HTTP request bytes were written.
     ConnectTimeout
@@ -789,7 +830,7 @@ pub fn is_method_idempotent(method: http.Method) -> bool {
 }
 
 /// Classifies a Blood `http.ClientError` into an `AttemptFailureKind` preserving the distinction
-/// between safe pre-write connect/DNS/TLS failures and ambiguous post-write transport resets.
+/// between safe pre-write connect/DNS failures and potentially post-write transport/TLS errors.
 pub fn classify_client_error(
     _method: http.Method,
     err: http.ClientError,
@@ -807,8 +848,15 @@ pub fn classify_client_error(
                 http.TimeoutPhase.Connect => .ConnectTimeout
                 http.TimeoutPhase.Header | http.TimeoutPhase.Total | http.TimeoutPhase.Idle => .HeaderTimeout
             }
-            http.RequestError.Transport { .. } | http.RequestError.BodyRead { .. } => .PostWriteTransportReset
-            _ => .ConnectError
+            http.RequestError.Transport { .. }
+                | http.RequestError.BodyRead { .. }
+                | http.RequestError.BadRedirect { .. }
+                | http.RequestError.TooManyRedirects { .. }
+                | http.RequestError.Cancelled => .PostWriteTransportReset
+            http.RequestError.InvalidUrl { .. }
+                | http.RequestError.InvalidHeader { .. }
+                | http.RequestError.Insecure
+                | http.RequestError.Downgrade { .. } => .ConnectError
         }
         http.ClientError.Response { status, .. } => {
             if status >= 100u16 {
@@ -963,7 +1011,7 @@ pub fn AttemptGuard.on_upstream_failure(
 
     match kind {
         AttemptFailureKind.HttpStatus { status } => guard.on_upstream_status(status)
-        AttemptFailureKind.ConnectError | AttemptFailureKind.DnsError | AttemptFailureKind.TlsError | AttemptFailureKind.ConnectTimeout => {
+        AttemptFailureKind.ConnectError | AttemptFailureKind.DnsError | AttemptFailureKind.ConnectTimeout => {
             let status = if kind is AttemptFailureKind.ConnectTimeout { 504u16 } else { 502u16 }
             if guard.record.can_retry() && guard.policy.retry_on_connect_error && guard.has_remaining_fallback() {
                 guard.record.outcome = .Some(gw.core.TerminalOutcome.ProviderError)
@@ -973,11 +1021,12 @@ pub fn AttemptGuard.on_upstream_failure(
                 FailoverDecision.TerminalError { status, ambiguous_billing: false }
             }
         }
-        AttemptFailureKind.HeaderTimeout | AttemptFailureKind.PostWriteTransportReset => {
+        AttemptFailureKind.TlsError | AttemptFailureKind.HeaderTimeout | AttemptFailureKind.PostWriteTransportReset => {
             let status = if kind is AttemptFailureKind.HeaderTimeout { 504u16 } else { 502u16 }
             let idempotent = is_method_idempotent(guard.method)
             if !idempotent {
-                // Request body was transmitted (or may have reached provider) before headers arrived.
+                // Request body was transmitted (or, for Blood 0.0.23 RequestError.Tls, may have been
+                // transmitted on an established TLS 1.3 connection before truncation) before headers arrived.
                 guard.record.ambiguous_billing = true
                 guard.record.outcome = .Some(gw.core.TerminalOutcome.ProviderError)
                 // AttemptRecord.can_retry() is now false when ambiguous_billing == true.
@@ -1203,6 +1252,22 @@ pub fn estimate_sse_head_wire_bytes(status: u16, headers: http.ClientHeaders) ->
     for i in 0u64..entries.len() {
         total += entries[i].name.len() + entries[i].value.len() + 4u64
     }
+    total
+}
+
+/// Computes a conservative upper bound on the serialized HTTP/1.1 wire bytes of a complete
+/// `http.Response` (status line + Date + Connection: close + Content-Type + Content-Length +
+/// response headers + body) so `GlobalQueueBudget` charges every bodyless and error reply
+/// strictly BEFORE downstream queueing.
+pub fn estimate_reply_wire_bytes(resp: http.Response) -> u64 {
+    // Status line (<= 64) + Date (<= 40) + Connection: close (19) + Content-Length (<= 32)
+    // + default Content-Type (48) + final CRLF (2) + margin (64).
+    let total: u64 = 269u64
+    total += resp.headers.len()
+    if resp.content_type.len() > 0u64 {
+        total += 16u64 + resp.content_type.len()
+    }
+    total += resp.body.len()
     total
 }
 

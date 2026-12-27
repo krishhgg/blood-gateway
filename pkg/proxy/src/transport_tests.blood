@@ -137,6 +137,29 @@ test "attempt guard enforces pre-commit 429/503/connect failover, post-commit no
         reason: .ConnectError,
     }
     assert !gget.record.ambiguous_billing
+
+    // 7. RequestError.Tls on non-idempotent POST MUST be treated as ambiguous under default policy
+    //    (Blood 0.0.23 emits RequestError.Tls on established TLS 1.3 close/truncation after POST write).
+    let g_tls_post = AttemptGuard.new(7u64, http.Method.Post, "primary", "dep-1", "gpt-4o", 1_000u64, policy, 2u32)
+    assert g_tls_post.on_upstream_failure(.TlsError) == FailoverDecision.TerminalError {
+        status: 502u16,
+        ambiguous_billing: true,
+    }
+    assert g_tls_post.record.ambiguous_billing
+    assert !g_tls_post.record.can_retry()
+
+    // 8. RequestError.Tls retries on safe idempotent GET or when caller opts into retry_ambiguous_post.
+    let g_tls_get = AttemptGuard.new(8u64, http.Method.Get, "primary", "dep-1", "gpt-4o", 1_000u64, policy, 2u32)
+    assert g_tls_get.on_upstream_failure(.TlsError) == FailoverDecision.RetryFallback {
+        reason: .ConnectError,
+    }
+    assert !g_tls_get.record.ambiguous_billing
+
+    let g_tls_opt = AttemptGuard.new(9u64, http.Method.Post, "primary", "dep-1", "gpt-4o", 1_000u64, opt_in, 2u32)
+    assert g_tls_opt.on_upstream_failure(.TlsError) == FailoverDecision.RetryFallback {
+        reason: .AmbiguousPostOverride,
+    }
+    assert g_tls_opt.record.ambiguous_billing
 }
 
 test "classify_client_error distinguishes safe connect errors from ambiguous post-write resets" {
@@ -146,6 +169,13 @@ test "classify_client_error distinguishes safe connect errors from ambiguous pos
         kind: http.RequestError.Connect { detail: "connection refused" },
     }
     assert classify_client_error(http.Method.Post, conn_err, false) == .ConnectError
+
+    let tls_err = http.ClientError.Request {
+        method: http.Method.Post,
+        url: "https://127.0.0.1:443/v1/chat/completions",
+        kind: http.RequestError.Tls { kind: http.TlsErrorKind.Closed, detail: "unexpected EOF" },
+    }
+    assert classify_client_error(http.Method.Post, tls_err, false) == .TlsError
 
     let trans_err = http.ClientError.Request {
         method: http.Method.Post,
@@ -342,7 +372,16 @@ test "bodyless responses preserve filtered upstream headers and completed error 
     assert fb.build_url("/v1/fail-pre-commit-429?stream_id=77&chunks=6") == "http://127.0.0.1:9000/v1/healthy-sse?stream_id=77&chunks=6"
 }
 
-test "dual-reactor outbound shuts down promptly under a 100% saturated command channel and reclaims abandoned credits" {
+priv fn test_try_send_cmd(ch: std.sync.Channel<OutboundCmd>, move cmd: OutboundCmd) {
+    match ch.try_send(move cmd) {
+        .Ok(()) => ()
+        .Err(err) => match move err {
+            .Full { item } | .Closed { item } => outbound_cmd_release(move item)
+        }
+    }
+}
+
+test "dual-reactor outbound shuts down promptly under a 100% saturated command channel" {
     provide {
         std.tasks.Tasks = std.tasks.PoolTasks,
         std.sys.Net.Live,
@@ -362,11 +401,9 @@ test "dual-reactor outbound shuts down promptly under a 100% saturated command c
 
         // Tiny channel capacity 4 so we can saturate it 100% before shutdown.
         let cmd_ch: std.sync.Channel<OutboundCmd> = std.sync.Channel.new<OutboundCmd>(4u64)
-        defer cmd_ch.close_drain(|move _: OutboundCmd| {})
+        defer cmd_ch.close_drain(|move cmd: OutboundCmd| { outbound_cmd_release(move cmd) })
         let ev_ch: std.sync.Channel<InboundEvent> = std.sync.Channel.new<InboundEvent>(4u64)
-        let drain_budget = budget.share()
-        defer drain_budget.release()
-        defer ev_ch.close_drain(|move ev: InboundEvent| { inbound_event_reclaim_budget(move ev, drain_budget) })
+        defer ev_ch.close_drain(|move _: InboundEvent| {})
 
         let out_init_ch: std.sync.Channel<Result<std.sys.Waker, std.sys.IoError>> =
             std.sync.Channel.new<Result<std.sys.Waker, std.sys.IoError>>(1u64)
@@ -378,6 +415,9 @@ test "dual-reactor outbound shuts down promptly under a 100% saturated command c
         let shard_stop: std.sync.Shared<std.sync.Atomic<bool>> =
             std.sync.Shared.new<std.sync.Atomic<bool>>(std.sync.Atomic.new<bool>(false))
         defer std.sync.Shared.release<std.sync.Atomic<bool>>(move shard_stop)
+
+        let spill_aborts = spill_aborts_new()
+        defer spill_aborts_release(move spill_aborts)
 
         let dummy_core = http.ClientReactorCore.open(cfg.to_client_reactor_config())?
         let dummy_waker = match (try dummy_core.waker(std.sys.WAKE_TOKEN)) {
@@ -392,21 +432,21 @@ test "dual-reactor outbound shuts down promptly under a 100% saturated command c
         let out_err: Option<std.sys.IoError> = scope {
             let t_out = fork {
                 let s_cfg = cfg.clone()
-                let s_b = budget.share()
                 let s_m = metrics.share()
                 let s_h = handle.share()
                 let s_stop = std.sync.Shared.share<std.sync.Atomic<bool>>(shard_stop)
-                defer s_b.release()
+                let s_aborts = std.sync.Shared.share<std.sync.Mutex<Vec<(u64, u64)>>>(spill_aborts)
                 defer s_m.release()
                 defer s_h.release()
                 defer std.sync.Shared.release<std.sync.Atomic<bool>>(move s_stop)
+                defer spill_aborts_release(move s_aborts)
                 try {
                     run_outbound_loop(
                         s_cfg,
-                        s_b,
                         s_m,
                         s_h,
                         s_stop,
+                        s_aborts,
                         cmd_ch,
                         ev_ch,
                         out_init_ch,
@@ -427,22 +467,9 @@ test "dual-reactor outbound shuts down promptly under a 100% saturated command c
                 .Some(out_waker) => {
                     send_init_result(in_init_ch, Result<std.sys.Waker, std.sys.IoError>.Ok(move dummy_waker))
 
-                    // Reserve a pre-read credit and place an unconsumed Opened event into ev_ch to
-                    // verify reclamation on teardown.
-                    assert budget.try_reserve(16_384u64)
-                    let _ = ev_ch.try_send(InboundEvent.Opened {
-                        conn: http.RequestMeta {}.conn_id,
-                        attempt_seq: 1u64,
-                        ticket: http.ReactorTicket { slot: 0u32, gen: 1u32 },
-                        status: 200u16,
-                        headers: http.ClientHeaders.new(),
-                        has_body: true,
-                        pre_read_credit: 16_384u64,
-                    })
-
                     // Saturate cmd_ch 100% before signalling shutdown!
                     for seq in 1u64..8u64 {
-                        let _ = cmd_ch.try_send(OutboundCmd.CancelAttempt {
+                        test_try_send_cmd(cmd_ch, OutboundCmd.CancelAttempt {
                             conn: http.RequestMeta {}.conn_id,
                             attempt_seq: seq,
                             ticket: .None,
@@ -469,13 +496,6 @@ test "dual-reactor outbound shuts down promptly under a 100% saturated command c
             }
         }
         assert out_err is .None
-        // Drain unconsumed events from ev_ch via our budget reclaimer and verify 0 leaked bytes!
-        loop {
-            match ev_ch.try_recv() {
-                .Ok(ev) => inbound_event_reclaim_budget(move ev, drain_budget)
-                .Err(_) => break
-            }
-        }
         assert budget.used() == 0u64
         assert budget.underflow_guards() == 0u64
     }
@@ -500,7 +520,7 @@ test "dual-reactor startup handshake unblocks outbound immediately when inbound 
         defer handle.release()
 
         let cmd_ch: std.sync.Channel<OutboundCmd> = std.sync.Channel.new<OutboundCmd>(4u64)
-        defer cmd_ch.close_drain(|move _: OutboundCmd| {})
+        defer cmd_ch.close_drain(|move cmd: OutboundCmd| { outbound_cmd_release(move cmd) })
         let ev_ch: std.sync.Channel<InboundEvent> = std.sync.Channel.new<InboundEvent>(4u64)
         defer ev_ch.close_drain(|move _: InboundEvent| {})
 
@@ -515,24 +535,27 @@ test "dual-reactor startup handshake unblocks outbound immediately when inbound 
             std.sync.Shared.new<std.sync.Atomic<bool>>(std.sync.Atomic.new<bool>(false))
         defer std.sync.Shared.release<std.sync.Atomic<bool>>(move shard_stop)
 
+        let spill_aborts = spill_aborts_new()
+        defer spill_aborts_release(move spill_aborts)
+
         let exited_cleanly: bool = scope {
             let t_out = fork {
                 let s_cfg = cfg.clone()
-                let s_b = budget.share()
                 let s_m = metrics.share()
                 let s_h = handle.share()
                 let s_stop = std.sync.Shared.share<std.sync.Atomic<bool>>(shard_stop)
-                defer s_b.release()
+                let s_aborts = std.sync.Shared.share<std.sync.Mutex<Vec<(u64, u64)>>>(spill_aborts)
                 defer s_m.release()
                 defer s_h.release()
                 defer std.sync.Shared.release<std.sync.Atomic<bool>>(move s_stop)
+                defer spill_aborts_release(move s_aborts)
                 try {
                     run_outbound_loop(
                         s_cfg,
-                        s_b,
                         s_m,
                         s_h,
                         s_stop,
+                        s_aborts,
                         cmd_ch,
                         ev_ch,
                         out_init_ch,
@@ -563,5 +586,332 @@ test "dual-reactor startup handshake unblocks outbound immediately when inbound 
         }
         assert exited_cleanly
         assert shard_stop_is_set(shard_stop)
+    }
+}
+
+test "dual-reactor hard spill cap strictly bounds inbound and outbound spill vectors and reclaims credits" {
+    assert DEFAULT_MAX_SPILL_ITEMS == 4_096u64
+
+    let cfg = TransportConfig.local_test(1u32)
+    let budget = GlobalQueueBudget.new(65_536u64)
+    let metrics = Metrics.new()
+    defer budget.release()
+    defer metrics.release()
+
+    // 1. Outbound completion spill vector MUST NEVER exceed max_spill (cap = 4).
+    let ev_ch: std.sync.Channel<InboundEvent> = std.sync.Channel.new<InboundEvent>(2u64)
+    defer ev_ch.close_drain(|move _: InboundEvent| {})
+    let outbox: Vec<InboundEvent> = []
+    let sent_any: bool = false
+    let cap_hits: u64 = 0u64
+    for i in 0u64..12u64 {
+        let res = outbound_push_event_capped(
+            ev_ch,
+            mut outbox,
+            InboundEvent.Chunk {
+                conn: http.RequestMeta {}.conn_id,
+                attempt_seq: i + 1u64,
+                ticket: http.ReactorTicket { slot: 0u32, gen: 1u32 },
+                data: [],
+                done: false,
+            },
+            metrics,
+            4u64,
+            mut sent_any,
+        )
+        assert outbox.len() <= 4u64
+        if res is OutboundPushResult.CapExceeded {
+            cap_hits += 1u64
+        }
+    }
+    // 2 fit in ev_ch, 4 fit in outbox, remaining 6 hit CapExceeded!
+    assert outbox.len() == 4u64
+    assert cap_hits == 6u64
+
+    // 2. Inbound command spill vector MUST NEVER exceed max_spill (cap = 4) and reclaims credits.
+    let routes = RouteTable.single(
+        UpstreamTarget { provider_id: "p", deployment_id: "d", base_url: "http://127.0.0.1:9" },
+        .None,
+    )
+    let bridge = inbound_bridge_new(cfg, routes, budget, metrics, 4u64)
+    defer inbound_bridge_release(move bridge)
+    let cmd_ch: std.sync.Channel<OutboundCmd> = std.sync.Channel.new<OutboundCmd>(2u64)
+    defer cmd_ch.close_drain(|move cmd: OutboundCmd| { outbound_cmd_release(move cmd) })
+
+    // Saturate cmd_ch completely first.
+    test_try_send_cmd(cmd_ch, OutboundCmd.Read { ticket: http.ReactorTicket { slot: 9u32, gen: 1u32 }, max_bytes: 16u64 })
+    test_try_send_cmd(cmd_ch, OutboundCmd.Read { ticket: http.ReactorTicket { slot: 10u32, gen: 1u32 }, max_bytes: 16u64 })
+
+    // Register a stream with an active read credit, fill cmd_outbox to cap=4, then verify excess
+    // pushes are rejected and teardown commands evict a Read + reclaim its credit cleanly!
+    let tk = http.ReactorTicket { slot: 1u32, gen: 7u32 }
+    std.sync.Shared.with<std.sync.Mutex<InboundBridgeState>, ()>(bridge.inner) { m =>
+        std.sync.Mutex.with<InboundBridgeState, ()>(m) { mut st =>
+            let lease = StreamQueueLease.new(16_384u64)
+            let granted = lease.reserve_read_credit(st.budget, 0u64, 4_096u64, 1_024u64)
+            assert granted == 4_096u64
+            let stream = InboundStream {
+                conn: http.RequestMeta {}.conn_id,
+                attempt_seq: 1u64,
+                ticket: .Some(tk),
+                method: http.Method.Post,
+                request_target: "/v1/chat",
+                headers: [],
+                body_bytes: [],
+                plan: st.routes.default_plan.clone(),
+                guard: AttemptGuard.new(1u64, http.Method.Post, "p", "d", "m", 1u64, FailoverPolicy.default(), 1u32),
+                lease,
+                phase: InboundPhase.Streaming,
+                read_in_flight: true,
+            }
+            let _ = st.streams.put(stream.conn.raw(), move stream)
+            assert inbound_try_send_cmd(mut st, OutboundCmd.Read { ticket: tk, max_bytes: granted })
+            assert inbound_try_send_cmd(mut st, OutboundCmd.Read { ticket: http.ReactorTicket { slot: 2u32, gen: 1u32 }, max_bytes: 64u64 })
+            assert inbound_try_send_cmd(mut st, OutboundCmd.Read { ticket: http.ReactorTicket { slot: 3u32, gen: 1u32 }, max_bytes: 64u64 })
+            assert inbound_try_send_cmd(mut st, OutboundCmd.Read { ticket: http.ReactorTicket { slot: 4u32, gen: 1u32 }, max_bytes: 64u64 })
+            assert st.cmd_outbox.len_linear() == 4u64
+            // 5th Read MUST be rejected without growing cmd_outbox past 4!
+            assert !inbound_try_send_cmd(mut st, OutboundCmd.Read { ticket: http.ReactorTicket { slot: 5u32, gen: 1u32 }, max_bytes: 64u64 })
+            assert st.cmd_outbox.len_linear() == 4u64
+            // Teardown Close evicts the first Read (ticket tk), reclaims its 4096 B credit, and keeps len == 4!
+            assert inbound_try_send_cmd(mut st, OutboundCmd.Close { ticket: tk, abort: true })
+            assert st.cmd_outbox.len_linear() == 4u64
+        }
+    }
+    assert budget.used() == 0u64
+
+    // Drain against full cmd_ch must keep cmd_outbox strictly <= 4!
+    assert !inbound_drain_cmds_to_channel(bridge, cmd_ch, metrics)
+    let after_len = std.sync.Shared.with<std.sync.Mutex<InboundBridgeState>, u64>(bridge.inner) { m =>
+        std.sync.Mutex.with<InboundBridgeState, u64>(m) { st => st.cmd_outbox.len_linear() }
+    }
+    assert after_len <= 4u64
+    assert budget.used() == 0u64
+}
+
+test "dual-reactor skips already-channelled cancelled Open before submitting upstream connection" {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Empty,
+        http.LiteralLookup,
+    } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), 0u16),
+            std.sys.ListenOptions { backlog: 8 },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let port = std.sys.Net.local_port(listener)?
+
+        let cfg = TransportConfig.local_test(1u32)
+        let budget = GlobalQueueBudget.new(65_536u64)
+        let metrics = Metrics.new()
+        let handle = handle_new(0u16, budget, metrics)
+        defer budget.release()
+        defer metrics.release()
+        defer handle.release()
+
+        let cmd_ch: std.sync.Channel<OutboundCmd> = std.sync.Channel.new<OutboundCmd>(8u64)
+        defer cmd_ch.close_drain(|move cmd: OutboundCmd| { outbound_cmd_release(move cmd) })
+        let ev_ch: std.sync.Channel<InboundEvent> = std.sync.Channel.new<InboundEvent>(8u64)
+        defer ev_ch.close_drain(|move _: InboundEvent| {})
+
+        let out_init_ch: std.sync.Channel<Result<std.sys.Waker, std.sys.IoError>> =
+            std.sync.Channel.new<Result<std.sys.Waker, std.sys.IoError>>(1u64)
+        defer out_init_ch.close_drain(|move r: Result<std.sys.Waker, std.sys.IoError>| { release_init_result(move r) })
+        let in_init_ch: std.sync.Channel<Result<std.sys.Waker, std.sys.IoError>> =
+            std.sync.Channel.new<Result<std.sys.Waker, std.sys.IoError>>(1u64)
+        defer in_init_ch.close_drain(|move r: Result<std.sys.Waker, std.sys.IoError>| { release_init_result(move r) })
+
+        let shard_stop: std.sync.Shared<std.sync.Atomic<bool>> =
+            std.sync.Shared.new<std.sync.Atomic<bool>>(std.sync.Atomic.new<bool>(false))
+        defer std.sync.Shared.release<std.sync.Atomic<bool>>(move shard_stop)
+
+        let spill_aborts = spill_aborts_new()
+        defer spill_aborts_release(move spill_aborts)
+
+        let dummy_core = http.ClientReactorCore.open(cfg.to_client_reactor_config())?
+        let dummy_waker = match (try dummy_core.waker(std.sys.WAKE_TOKEN)) {
+            .Ok(w) => move w
+            .Err(err) => {
+                dummy_core.shutdown()
+                fail err
+            }
+        }
+        defer dummy_core.shutdown()
+
+        // Enqueue a cancelled Open followed by a FIFO barrier Open (invalid scheme -> immediate
+        // local OpenFailed on ev_ch) so receiving the barrier proves the cancelled Open was popped
+        // and skipped without any sleep or polling!
+        let cancel_flag = std.sync.Shared.new<std.sync.Atomic<bool>>(std.sync.Atomic.new<bool>(false))
+        let flag_ref = std.sync.Shared.share<std.sync.Atomic<bool>>(cancel_flag)
+        defer std.sync.Shared.release<std.sync.Atomic<bool>>(move flag_ref)
+        test_try_send_cmd(cmd_ch, OutboundCmd.Open {
+            conn: http.RequestMeta {}.conn_id,
+            attempt_seq: 42u64,
+            cancelled: move cancel_flag,
+            method: http.Method.Post,
+            url: "http://127.0.0.1:${port}/v1/should-not-connect",
+            headers: [],
+            body: [],
+            timeout: cfg.to_client_timeout(),
+        })
+        // Flip cancelled flag while Open is already buffered inside cmd_ch (no CancelAttempt sent!).
+        shard_stop_signal(flag_ref)
+
+        let barrier_flag = std.sync.Shared.new<std.sync.Atomic<bool>>(std.sync.Atomic.new<bool>(false))
+        test_try_send_cmd(cmd_ch, OutboundCmd.Open {
+            conn: http.RequestMeta {}.conn_id,
+            attempt_seq: 43u64,
+            cancelled: move barrier_flag,
+            method: http.Method.Get,
+            url: "not-a-valid-url",
+            headers: [],
+            body: [],
+            timeout: cfg.to_client_timeout(),
+        })
+
+        let (out_err, saw_barrier): (Option<std.sys.IoError>, bool) = scope {
+            let t_out = fork {
+                let s_cfg = cfg.clone()
+                let s_m = metrics.share()
+                let s_h = handle.share()
+                let s_stop = std.sync.Shared.share<std.sync.Atomic<bool>>(shard_stop)
+                let s_aborts = std.sync.Shared.share<std.sync.Mutex<Vec<(u64, u64)>>>(spill_aborts)
+                defer s_m.release()
+                defer s_h.release()
+                defer std.sync.Shared.release<std.sync.Atomic<bool>>(move s_stop)
+                defer spill_aborts_release(move s_aborts)
+                try {
+                    run_outbound_loop(
+                        s_cfg,
+                        s_m,
+                        s_h,
+                        s_stop,
+                        s_aborts,
+                        cmd_ch,
+                        ev_ch,
+                        out_init_ch,
+                        in_init_ch,
+                        .None,
+                    )?
+                    Option<std.sys.IoError>.None
+                } catch {
+                    std.sys.IoError { kind, path } => Option<std.sys.IoError>.Some(std.sys.IoError { kind, path })
+                }
+            }
+            let out_waker_opt: Option<std.sys.Waker> = match (try out_init_ch.recv()) {
+                .Ok(.Ok(w)) => .Some(move w)
+                .Ok(.Err(_)) | .Err(_) => .None
+            }
+            let got_barrier: bool = match move out_waker_opt {
+                .Some(out_waker) => {
+                    send_init_result(in_init_ch, Result<std.sys.Waker, std.sys.IoError>.Ok(move dummy_waker))
+                    out_waker.wake()
+                    // Event-driven wait for the FIFO barrier (attempt_seq == 43).
+                    let ok_b = match (try ev_ch.recv()) {
+                        .Ok(InboundEvent.OpenFailed { attempt_seq: 43u64, .. }) => true
+                        _ => false
+                    }
+                    shard_stop_signal(shard_stop)
+                    out_waker.wake()
+                    std.sys.Waker.release(move out_waker)
+                    ok_b
+                }
+                .None => {
+                    std.sys.Waker.release(move dummy_waker)
+                    shard_stop_signal(shard_stop)
+                    false
+                }
+            }
+            let join_err = match std.tasks.Task.join<Option<std.sys.IoError>, std.tasks.NoError>(move t_out) {
+                .Ok(res) => res
+                .Err { .. } => Option<std.sys.IoError>.Some(std.sys.io(std.sys.IoKind.Invalid, "join failed"))
+            }
+            (join_err, got_barrier)
+        }
+        assert out_err is .None
+        assert saw_barrier
+        // Assert the upstream listener received ZERO TCP connections!
+        let accepted = match (try std.sys.Net.accept(listener)) {
+            .Ok(cfd) => {
+                std.sys.Net.close_quiet(move cfd)
+                true
+            }
+            .Err(_) => false
+        }
+        assert !accepted
+        assert metrics.snapshot().upstream_dials == 0u64
+    }
+}
+
+priv fn proxy_test_count_fds() -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    match (try std.sys.Fs.list("/proc/self/fd")) {
+        .Ok(entries) => entries.len()
+        .Err(proc_err) => match (try std.sys.Fs.list("/dev/fd")) {
+            .Ok(entries) => entries.len()
+            .Err(_) => fail proc_err
+        }
+    }
+}
+
+test "dual-reactor multi-shard startup barrier shuts down sibling shards and leaks zero FDs on partial init failure" {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Empty,
+        std.sys.SystemFs,
+        http.LiteralLookup,
+    } {
+        let fds_before = proxy_test_count_fds()?
+        let cfg = TransportConfig.local_test(2u32)
+        let routes = RouteTable.single(
+            UpstreamTarget { provider_id: "p", deployment_id: "d", base_url: "http://127.0.0.1:9" },
+            .None,
+        )
+        // Shard 0 initializes normally (listener + Reactor + ClientReactorCore + wakers);
+        // Shard 1 fails initialization — sibling shard 0 MUST shut down cleanly with 0 leaked FDs!
+        let (srv, handle) = dual_reactor_bind_internal(http.LOOPBACK, 0u16, cfg, routes, .None, .Some(1u32))?
+        defer handle.release()
+
+        let srv_ch: std.sync.Channel<DualReactorServer> = std.sync.Channel.new<DualReactorServer>(1u64)
+        defer srv_ch.close_drain(|move s: DualReactorServer| { s.close() })
+        match srv_ch.try_send(move srv) {
+            .Ok(()) => ()
+            .Err(err) => match move err { .Full { item } | .Closed { item } => item.close() }
+        }
+
+        let (run_failed, ready_ok): (bool, bool) = scope {
+            let t_srv = fork {
+                match (try srv_ch.recv()) {
+                    .Ok(s) => match (try s.run()) {
+                        .Ok(()) => false
+                        .Err(_) => true
+                    }
+                    .Err(_) => false
+                }
+            }
+            // wait_ready MUST return false promptly when startup fails (never hang or false-report ready!).
+            let ready = handle.wait_ready(2_000_000_000u64)
+            let failed = match std.tasks.Task.join<bool, std.tasks.NoError>(move t_srv) {
+                .Ok(v) => v
+                .Err { .. } => false
+            }
+            (failed, ready)
+        }
+        assert run_failed
+        assert !ready_ok
+        assert handle.is_stopping()
+
+        // All shard tasks and their listener/poller defers have already joined synchronously.
+        let fds_after = proxy_test_count_fds()?
+        assert fds_after <= fds_before
     }
 }

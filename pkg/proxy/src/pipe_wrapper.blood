@@ -9,6 +9,8 @@ pub struct Handle {
 priv struct ProxyHandleInner {
     priv port: u16
     priv stop_flag: std.sync.Atomic<u8>
+    /// 0 = pending, 1 = all shards ready, 2 = finished/failed without becoming ready.
+    priv ready_state: std.sync.Atomic<u8>
     priv ready_flag: std.sync.WaitFlag
     priv done_flag: std.sync.WaitFlag
     priv shard_handles: std.sync.Mutex<Vec<http.ServerHandle>>
@@ -21,6 +23,7 @@ priv fn proxy_handle_drop(move inner: ProxyHandleInner) {
     let ProxyHandleInner {
         port: _,
         stop_flag: _,
+        ready_state: _,
         ready_flag,
         done_flag,
         shard_handles,
@@ -51,6 +54,7 @@ pub fn handle_new(
     let inner = ProxyHandleInner {
         port,
         stop_flag: std.sync.Atomic.new<u8>(0u8),
+        ready_state: std.sync.Atomic.new<u8>(0u8),
         ready_flag: std.sync.WaitFlag.new(),
         done_flag: std.sync.WaitFlag.new(),
         shard_handles: std.sync.Mutex.new<Vec<http.ServerHandle>>(Vec.new_linear<http.ServerHandle>()),
@@ -112,23 +116,40 @@ pub fn handle_add_server(handle: Handle, move server_handle: http.ServerHandle) 
 }
 
 /// Registers a shard `std.sys.Waker` so `Handle.shutdown` wakes manual reactor shards immediately.
+/// If shutdown was already requested before registration, immediately rings the waker so no shard
+/// can miss a stop signal.
 pub fn handle_add_waker(handle: Handle, move waker: std.sys.Waker) {
     let pending: Option<std.sys.Waker> = .Some(move waker)
-    std.sync.Shared.with<ProxyHandleInner, ()>(handle.inner) { st =>
-        std.sync.Mutex.with<Vec<std.sys.Waker>, ()>(st.shard_wakers) { mut list =>
+    let wake_now: Option<std.sys.Waker> = std.sync.Shared.with<ProxyHandleInner, Option<std.sys.Waker>>(handle.inner) { st =>
+        let stopping = st.stop_flag.load(std.sync.Ordering.Acquire) != 0u8
+        std.sync.Mutex.with<Vec<std.sys.Waker>, Option<std.sys.Waker>>(st.shard_wakers) { mut list =>
             if std.mem.replace<Option<std.sys.Waker>>(mut pending, .None) is .Some(w) {
+                let extra: Option<std.sys.Waker> = if stopping { .Some(w.share()) } else { .None }
                 list.push_linear(move w)
+                move extra
+            } else {
+                .None
             }
         }
+    }
+    if move wake_now is .Some(w) {
+        w.wake()
+        std.sys.Waker.release(move w)
     }
     if move pending is .Some(w) {
         std.sys.Waker.release(move w)
     }
 }
 
-/// Marks the server ready to accept requests.
+/// Marks the server ready to accept requests once all shards have initialized.
 pub fn handle_mark_ready(handle: Handle) {
     std.sync.Shared.with<ProxyHandleInner, ()>(handle.inner) { st =>
+        let _ = st.ready_state.compare_exchange(
+            0u8,
+            1u8,
+            std.sync.Ordering.AcqRel,
+            std.sync.Ordering.Acquire,
+        )
         st.ready_flag.notify_all()
     }
 }
@@ -136,15 +157,23 @@ pub fn handle_mark_ready(handle: Handle) {
 /// Marks the server finished and wakes `wait` callers.
 pub fn handle_mark_done(handle: Handle) {
     std.sync.Shared.with<ProxyHandleInner, ()>(handle.inner) { st =>
+        let _ = st.ready_state.compare_exchange(
+            0u8,
+            2u8,
+            std.sync.Ordering.AcqRel,
+            std.sync.Ordering.Acquire,
+        )
         st.ready_flag.notify_all()
         st.done_flag.notify_all()
     }
 }
 
 /// Waits up to `timeout_ns` nanoseconds for all shards to bind and enter their serving loops.
+/// Returns `true` ONLY when every shard initialized cleanly; returns `false` on timeout or startup failure.
 pub fn Handle.wait_ready(handle: Handle, timeout_ns: u64) -> bool {
     std.sync.Shared.with<ProxyHandleInner, bool>(handle.inner) { st =>
-        st.ready_flag.wait_timeout(timeout_ns)
+        let signaled = st.ready_flag.wait_timeout(timeout_ns)
+        signaled && st.ready_state.load(std.sync.Ordering.Acquire) == 1u8
     }
 }
 

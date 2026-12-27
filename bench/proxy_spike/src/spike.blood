@@ -161,15 +161,20 @@ pub struct CorrectnessReport {
     pub slow_client_backpressure_ok: bool = false
     pub slow_client_count: u64 = 0u64
     pub slow_client_backpressure_events: u64 = 0u64
+    pub slow_client_peak_socket_queued_bytes: u64 = 0u64
     pub slow_client_peak_queue_bytes: u64 = 0u64
     pub slow_client_queue_limit_bytes: u64 = 0u64
     pub slow_client_end_queue_bytes: u64 = 0u64
     pub mid_stream_cancel_ok: bool = false
     pub pre_header_cancel_ok: bool = false
     pub bodyless_headers_and_error_status_ok: bool = false
+    pub tls_post_truncation_ambiguous_ok: bool = false
+    pub large_headers_no_deadlock_ok: bool = false
+    pub bodyless_budget_enforced_ok: bool = false
     pub fd_recovery_ok: bool = false
     pub fds_before: u64 = 0u64
     pub fds_peak: u64 = 0u64
+    pub fds_peak_sampled: bool = false
     pub fds_after: u64 = 0u64
     pub tls_verified_ok: bool = false
 }
@@ -179,8 +184,12 @@ pub struct CorrectnessReport {
 pub fn CorrectnessReport.all_passed(report: CorrectnessReport, is_dual: bool) -> bool {
     let connect_ok = !is_dual || report.failover_connect_post_ok
     let bp_events_ok = !is_dual || report.slow_client_backpressure_events > 0u64
+    let sock_q_ok = !is_dual || report.slow_client_peak_socket_queued_bytes > 0u64
     let pre_hdr_ok = !is_dual || report.pre_header_cancel_ok
     let bodyless_ok = !is_dual || report.bodyless_headers_and_error_status_ok
+    let tls_trunc_ok = !is_dual || report.tls_post_truncation_ambiguous_ok
+    let large_hdr_ok = !is_dual || report.large_headers_no_deadlock_ok
+    let bodyless_cap_ok = !is_dual || report.bodyless_budget_enforced_ok
     report.failover_429_ok
         && report.failover_503_ok
         && connect_ok
@@ -189,9 +198,13 @@ pub fn CorrectnessReport.all_passed(report: CorrectnessReport, is_dual: bool) ->
         && report.ambiguous_post_opt_in_retry_ok
         && report.slow_client_backpressure_ok
         && bp_events_ok
+        && sock_q_ok
         && report.mid_stream_cancel_ok
         && pre_hdr_ok
         && bodyless_ok
+        && tls_trunc_ok
+        && large_hdr_ok
+        && bodyless_cap_ok
         && report.fd_recovery_ok
         && report.tls_verified_ok
 }
@@ -563,8 +576,11 @@ pub fn run_dual_https_upstream_check()
                                 .Err(_) => false
                             }
                             px_h2.shutdown()
-                            let _ = std.tasks.Task.join<bool, std.tasks.NoError>(move t_px2)
-                            rej_ok
+                            let px2_run_ok = match std.tasks.Task.join<bool, std.tasks.NoError>(move t_px2) {
+                                .Ok(v) => v
+                                .Err { .. } => false
+                            }
+                            rej_ok && px2_run_ok
                         }
                     }
                 }
@@ -572,11 +588,966 @@ pub fn run_dual_https_upstream_check()
         }
 
         up_handle.shutdown()
-        let _ = std.tasks.Task.join<bool, std.tasks.NoError>(move t_up)
-        part1_ok && part2_ok
+        let up_run_ok = match std.tasks.Task.join<bool, std.tasks.NoError>(move t_up) {
+            .Ok(v) => v
+            .Err { .. } => false
+        }
+        part1_ok && part2_ok && up_run_ok
     }
     up_handle.release()
     verified_ok
+}
+
+// ---------------------------------------------------------------------------
+// Round 2 P1 live regression checks:
+// 1. TLS 1.3 post-write POST truncation ambiguity (zero fallback POSTs under default policy)
+// 2. Large 36 KiB response headers + 27,000 B body against 48 KiB stream cap (HTTP & TLS 1.3)
+// 3. Bodyless (204, 304, HEAD 200) and error replies strictly bounded by GlobalQueueBudget
+// ---------------------------------------------------------------------------
+
+priv fn build_local_tls13_pair() -> (tls.TlsServer, tls.TlsServer, tls.TrustStore)
+    fails { tls.CertWriteError, tls.ServerConfigError, tls.CertRejected }
+{
+    let root_der = tls.cert_ca_p256(tls.CertAuthority {
+        common_name: "blood-gateway spike test ca",
+        key: tls_fixture_key(11u8),
+        serial: tls_fixture_serial(1u8),
+        validity: tls_fixture_validity(),
+    })?
+    let leaf_der = tls.cert_leaf_p256(
+        "127.0.0.1",
+        tls_fixture_validity(),
+        root_der.view_of(),
+        tls_fixture_key(11u8),
+        tls_fixture_key(12u8),
+        tls_fixture_serial(2u8),
+    )?
+    let chain_pem = tls.cert_pem(leaf_der.view_of())
+    let root_pem = tls.cert_pem(root_der.view_of())
+    chain_pem.push_bytes(root_pem.view_of())
+    let key_pem = tls.p256_pkcs8_pem(tls_fixture_key(12u8))?
+    defer { std.crypto.Wipe.wipe_in_place(mut key_pem) }
+    let roots = tls.TrustStore.new()
+    roots.insert_der(root_der.view_of())?
+    let id1 = tls.ServerIdentity.from_pem(chain_pem.view_of(), key_pem.view_of(), ["localhost"])?
+    let srv1 = tls.TlsServer.from_config(tls.ServerConfig {
+        identities: [id1],
+        alpn: ["http/1.1"],
+    })?
+    let srv2 = match (try {
+        let id2 = tls.ServerIdentity.from_pem(chain_pem.view_of(), key_pem.view_of(), ["localhost"])?
+        tls.TlsServer.from_config(tls.ServerConfig {
+            identities: [id2],
+            alpn: ["http/1.1"],
+        })?
+    }) {
+        .Ok(s) => move s
+        .Err(err) => {
+            srv1.close()
+            fail err
+        }
+    }
+    (move srv1, move srv2, move roots)
+}
+
+priv layer TlsTruncatePrimaryExchange(
+    pri_posts: std.sync.Shared<std.sync.Atomic<u64>>,
+    pri_body_bytes: std.sync.Shared<std.sync.Atomic<u64>>,
+): http.Exchange {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Post, "/v1/fail-tls-ambiguous-post", 1u32, http.RoutePolicy {})?
+        b.add(http.Method.Get, "/v1/fail-tls-ambiguous-post", 2u32, http.RoutePolicy {})?
+    }
+
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let blen = req.body_bytes().len()
+        if req.method() is http.Method.Post {
+            std.sync.Shared.with<std.sync.Atomic<u64>, ()>(pri_posts) { a =>
+                let _ = a.fetch_add(1u64, std.sync.Ordering.AcqRel)
+            }
+            if blen > 0u64 {
+                std.sync.Shared.with<std.sync.Atomic<u64>, ()>(pri_body_bytes) { a =>
+                    let _ = a.fetch_add(blen, std.sync.Ordering.AcqRel)
+                }
+            }
+        }
+        // Close TLS 1.3 connection abruptly AFTER reading the full request body and BEFORE headers.
+        http.Outcome.Abort
+    }
+}
+
+priv layer TlsFallbackHealthyExchange(
+    fb_posts: std.sync.Shared<std.sync.Atomic<u64>>,
+    fb_gets: std.sync.Shared<std.sync.Atomic<u64>>,
+): http.Exchange {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Post, "/v1/healthy-sse", 1u32, http.RoutePolicy {})?
+        b.add(http.Method.Get, "/v1/healthy-sse", 2u32, http.RoutePolicy {})?
+    }
+
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if req.method() is http.Method.Post {
+            std.sync.Shared.with<std.sync.Atomic<u64>, ()>(fb_posts) { a =>
+                let _ = a.fetch_add(1u64, std.sync.Ordering.AcqRel)
+            }
+        } else {
+            std.sync.Shared.with<std.sync.Atomic<u64>, ()>(fb_gets) { a =>
+                let _ = a.fetch_add(1u64, std.sync.Ordering.AcqRel)
+            }
+        }
+        let query = (try std.bytes.to_str(req.query())).ok() ?? ""
+        let params = parse_query_params(
+            query,
+            UpstreamConfig { chunks: 4u32, chunk_bytes: 128u64, tag: "tls-fallback" },
+            0u64,
+        )
+        let body = std.bytes.Bytes.with_capacity(2048u64)
+        for seq in 0u32..params.chunks {
+            let data = format_sse_chunk_data("tls-fallback", params.stream_id, seq, params.chunk_bytes)
+            http.sse_event(mut body, "message", "${seq}", data)
+        }
+        http.sse_event(mut body, "done", "done", "[DONE]")
+        let body_str = body.to_str() ?? ""
+        let resp = http.Response.with_content_type(
+            http.Response.text(200u16, body_str),
+            "text/event-stream; charset=utf-8",
+        )
+        http.Outcome.Reply(move resp)
+    }
+}
+
+/// Live TLS 1.3 regression test: primary TLS 1.3 upstream reads a billable POST body and closes
+/// before sending headers; under the default FailoverPolicy (`retry_ambiguous_post = false`),
+/// Candidate B MUST NOT duplicate the POST to the fallback TLS 1.3 server (`pri_posts == 1`,
+/// `fb_posts == 0`), MUST return `502` + `X-Blood-Gateway-Billing-Status: ambiguous`, while safe
+/// idempotent GET still fails over cleanly to fallback.
+pub fn run_tls13_post_truncation_ambiguity_check()
+    -> bool
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, http.HostLookup }
+{
+    let pair_opt: Option<(tls.TlsServer, tls.TlsServer, tls.TrustStore)> = try build_local_tls13_pair()
+    let .Some((tls_pri, tls_fb, trust_roots)) = move pair_opt else {
+        return false
+    }
+
+    let b_pri: Option<(http.BoundServer, http.ServerHandle)> = try http.BoundServer.bind(http.ServerConfig {
+        addr: http.LOOPBACK,
+        port: 0u16,
+        reuseport: false,
+        max_conns: 32u64,
+        drain_ms: 200u64,
+    })
+    let .Some((up_pri, h_pri)) = move b_pri else {
+        tls_pri.close()
+        tls_fb.close()
+        return false
+    }
+    let b_fb: Option<(http.BoundServer, http.ServerHandle)> = try http.BoundServer.bind(http.ServerConfig {
+        addr: http.LOOPBACK,
+        port: 0u16,
+        reuseport: false,
+        max_conns: 32u64,
+        drain_ms: 200u64,
+    })
+    let .Some((up_fb, h_fb)) = move b_fb else {
+        up_pri.close()
+        h_pri.release()
+        tls_pri.close()
+        tls_fb.close()
+        return false
+    }
+    defer h_pri.release()
+    defer h_fb.release()
+
+    let pri_port = h_pri.port()
+    let fb_port = h_fb.port()
+    let pri_ch: std.sync.Channel<(http.BoundServer, tls.TlsServer)> =
+        std.sync.Channel.new<(http.BoundServer, tls.TlsServer)>(1u64)
+    defer pri_ch.close_drain(|move pair: (http.BoundServer, tls.TlsServer)| {
+        let (s, t) = move pair
+        s.close()
+        t.close()
+    })
+    let fb_ch: std.sync.Channel<(http.BoundServer, tls.TlsServer)> =
+        std.sync.Channel.new<(http.BoundServer, tls.TlsServer)>(1u64)
+    defer fb_ch.close_drain(|move pair: (http.BoundServer, tls.TlsServer)| {
+        let (s, t) = move pair
+        s.close()
+        t.close()
+    })
+    match pri_ch.try_send((move up_pri, move tls_pri)) {
+        .Ok(()) => ()
+        .Err(err) => match move err {
+            .Full { item } | .Closed { item } => {
+                let (s, t) = move item
+                s.close()
+                t.close()
+                up_fb.close()
+                tls_fb.close()
+                return false
+            }
+        }
+    }
+    match fb_ch.try_send((move up_fb, move tls_fb)) {
+        .Ok(()) => ()
+        .Err(err) => match move err {
+            .Full { item } | .Closed { item } => {
+                let (s, t) = move item
+                s.close()
+                t.close()
+                return false
+            }
+        }
+    }
+
+    let pri_posts = std.sync.Shared.new<std.sync.Atomic<u64>>(std.sync.Atomic.new<u64>(0u64))
+    let pri_body_bytes = std.sync.Shared.new<std.sync.Atomic<u64>>(std.sync.Atomic.new<u64>(0u64))
+    let fb_posts = std.sync.Shared.new<std.sync.Atomic<u64>>(std.sync.Atomic.new<u64>(0u64))
+    let fb_gets = std.sync.Shared.new<std.sync.Atomic<u64>>(std.sync.Atomic.new<u64>(0u64))
+    defer std.sync.Shared.release<std.sync.Atomic<u64>>(move pri_posts)
+    defer std.sync.Shared.release<std.sync.Atomic<u64>>(move pri_body_bytes)
+    defer std.sync.Shared.release<std.sync.Atomic<u64>>(move fb_posts)
+    defer std.sync.Shared.release<std.sync.Atomic<u64>>(move fb_gets)
+
+    let routes = gw.proxy.RouteTable.single(
+        gw.proxy.UpstreamTarget {
+            provider_id: "tls-pri",
+            deployment_id: "tls-pri-1",
+            base_url: "https://127.0.0.1:${pri_port}",
+        },
+        .Some(gw.proxy.UpstreamTarget {
+            provider_id: "tls-fb",
+            deployment_id: "tls-fb-1",
+            base_url: "https://127.0.0.1:${fb_port}",
+            path_override: .Some("/v1/healthy-sse"),
+        }),
+        gw.proxy.FailoverPolicy.default(),
+    )
+    let cfg = gw.proxy.TransportConfig {
+        shards: 1u32,
+        max_conns_per_shard: 32u64,
+        allow_http: false,
+        allow_private_ips: true,
+        connect_timeout_ms: 5_000u64,
+        headers_timeout_ms: 10_000u64,
+        idle_timeout_ms: 10_000u64,
+        ..gw.proxy.TransportConfig.default()
+    }
+    let shared_roots = std.sync.Shared.new<tls.TrustStore>(move trust_roots)
+    let bound_px: Option<(gw.proxy.DualReactorServer, gw.proxy.Handle)> =
+        try gw.proxy.DualReactorServer.bind_with_roots(
+            http.LOOPBACK,
+            0u16,
+            cfg,
+            routes,
+            .Some(move shared_roots),
+        )
+    let .Some((px_srv, px_h)) = move bound_px else {
+        return false
+    }
+    defer px_h.release()
+    let px_port = px_h.port()
+    let px_ch: std.sync.Channel<gw.proxy.DualReactorServer> =
+        std.sync.Channel.new<gw.proxy.DualReactorServer>(1u64)
+    defer px_ch.close_drain(|move s: gw.proxy.DualReactorServer| { s.close() })
+    match px_ch.try_send(move px_srv) {
+        .Ok(()) => ()
+        .Err(err) => match move err {
+            .Full { item } | .Closed { item } => { item.close(); return false }
+        }
+    }
+
+    scope {
+        let t_pri = fork {
+            let s_posts = std.sync.Shared.share<std.sync.Atomic<u64>>(pri_posts)
+            let s_bytes = std.sync.Shared.share<std.sync.Atomic<u64>>(pri_body_bytes)
+            defer std.sync.Shared.release<std.sync.Atomic<u64>>(move s_posts)
+            defer std.sync.Shared.release<std.sync.Atomic<u64>>(move s_bytes)
+            match (try pri_ch.recv()) {
+                .Ok((s, t)) => try {
+                    provide {
+                        TlsTruncatePrimaryExchange(s_posts, s_bytes),
+                        http.Ticker.None,
+                        http.SseHub.None,
+                        http.WorkerLane.None,
+                        http.PipeLane.None,
+                    } {
+                        s.run_tls(move t)?
+                    }
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false
+                    rc => { let _ = rc; false }
+                }
+                .Err(_) => false
+            }
+        }
+        let t_fb = fork {
+            let s_posts = std.sync.Shared.share<std.sync.Atomic<u64>>(fb_posts)
+            let s_gets = std.sync.Shared.share<std.sync.Atomic<u64>>(fb_gets)
+            defer std.sync.Shared.release<std.sync.Atomic<u64>>(move s_posts)
+            defer std.sync.Shared.release<std.sync.Atomic<u64>>(move s_gets)
+            match (try fb_ch.recv()) {
+                .Ok((s, t)) => try {
+                    provide {
+                        TlsFallbackHealthyExchange(s_posts, s_gets),
+                        http.Ticker.None,
+                        http.SseHub.None,
+                        http.WorkerLane.None,
+                        http.PipeLane.None,
+                    } {
+                        s.run_tls(move t)?
+                    }
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false
+                    rc => { let _ = rc; false }
+                }
+                .Err(_) => false
+            }
+        }
+        let t_px = fork {
+            match (try px_ch.recv()) {
+                .Ok(s) => match (try s.run()) { .Ok(()) => true, .Err(_) => false }
+                .Err(_) => false
+            }
+        }
+
+        let dl = std.perf.now_ns() + 2_000_000_000u64
+        while (!h_pri.is_ready() || !h_fb.is_ready()) && std.perf.now_ns() < dl {
+            sleep_ms(2u64)
+        }
+        let ready_ok = px_h.wait_ready(2_000_000_000u64)
+
+        // 1. Billable POST truncated over TLS 1.3 after body read MUST NOT retry fallback!
+        let post_ok = match (try run_load_batch(LoadBatchConfig {
+            target_port: px_port,
+            path: "/v1/fail-tls-ambiguous-post",
+            method: http.Method.Post,
+            request_body: r#"{"model":"gpt-4o","messages":[{"role":"user","content":"billable-tls13"}]}"#,
+            concurrency: 1u64,
+            workers: 1u32,
+            expected_chunks: 4u32,
+            chunk_bytes: 128u64,
+        })) {
+            .Ok(r) => r.succeeded_streams == 0u64
+                && r.failed_streams == 1u64
+                && r.last_status == 502u16
+                && r.saw_ambiguous_header
+                && r.saw_billing_status_ambiguous
+            .Err(_) => false
+        }
+        sleep_ms(20u64)
+        let n_pri_posts = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(pri_posts) { a => a.load(std.sync.Ordering.Acquire) }
+        let n_pri_bytes = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(pri_body_bytes) { a => a.load(std.sync.Ordering.Acquire) }
+        let n_fb_posts = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(fb_posts) { a => a.load(std.sync.Ordering.Acquire) }
+
+        // 2. Safe idempotent GET truncated over TLS 1.3 DOES fail over cleanly to fallback.
+        let get_ok = match (try run_load_batch(LoadBatchConfig {
+            target_port: px_port,
+            path: "/v1/fail-tls-ambiguous-post",
+            method: http.Method.Get,
+            request_body: "",
+            concurrency: 1u64,
+            workers: 1u32,
+            expected_chunks: 4u32,
+            chunk_bytes: 128u64,
+        })) {
+            .Ok(r) => r.succeeded_streams == 1u64
+                && r.failed_streams == 0u64
+                && r.last_tag == "tls-fallback"
+            .Err(_) => false
+        }
+        let n_fb_gets = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(fb_gets) { a => a.load(std.sync.Ordering.Acquire) }
+
+        let b = px_h.budget()
+        let end_q = b.used()
+        b.release()
+
+        px_h.shutdown()
+        h_pri.shutdown()
+        h_fb.shutdown()
+        let px_ok = match std.tasks.Task.join<bool, std.tasks.NoError>(move t_px) { .Ok(v) => v, .Err { .. } => false }
+        let pri_ok = match std.tasks.Task.join<bool, std.tasks.NoError>(move t_pri) { .Ok(v) => v, .Err { .. } => false }
+        let fb_ok = match std.tasks.Task.join<bool, std.tasks.NoError>(move t_fb) { .Ok(v) => v, .Err { .. } => false }
+
+        ready_ok
+            && post_ok
+            && n_pri_posts == 1u64
+            && n_pri_bytes > 0u64
+            && n_fb_posts == 0u64
+            && get_ok
+            && n_fb_gets == 1u64
+            && end_q == 0u64
+            && px_ok
+            && pri_ok
+            && fb_ok
+    }
+}
+
+priv fn make_padded_header_buf(count: u32, val_len: u64) -> http.HeaderBuf {
+    let val_bytes = std.bytes.Bytes.with_capacity(val_len)
+    for i in 0u64..val_len {
+        val_bytes.push_byte((97u64 + (i % 26u64)).to_u8())
+    }
+    let val = val_bytes.to_str() ?? ""
+    let hb = http.HeaderBuf.new()
+    for i in 0u32..count {
+        let _ = hb.push("X-Pad-${i}", val)
+    }
+    hb
+}
+
+priv fn make_deterministic_body(len: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(len)
+    let alpha: [u8] = b"0123456789abcdef"
+    for i in 0u64..len {
+        out.push_byte(alpha[i & 15u64])
+    }
+    out.to_str() ?? ""
+}
+
+priv layer LargeHeaderAndBodylessExchange: http.Exchange {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Get, "/v1/large-headers", 1u32, http.RoutePolicy {})?
+        b.add(http.Method.Get, "/v1/oversized-204", 2u32, http.RoutePolicy {})?
+        b.add(http.Method.Get, "/v1/oversized-304", 3u32, http.RoutePolicy {})?
+        b.add(http.Method.Get, "/v1/oversized-head", 4u32, http.RoutePolicy {})?
+    }
+
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let path = (try std.bytes.to_str(req.path())).ok() ?? "/"
+        if path == "/v1/large-headers" {
+            // ~36 KiB response headers (45 x ~812 B = ~36,540 B) + 27,000 B deterministic body.
+            let hb = make_padded_header_buf(45u32, 800u64)
+            let body = make_deterministic_body(27_000u64)
+            let resp = http.Response.with_headers(http.Response.text(200u16, body), move hb)
+            return http.Outcome.Reply(move resp)
+        }
+        if path == "/v1/oversized-204" {
+            let hb = make_padded_header_buf(46u32, 800u64)
+            return http.Outcome.Reply(http.Response.with_headers(http.Response.status(204u16), move hb))
+        }
+        if path == "/v1/oversized-304" {
+            let hb = make_padded_header_buf(46u32, 800u64)
+            return http.Outcome.Reply(http.Response.with_headers(http.Response.status(304u16), move hb))
+        }
+        // /v1/oversized-head (invoked with HEAD): ~37.5 KiB headers on 200.
+        let hb = make_padded_header_buf(46u32, 800u64)
+        http.Outcome.Reply(http.Response.with_headers(http.Response.status(200u16), move hb))
+    }
+}
+
+priv fn fetch_raw_http_once(
+    port: u16,
+    method: http.Method,
+    path: str,
+) -> Option<(u16, u64, str)>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
+    let c_cfg = http.ClientReactorConfig.default()
+        .with_allow_http(true)
+        .with_allow_private_ips(true)
+        .with_read_chunk_bytes(16_384u64)
+        .with_max_stream_body_bytes(.None)
+    let core_opt: Option<http.ClientReactorCore> = try http.ClientReactorCore.open(c_cfg)
+    let .Some(core) = move core_opt else { return .None }
+    defer core.shutdown()
+
+    let req = http.ClientRequest.new(method, "http://127.0.0.1:${port}${path}")
+        .with_timeout(http.ClientTimeout {
+            connect_ms: 5_000u64,
+            headers_ms: 10_000u64,
+            total_ms: 20_000u64,
+            idle_ms: 10_000u64,
+        })
+    let prep_opt: Option<http.PreparedOpen> = try c_cfg.prepare_request(move req, .None, ["127.0.0.1"])
+    let .Some(prep) = move prep_opt else { return .None }
+    let ticket = core.submit_open(move prep, std.sys.Clock.now())
+    if ticket.gen == 0u32 {
+        return .None
+    }
+
+    let got_status: u16 = 0u16
+    let header_bytes: u64 = 0u64
+    let body_buf = std.bytes.Bytes.with_capacity(32_768u64)
+    let body_opt: Option<http.BodyHandle> = .None
+    let finished: bool = false
+    let failed: bool = false
+    let dl = std.perf.now_ns() + 15_000_000_000u64
+
+    while !finished && !failed && std.perf.now_ns() < dl {
+        let now_clk = std.sys.Clock.now()
+        core.dispatch_ready(now_clk)
+        while core.has_events() {
+            let evs = core.take_events()
+            for ev in move evs {
+                match move ev {
+                    http.ReactorEvent.Opened { slot: _, gen: _, response } => {
+                        let (st, hdrs, bh) = http.OpenedResponse.into_parts(move response)
+                        got_status = st
+                        let ents: [http.ClientHeader] = hdrs.entries()
+                        for i in 0u64..ents.len() {
+                            header_bytes += ents[i].name.len() + ents[i].value.len() + 4u64
+                        }
+                        let has_rep = st >= 200u16 && st != 204u16 && st != 205u16 && st != 304u16
+                            && !(method is http.Method.Head)
+                        if !has_rep {
+                            let _ = core.submit_close(move bh, false, now_clk)
+                            finished = true
+                        } else {
+                            match core.submit_read(bh, 16_384u64, now_clk) {
+                                .Ok(()) => {
+                                    let prev = std.mem.replace<Option<http.BodyHandle>>(mut body_opt, .Some(move bh))
+                                    if move prev is .Some(ob) { let _ = core.submit_close(move ob, true, now_clk) }
+                                }
+                                .Err(_) => {
+                                    let _ = core.submit_close(move bh, true, now_clk)
+                                    failed = true
+                                }
+                            }
+                        }
+                    }
+                    http.ReactorEvent.OpenFailed { .. } => {
+                        failed = true
+                    }
+                    http.ReactorEvent.ReadDone { slot: _, gen: _, chunk } => {
+                        let http.ClientBodyChunk { data, done } = move chunk
+                        if data.len() > 0u64 {
+                            body_buf.push_bytes(data.view_of())
+                        }
+                        if done {
+                            let prev = std.mem.replace<Option<http.BodyHandle>>(mut body_opt, .None)
+                            if move prev is .Some(bh) { let _ = core.submit_close(move bh, false, now_clk) }
+                            finished = true
+                        } else {
+                            let prev = std.mem.replace<Option<http.BodyHandle>>(mut body_opt, .None)
+                            if move prev is .Some(bh) {
+                                match core.submit_read(bh, 16_384u64, now_clk) {
+                                    .Ok(()) => {
+                                        let replaced = std.mem.replace<Option<http.BodyHandle>>(mut body_opt, .Some(move bh))
+                                        if move replaced is .Some(ob) { let _ = core.submit_close(move ob, true, now_clk) }
+                                    }
+                                    .Err(_) => {
+                                        let _ = core.submit_close(move bh, true, now_clk)
+                                        failed = true
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    http.ReactorEvent.ReadFailed { .. } => {
+                        let prev = std.mem.replace<Option<http.BodyHandle>>(mut body_opt, .None)
+                        if move prev is .Some(bh) { let _ = core.submit_close(move bh, true, now_clk) }
+                        failed = true
+                    }
+                    http.ReactorEvent.Closed { .. } => ()
+                }
+            }
+        }
+        if !finished && !failed {
+            if (try core.wait_poll(.Some(10_000_000u64))) is .Err(_) {
+                failed = true
+            }
+        }
+    }
+    if move body_opt is .Some(bh) {
+        let _ = core.submit_close(move bh, true, std.sys.Clock.now())
+    }
+    if !finished || failed {
+        return .None
+    }
+    .Some((got_status, header_bytes, body_buf.to_str() ?? ""))
+}
+
+priv fn run_large_headers_mode_check(use_tls: bool)
+    -> bool
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+{
+    let tls_opt: Option<(tls.TlsServer, tls.TrustStore)> = if use_tls {
+        try build_local_tls13_fixture()
+    } else {
+        .None
+    }
+    let bound_up: Option<(http.BoundServer, http.ServerHandle)> = try http.BoundServer.bind(http.ServerConfig {
+        addr: http.LOOPBACK,
+        port: 0u16,
+        reuseport: false,
+        max_conns: 32u64,
+        drain_ms: 200u64,
+    })
+    let .Some((up_srv, up_h)) = move bound_up else {
+        if move tls_opt is .Some((ts, _)) { ts.close() }
+        return false
+    }
+    defer up_h.release()
+    let up_port = up_h.port()
+
+    let up_ch: std.sync.Channel<(http.BoundServer, Option<tls.TlsServer>)> =
+        std.sync.Channel.new<(http.BoundServer, Option<tls.TlsServer>)>(1u64)
+    defer up_ch.close_drain(|move pair: (http.BoundServer, Option<tls.TlsServer>)| {
+        let (s, t) = move pair
+        s.close()
+        if move t is .Some(ts) { ts.close() }
+    })
+    let roots_opt: Option<std.sync.Shared<tls.TrustStore>> = match move tls_opt {
+        .Some((ts, roots)) => {
+            match up_ch.try_send((move up_srv, .Some(move ts))) {
+                .Ok(()) => .Some(std.sync.Shared.new<tls.TrustStore>(move roots))
+                .Err(err) => match move err {
+                    .Full { item } | .Closed { item } => {
+                        let (s, t) = move item
+                        s.close()
+                        if move t is .Some(ts2) { ts2.close() }
+                        return false
+                    }
+                }
+            }
+        }
+        .None => {
+            if use_tls {
+                up_srv.close()
+                return false
+            }
+            match up_ch.try_send((move up_srv, .None)) {
+                .Ok(()) => .None
+                .Err(err) => match move err {
+                    .Full { item } | .Closed { item } => {
+                        let (s, t) = move item
+                        s.close()
+                        if move t is .Some(ts2) { ts2.close() }
+                        return false
+                    }
+                }
+            }
+        }
+    }
+
+    let scheme = if use_tls { "https" } else { "http" }
+    let routes = gw.proxy.RouteTable.single(
+        gw.proxy.UpstreamTarget {
+            provider_id: "large-hdr",
+            deployment_id: "large-hdr-1",
+            base_url: "${scheme}://127.0.0.1:${up_port}",
+        },
+        .None,
+    )
+    // 48 KiB per-stream cap (where 36 KiB headers + 16 KiB speculative pre-read USED to deadlock!)
+    // and tight 96 KiB global budget across 3 concurrent requests to also test global contention.
+    let cfg = gw.proxy.TransportConfig {
+        shards: 1u32,
+        max_conns_per_shard: 32u64,
+        max_global_queue_bytes: 98_304u64,
+        per_stream_queue_cap_bytes: gw.proxy.DEFAULT_PER_STREAM_QUEUE_CAP_BYTES,
+        read_chunk_bytes: gw.proxy.DEFAULT_READ_CHUNK_BYTES,
+        allow_http: !use_tls,
+        allow_private_ips: true,
+        connect_timeout_ms: 5_000u64,
+        headers_timeout_ms: 10_000u64,
+        idle_timeout_ms: 10_000u64,
+        ..gw.proxy.TransportConfig.default()
+    }
+    let bound_px: Option<(gw.proxy.DualReactorServer, gw.proxy.Handle)> =
+        try gw.proxy.DualReactorServer.bind_with_roots(
+            http.LOOPBACK,
+            0u16,
+            cfg,
+            routes,
+            move roots_opt,
+        )
+    let .Some((px_srv, px_h)) = move bound_px else {
+        return false
+    }
+    defer px_h.release()
+    let px_port = px_h.port()
+    let px_ch: std.sync.Channel<gw.proxy.DualReactorServer> =
+        std.sync.Channel.new<gw.proxy.DualReactorServer>(1u64)
+    defer px_ch.close_drain(|move s: gw.proxy.DualReactorServer| { s.close() })
+    match px_ch.try_send(move px_srv) {
+        .Ok(()) => ()
+        .Err(err) => match move err { .Full { item } | .Closed { item } => { item.close(); return false } }
+    }
+
+    let expected_body = make_deterministic_body(27_000u64)
+    scope {
+        let t_up = fork {
+            match (try up_ch.recv()) {
+                .Ok((s, t_opt)) => try {
+                    provide {
+                        LargeHeaderAndBodylessExchange,
+                        http.Ticker.None,
+                        http.SseHub.None,
+                        http.WorkerLane.None,
+                        http.PipeLane.None,
+                    } {
+                        match move t_opt {
+                            .Some(t) => s.run_tls(move t)?
+                            .None => s.run()?
+                        }
+                    }
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false
+                    rc => { let _ = rc; false }
+                }
+                .Err(_) => false
+            }
+        }
+        let t_px = fork {
+            match (try px_ch.recv()) {
+                .Ok(s) => match (try s.run()) { .Ok(()) => true, .Err(_) => false }
+                .Err(_) => false
+            }
+        }
+        let dl = std.perf.now_ns() + 2_000_000_000u64
+        while !up_h.is_ready() && std.perf.now_ns() < dl {
+            sleep_ms(2u64)
+        }
+        let ready_ok = px_h.wait_ready(2_000_000_000u64)
+
+        // Fire 3 concurrent large-header requests under tight 96 KiB global budget (3 * 36 KiB > 96 KiB).
+        let clients_ok: bool = scope {
+            let c1 = fork {
+                match fetch_raw_http_once(px_port, http.Method.Get, "/v1/large-headers") {
+                    .Some((st, hbytes, body)) => st == 200u16 && hbytes >= 35_000u64 && body == expected_body
+                    .None => false
+                }
+            }
+            let c2 = fork {
+                match fetch_raw_http_once(px_port, http.Method.Get, "/v1/large-headers") {
+                    .Some((st, hbytes, body)) => st == 200u16 && hbytes >= 35_000u64 && body == expected_body
+                    .None => false
+                }
+            }
+            let c3 = fork {
+                match fetch_raw_http_once(px_port, http.Method.Get, "/v1/large-headers") {
+                    .Some((st, hbytes, body)) => st == 200u16 && hbytes >= 35_000u64 && body == expected_body
+                    .None => false
+                }
+            }
+            let o1 = match std.tasks.Task.join<bool, std.tasks.NoError>(move c1) { .Ok(v) => v, .Err { .. } => false }
+            let o2 = match std.tasks.Task.join<bool, std.tasks.NoError>(move c2) { .Ok(v) => v, .Err { .. } => false }
+            let o3 = match std.tasks.Task.join<bool, std.tasks.NoError>(move c3) { .Ok(v) => v, .Err { .. } => false }
+            o1 && o2 && o3
+        }
+
+        sleep_ms(20u64)
+        let b = px_h.budget()
+        let peak_q = b.peak()
+        let limit_q = b.limit()
+        let end_q = b.used()
+        let underflows = b.underflow_guards()
+        b.release()
+
+        px_h.shutdown()
+        up_h.shutdown()
+        let px_ok = match std.tasks.Task.join<bool, std.tasks.NoError>(move t_px) { .Ok(v) => v, .Err { .. } => false }
+        let up_ok = match std.tasks.Task.join<bool, std.tasks.NoError>(move t_up) { .Ok(v) => v, .Err { .. } => false }
+
+        ready_ok && clients_ok && peak_q <= limit_q && end_q == 0u64 && underflows == 0u64 && px_ok && up_ok
+    }
+}
+
+/// Live regression test proving head-before-body accounting eliminates the large-header deadlock on
+/// BOTH plain HTTP and TLS 1.3 (36 KiB response headers + 27,000 B body against 48 KiB stream cap).
+pub fn run_large_headers_no_deadlock_check()
+    -> bool
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+{
+    run_large_headers_mode_check(false) && run_large_headers_mode_check(true)
+}
+
+/// Live regression test proving bodyless (`204`, `304`, `HEAD 200`) and generated error replies
+/// NEVER bypass `GlobalQueueBudget` or `per_stream_queue_cap_bytes` (tested at `1,024 B` against
+/// 37.5 KiB upstream headers and at extreme sub-header `128 B` budget).
+pub fn run_bodyless_budget_enforcement_check()
+    -> bool
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+{
+    let bound_up: Option<(http.BoundServer, http.ServerHandle)> = try http.BoundServer.bind(http.ServerConfig {
+        addr: http.LOOPBACK,
+        port: 0u16,
+        reuseport: false,
+        max_conns: 32u64,
+        drain_ms: 200u64,
+    })
+    let .Some((up_srv, up_h)) = move bound_up else {
+        return false
+    }
+    defer up_h.release()
+    let up_port = up_h.port()
+    let up_ch: std.sync.Channel<http.BoundServer> = std.sync.Channel.new<http.BoundServer>(1u64)
+    defer up_ch.close_drain(|move s: http.BoundServer| { s.close() })
+    match up_ch.try_send(move up_srv) {
+        .Ok(()) => ()
+        .Err(err) => match move err { .Full { item } | .Closed { item } => { item.close(); return false } }
+    }
+
+    let routes = gw.proxy.RouteTable.single(
+        gw.proxy.UpstreamTarget {
+            provider_id: "bodyless-up",
+            deployment_id: "bodyless-1",
+            base_url: "http://127.0.0.1:${up_port}",
+        },
+        .None,
+    )
+
+    scope {
+        let t_up = fork {
+            match (try up_ch.recv()) {
+                .Ok(s) => try {
+                    provide {
+                        LargeHeaderAndBodylessExchange,
+                        http.Ticker.None,
+                        http.SseHub.None,
+                        http.WorkerLane.None,
+                        http.PipeLane.None,
+                    } {
+                        s.run()?
+                    }
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false
+                    rc => { let _ = rc; false }
+                }
+                .Err(_) => false
+            }
+        }
+        let dl = std.perf.now_ns() + 2_000_000_000u64
+        while !up_h.is_ready() && std.perf.now_ns() < dl {
+            sleep_ms(2u64)
+        }
+
+        // Part A: 1,024 B global & per-stream ceiling against 37.5 KiB 204, 304, and HEAD 200.
+        let cfg_1k = gw.proxy.TransportConfig {
+            shards: 1u32,
+            max_conns_per_shard: 32u64,
+            max_global_queue_bytes: 1_024u64,
+            per_stream_queue_cap_bytes: 1_024u64,
+            read_chunk_bytes: 512u64,
+            allow_http: true,
+            allow_private_ips: true,
+            connect_timeout_ms: 5_000u64,
+            headers_timeout_ms: 10_000u64,
+            idle_timeout_ms: 10_000u64,
+            ..gw.proxy.TransportConfig.default()
+        }
+        let bound_a: Option<(gw.proxy.DualReactorServer, gw.proxy.Handle)> =
+            try gw.proxy.DualReactorServer.bind(http.LOOPBACK, 0u16, cfg_1k, routes)
+        let part_a_ok: bool = match move bound_a {
+            .None => false
+            .Some((px_srv, px_h)) => {
+                defer px_h.release()
+                let px_port = px_h.port()
+                let px_ch: std.sync.Channel<gw.proxy.DualReactorServer> =
+                    std.sync.Channel.new<gw.proxy.DualReactorServer>(1u64)
+                defer px_ch.close_drain(|move s: gw.proxy.DualReactorServer| { s.close() })
+                let enq = match px_ch.try_send(move px_srv) {
+                    .Ok(()) => true
+                    .Err(err) => match move err { .Full { item } | .Closed { item } => { item.close(); false } }
+                }
+                if !enq {
+                    false
+                } else {
+                    scope {
+                        let t_px = fork {
+                            match (try px_ch.recv()) {
+                                .Ok(s) => match (try s.run()) { .Ok(()) => true, .Err(_) => false }
+                                .Err(_) => false
+                            }
+                        }
+                        let ready_ok = px_h.wait_ready(2_000_000_000u64)
+                        let ok_204 = match fetch_raw_http_once(px_port, http.Method.Get, "/v1/oversized-204") {
+                            .Some((st, hbytes, _)) => (st == 502u16 || st == 503u16) && hbytes < 512u64
+                            .None => false
+                        }
+                        let ok_304 = match fetch_raw_http_once(px_port, http.Method.Get, "/v1/oversized-304") {
+                            .Some((st, hbytes, _)) => (st == 502u16 || st == 503u16) && hbytes < 512u64
+                            .None => false
+                        }
+                        let ok_head = match fetch_raw_http_once(px_port, http.Method.Head, "/v1/oversized-head") {
+                            .Some((st, hbytes, _)) => (st == 502u16 || st == 503u16) && hbytes < 512u64
+                            .None => false
+                        }
+                        sleep_ms(25u64)
+                        let b = px_h.budget()
+                        let peak_q = b.peak()
+                        let end_q = b.used()
+                        let underflows = b.underflow_guards()
+                        b.release()
+
+                        px_h.shutdown()
+                        let px_ok = match std.tasks.Task.join<bool, std.tasks.NoError>(move t_px) { .Ok(v) => v, .Err { .. } => false }
+                        ready_ok && ok_204 && ok_304 && ok_head
+                            && peak_q > 0u64
+                            && peak_q <= 1_024u64
+                            && end_q == 0u64
+                            && underflows == 0u64
+                            && px_ok
+                    }
+                }
+            }
+        }
+
+        // Part B: Extreme sub-header budget (128 B) where even a compact 502 cannot fit ->
+        // must close/abort cleanly with 0 downstream bytes queued (peak == 0, end == 0).
+        let cfg_tiny = gw.proxy.TransportConfig {
+            shards: 1u32,
+            max_conns_per_shard: 32u64,
+            max_global_queue_bytes: 128u64,
+            per_stream_queue_cap_bytes: 128u64,
+            read_chunk_bytes: 64u64,
+            allow_http: true,
+            allow_private_ips: true,
+            connect_timeout_ms: 5_000u64,
+            headers_timeout_ms: 10_000u64,
+            idle_timeout_ms: 10_000u64,
+            ..gw.proxy.TransportConfig.default()
+        }
+        let bound_b: Option<(gw.proxy.DualReactorServer, gw.proxy.Handle)> =
+            try gw.proxy.DualReactorServer.bind(http.LOOPBACK, 0u16, cfg_tiny, routes)
+        let part_b_ok: bool = match move bound_b {
+            .None => false
+            .Some((px_srv, px_h)) => {
+                defer px_h.release()
+                let px_port = px_h.port()
+                let px_ch: std.sync.Channel<gw.proxy.DualReactorServer> =
+                    std.sync.Channel.new<gw.proxy.DualReactorServer>(1u64)
+                defer px_ch.close_drain(|move s: gw.proxy.DualReactorServer| { s.close() })
+                let enq = match px_ch.try_send(move px_srv) {
+                    .Ok(()) => true
+                    .Err(err) => match move err { .Full { item } | .Closed { item } => { item.close(); false } }
+                }
+                if !enq {
+                    false
+                } else {
+                    scope {
+                        let t_px = fork {
+                            match (try px_ch.recv()) {
+                                .Ok(s) => match (try s.run()) { .Ok(()) => true, .Err(_) => false }
+                                .Err(_) => false
+                            }
+                        }
+                        let ready_ok = px_h.wait_ready(2_000_000_000u64)
+                        let aborted = fetch_raw_http_once(px_port, http.Method.Get, "/v1/oversized-204") is .None
+                        sleep_ms(25u64)
+                        let b = px_h.budget()
+                        let peak_q = b.peak()
+                        let end_q = b.used()
+                        b.release()
+
+                        px_h.shutdown()
+                        let px_ok = match std.tasks.Task.join<bool, std.tasks.NoError>(move t_px) { .Ok(v) => v, .Err { .. } => false }
+                        ready_ok && aborted && peak_q == 0u64 && end_q == 0u64 && px_ok
+                    }
+                }
+            }
+        }
+
+        up_h.shutdown()
+        let up_ok = match std.tasks.Task.join<bool, std.tasks.NoError>(move t_up) { .Ok(v) => v, .Err { .. } => false }
+        part_a_ok && part_b_ok && up_ok
+    }
 }
 
 /// Verifies fail-closed TLS policy on `TransportConfig.default()` and live `http.Client.Reactor`
@@ -660,8 +1631,11 @@ pub fn run_tls_smoke_check()
                 .Err(_) => false
             }
         }
-        let _ = std.tasks.Task.join<(), std.tasks.NoError>(move t_srv)
-        ok
+        let srv_join_ok = match std.tasks.Task.join<(), std.tasks.NoError>(move t_srv) {
+            .Ok(()) => true
+            .Err { .. } => false
+        }
+        ok && srv_join_ok
     }
     tls_err_ok
 }
@@ -848,8 +1822,11 @@ pub fn run_pre_header_cancel_check(use_dual: bool)
                             b.release()
                             m.release()
                             handle.shutdown()
-                            let _ = std.tasks.Task.join<bool, std.tasks.NoError>(move t_px)
-                            r_ok && closed_cnt >= 2u64 && elapsed_ms < 1_500u64 && active == 0u64 && end_q == 0u64
+                            let px_ok = match std.tasks.Task.join<bool, std.tasks.NoError>(move t_px) {
+                                .Ok(v) => v
+                                .Err { .. } => false
+                            }
+                            r_ok && closed_cnt >= 2u64 && elapsed_ms < 1_500u64 && active == 0u64 && end_q == 0u64 && px_ok
                         }
                     }
                 }
@@ -903,8 +1880,11 @@ pub fn run_pre_header_cancel_check(use_dual: bool)
                                 sleep_ms(10u64)
                             }
                             handle.shutdown()
-                            let _ = std.tasks.Task.join<bool, std.tasks.NoError>(move t_px)
-                            r_ok && closed_cnt >= 2u64
+                            let px_ok = match std.tasks.Task.join<bool, std.tasks.NoError>(move t_px) {
+                                .Ok(v) => v
+                                .Err { .. } => false
+                            }
+                            r_ok && closed_cnt >= 2u64 && px_ok
                         }
                     }
                 }
@@ -912,34 +1892,44 @@ pub fn run_pre_header_cancel_check(use_dual: bool)
         }
 
         std.sync.Shared.with<std.sync.Atomic<bool>, ()>(stop_flag) { a => a.store(true, std.sync.Ordering.Release) }
-        let _ = std.tasks.Task.join<(), std.tasks.NoError>(move t_slow)
-        ok
+        let slow_join_ok = match std.tasks.Task.join<(), std.tasks.NoError>(move t_slow) {
+            .Ok(()) => true
+            .Err { .. } => false
+        }
+        ok && slow_join_ok
     }
     passed
 }
 
-/// Runs the full live correctness suite against Candidate A (`use_dual == false`) or Candidate B
-/// (`use_dual == true`) with controlled local synthetic upstreams.
+/// Runs the full live correctness suite against Candidate A (`CandidateMode.Pipe`) or Candidate B
+/// (`CandidateMode.Dual`) with controlled local synthetic upstreams.
 pub fn run_correctness_suite(
-    use_dual: bool,
+    candidate: CandidateMode,
     shards: u32,
     slow_clients: u64,
+    sample_peak_fds: bool = false,
 ) -> CorrectnessReport
     needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, http.HostLookup }
     fails { std.sys.IoError }
 {
+    let use_dual = !(candidate is CandidateMode.Pipe)
     let name = if use_dual { "dual" } else { "pipe" }
-    let report = CorrectnessReport { candidate_name: name }
+    let report = CorrectnessReport { candidate_name: name, fds_peak_sampled: sample_peak_fds }
 
     let fds_before = count_open_fds()?
     report.fds_before = fds_before
 
-    // Candidate B verifies full live TLS 1.3 HTTPS upstream SSE proxying + fail-closed untrusted
-    // cert rejection; Candidate A verifies transport policy + client reactor TLS smoke.
+    // Candidate B verifies full live TLS 1.3 HTTPS upstream SSE proxying, TLS 1.3 POST truncation
+    // ambiguity, large 36 KiB headers against 48 KiB cap, and bodyless budget enforcement.
     report.tls_verified_ok = if use_dual {
         run_tls_smoke_check() && run_dual_https_upstream_check()
     } else {
         run_tls_smoke_check()
+    }
+    if use_dual {
+        report.tls_post_truncation_ambiguous_ok = run_tls13_post_truncation_ambiguity_check()
+        report.large_headers_no_deadlock_ok = run_large_headers_no_deadlock_check()
+        report.bodyless_budget_enforced_ok = run_bodyless_budget_enforcement_check()
     }
     report.pre_header_cancel_ok = run_pre_header_cancel_check(use_dual)
 
@@ -973,7 +1963,7 @@ pub fn run_correctness_suite(
         .Err(err) => match move err { .Full { item } | .Closed { item } => item.close() }
     }
 
-    let eff_shards = if shards == 0u32 { 1u32 } else if shards > 2u32 { 2u32 } else { shards }
+    let eff_shards = if shards == 0u32 { 1u32 } else if shards > 4u32 { 4u32 } else { shards }
     // Tight global queue cap sized so all `slow_n` response heads fit cleanly (~512 B each) while
     // 16 x 4 KiB chunks across `slow_n` slow clients reliably saturate the cap and trigger genuine
     // backpressure pause -> drain -> resume!
@@ -996,21 +1986,23 @@ pub fn run_correctness_suite(
     let opt_in_policy = gw.proxy.FailoverPolicy { retry_ambiguous_post: true, ..gw.proxy.FailoverPolicy.default() }
     let opt_in_routes = build_fault_route_table(pri_port, fb_port, dead_port, opt_in_policy)
 
-    let rep_out = scope {
+    let (rep_out, up_err): (CorrectnessReport, Option<std.sys.IoError>) = scope {
         let t_pri = fork {
-            if (try up_ch.recv()) is .Ok(u) {
-                match (try u.run()) {
-                    .Ok(()) => ()
-                    .Err(err) => { let _ = err }
+            match (try up_ch.recv()) {
+                .Ok(u) => match (try u.run()) {
+                    .Ok(()) => Option<std.sys.IoError>.None
+                    .Err(err) => Option<std.sys.IoError>.Some(err)
                 }
+                .Err(_) => Option<std.sys.IoError>.Some(std.sys.io(std.sys.IoKind.Invalid, "primary upstream channel closed"))
             }
         }
         let t_fb = fork {
-            if (try up_ch.recv()) is .Ok(u) {
-                match (try u.run()) {
-                    .Ok(()) => ()
-                    .Err(err) => { let _ = err }
+            match (try up_ch.recv()) {
+                .Ok(u) => match (try u.run()) {
+                    .Ok(()) => Option<std.sys.IoError>.None
+                    .Err(err) => Option<std.sys.IoError>.Some(err)
                 }
+                .Err(_) => Option<std.sys.IoError>.Some(std.sys.io(std.sys.IoKind.Invalid, "fallback upstream channel closed"))
             }
         }
         let _ = h_pri.wait_ready(2_000_000_000u64)
@@ -1024,6 +2016,7 @@ pub fn run_correctness_suite(
             h_pri,
             h_fb,
             slow_n,
+            sample_peak_fds,
             mut report,
         )
 
@@ -1034,9 +2027,19 @@ pub fn run_correctness_suite(
 
         h_pri.shutdown()
         h_fb.shutdown()
-        let _ = std.tasks.Task.join<(), std.tasks.NoError>(move t_pri)
-        let _ = std.tasks.Task.join<(), std.tasks.NoError>(move t_fb)
-        report
+        let pri_err = match std.tasks.Task.join<Option<std.sys.IoError>, std.tasks.NoError>(move t_pri) {
+            .Ok(e) => e
+            .Err { .. } => Option<std.sys.IoError>.Some(std.sys.io(std.sys.IoKind.Invalid, "primary upstream join failed"))
+        }
+        let fb_err = match std.tasks.Task.join<Option<std.sys.IoError>, std.tasks.NoError>(move t_fb) {
+            .Ok(e) => e
+            .Err { .. } => Option<std.sys.IoError>.Some(std.sys.io(std.sys.IoKind.Invalid, "fallback upstream join failed"))
+        }
+        let joined_err: Option<std.sys.IoError> = if pri_err is .Some(e) { .Some(e) } else { fb_err }
+        (report, joined_err)
+    }
+    if up_err is .Some(err) {
+        fail err
     }
 
     // Poll cleanly for kernel/poller FD teardown and enforce strict 0-FD leak recovery (`after <= before`).
@@ -1063,6 +2066,7 @@ priv fn run_correctness_against_proxy(
     h_pri: UpstreamHandle,
     h_fb: UpstreamHandle,
     slow_n: u64,
+    sample_peak_fds: bool,
     mut report: CorrectnessReport,
 ) -> bool
     needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, http.HostLookup }
@@ -1092,7 +2096,7 @@ priv fn run_correctness_against_proxy(
                 }
             }
             let _ = handle.wait_ready(2_000_000_000u64)
-            execute_correctness_scenarios(port, true, handle, h_pri, h_fb, slow_n, mut report)
+            execute_correctness_scenarios(port, true, handle, h_pri, h_fb, slow_n, sample_peak_fds, mut report)
             handle.shutdown()
             match std.tasks.Task.join<bool, std.tasks.NoError>(move t_srv) {
                 .Ok(v) => v
@@ -1130,7 +2134,7 @@ priv fn run_correctness_against_proxy(
                 }
             }
             let _ = handle.wait_ready(2_000_000_000u64)
-            execute_correctness_scenarios(port, false, handle, h_pri, h_fb, slow_n, mut report)
+            execute_correctness_scenarios(port, false, handle, h_pri, h_fb, slow_n, sample_peak_fds, mut report)
             handle.shutdown()
             match std.tasks.Task.join<bool, std.tasks.NoError>(move t_srv) {
                 .Ok(v) => v
@@ -1147,6 +2151,7 @@ priv fn execute_correctness_scenarios(
     h_pri: UpstreamHandle,
     h_fb: UpstreamHandle,
     slow_n: u64,
+    sample_peak_fds: bool,
     mut report: CorrectnessReport,
 ) needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } {
     let budget = handle.budget()
@@ -1239,7 +2244,7 @@ priv fn execute_correctness_scenarios(
         chunk_bytes: 128u64,
     })) is .Ok(ramb) {
         sleep_ms(20u64)
-        let header_ok = !use_dual || ramb.saw_ambiguous_header
+        let header_ok = !use_dual || (ramb.saw_ambiguous_header && ramb.saw_billing_status_ambiguous)
         report.ambiguous_post_default_blocked_ok = ramb.succeeded_streams == 0u64
             && ramb.failed_streams == 2u64
             && ramb.last_status == 502u16
@@ -1284,9 +2289,36 @@ priv fn execute_correctness_scenarios(
         && m_after.succeeded_streams == succ_before + 1u64
         && m_after.failed_streams >= fail_before + 1u64
 
-    // Scenario 7: Exact requested slow downstream clients -> genuine backpressure pause -> drain -> resume!
+    // Scenario 7: Exact requested slow downstream clients -> genuine backpressure pause -> drain -> resume
+    // PLUS a 2-stream sustained stall burst (400 x 16 KiB = 6.4 MiB/stream, 250ms initial stall) that
+    // overflows loopback kernel TCP buffers and proves real sustained downstream socket tx queue occupancy!
     report.slow_client_count = slow_n
     let bp_before = budget.backpressure_events()
+    let stalled_ok: bool = if use_dual {
+        match (try run_load_batch(LoadBatchConfig {
+            target_port: proxy_port,
+            path: "/v1/healthy-sse",
+            concurrency: 2u64,
+            workers: 1u32,
+            expected_chunks: 400u32,
+            chunk_bytes: 16_384u64,
+            ttft_ms: 0u64,
+            chunk_delay_ms: 0u64,
+            read_delay_ms: 0u64,
+            initial_stall_ms: 250u64,
+            slow_clients: 2u64,
+            sample_peak_fds: false,
+            timeout_ms: 45_000u64,
+        })) {
+            .Ok(rstall) => rstall.succeeded_streams == 2u64
+                && rstall.failed_streams == 0u64
+                && rstall.corrupted_streams == 0u64
+                && rstall.total_chunks_verified == 800u64
+            .Err(_) => false
+        }
+    } else {
+        true
+    }
     if (try run_load_batch(LoadBatchConfig {
         target_port: proxy_port,
         path: "/v1/healthy-sse",
@@ -1298,10 +2330,10 @@ priv fn execute_correctness_scenarios(
         chunk_delay_ms: 0u64,
         read_delay_ms: 15u64,
         slow_clients: slow_n,
-        sample_peak_fds: true,
+        sample_peak_fds,
         timeout_ms: 45_000u64,
     })) is .Ok(rslow) {
-        if rslow.peak_open_fds > report.fds_peak {
+        if sample_peak_fds && rslow.peak_open_fds > report.fds_peak {
             report.fds_peak = rslow.peak_open_fds
         }
         sleep_ms(40u64)
@@ -1309,12 +2341,15 @@ priv fn execute_correctness_scenarios(
         let end_q = budget.used()
         let limit_q = budget.limit()
         let bp_delta = budget.backpressure_events() - bp_before
+        let m_slow = metrics.snapshot()
         report.slow_client_backpressure_events = bp_delta
+        report.slow_client_peak_socket_queued_bytes = m_slow.peak_downstream_queued_bytes
         report.slow_client_peak_queue_bytes = peak_q
         report.slow_client_queue_limit_bytes = limit_q
         report.slow_client_end_queue_bytes = end_q
-        let bp_engaged = !use_dual || bp_delta > 0u64
-        report.slow_client_backpressure_ok = rslow.succeeded_streams == slow_n
+        let bp_engaged = !use_dual || (bp_delta > 0u64 && m_slow.peak_downstream_queued_bytes > 0u64 && m_slow.downstream_queued_bytes == 0u64)
+        report.slow_client_backpressure_ok = stalled_ok
+            && rslow.succeeded_streams == slow_n
             && rslow.failed_streams == 0u64
             && rslow.corrupted_streams == 0u64
             && rslow.total_chunks_verified == slow_n * 16u64
@@ -1958,6 +2993,8 @@ priv fn run_bench_stage_proxy(
 }
 
 priv fn print_correctness_report(r: CorrectnessReport) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let fd_peak_str = if r.fds_peak_sampled { "${r.fds_peak}" } else { "-" }
+    let is_dual = r.candidate_name == "dual"
     let out = "=== Correctness Suite [${r.candidate_name}] ===\n".clone()
     out.push("  pre_commit_429_failover       : ${r.failover_429_ok}\n")
     out.push("  pre_commit_503_failover       : ${r.failover_503_ok}\n")
@@ -1966,10 +3003,17 @@ priv fn print_correctness_report(r: CorrectnessReport) needs { std.sys.Stdio } f
     out.push("  ambiguous_post_default_blocked: ${r.ambiguous_post_default_blocked_ok}\n")
     out.push("  ambiguous_post_opt_in_retry   : ${r.ambiguous_post_opt_in_retry_ok}\n")
     out.push("  bodyless_304_and_error_400    : ${r.bodyless_headers_and_error_status_ok}\n")
-    out.push("  slow_client_backpressure      : ${r.slow_client_backpressure_ok} (clients=${r.slow_client_count}, pauses=${r.slow_client_backpressure_events}, peak=${r.slow_client_peak_queue_bytes}/${r.slow_client_queue_limit_bytes}B, end=${r.slow_client_end_queue_bytes}B)\n")
+    if is_dual {
+        out.push("  tls13_post_truncation_ambig   : ${r.tls_post_truncation_ambiguous_ok}\n")
+        out.push("  large_headers_no_deadlock     : ${r.large_headers_no_deadlock_ok}\n")
+        out.push("  bodyless_budget_enforced      : ${r.bodyless_budget_enforced_ok}\n")
+        out.push("  slow_client_backpressure      : ${r.slow_client_backpressure_ok} (clients=${r.slow_client_count}, pauses=${r.slow_client_backpressure_events}, sock_q_peak=${r.slow_client_peak_socket_queued_bytes}B, peak=${r.slow_client_peak_queue_bytes}/${r.slow_client_queue_limit_bytes}B, end=${r.slow_client_end_queue_bytes}B)\n")
+    } else {
+        out.push("  slow_client_backpressure      : ${r.slow_client_backpressure_ok} (clients=${r.slow_client_count}, pauses=${r.slow_client_backpressure_events}, peak=${r.slow_client_peak_queue_bytes}/${r.slow_client_queue_limit_bytes}B, end=${r.slow_client_end_queue_bytes}B)\n")
+    }
     out.push("  mid_stream_client_cancel      : ${r.mid_stream_cancel_ok}\n")
     out.push("  pre_header_client_cancel      : ${r.pre_header_cancel_ok}\n")
-    out.push("  fd_recovery                   : ${r.fd_recovery_ok} (before=${r.fds_before}, peak=${r.fds_peak}, after=${r.fds_after})\n")
+    out.push("  fd_recovery                   : ${r.fd_recovery_ok} (before=${r.fds_before}, peak=${fd_peak_str}, after=${r.fds_after})\n")
     out.push("  tls_verified                  : ${r.tls_verified_ok}\n")
     std.sys.Stdio.write_out(out)?
 }
@@ -2033,7 +3077,7 @@ pub fn main() -> u8 fails { std.sys.IoError } {
                     "PipeLane.Live capabilities: pre_commit_status=${caps.supports_pre_commit_status_failover}, connect_vs_ambiguous_post=${caps.distinguishes_connect_vs_ambiguous_post}, exact_global_queue=${caps.supports_exact_global_queue_accounting}, cap_48kib=${caps.supports_48kib_per_stream_cap}\n",
                 )?
                 if run_pipe {
-                    match (try run_correctness_suite(false, cli.shards, cli.slow_clients)) {
+                    match (try run_correctness_suite(CandidateMode.Pipe, cli.shards, cli.slow_clients, cli.sample_peak_fds)) {
                         .Ok(rep) => {
                             print_correctness_report(rep)?
                             if !rep.all_passed(false) { all_ok = false }
@@ -2045,7 +3089,7 @@ pub fn main() -> u8 fails { std.sys.IoError } {
                     }
                 }
                 if run_dual {
-                    match (try run_correctness_suite(true, cli.shards, cli.slow_clients)) {
+                    match (try run_correctness_suite(CandidateMode.Dual, cli.shards, cli.slow_clients, cli.sample_peak_fds)) {
                         .Ok(rep) => {
                             print_correctness_report(rep)?
                             if !rep.all_passed(true) { all_ok = false }
