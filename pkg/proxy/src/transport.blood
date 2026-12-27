@@ -1200,6 +1200,48 @@ priv fn trim_ascii_ows(s: str) -> str {
     (try std.bytes.to_str(b[lo..hi])).ok() ?? ""
 }
 
+/// Returns true for HTTP status codes that carry a message representation body per RFC 9110.
+pub fn has_http_representation_status(status: u16) -> bool {
+    status >= 200u16 && status != 204u16 && status != 205u16 && status != 304u16
+}
+
+/// Parses and validates the upstream `Content-Length` header value(s) from `headers` (RFC 9112 §6.3)
+/// BEFORE hop-by-hop/framing header stripping. Returns `.None` if absent, malformed, overflowing,
+/// or inconsistent across multiple `Content-Length` header fields.
+pub fn parse_valid_content_length(headers: http.ClientHeaders) -> Option<u64> {
+    let entries: [http.ClientHeader] = headers.entries()
+    let parsed: Option<u64> = .None
+    for i in 0u64..entries.len() {
+        if entries[i].name.eq_ignore_ascii_case("content-length") {
+            let raw = entries[i].value.view_of()
+            let lo: u64 = 0u64
+            let hi: u64 = raw.len()
+            while lo < hi && (raw[lo] == 32u8 || raw[lo] == 9u8) { lo += 1u64 }
+            while hi > lo && (raw[hi - 1u64] == 32u8 || raw[hi - 1u64] == 9u8) { hi -= 1u64 }
+            if lo == hi {
+                return .None
+            }
+            let val: u64 = 0u64
+            for j in lo..hi {
+                let b = raw[j]
+                if b < 48u8 || b > 57u8 {
+                    return .None
+                }
+                let digit = (b - 48u8).to_u64()
+                if val > (std.u64.MAX - digit) / 10u64 {
+                    return .None
+                }
+                val = val * 10u64 + digit
+            }
+            if parsed is .Some(prev) && prev != val {
+                return .None
+            }
+            parsed = .Some(val)
+        }
+    }
+    parsed
+}
+
 /// Strips RFC 9110 hop-by-hop and framing headers (including headers nominated by `Connection:`).
 pub fn strip_hop_by_hop_headers(mut headers: http.ClientHeaders) {
     let nominated: Vec<str> = []
@@ -1241,6 +1283,43 @@ pub fn request_target_string(request: http.Request) -> str {
     }
 }
 
+priv fn decimal_digit_count(v: u64) -> u64 {
+    let n = v
+    let count: u64 = 1u64
+    while n >= 10u64 {
+        n /= 10u64
+        count += 1u64
+    }
+    count
+}
+
+priv fn is_forbidden_reply_header_name(raw: [u8], lo: u64, hi: u64) -> bool {
+    let n = hi - lo
+    if n == 7u64 {
+        std.bytes.eq_ignore_ascii_case(raw, lo, hi, "trailer")
+            || std.bytes.eq_ignore_ascii_case(raw, lo, hi, "upgrade")
+    } else if n == 10u64 {
+        std.bytes.eq_ignore_ascii_case(raw, lo, hi, "connection")
+    } else if n == 12u64 {
+        std.bytes.eq_ignore_ascii_case(raw, lo, hi, "content-type")
+    } else if n == 14u64 {
+        std.bytes.eq_ignore_ascii_case(raw, lo, hi, "content-length")
+    } else if n == 17u64 {
+        std.bytes.eq_ignore_ascii_case(raw, lo, hi, "transfer-encoding")
+    } else {
+        false
+    }
+}
+
+priv fn is_ascii_ows_only(raw: [u8]) -> bool {
+    for i in 0u64..raw.len() {
+        if raw[i] != 32u8 && raw[i] != 9u8 {
+            return false
+        }
+    }
+    true
+}
+
 /// Computes a conservative upper bound on the serialized HTTP/1.1 wire bytes of an `Outcome.Sse`
 /// response head so `GlobalQueueBudget` charges the head strictly BEFORE downstream queueing.
 pub fn estimate_sse_head_wire_bytes(status: u16, headers: http.ClientHeaders) -> u64 {
@@ -1255,30 +1334,134 @@ pub fn estimate_sse_head_wire_bytes(status: u16, headers: http.ClientHeaders) ->
     total
 }
 
-/// Computes a conservative upper bound on the serialized HTTP/1.1 wire bytes of a complete
-/// `http.Response` (status line + Date + Connection: close + Content-Type + Content-Length +
-/// response headers + body) so `GlobalQueueBudget` charges every bodyless and error reply
-/// strictly BEFORE downstream queueing.
-pub fn estimate_reply_wire_bytes(resp: http.Response) -> u64 {
-    // Status line (<= 64) + Date (<= 40) + Connection: close (19) + Content-Length (<= 32)
-    // + default Content-Type (48) + final CRLF (2) + margin (64).
-    let total: u64 = 269u64
-    total += resp.headers.len()
-    if resp.content_type.len() > 0u64 {
-        total += 16u64 + resp.content_type.len()
+/// Computes the exact serialized HTTP/1.1 wire bytes that `exchange_write_reply(..., close: true)`
+/// will emit for `resp` under `head_only`, including status line, 37-byte `Date` header, filtered
+/// headers, `Content-Type` (or synthesized default), `Connection: close`, `Content-Length`, and
+/// emitted body bytes (`0` for `HEAD` / `Body.SizedEmpty` / bodyless statuses).
+pub fn estimate_reply_wire_bytes_for(resp: http.Response, head_only: bool) -> u64 {
+    let status = if resp.status >= 100u16 && resp.status <= 599u16 { resp.status } else { 500u16 }
+    if status < 200u16 {
+        return 0u64
     }
-    total += resp.body.len()
+    let has_repr = has_http_representation_status(status)
+    let send_body = !head_only
+    let mismatch = send_body && has_repr && (match resp.body {
+        http.Body.SizedEmpty(n) => n > 0u64
+        _ => false
+    })
+    if mismatch {
+        // Mirrors write_internal_error_empty(status=500, date=37B, close=true).
+        return http.status_line(500u16).len() + 37u64 + 40u64 + 19u64 + 21u64
+    }
+    let sl = http.status_line(status)
+    let total: u64 = (if sl.len() > 0u64 { sl.len() } else { 15u64 }) + 37u64
+
+    let saw_ct: bool = false
+    if resp.content_type.len() > 0u64 {
+        let ct_raw: [u8] = resp.content_type
+        if status != 304u16 || !is_ascii_ows_only(ct_raw) {
+            total += 16u64 + ct_raw.len()
+            saw_ct = true
+        }
+    }
+
+    let hraw: [u8] = resp.headers
+    let hlen = hraw.len()
+    let at: u64 = 0u64
+    while at < hlen {
+        let eol: u64 = hlen
+        let scan = at
+        while scan + 1u64 < hlen {
+            if hraw[scan] == 13u8 && hraw[scan + 1u64] == 10u8 {
+                eol = scan
+                break
+            }
+            scan += 1u64
+        }
+        if eol >= hlen {
+            break
+        }
+        if eol > at {
+            let colon = eol
+            for ci in at..eol {
+                if hraw[ci] == 58u8 {
+                    colon = ci
+                    break
+                }
+            }
+            if colon > at && colon < eol && !is_forbidden_reply_header_name(hraw, at, colon) {
+                let v0 = colon + 1u64
+                while v0 < eol && (hraw[v0] == 32u8 || hraw[v0] == 9u8) { v0 += 1u64 }
+                let v1 = eol
+                while v1 > v0 && (hraw[v1 - 1u64] == 32u8 || hraw[v1 - 1u64] == 9u8) { v1 -= 1u64 }
+                total += (colon - at) + 2u64 + (v1 - v0) + 2u64
+            }
+        }
+        at = eol + 2u64
+    }
+
+    let default_ct = has_repr && !(resp.body is http.Body.Empty)
+    if !saw_ct && default_ct {
+        total += 40u64
+    }
+    total += 19u64
+    if !has_repr {
+        if status == 205u16 {
+            total += 19u64
+        }
+        total += 2u64
+    } else {
+        let raw_body_len = resp.body.as_bytes().len()
+        let wire_len = if send_body { raw_body_len } else { resp.body.len() }
+        total += 16u64 + decimal_digit_count(wire_len) + 4u64
+        if send_body {
+            total += raw_body_len
+        }
+    }
     total
 }
 
-/// Constructs a bodyless HTTP response (e.g. `204`, `304`, or `HEAD`) preserving all validated
-/// non-hop-by-hop headers from `headers`.
-pub fn build_bodyless_response(status: u16, headers: http.ClientHeaders) -> http.Response {
+/// Computes the exact serialized HTTP/1.1 wire bytes of a non-`HEAD` `http.Response` under
+/// `Connection: close`.
+pub fn estimate_reply_wire_bytes(resp: http.Response) -> u64 {
+    estimate_reply_wire_bytes_for(resp, false)
+}
+
+/// Constructs a bodyless HTTP response (`204`, `304`, `205`, or `HEAD`) preserving all validated
+/// non-hop-by-hop headers (including `ETag` and `Content-Type`) and, for `HEAD` responses with a
+/// representation status, preserving the validated upstream `Content-Length` via
+/// `http.Body.SizedEmpty(len)` (or `http.Body.Empty` when absent/zero, never synthesizing `"OK\n"`).
+pub fn build_bodyless_response_for(
+    status: u16,
+    headers: http.ClientHeaders,
+    head_only: bool,
+    declared_content_length: Option<u64>,
+) -> http.Response {
     let hb = http.HeaderBuf.new()
     let entries: [http.ClientHeader] = headers.entries()
     for i in 0u64..entries.len() {
         let val = (try std.bytes.to_str(entries[i].value.view_of())).ok() ?? ""
         let _ = hb.push(entries[i].name, val)
     }
-    http.Response.with_headers(http.Response.status(status), move hb)
+    let body = if head_only && has_http_representation_status(status) {
+        match declared_content_length {
+            .Some(n) if n > 0u64 => http.Body.SizedEmpty(n)
+            _ => http.Body.Empty
+        }
+    } else {
+        http.Body.Empty
+    }
+    let base = http.Response {
+        status,
+        content_type: "",
+        headers: "",
+        body,
+    }
+    http.Response.with_headers(move base, move hb)
+}
+
+/// Constructs a bodyless HTTP response (e.g. `204` or `304`) preserving all validated
+/// non-hop-by-hop headers from `headers` with an empty body.
+pub fn build_bodyless_response(status: u16, headers: http.ClientHeaders) -> http.Response {
+    build_bodyless_response_for(status, headers, false, .None)
 }

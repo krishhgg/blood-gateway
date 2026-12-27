@@ -923,6 +923,7 @@ pub linear struct PipeServer {
     priv config: TransportConfig
     priv routes: RouteTable
     priv handle: Handle
+    priv fail_shard_runtime: Option<(u32, u64)> = .None
 }
 
 /// Binds `config.shards` `SO_REUSEPORT` TCP listeners on `addr:port` for Candidate A.
@@ -931,6 +932,16 @@ pub fn PipeServer.bind(
     port: u16,
     config: TransportConfig,
     routes: RouteTable,
+) -> (PipeServer, Handle) needs { std.sys.Net } fails { std.sys.IoError, gw.core.InvalidPolicyError } {
+    pipe_server_bind_internal(addr, port, config, routes, .None)?
+}
+
+priv fn pipe_server_bind_internal(
+    addr: u32,
+    port: u16,
+    config: TransportConfig,
+    routes: RouteTable,
+    fail_shard_runtime: Option<(u32, u64)>,
 ) -> (PipeServer, Handle) needs { std.sys.Net } fails { std.sys.IoError, gw.core.InvalidPolicyError } {
     config.validate()?
     let budget = GlobalQueueBudget.new(config.max_global_queue_bytes)
@@ -1004,6 +1015,7 @@ pub fn PipeServer.bind(
             config: config.clone(),
             routes: routes.clone(),
             handle: move handle,
+            fail_shard_runtime,
         },
         move caller_handle,
     )
@@ -1011,7 +1023,7 @@ pub fn PipeServer.bind(
 
 /// Closes `server` without running its accept loops.
 pub fn PipeServer.close(move server: PipeServer) needs { std.sys.Net } {
-    let PipeServer { servers, config: _, routes: _, handle } = move server
+    let PipeServer { servers, config: _, routes: _, handle, fail_shard_runtime: _ } = move server
     for s in move servers {
         s.close()
     }
@@ -1019,12 +1031,57 @@ pub fn PipeServer.close(move server: PipeServer) needs { std.sys.Net } {
     handle.release()
 }
 
+priv layer PipeRuntimeFaultPoll(deadline_ns: u64): std.sys.Poll needs { std.sys.Poll, std.sys.Clock } {
+    fn wait(
+        mut p: std.sys.Poller,
+        mut events: Vec<std.sys.PollEvent>,
+        timeout_ms: Option<u64>,
+    ) -> u64 fails { std.sys.IoError } {
+        let now_ns = std.sys.Clock.now()
+        if now_ns >= deadline_ns {
+            fail std.sys.io(std.sys.IoKind.BrokenPipe, "injected pipe shard runtime failure")
+        }
+        let rem_ms = (deadline_ns - now_ns + 999_999u64) / 1_000_000u64
+        let cap_ms = match timeout_ms {
+            .Some(t) => if t < rem_ms { t } else { rem_ms }
+            .None => rem_ms
+        }
+        std.sys.Poll.wait(mut p, mut events, .Some(cap_ms))?
+    }
+    ..
+}
+
+priv fn pipe_record_fatal_error(
+    slot: std.sync.Shared<std.sync.Mutex<Option<std.sys.IoError>>>,
+    err: std.sys.IoError,
+) {
+    std.sync.Shared.with<std.sync.Mutex<Option<std.sys.IoError>>, ()>(slot) { m =>
+        std.sync.Mutex.with<Option<std.sys.IoError>, ()>(m) { mut cur =>
+            if cur is .None {
+                cur = .Some(std.sys.IoError { kind: err.kind, path: err.path.clone() })
+            }
+        }
+    }
+}
+
+priv fn pipe_take_fatal_error(
+    slot: std.sync.Shared<std.sync.Mutex<Option<std.sys.IoError>>>,
+) -> Option<std.sys.IoError> {
+    std.sync.Shared.with<std.sync.Mutex<Option<std.sys.IoError>>, Option<std.sys.IoError>>(slot) { m =>
+        std.sync.Mutex.with<Option<std.sys.IoError>, Option<std.sys.IoError>>(m) { mut cur =>
+            std.mem.replace<Option<std.sys.IoError>>(mut cur, .None)
+        }
+    }
+}
+
 /// Runs all `SO_REUSEPORT` shards of Candidate A until `Handle.shutdown()` completes.
+/// Any runtime error or unexpected shard exit immediately triggers `handle.shutdown()` so sibling
+/// shards tear down promptly without waiting for an external shutdown signal.
 pub fn PipeServer.run(move server: PipeServer)
     needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { std.sys.IoError, http.RouteConflict }
 {
-    let PipeServer { servers, config, routes, handle } = move server
+    let PipeServer { servers, config, routes, handle, fail_shard_runtime } = move server
     defer {
         handle_mark_done(handle)
         handle.release()
@@ -1061,9 +1118,11 @@ pub fn PipeServer.run(move server: PipeServer)
                 }
             } catch {
                 std.sys.IoError { kind, path } => {
+                    handle.shutdown()
                     if first_io is .None { first_io = .Some(std.sys.IoError { kind, path }) }
                 }
                 rc => {
+                    handle.shutdown()
                     if first_rc is .None { first_rc = .Some(rc) }
                 }
             }
@@ -1073,16 +1132,29 @@ pub fn PipeServer.run(move server: PipeServer)
         return
     }
 
-    let srv_ch: std.sync.Channel<http.BoundServer> = std.sync.Channel.new<http.BoundServer>(shard_count)
-    defer srv_ch.close_drain(|move s: http.BoundServer| { s.close() })
+    let srv_ch: std.sync.Channel<(u32, http.BoundServer)> = std.sync.Channel.new<(u32, http.BoundServer)>(shard_count)
+    defer srv_ch.close_drain(|move pair: (u32, http.BoundServer)| {
+        let (_, s) = move pair
+        s.close()
+    })
+    let sid: u32 = 0u32
     for srv in move servers {
-        match srv_ch.try_send(move srv) {
+        match srv_ch.try_send((sid, move srv)) {
             .Ok(()) => ()
             .Err(err) => match move err {
-                .Full { item } | .Closed { item } => item.close()
+                .Full { item } | .Closed { item } => {
+                    let (_, s) = move item
+                    s.close()
+                }
             }
         }
+        sid += 1u32
     }
+
+    let fatal_slot = std.sync.Shared.new<std.sync.Mutex<Option<std.sys.IoError>>>(
+        std.sync.Mutex.new<Option<std.sys.IoError>>(.None),
+    )
+    defer std.sync.Shared.release_mutex<Option<std.sys.IoError>>(move fatal_slot)
 
     let first_err: Option<std.sys.IoError> = scope {
         let tasks: Vec<std.tasks.Task<Option<std.sys.IoError>, std.tasks.NoError>> =
@@ -1093,28 +1165,94 @@ pub fn PipeServer.run(move server: PipeServer)
                 let s_routes = routes.clone()
                 let s_budget = handle.budget()
                 let s_metrics = handle.metrics()
+                let s_fatal = std.sync.Shared.share<std.sync.Mutex<Option<std.sys.IoError>>>(fatal_slot)
                 defer s_budget.release()
                 defer s_metrics.release()
+                defer std.sync.Shared.release_mutex<Option<std.sys.IoError>>(move s_fatal)
                 let stash = target_stash_new()
                 defer stash.release()
+                let completed: bool = false
+                defer {
+                    if !completed && !handle.is_stopping() {
+                        pipe_record_fatal_error(
+                            s_fatal,
+                            std.sys.io(std.sys.IoKind.Invalid, "pipe shard task exited abnormally"),
+                        )
+                        handle.shutdown()
+                    }
+                }
                 match (try srv_ch.recv()) {
-                    .Err(_) => Option<std.sys.IoError>.None
-                    .Ok(srv) => try {
-                        provide {
-                            PipeProxyExchange(s_cfg, s_routes, stash),
-                            http.Ticker.None,
-                            http.SseHub.None,
-                            http.WorkerLane.None,
-                            http.PipeLane.Live(pipe_cfg),
-                        } {
-                            provide { FailoverPipeLane(s_cfg, s_routes, s_budget, s_metrics, stash) } {
-                                srv.run()?
+                    .Err(_) => {
+                        completed = true
+                        let e = std.sys.io(std.sys.IoKind.Invalid, "pipe shard channel closed")
+                        pipe_record_fatal_error(s_fatal, e)
+                        handle.shutdown()
+                        Option<std.sys.IoError>.Some(e)
+                    }
+                    .Ok((shard_idx, srv)) => {
+                        let shard_res: Option<std.sys.IoError> = try {
+                            let fault_delay_opt: Option<u64> = match fail_shard_runtime {
+                                .Some((target_idx, delay_ms)) if target_idx == shard_idx => .Some(delay_ms)
+                                _ => .None
+                            }
+                            match fault_delay_opt {
+                                .Some(delay_ms) => {
+                                    let deadline_ns = std.sys.Clock.now() + delay_ms * 1_000_000u64
+                                    provide { PipeRuntimeFaultPoll(deadline_ns) } {
+                                        provide {
+                                            PipeProxyExchange(s_cfg, s_routes, stash),
+                                            http.Ticker.None,
+                                            http.SseHub.None,
+                                            http.WorkerLane.None,
+                                            http.PipeLane.Live(pipe_cfg),
+                                        } {
+                                            provide { FailoverPipeLane(s_cfg, s_routes, s_budget, s_metrics, stash) } {
+                                                srv.run()?
+                                            }
+                                        }
+                                    }
+                                }
+                                .None => {
+                                    provide {
+                                        PipeProxyExchange(s_cfg, s_routes, stash),
+                                        http.Ticker.None,
+                                        http.SseHub.None,
+                                        http.WorkerLane.None,
+                                        http.PipeLane.Live(pipe_cfg),
+                                    } {
+                                        provide { FailoverPipeLane(s_cfg, s_routes, s_budget, s_metrics, stash) } {
+                                            srv.run()?
+                                        }
+                                    }
+                                }
+                            }
+                            if !handle.is_stopping() {
+                                let early = std.sys.io(
+                                    std.sys.IoKind.Invalid,
+                                    "pipe shard exited unexpectedly before shutdown",
+                                )
+                                pipe_record_fatal_error(s_fatal, early)
+                                handle.shutdown()
+                                Option<std.sys.IoError>.Some(early)
+                            } else {
+                                Option<std.sys.IoError>.None
+                            }
+                        } catch {
+                            std.sys.IoError { kind, path } => {
+                                let err = std.sys.IoError { kind, path }
+                                pipe_record_fatal_error(s_fatal, err)
+                                handle.shutdown()
+                                Option<std.sys.IoError>.Some(err)
+                            }
+                            rc => {
+                                let err = std.sys.io(std.sys.IoKind.Invalid, std.text.show(rc))
+                                pipe_record_fatal_error(s_fatal, err)
+                                handle.shutdown()
+                                Option<std.sys.IoError>.Some(err)
                             }
                         }
-                        Option<std.sys.IoError>.None
-                    } catch {
-                        std.sys.IoError { kind, path } => Option<std.sys.IoError>.Some(std.sys.IoError { kind, path })
-                        rc => Option<std.sys.IoError>.Some(std.sys.io(std.sys.IoKind.Invalid, std.text.show(rc)))
+                        completed = true
+                        shard_res
                     }
                 }
             }
@@ -1123,11 +1261,24 @@ pub fn PipeServer.run(move server: PipeServer)
         handle_mark_ready(handle)
         let err_out: Option<std.sys.IoError> = .None
         for t in move tasks {
-            if std.tasks.Task.join<Option<std.sys.IoError>, std.tasks.NoError>(move t) is .Ok(.Some(e)) {
-                if err_out is .None {
-                    err_out = .Some(e)
+            match std.tasks.Task.join<Option<std.sys.IoError>, std.tasks.NoError>(move t) {
+                .Ok(.Some(e)) => {
+                    if err_out is .None {
+                        err_out = .Some(e)
+                    }
+                    handle.shutdown()
+                }
+                .Ok(.None) => ()
+                .Err { .. } => {
+                    if err_out is .None {
+                        err_out = .Some(std.sys.io(std.sys.IoKind.Invalid, "pipe shard task terminated abnormally"))
+                    }
+                    handle.shutdown()
                 }
             }
+        }
+        if err_out is .None {
+            err_out = pipe_take_fatal_error(fatal_slot)
         }
         err_out
     }
