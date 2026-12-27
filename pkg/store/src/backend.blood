@@ -385,17 +385,26 @@ priv fn init_state_sqlite_guard(
     open_state_sqlite(config.state_path, policy)?
 }
 
-priv fn ensure_sqlite_writer_durability_for_guard() needs { sql.sqlite.Sqlite } fails { sql.Error } {
+priv fn ensure_sqlite_writer_durability_for_guard(
+    require_wal: bool,
+) needs { sql.sqlite.Sqlite } fails { sql.Error } {
     let sync_val = sql.sqlite.Sqlite.pragma_i64("synchronous")?
     let fk_val = sql.sqlite.Sqlite.pragma_i64("foreign_keys")?
-    if sync_val == SQLITE_SYNC_FULL && fk_val == 1i64 {
+    let journal_mode = sql.sqlite.Sqlite.pragma_str("journal_mode")?
+    let wal_ok = !require_wal || std.text.eq_ignore_ascii_case(journal_mode, "wal")
+    if sync_val == SQLITE_SYNC_FULL && fk_val == 1i64 && wal_ok {
         return
+    }
+    if require_wal && !wal_ok {
+        sql.sqlite.Sqlite.pragma_exec("journal_mode = WAL")?
     }
     sql.sqlite.Sqlite.pragma_exec("synchronous = FULL")?
     sql.sqlite.Sqlite.pragma_exec("foreign_keys = ON")?
     let retry_sync = sql.sqlite.Sqlite.pragma_i64("synchronous")?
     let retry_fk = sql.sqlite.Sqlite.pragma_i64("foreign_keys")?
-    if retry_sync != SQLITE_SYNC_FULL || retry_fk != 1i64 {
+    let retry_jm = sql.sqlite.Sqlite.pragma_str("journal_mode")?
+    let retry_wal_ok = !require_wal || std.text.eq_ignore_ascii_case(retry_jm, "wal")
+    if retry_sync != SQLITE_SYNC_FULL || retry_fk != 1i64 || !retry_wal_ok {
         fail sql.Error.Transaction
     }
 }
@@ -411,8 +420,9 @@ priv fn batch_has_write(ops: [sql.BatchOp]) -> bool {
 
 /// Guard layer stacked over `sql.sqlite.Open(config.state_path, config.state_open_options())` that
 /// enforces `WAL` + `synchronous = FULL` + `foreign_keys = ON` on entry AND re-verifies/restores
-/// writer durability before every transaction, auto-commit write, write batch, or script execution
-/// (defending against poisoned-writer replacement resetting `synchronous` to `NORMAL`).
+/// writer durability (`journal_mode = wal`, `synchronous = FULL`, `foreign_keys = ON`) before every
+/// transaction, auto-commit write, write batch, or script execution (defending against poisoned-writer
+/// replacement resetting `synchronous` to `NORMAL` or losing `WAL` mode).
 pub layer StateSqliteGuard(
     config: SqliteStoreConfig,
     policy: SqliteOpenPolicy,
@@ -422,22 +432,22 @@ pub layer StateSqliteGuard(
     fn dialect() -> sql.Dialect { sql.Db.dialect() }
     fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
         if tx is .Auto && !(kind is .Query) {
-            ensure_sqlite_writer_durability_for_guard()?
+            ensure_sqlite_writer_durability_for_guard(policy.require_wal)?
         }
         sql.Db.run(tx, kind, s, params, stmt_id)?
     }
     fn run_batch(tx: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } {
         if tx is .Auto && batch_has_write(ops) {
-            ensure_sqlite_writer_durability_for_guard()?
+            ensure_sqlite_writer_durability_for_guard(policy.require_wal)?
         }
         sql.Db.run_batch(tx, ops)?
     }
     fn exec_script(s: str) fails { sql.Error } {
-        ensure_sqlite_writer_durability_for_guard()?
+        ensure_sqlite_writer_durability_for_guard(policy.require_wal)?
         sql.Db.exec_script(s)?
     }
     fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } {
-        ensure_sqlite_writer_durability_for_guard()?
+        ensure_sqlite_writer_durability_for_guard(policy.require_wal)?
         sql.Db.begin(mode)?
     }
     fn commit(tx_id: u64) fails { sql.Error } { sql.Db.commit(tx_id)? }
@@ -678,6 +688,37 @@ priv fn decode_pragma_i64_out(
     }
 }
 
+priv fn decode_pragma_str_out(
+    out: sql.BatchOut,
+    pragma_sql: str,
+    context: str,
+) -> str fails { Error } {
+    match out {
+        .Rows { rows } => {
+            if rows.items.len() == 0u64 || rows.items[0u64].vals.len() == 0u64 {
+                fail Error.DurabilityCheckFailed {
+                    expected: pragma_sql.clone(),
+                    actual: "empty PRAGMA result",
+                    path: context.clone(),
+                }
+            }
+            match rows.items[0u64].vals[0u64] {
+                .Text(v) => v.clone()
+                other => fail Error.DurabilityCheckFailed {
+                    expected: "text PRAGMA result",
+                    actual: "$other",
+                    path: context.clone(),
+                }
+            }
+        }
+        .Exec { .. } => fail Error.DurabilityCheckFailed {
+            expected: "PRAGMA query rows",
+            actual: "exec result",
+            path: context.clone(),
+        }
+    }
+}
+
 priv fn query_pragma_i64_in_scope(
     scope: sql.TxScope,
     pragma_sql: str,
@@ -687,6 +728,17 @@ priv fn query_pragma_i64_in_scope(
         err => fail map_sql_error(err, context)
     }
     decode_pragma_i64_out(out, pragma_sql, context)?
+}
+
+priv fn query_pragma_str_in_scope(
+    scope: sql.TxScope,
+    pragma_sql: str,
+    context: str,
+) -> str needs { sql.Db } fails { Error } {
+    let out = sql.Db.run(scope, sql.BatchKind.Query, pragma_sql, [], 0u64) catch {
+        err => fail map_sql_error(err, context)
+    }
+    decode_pragma_str_out(out, pragma_sql, context)?
 }
 
 priv fn probe_sqlite_begin_durability_failure(context: str) -> Error needs { sql.Db } {
@@ -708,10 +760,22 @@ priv fn probe_sqlite_begin_durability_failure(context: str) -> Error needs { sql
             }
         }
     }
+    if (try query_pragma_str_in_scope(sql.TxScope.Auto, "PRAGMA journal_mode", context)) is .Ok(jm) {
+        if !std.text.eq_ignore_ascii_case(jm, "wal") {
+            return Error.DurabilityCheckFailed {
+                expected: "journal_mode = wal",
+                actual: "journal_mode = $jm",
+                path: context.clone(),
+            }
+        }
+    }
     map_sql_error(sql.Error.Transaction, context)
 }
 
-priv fn check_tx_sqlite_pragmas(tx_id: u64, context: str) -> (i64, i64) needs { sql.Db } fails { Error } {
+priv fn check_tx_sqlite_pragmas(
+    tx_id: u64,
+    context: str,
+) -> (i64, i64, str) needs { sql.Db } fails { Error } {
     let sync_res = try query_pragma_i64_in_scope(sql.TxScope.In(tx_id), "PRAGMA synchronous", context)
     let sync_val = match sync_res {
         .Ok(v) => v
@@ -728,17 +792,25 @@ priv fn check_tx_sqlite_pragmas(tx_id: u64, context: str) -> (i64, i64) needs { 
             fail err
         }
     }
-    (sync_val, fk_val)
+    let jm_res = try query_pragma_str_in_scope(sql.TxScope.In(tx_id), "PRAGMA journal_mode", context)
+    let journal_mode = match jm_res {
+        .Ok(v) => v
+        .Err(err) => {
+            let _ = (try sql.Db.rollback(tx_id)).ok()
+            fail err
+        }
+    }
+    (sync_val, fk_val, journal_mode)
 }
 
 /// Begins an authoritative state write transaction (`TxMode.Immediate`).
 ///
-/// On SQLite, verifies `PRAGMA synchronous == 2 (FULL)` and `PRAGMA foreign_keys == 1 (ON)`
-/// directly on the locked transaction writer connection before returning. If a replaced SQLite
-/// writer silently reset `synchronous` back to `NORMAL` (1), this guard rolls back the fresh
-/// transaction, restores `synchronous = FULL` and `foreign_keys = ON`, re-begins, and
-/// re-verifies on the locked writer — failing closed with `Error.DurabilityCheckFailed` if
-/// durability cannot be restored.
+/// On SQLite, verifies `PRAGMA journal_mode == "wal"`, `PRAGMA synchronous == 2 (FULL)`, and
+/// `PRAGMA foreign_keys == 1 (ON)` directly on the locked transaction writer connection before
+/// returning. If a replaced SQLite writer silently reset `synchronous` back to `NORMAL` (1) or
+/// lost `WAL` mode, this guard rolls back the fresh transaction, restores `journal_mode = WAL`,
+/// `synchronous = FULL`, and `foreign_keys = ON`, re-begins, and re-verifies on the locked
+/// writer — failing closed with `Error.DurabilityCheckFailed` if durability cannot be restored.
 ///
 /// On PostgreSQL, delegates directly to `begin_write_tx` with zero extra round trips.
 pub fn begin_state_write_tx(context: str) -> WriteTx needs { sql.Db } fails { Error } {
@@ -750,14 +822,21 @@ pub fn begin_state_write_tx(context: str) -> WriteTx needs { sql.Db } fails { Er
         sql.Error.Transaction => fail probe_sqlite_begin_durability_failure(context)
         err => fail map_sql_error(err, context)
     }
-    let (sync_val, fk_val) = check_tx_sqlite_pragmas(first_id, context)?
-    if sync_val == SQLITE_SYNC_FULL && fk_val == 1i64 {
+    let (sync_val, fk_val, journal_mode) = check_tx_sqlite_pragmas(first_id, context)?
+    let wal_ok = std.text.eq_ignore_ascii_case(journal_mode, "wal")
+    if sync_val == SQLITE_SYNC_FULL && fk_val == 1i64 && wal_ok {
         return WriteTx { id: first_id, context: context.clone(), committed: false }
     }
 
-    // Writer connection dropped durability (e.g., poisoned writer replaced at NORMAL).
-    // Roll back before changing session pragmas, re-apply FULL + foreign_keys, and re-verify.
+    // Writer connection dropped durability (e.g., poisoned writer replaced at NORMAL or non-WAL).
+    // Roll back before changing session pragmas, re-apply WAL + FULL + foreign_keys, and re-verify.
     let _ = (try sql.Db.rollback(first_id)).ok()
+    if !wal_ok {
+        let _ = sql.Db.run(sql.TxScope.Auto, sql.BatchKind.Exec, "PRAGMA journal_mode = WAL", [], 0u64) catch {
+            sql.Error.Transaction => fail probe_sqlite_begin_durability_failure(context)
+            err => fail map_sql_error(err, context)
+        }
+    }
     let _ = sql.Db.run(sql.TxScope.Auto, sql.BatchKind.Exec, "PRAGMA synchronous = FULL", [], 0u64) catch {
         sql.Error.Transaction => fail probe_sqlite_begin_durability_failure(context)
         err => fail map_sql_error(err, context)
@@ -771,7 +850,15 @@ pub fn begin_state_write_tx(context: str) -> WriteTx needs { sql.Db } fails { Er
         sql.Error.Transaction => fail probe_sqlite_begin_durability_failure(context)
         err => fail map_sql_error(err, context)
     }
-    let (retry_sync, retry_fk) = check_tx_sqlite_pragmas(retry_id, context)?
+    let (retry_sync, retry_fk, retry_jm) = check_tx_sqlite_pragmas(retry_id, context)?
+    if !std.text.eq_ignore_ascii_case(retry_jm, "wal") {
+        let _ = (try sql.Db.rollback(retry_id)).ok()
+        fail Error.DurabilityCheckFailed {
+            expected: "journal_mode = wal",
+            actual: "journal_mode = $retry_jm",
+            path: context.clone(),
+        }
+    }
     if retry_sync != SQLITE_SYNC_FULL {
         let _ = (try sql.Db.rollback(retry_id)).ok()
         fail Error.DurabilityCheckFailed {

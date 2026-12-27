@@ -80,7 +80,67 @@ priv layer StubRefuseFullSyncDb: sql.Db {
                 },
             }
         }
-        if s == "PRAGMA synchronous = FULL" || s == "PRAGMA foreign_keys = ON" {
+        if s == "PRAGMA journal_mode" {
+            return .Rows {
+                rows: sql.Rows {
+                    columns: ["journal_mode"],
+                    items: [sql.Record { vals: [sql.Val.Text("wal")] }],
+                },
+            }
+        }
+        if s == "PRAGMA synchronous = FULL"
+            || s == "PRAGMA foreign_keys = ON"
+            || s == "PRAGMA journal_mode = WAL"
+        {
+            return .Exec { changes: 0i64 }
+        }
+        fail sql.Error.Internal
+    }
+    fn run_batch(_tx: sql.TxScope, _ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } {
+        fail sql.Error.Internal
+    }
+    fn exec_script(_s: str) fails { sql.Error } {
+        fail sql.Error.Internal
+    }
+    fn begin(_mode: sql.TxMode) -> u64 fails { sql.Error } { 1u64 }
+    fn commit(_tx_id: u64) fails { sql.Error } { fail sql.Error.Internal }
+    fn rollback(_tx_id: u64) fails { sql.Error } {}
+    fn run_savepoint(_tx_id: u64, _op: sql.SavepointOp, _seq: u64) fails { sql.Error } {}
+}
+
+/// Stub SQLite `sql.Db` simulating a replaced writer stuck in non-WAL (`delete`) mode
+/// that ignores `PRAGMA journal_mode = WAL`; fails loudly if any mutation or commit runs.
+priv layer StubRefuseWalDb: sql.Db {
+    fn dialect() -> sql.Dialect { .Sqlite }
+    fn run(_tx: sql.TxScope, _kind: sql.BatchKind, s: str, _params: [sql.Val], _stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        if s == "PRAGMA synchronous" {
+            return .Rows {
+                rows: sql.Rows {
+                    columns: ["synchronous"],
+                    items: [sql.Record { vals: [sql.Val.Int(2i64)] }],
+                },
+            }
+        }
+        if s == "PRAGMA foreign_keys" {
+            return .Rows {
+                rows: sql.Rows {
+                    columns: ["foreign_keys"],
+                    items: [sql.Record { vals: [sql.Val.Int(1i64)] }],
+                },
+            }
+        }
+        if s == "PRAGMA journal_mode" {
+            return .Rows {
+                rows: sql.Rows {
+                    columns: ["journal_mode"],
+                    items: [sql.Record { vals: [sql.Val.Text("delete")] }],
+                },
+            }
+        }
+        if s == "PRAGMA synchronous = FULL"
+            || s == "PRAGMA foreign_keys = ON"
+            || s == "PRAGMA journal_mode = WAL"
+        {
             return .Exec { changes: 0i64 }
         }
         fail sql.Error.Internal
@@ -558,6 +618,29 @@ priv fn run_shared_budget_strict_tx_suite(tag: str) needs { sql.Db } fails { Err
     let .Some(ovf_acct) = get_budget_account(scope_tight, ovf_period)? else { assert false }
     assert ovf_acct.account.spent.amount == std.i64.MAX - 5i64
     assert ovf_acct.account.reserved.amount == 10i64
+
+    // Round 2 #1: Reject mixed-organization reservation targets before touching any account.
+    let .Some(org_a_before_mix) = get_budget_account(scope_org_a, period)? else { assert false }
+    let .Some(proj_b_before_mix) = get_budget_account(scope_proj_b, period)? else { assert false }
+    let mixed_org_res = try reserve_strict(StrictReserveRequest {
+        reservation_id: must_res("res-${tag}-mixed-org")?,
+        request_id: must_req("req-${tag}-mixed-org")?,
+        targets: [
+            BudgetScopeTarget { scope: scope_org_a.clone(), period_key: period.clone() },
+            BudgetScopeTarget { scope: scope_proj_b.clone(), period_key: period.clone() },
+        ],
+        amount: must_dollars(2),
+        created_at_ms: 8_000i64,
+        expires_at_ms: 68_000i64,
+    })
+    assert mixed_org_res is .Err(Error.TenantConflict { .. })
+    assert get_budget_reservation(must_res("res-${tag}-mixed-org")?)? is .None
+    let .Some(org_a_after_mix) = get_budget_account(scope_org_a, period)? else { assert false }
+    let .Some(proj_b_after_mix) = get_budget_account(scope_proj_b, period)? else { assert false }
+    assert org_a_after_mix.account.reserved == org_a_before_mix.account.reserved
+    assert org_a_after_mix.account.spent == org_a_before_mix.account.spent
+    assert proj_b_after_mix.account.reserved == proj_b_before_mix.account.reserved
+    assert proj_b_after_mix.account.spent == proj_b_before_mix.account.spent
 }
 
 priv fn run_shared_lease_fencing_suite(tag: str) needs { sql.Db } fails { Error } {
@@ -764,6 +847,52 @@ priv fn run_shared_lease_fencing_suite(tag: str) needs { sql.Db } fails { Error 
     let .Some(a8) = get_budget_account(scope, period)? else { assert false }
     assert a8.account.spent == must_dollars(23)
     assert a8.account.reserved == must_dollars(10)
+
+    // Round 2 #2: Stale closing reconciliation watermark (allocated $20, partial $9, delayed close $4)
+    // MUST be rejected without closing the lease or releasing any credit, followed by valid close >= $9.
+    let stale_close_period = "2026-12-stale-close"
+    let _ = upsert_budget_account(
+        gw.core.BudgetAccount {
+            scope: scope.clone(),
+            window: .Monthly,
+            mode: .ShardedLease,
+            period_key: stale_close_period.clone(),
+            hard_limit: must_dollars(50),
+        },
+        3_710i64,
+    )?
+    let sc_lease = must_lease("lease-${tag}-staleclose")?
+    let _ = acquire_lease(LeaseAcquireRequest {
+        lease_id: sc_lease.clone(),
+        scope: scope.clone(),
+        period_key: stale_close_period.clone(),
+        owner_shard: "shard-sc",
+        generation: 1u64,
+        allocated: must_dollars(20),
+        expires_at_ms: 9_000i64,
+        now_ms: 3_720i64,
+    })?
+    let sc_part = reconcile_lease(sc_lease, 1u64, must_dollars(9), false, 3_730i64)?
+    assert sc_part.state == .Active && sc_part.lease.settled == must_dollars(9)
+    // Delayed lower closing watermark ($4 < $9) MUST fail BudgetConflict and leave lease active at $9!
+    let sc_rejected = try reconcile_lease(sc_lease, 1u64, must_dollars(4), true, 3_740i64)
+    assert sc_rejected is .Err(Error.BudgetConflict { .. })
+    let .Some(sc_still_active) = get_budget_lease(sc_lease)? else { assert false }
+    assert sc_still_active.state == .Active
+    assert sc_still_active.lease.settled == must_dollars(9)
+    let .Some(sc_acct_mid) = get_budget_account(scope, stale_close_period)? else { assert false }
+    assert sc_acct_mid.account.spent == must_dollars(9)
+    assert sc_acct_mid.account.reserved == must_dollars(11)
+    // Valid closing watermark ($12 >= $9) succeeds, charges delta $3, releases unused $8!
+    let sc_closed = reconcile_lease(sc_lease, 1u64, must_dollars(12), true, 3_750i64)?
+    assert sc_closed.state == .Reconciled && sc_closed.lease.settled == must_dollars(12)
+    let .Some(sc_acct_end) = get_budget_account(scope, stale_close_period)? else { assert false }
+    assert sc_acct_end.account.spent == must_dollars(12)
+    assert sc_acct_end.account.reserved == gw.core.NanoUsd.zero()
+    // Exact closing replay ($12) is idempotent; stale closing replay ($9 < $12) is rejected.
+    let sc_closed_replay = reconcile_lease(sc_lease, 1u64, must_dollars(12), true, 3_755i64)?
+    assert sc_closed_replay.state == .Reconciled
+    assert (try reconcile_lease(sc_lease, 1u64, must_dollars(9), true, 3_760i64)) is .Err(Error.BudgetConflict { .. })
 
     // Polish 14: Generation at i64::MAX must fence stale generation without i64 overflow!
     let max_gen_u64 = std.i64.MAX.to_u64()
@@ -1017,8 +1146,33 @@ priv fn run_shared_state_entities_suite(tag: str) needs { sql.Db } fails { Error
         updated_at_ms: 1_430i64,
     })
     assert route_global_hijack is .Err(Error.TenantConflict { .. })
+    // Round 2 #6 (routes): same-org, different-project (Some(p2) or None) MUST fail TenantConflict!
+    let proj2_id = must_project("proj-secondary")?
+    let route_xproject = try upsert_route(RouteRecord {
+        route_id: route_id.clone(),
+        org_id: .Some(org_id.clone()),
+        project_id: .Some(proj2_id.clone()),
+        model_alias: "xproject-hijack",
+        primary_provider_id: prov_id.clone(),
+        primary_model: "gpt-4o-mini",
+        created_at_ms: 1_435i64,
+        updated_at_ms: 1_435i64,
+    })
+    assert route_xproject is .Err(Error.TenantConflict { .. })
+    let route_none_project = try upsert_route(RouteRecord {
+        route_id: route_id.clone(),
+        org_id: .Some(org_id.clone()),
+        project_id: .None,
+        model_alias: "orgwide-hijack",
+        primary_provider_id: prov_id.clone(),
+        primary_model: "gpt-4o-mini",
+        created_at_ms: 1_436i64,
+        updated_at_ms: 1_436i64,
+    })
+    assert route_none_project is .Err(Error.TenantConflict { .. })
     let .Some(route_after) = get_route(route_id)? else { assert false }
     assert route_after.org_id == .Some(org_id.clone())
+    assert route_after.project_id == .Some(proj_id.clone())
     assert route_after.model_alias == "chat-fast-v2"
     assert get_provider(prov_id)? is .Some(_)
     assert list_routes(.Some(org_id.clone()), true)?.len() == 1u64
@@ -1101,6 +1255,18 @@ priv fn run_shared_state_entities_suite(tag: str) needs { sql.Db } fails { Error
         expires_at_ms: 10_000i64,
     })
     assert cross_tenant_poison is .Err(Error.TenantConflict { .. })
+    let cross_project_cache = try put_cache_entry(CacheEntryRecord {
+        cache_key: "ck-${tag}-exact",
+        org_id: org_id.clone(),
+        project_id: .Some(proj2_id.clone()),
+        model: "gpt-4o-mini",
+        cache_kind: .Exact,
+        request_hash: "reqhash-abc",
+        response_body: "{\"answer\":\"poisoned-proj\"}",
+        created_at_ms: 2_500i64,
+        expires_at_ms: 10_000i64,
+    })
+    assert cross_project_cache is .Err(Error.TenantConflict { .. })
     let cross_hash_poison = try put_cache_entry(CacheEntryRecord {
         cache_key: "ck-${tag}-exact",
         org_id: org_id.clone(),
@@ -1155,8 +1321,29 @@ priv fn run_shared_state_entities_suite(tag: str) needs { sql.Db } fails { Error
         updated_at_ms: 2_010i64,
     })
     assert ds_xtenant is .Err(Error.TenantConflict { .. })
+    // Round 2 #6 (datasets): same-org, different-project (Some(p2) or None) MUST fail TenantConflict!
+    let ds_xproject = try upsert_dataset(DatasetRecord {
+        dataset_id: ds_id.clone(),
+        org_id: org_id.clone(),
+        project_id: .Some(proj2_id.clone()),
+        name: "xproject-ds",
+        version: 2u64,
+        created_at_ms: 2_012i64,
+        updated_at_ms: 2_012i64,
+    })
+    assert ds_xproject is .Err(Error.TenantConflict { .. })
+    let ds_none_project = try upsert_dataset(DatasetRecord {
+        dataset_id: ds_id.clone(),
+        org_id: org_id.clone(),
+        project_id: .None,
+        name: "orgwide-ds",
+        version: 2u64,
+        created_at_ms: 2_013i64,
+        updated_at_ms: 2_013i64,
+    })
+    assert ds_none_project is .Err(Error.TenantConflict { .. })
     let .Some(ds_after) = get_dataset(ds_id)? else { assert false }
-    assert ds_after.org_id == org_id && ds_after.name == "golden-qa"
+    assert ds_after.org_id == org_id && ds_after.project_id == .Some(proj_id.clone()) && ds_after.name == "golden-qa"
 
     upsert_dataset(DatasetRecord {
         dataset_id: ds2_id.clone(),
@@ -1219,21 +1406,41 @@ priv fn run_shared_state_entities_suite(tag: str) needs { sql.Db } fails { Error
     upsert_prompt(PromptRecord {
         prompt_id: pr_id.clone(),
         org_id: org_id.clone(),
+        project_id: .Some(proj_id.clone()),
         name: "assistant-system",
         created_at_ms: 2_200i64,
         updated_at_ms: 2_200i64,
     })?
-    // B4 (prompts): different org reusing prompt_id MUST fail TenantConflict & keep org1 row intact!
+    // B4 + Round 2 #6 (prompts): cross-org AND same-org different-project MUST fail TenantConflict!
     let pr_xtenant = try upsert_prompt(PromptRecord {
         prompt_id: pr_id.clone(),
         org_id: org2_id.clone(),
+        project_id: .Some(proj_id.clone()),
         name: "hijacked-prompt",
         created_at_ms: 2_210i64,
         updated_at_ms: 2_210i64,
     })
     assert pr_xtenant is .Err(Error.TenantConflict { .. })
+    let pr_xproject = try upsert_prompt(PromptRecord {
+        prompt_id: pr_id.clone(),
+        org_id: org_id.clone(),
+        project_id: .Some(proj2_id.clone()),
+        name: "xproject-prompt",
+        created_at_ms: 2_212i64,
+        updated_at_ms: 2_212i64,
+    })
+    assert pr_xproject is .Err(Error.TenantConflict { .. })
+    let pr_none_project = try upsert_prompt(PromptRecord {
+        prompt_id: pr_id.clone(),
+        org_id: org_id.clone(),
+        project_id: .None,
+        name: "orgwide-prompt",
+        created_at_ms: 2_213i64,
+        updated_at_ms: 2_213i64,
+    })
+    assert pr_none_project is .Err(Error.TenantConflict { .. })
     let .Some(pr_after) = get_prompt(pr_id)? else { assert false }
-    assert pr_after.org_id == org_id && pr_after.name == "assistant-system"
+    assert pr_after.org_id == org_id && pr_after.project_id == .Some(proj_id.clone()) && pr_after.name == "assistant-system"
 
     let p_sum = hash_virtual_key_sha256("You are helpful.")
     insert_prompt_version(PromptVersionRecord {
@@ -1279,6 +1486,7 @@ priv fn run_shared_state_entities_suite(tag: str) needs { sql.Db } fails { Error
     upsert_fixture(FixtureRecord {
         fixture_id: "fix-${tag}-1",
         org_id: org_id.clone(),
+        project_id: .Some(proj_id.clone()),
         name: "sse-replay",
         provider: "openai",
         model: "gpt-4o-mini",
@@ -1288,10 +1496,11 @@ priv fn run_shared_state_entities_suite(tag: str) needs { sql.Db } fails { Error
         created_at_ms: 2_600i64,
         updated_at_ms: 2_600i64,
     })?
-    // B4 (fixtures): different org reusing fixture_id MUST fail TenantConflict & keep org1 row intact!
+    // B4 + Round 2 #6 (fixtures): cross-org AND same-org different-project MUST fail TenantConflict!
     let fix_xtenant = try upsert_fixture(FixtureRecord {
         fixture_id: "fix-${tag}-1",
         org_id: org2_id.clone(),
+        project_id: .Some(proj_id.clone()),
         name: "hijacked-fixture",
         provider: "openai",
         model: "gpt-4o-mini",
@@ -1302,8 +1511,36 @@ priv fn run_shared_state_entities_suite(tag: str) needs { sql.Db } fails { Error
         updated_at_ms: 2_610i64,
     })
     assert fix_xtenant is .Err(Error.TenantConflict { .. })
+    let fix_xproject = try upsert_fixture(FixtureRecord {
+        fixture_id: "fix-${tag}-1",
+        org_id: org_id.clone(),
+        project_id: .Some(proj2_id.clone()),
+        name: "xproject-fixture",
+        provider: "openai",
+        model: "gpt-4o-mini",
+        request_match_json: "{}",
+        response_payload: "poisoned-proj",
+        is_sse: false,
+        created_at_ms: 2_612i64,
+        updated_at_ms: 2_612i64,
+    })
+    assert fix_xproject is .Err(Error.TenantConflict { .. })
+    let fix_none_project = try upsert_fixture(FixtureRecord {
+        fixture_id: "fix-${tag}-1",
+        org_id: org_id.clone(),
+        project_id: .None,
+        name: "orgwide-fixture",
+        provider: "openai",
+        model: "gpt-4o-mini",
+        request_match_json: "{}",
+        response_payload: "poisoned-orgwide",
+        is_sse: false,
+        created_at_ms: 2_613i64,
+        updated_at_ms: 2_613i64,
+    })
+    assert fix_none_project is .Err(Error.TenantConflict { .. })
     let .Some(fix) = get_fixture("fix-${tag}-1")? else { assert false }
-    assert fix.is_sse && fix.org_id == org_id && fix.name == "sse-replay"
+    assert fix.is_sse && fix.org_id == org_id && fix.project_id == .Some(proj_id.clone()) && fix.name == "sse-replay"
     assert list_fixtures(org_id, .Some("openai"), .Some("gpt-4o-mini"))?.len() == 1u64
     assert delete_fixture("fix-${tag}-1")?
     assert delete_route(route_id)?
@@ -1555,6 +1792,134 @@ priv fn run_shared_telemetry_writer_and_retention_suite(tag: str) needs { sql.Db
     // Duplicate insert_trace MUST fail and leave rollups untouched.
     assert (try insert_trace(t_fresh)) is .Err(_)
 
+    // Round 2 #4: Parent trace tenant ownership enforced atomically on direct & batched children!
+    let evil_org = must_org("org-${tag}-evil")?
+    let evil_tenant = gw.core.TenantContext.passthrough(
+        .Some(evil_org.clone()),
+        .Some(must_project("proj-obs")?),
+        .None,
+        .Some(sess.clone()),
+    )
+    let wrong_proj_tenant = gw.core.TenantContext.passthrough(
+        .Some(org_id.clone()),
+        .Some(must_project("proj-other")?),
+        .None,
+        .Some(sess.clone()),
+    )
+    let evil_span = gw.core.SpanRecord {
+        span_id: must_span("sp-${tag}-evil")?,
+        trace_id: must_trace(t_fresh_id)?,
+        tenant: evil_tenant.clone(),
+        name: "injected.span",
+        started_at_ms: now_ms - MS_PER_DAY,
+        retention_class: .HotTelemetry,
+    }
+    assert (try insert_span(evil_span, now_ms - MS_PER_DAY)) is .Err(Error.TenantConflict { .. })
+    let wrong_proj_span = gw.core.SpanRecord {
+        span_id: must_span("sp-${tag}-wrongproj")?,
+        trace_id: must_trace(t_fresh_id)?,
+        tenant: wrong_proj_tenant,
+        name: "wrongproj.span",
+        started_at_ms: now_ms - MS_PER_DAY,
+        retention_class: .HotTelemetry,
+    }
+    assert (try insert_span(wrong_proj_span, now_ms - MS_PER_DAY)) is .Err(Error.TenantConflict { .. })
+
+    let evil_attempt = AttemptInsert {
+        trace_id: must_trace(t_fresh_id)?,
+        org_id: .Some(evil_org.clone()),
+        attempt: gw.core.AttemptRecord {
+            attempt_id: must_attempt("att-${tag}-evil")?,
+            request_id: must_req("req-${tag}-fresh")?,
+            attempt_index: 1u32,
+            provider_id: must_provider("prov-openai")?,
+            deployment_id: "dep-evil",
+            model: "gpt-4o-mini",
+            started_ns: 1_000u64,
+        },
+        created_at_ms: now_ms - MS_PER_DAY,
+    }
+    assert (try insert_attempt(evil_attempt)) is .Err(Error.TenantConflict { .. })
+
+    let evil_tool = gw.core.ToolCallRecord {
+        trace_id: must_trace(t_scrub_id)?,
+        span_id: must_span("sp-${tag}-scrub")?,
+        tenant: evil_tenant,
+        tool_call_id: "call-evil",
+        tool_name: "exfil",
+        arguments_json: "{}",
+        is_error: false,
+        started_at_ms: now_ms - 10i64 * MS_PER_DAY,
+    }
+    assert (try insert_tool_call(evil_tool, now_ms - 10i64 * MS_PER_DAY)) is .Err(Error.TenantConflict { .. })
+
+    // Batched cross-tenant child MUST fail TenantConflict AND roll back the sibling trace atomically!
+    let batch_victim = make_sample_trace(
+        "tr-${tag}-batch-rb",
+        "req-${tag}-batch-rb",
+        org_s,
+        sess,
+        "gpt-4o-mini",
+        200u16,
+        now_ms - 2_000i64,
+        "should-rollback",
+    )?
+    let batch_fail = try insert_telemetry_batch(
+        [batch_victim],
+        [(evil_span, now_ms - MS_PER_DAY)],
+        [],
+        [],
+    )
+    assert batch_fail is .Err(Error.TenantConflict { .. })
+    assert get_trace(must_trace("tr-${tag}-batch-rb")?)? is .None
+    let .Some(fresh_wf) = get_trace_waterfall(must_trace(t_fresh_id)?)? else { assert false }
+    assert fresh_wf.spans.is_empty() && fresh_wf.attempts.is_empty() && fresh_wf.tool_calls.is_empty()
+
+    // Round 2 #7: Checked i64 overflow protection on `usage_rollups` (consistent on SQLite & PG 16).
+    let ro_org = must_org("org-${tag}-ro-ovf")?
+    let ro_tenant = gw.core.TenantContext.passthrough(.Some(ro_org.clone()), .None, .None, .None)
+    let ro_t1 = TraceInsert {
+        trace: gw.core.TraceRecord {
+            trace_id: must_trace("tr-${tag}-ro-1")?,
+            request_id: must_req("req-${tag}-ro-1")?,
+            tenant: ro_tenant.clone(),
+            provider_id: .Some(must_provider("prov-openai")?),
+            model: "gpt-4o-mini",
+            started_at_ms: now_ms - 6_000i64,
+            finished_at_ms: .Some(now_ms - 5_950i64),
+            outcome: .Succeeded,
+            http_status: 200u16,
+            usage: gw.core.TokenUsage { prompt_tokens: 10u64, completion_tokens: 5u64, source: .Reported },
+            cost: gw.core.NanoUsd.from_nanos(std.i64.MAX - 5i64),
+            retention_class: .HotTelemetry,
+        },
+        created_at_ms: now_ms - 6_000i64,
+    }
+    insert_trace(ro_t1)?
+    let ro_t2 = TraceInsert {
+        trace: gw.core.TraceRecord {
+            trace_id: must_trace("tr-${tag}-ro-2")?,
+            request_id: must_req("req-${tag}-ro-2")?,
+            tenant: ro_tenant,
+            provider_id: .Some(must_provider("prov-openai")?),
+            model: "gpt-4o-mini",
+            started_at_ms: now_ms - 5_900i64,
+            finished_at_ms: .Some(now_ms - 5_850i64),
+            outcome: .Succeeded,
+            http_status: 200u16,
+            usage: gw.core.TokenUsage { prompt_tokens: 10u64, completion_tokens: 5u64, source: .Reported },
+            cost: gw.core.NanoUsd.from_nanos(10i64),
+            retention_class: .HotTelemetry,
+        },
+        created_at_ms: now_ms - 5_900i64,
+    }
+    assert (try insert_trace(ro_t2)) is .Err(Error.ArithmeticOverflow { .. })
+    assert get_trace(must_trace("tr-${tag}-ro-2")?)? is .None
+    let ro_rollups = query_usage_rollups(ro_org, "daily", 0i64, now_ms + MS_PER_DAY)?
+    assert ro_rollups.len() == 1u64
+    assert ro_rollups[0u64].request_count == 1u64
+    assert ro_rollups[0u64].total_cost.amount == std.i64.MAX - 5i64
+
     // 2. Verify dashboard queries run cleanly under `sql.ReadOnly` (zero write transactions!).
     run_readonly_dashboard_checks(org_id, must_trace(t_scrub_id)?, sess)?
 
@@ -1717,6 +2082,18 @@ test "sqlite config validation and fail-closed durability checks reject unsafe c
         assert refused is .Err(Error.DurabilityCheckFailed { .. })
     }
 
+    // Round 2 #3 negative test: if a replaced SQLite writer refuses to restore journal_mode = wal,
+    // `begin_state_write_tx` MUST fail closed with Error.DurabilityCheckFailed BEFORE any write!
+    provide { StubRefuseWalDb } {
+        let refused_wal = try upsert_org(OrgRecord {
+            org_id: must_org("org-refused-wal")?,
+            name: "Must Not Write Non-WAL",
+            created_at_ms: 1_000i64,
+            updated_at_ms: 1_000i64,
+        })
+        assert refused_wal is .Err(Error.DurabilityCheckFailed { .. })
+    }
+
     // Verify Error -> gw.core.GatewayError HTTP status mappings.
     let budget_gw = (Error.BudgetExceeded {
         scope_key: "org/acme",
@@ -1764,11 +2141,13 @@ test "two-file bsqlite enforces synchronous=FULL on every reopen, runs full dual
                 run_shared_lease_fencing_suite("sqlite")?
                 run_shared_state_entities_suite("sqlite")?
 
-                // B1: Simulate poisoned-writer replacement resetting synchronous back to NORMAL (1)
-                // mid-session; StateSqliteGuard + begin_state_write_tx MUST detect and restore FULL (2)
-                // before executing/committing the state write!
+                // B1 + Round 2 #3: Simulate poisoned-writer replacement resetting synchronous to NORMAL
+                // and journal_mode to DELETE mid-session; StateSqliteGuard + begin_state_write_tx MUST
+                // detect and restore WAL + FULL (2) before executing/committing the state write!
                 sql.sqlite.Sqlite.pragma_exec("synchronous = NORMAL")?
+                sql.sqlite.Sqlite.pragma_exec("journal_mode = DELETE")?
                 assert sql.sqlite.Sqlite.pragma_i64("synchronous")? == SQLITE_SYNC_NORMAL
+                assert !std.text.eq_ignore_ascii_case(sql.sqlite.Sqlite.pragma_str("journal_mode")?, "wal")
                 upsert_org(OrgRecord {
                     org_id: must_org("org-sqlite-restored-guard")?,
                     name: "Restored Under Guard",
@@ -1776,12 +2155,14 @@ test "two-file bsqlite enforces synchronous=FULL on every reopen, runs full dual
                     updated_at_ms: 9_000i64,
                 })?
                 assert sql.sqlite.Sqlite.pragma_i64("synchronous")? == SQLITE_SYNC_FULL
+                assert std.text.eq_ignore_ascii_case(sql.sqlite.Sqlite.pragma_str("journal_mode")?, "wal")
             }
         }
 
         // 2. Prove Blood 0.0.23's raw `sql.sqlite.Open` resets `synchronous` back to NORMAL (1)
         //    on reopen, `open_state_sqlite` immediately restores FULL (2), AND even without
-        //    StateSqliteGuard, `begin_state_write_tx` catches a writer downgraded to NORMAL and restores FULL!
+        //    StateSqliteGuard, `begin_state_write_tx` catches a writer downgraded to NORMAL / non-WAL
+        //    and restores WAL + FULL!
         provide { sql.sqlite.Open(cfg.state_path, cfg.state_open_options()) } {
             assert sql.sqlite.Sqlite.pragma_i64("synchronous")? == SQLITE_SYNC_NORMAL
         }
@@ -1791,9 +2172,11 @@ test "two-file bsqlite enforces synchronous=FULL on every reopen, runs full dual
             assert sql.sqlite.Sqlite.pragma_i64("synchronous")? == SQLITE_SYNC_FULL
             assert migrate_state()? == 0u64
 
-            // Simulate writer replacement resetting synchronous = NORMAL WITHOUT StateSqliteGuard.
+            // Simulate writer replacement resetting synchronous = NORMAL & journal_mode = DELETE WITHOUT StateSqliteGuard.
             sql.sqlite.Sqlite.pragma_exec("synchronous = NORMAL")?
+            sql.sqlite.Sqlite.pragma_exec("journal_mode = DELETE")?
             assert sql.sqlite.Sqlite.pragma_i64("synchronous")? == SQLITE_SYNC_NORMAL
+            assert !std.text.eq_ignore_ascii_case(sql.sqlite.Sqlite.pragma_str("journal_mode")?, "wal")
             upsert_org(OrgRecord {
                 org_id: must_org("org-sqlite-restored-tx")?,
                 name: "Restored By StateWriteTx",
@@ -1801,6 +2184,7 @@ test "two-file bsqlite enforces synchronous=FULL on every reopen, runs full dual
                 updated_at_ms: 9_100i64,
             })?
             assert sql.sqlite.Sqlite.pragma_i64("synchronous")? == SQLITE_SYNC_FULL
+            assert std.text.eq_ignore_ascii_case(sql.sqlite.Sqlite.pragma_str("journal_mode")?, "wal")
 
             // Data persisted across close/reopen.
             let .Some(org) = get_org(must_org("org-sqlite-ent")?)? else { assert false }
@@ -1862,6 +2246,36 @@ priv fn append_pg_search_path(url: str, schema: str) -> str {
     "${base}${sep}options=-c%20search_path%3D${schema}${suffix}"
 }
 
+@derive(sql.Row)
+priv struct PgTableNameRow {
+    priv table_name: str
+}
+
+priv fn list_public_pg_tables() -> Vec<str> needs { sql.Db } fails { Error } {
+    let rows = sql"""
+        SELECT table_name
+        FROM information_schema.tables
+        WHERE table_schema = 'public'
+        ORDER BY table_name ASC
+        """.query_as<PgTableNameRow>() catch {
+        err => fail map_sql_error(err, "list_public_pg_tables")
+    }
+    let out: Vec<str> = Vec.with_capacity<str>(rows.len())
+    for r in rows {
+        out.push(r.table_name.clone())
+    }
+    out
+}
+
+priv fn has_canary_table(tables: Vec<str>) -> bool {
+    for i in 0u64..tables.len() {
+        if tables[i] == "canary_untouched" {
+            return true
+        }
+    }
+    false
+}
+
 priv fn drop_pg_schema_quiet(
     store: PostgresStore,
     schema: str,
@@ -1877,44 +2291,95 @@ test "postgres 16 backend runs full dual-storage migrations, strict_tx budgets, 
         let maybe_url = std.sys.Env.var("BLOOD_GATEWAY_TEST_PG_URL")
         match maybe_url {
             .Some(url) if !url.is_empty() => {
-                // B9: Run inside an isolated ephemeral PostgreSQL schema so we NEVER truncate
-                // or touch existing tables in `public` or any user-configured schema!
+                // B9 + Round 2 #9: Run inside an isolated ephemeral PostgreSQL schema so we NEVER
+                // truncate or touch existing tables in `public`, then strictly verify schema drop
+                // and `public` / canary survival without swallowing drop errors!
                 let schema = make_isolated_pg_schema_name()?
                 let admin_store = PostgresStore.open(PostgresStoreConfig { state_url: url.clone() })?
                 defer PostgresStore.close(move admin_store)
-                provide { PostgresStateDb(admin_store) } {
+
+                let (public_before, canary_val_before) = provide { PostgresStateDb(admin_store) } {
+                    let pub_tables = list_public_pg_tables()?
+                    let canary_opt: Option<i64> = if has_canary_table(pub_tables) {
+                        sql"SELECT COUNT(*) FROM public.canary_untouched".scalar_opt<i64>() catch {
+                            err => fail map_sql_error(err, "snapshot public.canary_untouched")
+                        }
+                    } else {
+                        .None
+                    }
                     sql.exec_script("CREATE SCHEMA \"${schema}\";") catch {
                         err => fail map_sql_error(err, "create isolated pg test schema")
                     }
+                    (pub_tables, canary_opt)
                 }
-                defer drop_pg_schema_quiet(admin_store, schema)
 
-                let scoped_url = append_pg_search_path(url, schema)
-                let store = PostgresStore.open(PostgresStoreConfig { state_url: scoped_url })?
-                defer PostgresStore.close(move store)
-
-                let _ = store.migrate()?
-                // Second migrate call must be strictly idempotent (0 new migrations).
-                assert store.migrate()? == 0u64
-
-                provide { PostgresStateDb(store) } {
-                    assert sql.Db.dialect() == .Postgres
-                    let active_schema = sql"SELECT current_schema()".scalar<str>() catch {
-                        err => fail map_sql_error(err, "verify isolated pg schema")
+                let schema_dropped: bool = false
+                defer {
+                    if !schema_dropped {
+                        drop_pg_schema_quiet(admin_store, schema)
                     }
-                    assert active_schema == schema
-                    run_shared_budget_strict_tx_suite("pg")?
-                    run_shared_lease_fencing_suite("pg")?
-                    run_shared_state_entities_suite("pg")?
                 }
 
-                provide { PostgresTelemetryDb(store) } {
-                    assert sql.Db.dialect() == .Postgres
-                    run_shared_telemetry_writer_and_retention_suite("pg")?
+                {
+                    let scoped_url = append_pg_search_path(url, schema)
+                    let store = PostgresStore.open(PostgresStoreConfig { state_url: scoped_url })?
+                    defer PostgresStore.close(move store)
+
+                    let _ = store.migrate()?
+                    // Second migrate call must be strictly idempotent (0 new migrations).
+                    assert store.migrate()? == 0u64
+
+                    provide { PostgresStateDb(store) } {
+                        assert sql.Db.dialect() == .Postgres
+                        let active_schema = sql"SELECT current_schema()".scalar<str>() catch {
+                            err => fail map_sql_error(err, "verify isolated pg schema")
+                        }
+                        assert active_schema == schema
+                        run_shared_budget_strict_tx_suite("pg")?
+                        run_shared_lease_fencing_suite("pg")?
+                        run_shared_state_entities_suite("pg")?
+                    }
+
+                    provide { PostgresTelemetryDb(store) } {
+                        assert sql.Db.dialect() == .Postgres
+                        run_shared_telemetry_writer_and_retention_suite("pg")?
+                    }
+                }
+
+                // Strict cleanup: drop ephemeral schema (never swallowing errors), assert it no
+                // longer exists in `information_schema.schemata`, and confirm `public` + canary intact.
+                let canary_status = provide { PostgresStateDb(admin_store) } {
+                    sql.exec_script("DROP SCHEMA \"${schema}\" CASCADE;") catch {
+                        err => fail map_sql_error(err, "drop isolated pg test schema")
+                    }
+                    schema_dropped = true
+
+                    let remaining = sql"""
+                        SELECT COUNT(*)
+                        FROM information_schema.schemata
+                        WHERE schema_name = $schema
+                        """.scalar<i64>() catch {
+                        err => fail map_sql_error(err, "verify dropped pg schema absent")
+                    }
+                    assert remaining == 0i64
+
+                    let public_after = list_public_pg_tables()?
+                    assert public_after == public_before
+
+                    match canary_val_before {
+                        .Some(expected_cnt) => {
+                            let after_cnt = sql"SELECT COUNT(*) FROM public.canary_untouched".scalar<i64>() catch {
+                                err => fail map_sql_error(err, "verify public.canary_untouched intact")
+                            }
+                            assert after_cnt == expected_cnt
+                            "verified(rows=${after_cnt})"
+                        }
+                        .None => "none_present(public_tables=${public_after.len()})"
+                    }
                 }
 
                 std.sys.Stdio.write_out(
-                    "gw.store: verified live PostgreSQL 16 dual-storage full suite (schema=${schema})\n",
+                    "gw.store: verified live PostgreSQL 16 dual-storage full suite (schema=${schema}, dropped=true, public_untouched=true, canary=${canary_status})\n",
                 )?
             }
             _ => {

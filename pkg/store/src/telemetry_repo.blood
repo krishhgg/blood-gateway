@@ -572,7 +572,22 @@ priv struct RollupDelta {
 }
 
 priv fn upsert_rollup_bucket(delta: RollupDelta) needs { sql.Db } fails { Error } {
-    let _ = sql"""
+    if delta.cost_nano < 0i64 {
+        fail Error.InvalidAmount {
+            amount: delta.cost_nano,
+            message: "rollup cost_nano must be non-negative",
+        }
+    }
+    let max_req = std.i64.MAX - 1i64
+    let max_err = std.i64.MAX - delta.error_inc
+    let max_prompt = std.i64.MAX - delta.prompt_tokens
+    let max_comp = std.i64.MAX - delta.completion_tokens
+    let max_cached = std.i64.MAX - delta.cached_prompt_tokens
+    let max_reason = std.i64.MAX - delta.reasoning_tokens
+    let max_cost = std.i64.MAX - delta.cost_nano
+    let max_lat = std.i64.MAX - delta.latency_ns
+
+    let affected = sql"""
         INSERT INTO usage_rollups (
             bucket_start_ms, granularity, org_id, project_id, provider_id, model,
             request_count, error_count, prompt_tokens, completion_tokens,
@@ -596,8 +611,22 @@ priv fn upsert_rollup_bucket(delta: RollupDelta) needs { sql.Db } fails { Error 
             total_cost_nano = usage_rollups.total_cost_nano + excluded.total_cost_nano,
             total_latency_ns = usage_rollups.total_latency_ns + excluded.total_latency_ns,
             updated_at_ms = excluded.updated_at_ms
+        WHERE usage_rollups.request_count <= $max_req
+          AND usage_rollups.error_count <= $max_err
+          AND usage_rollups.prompt_tokens <= $max_prompt
+          AND usage_rollups.completion_tokens <= $max_comp
+          AND usage_rollups.cached_prompt_tokens <= $max_cached
+          AND usage_rollups.reasoning_tokens <= $max_reason
+          AND usage_rollups.total_cost_nano <= $max_cost
+          AND usage_rollups.total_latency_ns <= $max_lat
         """.exec() catch {
         err => fail map_sql_error(err, "upsert_rollup_bucket")
+    }
+    if affected == 0i64 {
+        fail Error.ArithmeticOverflow {
+            operation: "upsert_rollup_bucket",
+            scope_key: delta.org_id.clone(),
+        }
     }
 }
 
@@ -736,8 +765,49 @@ pub fn insert_trace(item: TraceInsert) needs { sql.Db } fails { Error } {
     tx.commit()?
 }
 
-/// Inserts a single span row linked to an existing trace.
-pub fn insert_span(span: gw.core.SpanRecord, created_at_ms: i64) needs { sql.Db } fails { Error } {
+priv fn trace_org_match(oid: Option<str>) -> sql.Query {
+    match oid {
+        .Some(v) => sql"t.org_id = $v"
+        .None => sql.frag("t.org_id IS NULL")
+    }
+}
+
+priv fn trace_proj_match(pid: Option<str>) -> sql.Query {
+    match pid {
+        .Some(v) => sql"t.project_id = $v"
+        .None => sql.frag("t.project_id IS NULL")
+    }
+}
+
+priv fn span_org_match(oid: Option<str>) -> sql.Query {
+    match oid {
+        .Some(v) => sql"s.org_id = $v"
+        .None => sql.frag("s.org_id IS NULL")
+    }
+}
+
+priv fn span_proj_match(pid: Option<str>) -> sql.Query {
+    match pid {
+        .Some(v) => sql"s.project_id = $v"
+        .None => sql.frag("s.project_id IS NULL")
+    }
+}
+
+priv fn child_org_match(oid: Option<str>) -> sql.Query {
+    match oid {
+        .Some(v) => sql"org_id = $v"
+        .None => sql.frag("org_id IS NULL")
+    }
+}
+
+priv fn child_proj_match(pid: Option<str>) -> sql.Query {
+    match pid {
+        .Some(v) => sql"project_id = $v"
+        .None => sql.frag("project_id IS NULL")
+    }
+}
+
+priv fn insert_span_body(span: gw.core.SpanRecord, created_at_ms: i64) needs { sql.Db } fails { Error } {
     let sid = span.span_id.value().to_owned()
     let tid = span.trace_id.value().to_owned()
     let parent_id: Option<str> = match span.parent_span_id {
@@ -768,24 +838,53 @@ pub fn insert_span(span: gw.core.SpanRecord, created_at_ms: i64) needs { sql.Db 
     }
     let ret_str = retention_class_to_str(span.retention_class)
     let scrubbed = false
+    let org_pred = trace_org_match(oid)
+    let proj_pred = trace_proj_match(pid)
 
-    let _ = sql"""
+    let inserted = sql"""
         INSERT INTO spans (
             span_id, trace_id, parent_span_id, org_id, project_id, user_id, key_id,
             session_id, auth_mode, name, started_at_ms, finished_at_ms, duration_ns,
             outcome, attributes_json, retention_class, redacted, payload_scrubbed, created_at_ms
-        ) VALUES (
-            $sid, $tid, $parent_id, $oid, $pid, $uid, $kid,
+        )
+        SELECT
+            $sid, t.trace_id, $parent_id, $oid, $pid, $uid, $kid,
             ${span.tenant.session_id}, $auth_str, ${span.name}, ${span.started_at_ms}, ${span.finished_at_ms}, $dur,
             $out_opt, ${span.attributes_json}, $ret_str, ${span.redacted}, $scrubbed, $created_at_ms
-        )
+        FROM traces t
+        WHERE t.trace_id = $tid
+          AND $org_pred
+          AND $proj_pred
         """.exec() catch {
         err => fail map_sql_error(err, "insert_span")
     }
+    if inserted == 0i64 {
+        let trace_exists = sql"""
+            SELECT 1
+            FROM traces
+            WHERE trace_id = $tid
+            """.scalar_opt<i64>() catch {
+            err => fail map_sql_error(err, "insert_span check parent trace")
+        }
+        if trace_exists is .None {
+            fail Error.NotFound { entity: "trace", id: tid }
+        }
+        fail Error.TenantConflict { entity: "span", id: sid }
+    }
 }
 
-/// Inserts an upstream routing attempt linked to a trace.
-pub fn insert_attempt(item: AttemptInsert) needs { sql.Db } fails { Error } {
+/// Inserts a single span row linked to an existing trace, atomically enforcing that the span's
+/// `(org_id, project_id)` matches the parent `traces` row.
+pub fn insert_span(span: gw.core.SpanRecord, created_at_ms: i64) needs { sql.Db } fails { Error } {
+    let tx = begin_write_tx("insert_span")?
+    defer WriteTx.finish(move tx)
+    provide { sql.InTx(tx.id()) } {
+        insert_span_body(span, created_at_ms)?
+    }
+    tx.commit()?
+}
+
+priv fn insert_attempt_body(item: AttemptInsert) needs { sql.Db } fails { Error } {
     let a = item.attempt
     let aid = a.attempt_id.value().to_owned()
     let tid = item.trace_id.value().to_owned()
@@ -808,24 +907,51 @@ pub fn insert_attempt(item: AttemptInsert) needs { sql.Db } fails { Error } {
         .Some(o) => .Some(outcome_to_str(o))
         .None => .None
     }
+    let org_pred = trace_org_match(oid)
 
-    let _ = sql"""
+    let inserted = sql"""
         INSERT INTO attempts (
             attempt_id, trace_id, request_id, org_id, attempt_index, provider_id,
             deployment_id, model, started_ns, ttft_ns, finished_ns, status_code,
             commit_state, outcome, ambiguous_billing, created_at_ms
-        ) VALUES (
-            $aid, $tid, $rid, $oid, $idx, $prov,
+        )
+        SELECT
+            $aid, t.trace_id, $rid, $oid, $idx, $prov,
             ${a.deployment_id}, ${a.model}, $started, $ttft, $finished, $status,
             $commit_str, $out_opt, ${a.ambiguous_billing}, ${item.created_at_ms}
-        )
+        FROM traces t
+        WHERE t.trace_id = $tid
+          AND $org_pred
         """.exec() catch {
         err => fail map_sql_error(err, "insert_attempt")
     }
+    if inserted == 0i64 {
+        let trace_exists = sql"""
+            SELECT 1
+            FROM traces
+            WHERE trace_id = $tid
+            """.scalar_opt<i64>() catch {
+            err => fail map_sql_error(err, "insert_attempt check parent trace")
+        }
+        if trace_exists is .None {
+            fail Error.NotFound { entity: "trace", id: tid }
+        }
+        fail Error.TenantConflict { entity: "attempt", id: aid }
+    }
 }
 
-/// Inserts an agent tool-call timeline record linked to a trace and span.
-pub fn insert_tool_call(
+/// Inserts an upstream routing attempt linked to a trace, atomically enforcing that the attempt's
+/// `org_id` matches the parent `traces` row.
+pub fn insert_attempt(item: AttemptInsert) needs { sql.Db } fails { Error } {
+    let tx = begin_write_tx("insert_attempt")?
+    defer WriteTx.finish(move tx)
+    provide { sql.InTx(tx.id()) } {
+        insert_attempt_body(item)?
+    }
+    tx.commit()?
+}
+
+priv fn insert_tool_call_body(
     call: gw.core.ToolCallRecord,
     created_at_ms: i64,
 ) needs { sql.Db } fails { Error } {
@@ -850,25 +976,74 @@ pub fn insert_tool_call(
     let auth_str = auth_mode_to_str(call.tenant.auth_mode)
     let ret_str = retention_class_to_str(call.retention_class)
     let scrubbed = false
+    let t_org_pred = trace_org_match(oid)
+    let t_proj_pred = trace_proj_match(pid)
+    let s_org_pred = span_org_match(oid)
+    let s_proj_pred = span_proj_match(pid)
 
-    let _ = sql"""
+    let inserted = sql"""
         INSERT INTO tool_calls (
             trace_id, span_id, tool_call_id, org_id, project_id, user_id, key_id,
             session_id, auth_mode, tool_name, arguments_json, result_content, is_error,
             started_at_ms, finished_at_ms, retention_class, redacted, payload_scrubbed, created_at_ms
-        ) VALUES (
-            $tid, $sid, ${call.tool_call_id}, $oid, $pid, $uid, $kid,
+        )
+        SELECT
+            t.trace_id, s.span_id, ${call.tool_call_id}, $oid, $pid, $uid, $kid,
             ${call.tenant.session_id}, $auth_str, ${call.tool_name}, ${call.arguments_json},
             ${call.result_content}, ${call.is_error}, ${call.started_at_ms}, ${call.finished_at_ms},
             $ret_str, ${call.redacted}, $scrubbed, $created_at_ms
-        )
+        FROM traces t
+        INNER JOIN spans s ON s.span_id = $sid AND s.trace_id = t.trace_id
+        WHERE t.trace_id = $tid
+          AND $t_org_pred
+          AND $t_proj_pred
+          AND $s_org_pred
+          AND $s_proj_pred
         """.exec() catch {
         err => fail map_sql_error(err, "insert_tool_call")
     }
+    if inserted == 0i64 {
+        let trace_exists = sql"""
+            SELECT 1
+            FROM traces
+            WHERE trace_id = $tid
+            """.scalar_opt<i64>() catch {
+            err => fail map_sql_error(err, "insert_tool_call check parent trace")
+        }
+        if trace_exists is .None {
+            fail Error.NotFound { entity: "trace", id: tid }
+        }
+        let span_exists = sql"""
+            SELECT 1
+            FROM spans
+            WHERE span_id = $sid AND trace_id = $tid
+            """.scalar_opt<i64>() catch {
+            err => fail map_sql_error(err, "insert_tool_call check parent span")
+        }
+        if span_exists is .None {
+            fail Error.NotFound { entity: "span", id: sid }
+        }
+        fail Error.TenantConflict { entity: "tool_call", id: call.tool_call_id.clone() }
+    }
+}
+
+/// Inserts an agent tool-call timeline record linked to a trace and span, atomically enforcing
+/// that its `(org_id, project_id)` matches both the parent `traces` and `spans` rows.
+pub fn insert_tool_call(
+    call: gw.core.ToolCallRecord,
+    created_at_ms: i64,
+) needs { sql.Db } fails { Error } {
+    let tx = begin_write_tx("insert_tool_call")?
+    defer WriteTx.finish(move tx)
+    provide { sql.InTx(tx.id()) } {
+        insert_tool_call_body(call, created_at_ms)?
+    }
+    tx.commit()?
 }
 
 /// Persists a batch of traces, spans, attempts, and tool calls atomically in one transaction.
-/// Traces are inserted first so foreign keys on child spans, attempts, and tool calls always hold.
+/// Traces are inserted first so foreign keys and tenant ownership checks on child spans,
+/// attempts, and tool calls always hold.
 pub fn insert_telemetry_batch(
     traces: [TraceInsert],
     spans: [(gw.core.SpanRecord, i64)],
@@ -887,14 +1062,14 @@ pub fn insert_telemetry_batch(
         }
         for i in 0u64..spans.len() {
             let (sp, ts) = spans[i]
-            insert_span(sp, ts)?
+            insert_span_body(sp, ts)?
         }
         for i in 0u64..attempts.len() {
-            insert_attempt(attempts[i])?
+            insert_attempt_body(attempts[i])?
         }
         for i in 0u64..tool_calls.len() {
             let (tc, ts) = tool_calls[i]
-            insert_tool_call(tc, ts)?
+            insert_tool_call_body(tc, ts)?
         }
     }
     tx.commit()?
@@ -991,7 +1166,8 @@ pub fn search_traces(filter: TraceFilter) -> Vec<StoredTrace> needs { sql.Db } f
     out
 }
 
-/// Loads the complete trace waterfall (trace + ordered spans + attempts + agent tool timeline).
+/// Loads the complete trace waterfall (trace + ordered spans + attempts + agent tool timeline),
+/// filtering child rows by parent trace tenant consistency as defense-in-depth.
 pub fn get_trace_waterfall(
     trace_id: gw.core.TraceId,
 ) -> Option<TraceWaterfall> needs { sql.Db } fails { Error } {
@@ -999,6 +1175,19 @@ pub fn get_trace_waterfall(
         return .None
     }
     let tid = trace_id.value().to_owned()
+    let trace_oid: Option<str> = match trace.trace.tenant.org_id {
+        .Some(v) => .Some(v.value().to_owned())
+        .None => .None
+    }
+    let trace_pid: Option<str> = match trace.trace.tenant.project_id {
+        .Some(v) => .Some(v.value().to_owned())
+        .None => .None
+    }
+    let span_org_pred = child_org_match(trace_oid)
+    let span_proj_pred = child_proj_match(trace_pid)
+    let att_org_pred = child_org_match(trace_oid)
+    let tc_org_pred = child_org_match(trace_oid)
+    let tc_proj_pred = child_proj_match(trace_pid)
 
     let span_rows = sql"""
         SELECT
@@ -1007,6 +1196,8 @@ pub fn get_trace_waterfall(
             outcome, attributes_json, retention_class, redacted, payload_scrubbed, created_at_ms
         FROM spans
         WHERE trace_id = $tid
+          AND $span_org_pred
+          AND $span_proj_pred
         ORDER BY started_at_ms ASC, span_id ASC
         """.query_as<SpanRow>() catch {
         err => fail map_sql_error(err, "get_trace_waterfall spans")
@@ -1022,6 +1213,7 @@ pub fn get_trace_waterfall(
             started_ns, ttft_ns, finished_ns, status_code, commit_state, outcome, ambiguous_billing
         FROM attempts
         WHERE trace_id = $tid
+          AND $att_org_pred
         ORDER BY attempt_index ASC, attempt_id ASC
         """.query_as<AttemptRow>() catch {
         err => fail map_sql_error(err, "get_trace_waterfall attempts")
@@ -1038,6 +1230,8 @@ pub fn get_trace_waterfall(
             started_at_ms, finished_at_ms, retention_class, redacted, payload_scrubbed, created_at_ms
         FROM tool_calls
         WHERE trace_id = $tid
+          AND $tc_org_pred
+          AND $tc_proj_pred
         ORDER BY started_at_ms ASC, tool_call_id ASC
         """.query_as<ToolCallRow>() catch {
         err => fail map_sql_error(err, "get_trace_waterfall tool_calls")
