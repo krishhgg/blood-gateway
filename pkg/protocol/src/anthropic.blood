@@ -10,12 +10,13 @@ pub const ANTHROPIC_API_VERSION: str = "2023-06-01"
 pub const ANTHROPIC_STRUCTURED_TOOL_NAME: str = "__structured_output"
 
 /// Capability matrix advertised by Anthropic Claude models.
+/// Native `output_config.format` supports strict JSON schemas (`json_schema`), not unconstrained `json_object`.
 pub fn anthropic_capabilities() -> gw.core.ProviderCapabilities {
     gw.core.ProviderCapabilities {
         streaming: true,
         tools: true,
         parallel_tools: true,
-        json_object: true,
+        json_object: false,
         json_schema: true,
         vision: true,
         audio: false,
@@ -28,10 +29,10 @@ pub fn anthropic_capabilities() -> gw.core.ProviderCapabilities {
     }
 }
 
-/// Strategy used to enforce `ResponseFormat.JsonObject` / `ResponseFormat.JsonSchema` on Anthropic.
+/// Strategy used to enforce `ResponseFormat.JsonSchema` (or constrained tool mode) on Anthropic.
 @derive(Copy, Eq, Hash, Show)
 pub enum AnthropicStructuredOutputMode {
-    /// Emit Anthropic's native `output_format` field.
+    /// Emit Anthropic's GA `output_config.format` (`type: "json_schema"`) field.
     OutputFormat
     /// Inject a constrained synthetic tool and extract its JSON `input` on decode.
     ConstrainedTool
@@ -96,7 +97,16 @@ priv fn decode_anthropic_usage_fields(
         usage.cached_prompt_tokens = cache_read
     }
     if node.get("output_tokens") is .Some(v) && v.as_u64() is .Some(n) {
-        usage.completion_tokens = n
+        let thinking_tok: u64 = match node.get("thinking_tokens") {
+            .Some(tv) => tv.as_u64() ?? 0u64
+            .None => 0u64
+        }
+        if thinking_tok > 0u64 {
+            usage.reasoning_tokens = thinking_tok
+            usage.completion_tokens = saturating_sub_u64(n, thinking_tok)
+        } else {
+            usage.completion_tokens = n
+        }
     }
 }
 
@@ -106,12 +116,16 @@ priv fn write_anthropic_usage_object(mut w: std.json.Writer, usage: gw.core.Toke
     } else {
         0u64
     }
+    // Anthropic `output_tokens` includes thinking/reasoning tokens alongside completion tokens.
+    let wire_output = usage.completion_tokens
+        .saturating_add(usage.reasoning_tokens)
+        .saturating_add(usage.audio_output_tokens)
     w.begin_object()
     w.field_u64("input_tokens", uncached)
     if usage.cached_prompt_tokens > 0u64 {
         w.field_u64("cache_read_input_tokens", usage.cached_prompt_tokens)
     }
-    w.field_u64("output_tokens", usage.completion_tokens)
+    w.field_u64("output_tokens", wire_output)
     w.end_object()
 }
 
@@ -212,10 +226,71 @@ priv struct AnthropicTurn {
     parts: Vec<gw.core.ContentPart>
 }
 
+priv fn validate_anthropic_json_schema_node(node: std.json.DocNode) fails { gw.core.GatewayError } {
+    if !node.is_object() {
+        return
+    }
+    let is_object_schema = match node.get("type") {
+        .Some(t) => t.as_str() == .Some("object")
+        .None => node.get("properties") is .Some(_)
+    }
+    if node.get("additionalProperties") is .Some(ap) {
+        if ap.as_bool() != .Some(false) {
+            fail gw.core.GatewayError.InvalidRequest {
+                message: "Anthropic output_config.format json_schema requires 'additionalProperties: false' on object schemas",
+                param: .Some("response_format.schema"),
+            }
+        }
+    } else if is_object_schema {
+        fail gw.core.GatewayError.InvalidRequest {
+            message: "Anthropic output_config.format json_schema requires explicit 'additionalProperties: false' on object schemas",
+            param: .Some("response_format.schema"),
+        }
+    }
+
+    let it = node.fields()
+    while true {
+        let .Some(f) = it.next(node) else { break }
+        let k = f.key_str()
+        if k == "properties" || k == "$$defs" || k == "definitions" || k == "patternProperties" {
+            if f.value.is_object() {
+                let pit = f.value.fields()
+                while true {
+                    let .Some(pf) = pit.next(f.value) else { break }
+                    validate_anthropic_json_schema_node(pf.value)?
+                }
+            }
+        } else if k == "items" || k == "prefixItems" || k == "anyOf" || k == "oneOf" || k == "allOf" {
+            if f.value.is_object() {
+                validate_anthropic_json_schema_node(f.value)?
+            } else if f.value.is_array() {
+                let eit = f.value.elems()
+                while true {
+                    let .Some(elem) = eit.next(f.value) else { break }
+                    validate_anthropic_json_schema_node(elem)?
+                }
+            }
+        } else if k == "not" || k == "if" || k == "then" || k == "else" {
+            validate_anthropic_json_schema_node(f.value)?
+        }
+    }
+}
+
+priv fn validate_anthropic_json_schema(schema_json: str) fails { gw.core.GatewayError } {
+    let doc = std.json.Doc.parse(schema_json) catch {
+        bad => fail gw.core.GatewayError.InvalidRequest {
+            message: "invalid JSON for 'output_config.format.schema': ${bad.format()}",
+            param: .Some("response_format.schema"),
+        }
+    }
+    validate_anthropic_json_schema_node(doc.root())?
+}
+
 /// Encodes a `CanonicalChatRequest` into Anthropic `/v1/messages` JSON with explicit options.
 /// Hoists `System` and `Developer` messages to top-level `system` blocks, defaults `max_tokens`
 /// safely when omitted, merges consecutive same-role turns (including `Tool` -> `user` `tool_result`),
-/// preserves `thinking` signatures, and handles `response_format` via `output_format` or constrained tool.
+/// preserves `thinking` signatures, and handles `response_format` via GA `output_config.format`
+/// or constrained tool extraction.
 pub fn encode_anthropic_request_with(
     req: gw.core.CanonicalChatRequest,
     options: AnthropicEncodeOptions,
@@ -332,8 +407,16 @@ pub fn encode_anthropic_request_with(
             if part is .Text { text } && text.is_empty() && has_non_empty_other {
                 continue
             }
-            if part is .Reasoning { text, .. } && text.is_empty() {
-                continue
+            // Skip unsigned empty thinking blocks and Gemini synthetic signature carriers,
+            // while preserving legitimate signed empty Anthropic thinking blocks intact.
+            if part is .Reasoning { text, signature } && text.is_empty() {
+                let is_drop_carrier = match signature {
+                    .None => true
+                    .Some(sig) => sig.starts_with(GEMINI_THOUGHT_SIGNATURE_PREFIX)
+                }
+                if is_drop_carrier {
+                    continue
+                }
             }
             write_anthropic_content_block(mut w, part)?
         }
@@ -395,7 +478,15 @@ pub fn encode_anthropic_request_with(
         w.end_object()
     } else {
         match req.tool_choice {
-            .None => ()
+            .None => {
+                if disable_parallel && !req.tools.is_empty() {
+                    w.key("tool_choice")
+                    w.begin_object()
+                    w.field_str("type", "auto")
+                    w.field_bool("disable_parallel_tool_use", true)
+                    w.end_object()
+                }
+            }
             .Some(.Auto) => {
                 w.key("tool_choice")
                 w.begin_object()
@@ -437,21 +528,13 @@ pub fn encode_anthropic_request_with(
         match req.response_format {
             .Text => ()
             .JsonObject => {
-                w.key("output_config")
-                w.begin_object()
-                w.key("format")
-                w.begin_object()
-                w.field_str("type", "json_schema")
-                write_validated_raw_field(
-                    mut w,
-                    "schema",
-                    r#"{"type":"object","additionalProperties":true}"#,
-                    "output_config.format.schema",
-                )?
-                w.end_object()
-                w.end_object()
+                fail gw.core.GatewayError.UnsupportedFeature {
+                    provider: "anthropic",
+                    feature: "json_object",
+                }
             }
             .JsonSchema { schema_json, .. } => {
+                validate_anthropic_json_schema(schema_json)?
                 w.key("output_config")
                 w.begin_object()
                 w.key("format")
@@ -804,22 +887,37 @@ pub fn decode_anthropic_request(
             response_format = .JsonObject
         } else if otype == "json_schema" {
             if of.get("schema") is .Some(s) {
-                let raw_schema = doc_node_raw_str(s)
-                if raw_schema == r#"{"type":"object","additionalProperties":true}"# {
-                    response_format = .JsonObject
-                } else {
-                    response_format = .JsonSchema {
-                        name: "structured_output",
-                        schema_json: raw_schema,
-                        strict: true,
-                    }
+                response_format = .JsonSchema {
+                    name: "structured_output",
+                    schema_json: doc_node_raw_str(s),
+                    strict: true,
                 }
             }
         }
     }
 
     let max_output_tokens: Option<u64> = match root.get("max_tokens") {
-        .Some(v) => v.as_u64()
+        .Some(v) => {
+            if v.is_null() {
+                .None
+            } else {
+                match v.as_u64() {
+                    .Some(n) => {
+                        if n == 0u64 {
+                            fail gw.core.GatewayError.InvalidRequest {
+                                message: "Anthropic 'max_tokens' must be a positive integer",
+                                param: .Some("max_tokens"),
+                            }
+                        }
+                        .Some(n)
+                    }
+                    .None => fail gw.core.GatewayError.InvalidRequest {
+                        message: "Anthropic 'max_tokens' must be a positive integer",
+                        param: .Some("max_tokens"),
+                    }
+                }
+            }
+        }
         .None => .None
     }
     let max_reasoning_tokens: Option<u64> = match root.get("thinking") {
@@ -1084,15 +1182,24 @@ pub fn AnthropicStreamDecoder.take_signature_deltas(
     std.mem.take(mut dec.signature_deltas)
 }
 
-/// Feeds an arbitrary chunk of Anthropic SSE bytes and emits canonical `StreamEvent`s.
-pub fn AnthropicStreamDecoder.feed(
+/// Wire-ordered stream output item carrying either a canonical `gw.core.StreamEvent`
+/// or a provider-native thinking-block `ReasoningSignatureDelta` for lossless SSE replay.
+@derive(Eq, Show)
+pub enum StreamOutputItem {
+    Event { event: gw.core.StreamEvent }
+    SignatureDelta { delta: ReasoningSignatureDelta }
+}
+
+/// Feeds an arbitrary chunk of Anthropic SSE bytes and emits wire-ordered `StreamOutputItem`s
+/// (preserving both canonical `StreamEvent`s and exact `signature_delta` positions).
+pub fn AnthropicStreamDecoder.feed_items(
     mut dec: AnthropicStreamDecoder,
     chunk: [u8],
-) -> Vec<gw.core.StreamEvent> fails { gw.core.GatewayError } {
+) -> Vec<StreamOutputItem> fails { gw.core.GatewayError } {
     let frames = dec.framer.feed(chunk) catch {
         err => fail err.to_gateway_error("anthropic")
     }
-    let out: Vec<gw.core.StreamEvent> = []
+    let out: Vec<StreamOutputItem> = []
     for frame in frames {
         let trimmed = frame.data.trim()
         if trimmed.is_empty() {
@@ -1129,7 +1236,7 @@ pub fn AnthropicStreamDecoder.feed(
             }
             if !dec.started {
                 dec.started = true
-                out.push(.ResponseStart { id, model })
+                out.push(.Event { event: .ResponseStart { id, model } })
             }
         } else if ev_type == "content_block_start" {
             let block_idx: u32 = match root.get("index") {
@@ -1153,27 +1260,29 @@ pub fn AnthropicStreamDecoder.feed(
                     if dec.extract_constrained_tool && name == ANTHROPIC_STRUCTURED_TOOL_NAME {
                         dec.structured_tool_block = .Some(block_idx)
                         if blk.get("input") is .Some(inp) && inp.is_object() && inp.len() > 0u64 {
-                            out.push(.TextDelta { index: 0u32, text: doc_node_raw_str(inp) })
+                            out.push(.Event { event: .TextDelta { index: 0u32, text: doc_node_raw_str(inp) } })
                         }
                     } else {
                         let tool_idx = dec.next_tool_index
                         dec.next_tool_index += 1u32
                         dec.block_to_tool_index.insert(block_idx, tool_idx)
-                        out.push(.ToolCallStart { index: tool_idx, id, name })
+                        out.push(.Event { event: .ToolCallStart { index: tool_idx, id, name } })
                         if blk.get("input") is .Some(inp) && inp.is_object() && inp.len() > 0u64 {
-                            out.push(.ToolCallArgsDelta {
-                                index: tool_idx,
-                                arguments_delta: doc_node_raw_str(inp),
+                            out.push(.Event {
+                                event: .ToolCallArgsDelta {
+                                    index: tool_idx,
+                                    arguments_delta: doc_node_raw_str(inp),
+                                },
                             })
                         }
                     }
                 } else if btype == "text" {
                     if blk.get("text") is .Some(v) && v.as_str() is .Some(t) && !t.is_empty() {
-                        out.push(.TextDelta { index: 0u32, text: t })
+                        out.push(.Event { event: .TextDelta { index: 0u32, text: t } })
                     }
                 } else if btype == "thinking" {
                     if blk.get("thinking") is .Some(v) && v.as_str() is .Some(t) && !t.is_empty() {
-                        out.push(.ReasoningDelta { index: 0u32, text: t })
+                        out.push(.Event { event: .ReasoningDelta { index: 0u32, text: t } })
                     }
                 }
             }
@@ -1189,19 +1298,19 @@ pub fn AnthropicStreamDecoder.feed(
                 }
                 if dtype == "text_delta" {
                     if delta.get("text") is .Some(v) && v.as_str() is .Some(text) && !text.is_empty() {
-                        out.push(.TextDelta { index: 0u32, text })
+                        out.push(.Event { event: .TextDelta { index: 0u32, text } })
                     }
                 } else if dtype == "thinking_delta" {
                     if delta.get("thinking") is .Some(v) && v.as_str() is .Some(text) && !text.is_empty() {
-                        out.push(.ReasoningDelta { index: 0u32, text })
+                        out.push(.Event { event: .ReasoningDelta { index: 0u32, text } })
                     }
                 } else if dtype == "input_json_delta" {
                     if delta.get("partial_json") is .Some(v) && v.as_str() is .Some(pj) && !pj.is_empty() {
                         if dec.structured_tool_block == .Some(block_idx) {
-                            out.push(.TextDelta { index: 0u32, text: pj })
+                            out.push(.Event { event: .TextDelta { index: 0u32, text: pj } })
                         } else {
                             let tool_idx = dec.block_to_tool_index.lookup(block_idx) ?? 0u32
-                            out.push(.ToolCallArgsDelta { index: tool_idx, arguments_delta: pj })
+                            out.push(.Event { event: .ToolCallArgsDelta { index: tool_idx, arguments_delta: pj } })
                         }
                     }
                 } else if dtype == "signature_delta" {
@@ -1209,10 +1318,12 @@ pub fn AnthropicStreamDecoder.feed(
                         let prev = dec.block_signatures.lookup(block_idx) ?? ""
                         dec.block_signatures.insert(block_idx, "$prev$sig")
                         dec.last_signature_block = .Some(block_idx)
-                        dec.signature_deltas.push(ReasoningSignatureDelta {
+                        let sdelta = ReasoningSignatureDelta {
                             block_index: block_idx,
                             signature_delta: sig,
-                        })
+                        }
+                        dec.signature_deltas.push(sdelta.clone())
+                        out.push(.SignatureDelta { delta: sdelta })
                     }
                 }
             }
@@ -1236,7 +1347,7 @@ pub fn AnthropicStreamDecoder.feed(
             if root.get("usage") is .Some(unode) {
                 decode_anthropic_usage_fields(unode, mut dec.usage)
                 dec.has_usage = true
-                out.push(.UsageUpdate { usage: dec.usage.clone() })
+                out.push(.Event { event: .UsageUpdate { usage: dec.usage.clone() } })
             }
         } else if ev_type == "message_stop" {
             if !dec.finished {
@@ -1246,12 +1357,27 @@ pub fn AnthropicStreamDecoder.feed(
                 } else {
                     .None
                 }
-                out.push(.ResponseDone { finish_reason: dec.finish_reason, usage: final_usage })
+                out.push(.Event { event: .ResponseDone { finish_reason: dec.finish_reason, usage: final_usage } })
             }
         } else if ev_type == "error" {
             dec.finished = true
             let err = decode_anthropic_error(502u16, trimmed)
-            out.push(.ErrorEvent { error: err })
+            out.push(.Event { event: .ErrorEvent { error: err } })
+        }
+    }
+    out
+}
+
+/// Feeds an arbitrary chunk of Anthropic SSE bytes and emits canonical `StreamEvent`s.
+pub fn AnthropicStreamDecoder.feed(
+    mut dec: AnthropicStreamDecoder,
+    chunk: [u8],
+) -> Vec<gw.core.StreamEvent> fails { gw.core.GatewayError } {
+    let items = dec.feed_items(chunk)?
+    let out: Vec<gw.core.StreamEvent> = []
+    for item in move items {
+        if item is .Event { event } {
+            out.push(move event)
         }
     }
     out
@@ -1280,7 +1406,6 @@ priv enum ActiveAnthropicBlock {
     None
     Text { block_index: u32 }
     Thinking { block_index: u32 }
-    ToolUse { block_index: u32, tool_index: u32 }
 }
 
 priv struct BufferedAnthropicTool {
@@ -1292,8 +1417,8 @@ priv struct BufferedAnthropicTool {
 
 /// Stateful serializer converting canonical `StreamEvent`s into native Anthropic `/v1/messages` SSE
 /// frames so Anthropic SDK clients can stream seamlessly from any upstream provider.
-/// Buffers interleaved parallel tool calls so every `content_block_delta` is emitted strictly
-/// between its own `content_block_start` and `content_block_stop`.
+/// Buffers open tool calls until `ResponseDone` so interleaved parallel tool calls and intervening
+/// text/thinking blocks never lose argument deltas or emit deltas after `content_block_stop`.
 pub struct AnthropicSseEncoder {
     priv response_id: str
     priv model: str
@@ -1330,7 +1455,6 @@ priv fn anthropic_close_active_block(mut enc: AnthropicSseEncoder, mut out: std.
         .None => .None
         .Text { block_index } => .Some(block_index)
         .Thinking { block_index } => .Some(block_index)
-        .ToolUse { block_index, .. } => .Some(block_index)
     }
     if idx_opt is .Some(idx) {
         let w = std.json.Writer.new()
@@ -1405,7 +1529,6 @@ pub fn AnthropicSseEncoder.encode_signature_delta(
     let block_idx = match enc.active {
         .Thinking { block_index } => block_index
         _ => {
-            anthropic_flush_buffered_tools(mut enc, mut out)
             anthropic_close_active_block(mut enc, mut out)
             let idx = enc.next_block_index
             enc.next_block_index += 1u32
@@ -1481,7 +1604,6 @@ pub fn AnthropicSseEncoder.encode_event(
             let block_idx = match enc.active {
                 .Thinking { block_index } => block_index
                 _ => {
-                    anthropic_flush_buffered_tools(mut enc, mut out)
                     anthropic_close_active_block(mut enc, mut out)
                     let idx = enc.next_block_index
                     enc.next_block_index += 1u32
@@ -1517,7 +1639,6 @@ pub fn AnthropicSseEncoder.encode_event(
             let block_idx = match enc.active {
                 .Text { block_index } => block_index
                 _ => {
-                    anthropic_flush_buffered_tools(mut enc, mut out)
                     anthropic_close_active_block(mut enc, mut out)
                     let idx = enc.next_block_index
                     enc.next_block_index += 1u32
@@ -1550,78 +1671,30 @@ pub fn AnthropicSseEncoder.encode_event(
         }
         .ToolCallStart { index, id, name } => {
             anthropic_ensure_started(mut enc, mut out)
-            if enc.active is .ToolUse { .. } {
-                // Keep the active tool block open so interleaved deltas for it stay valid;
-                // buffer concurrent parallel tool blocks until the active block closes.
-                let exists = for i in 0..enc.buffered_tools.len() {
-                    if enc.buffered_tools[i].tool_index == index {
-                        break true
-                    }
-                } else {
-                    false
-                }
-                if !exists {
-                    enc.buffered_tools.push(BufferedAnthropicTool {
-                        tool_index: index,
-                        id: id.clone(),
-                        name: name.clone(),
-                        arg_chunks: [],
-                    })
+            // Keep all tool calls buffered until ResponseDone so interleaved tool calls and
+            // intervening text/thinking blocks never lose trailing argument deltas.
+            let exists = for i in 0..enc.buffered_tools.len() {
+                if enc.buffered_tools[i].tool_index == index {
+                    break true
                 }
             } else {
-                anthropic_close_active_block(mut enc, mut out)
-                let bidx = enc.next_block_index
-                enc.next_block_index += 1u32
-                enc.active = .ToolUse { block_index: bidx, tool_index: index }
-                let sw = std.json.Writer.new()
-                sw.begin_object()
-                sw.field_str("type", "content_block_start")
-                sw.field_u64("index", bidx.to_u64())
-                sw.key("content_block")
-                sw.begin_object()
-                sw.field_str("type", "tool_use")
-                sw.field_str("id", id)
-                sw.field_str("name", name)
-                sw.key("input")
-                sw.begin_object()
-                sw.end_object()
-                sw.end_object()
-                sw.end_object()
-                anthropic_emit_sse(mut out, "content_block_start", sw.finish())
+                false
+            }
+            if !exists {
+                enc.buffered_tools.push(BufferedAnthropicTool {
+                    tool_index: index,
+                    id: id.clone(),
+                    name: name.clone(),
+                    arg_chunks: [],
+                })
             }
         }
         .ToolCallArgsDelta { index, arguments_delta } => {
             anthropic_ensure_started(mut enc, mut out)
-            match enc.active {
-                .ToolUse { block_index, tool_index } => {
-                    if tool_index == index {
-                        let dw = std.json.Writer.new()
-                        dw.begin_object()
-                        dw.field_str("type", "content_block_delta")
-                        dw.field_u64("index", block_index.to_u64())
-                        dw.key("delta")
-                        dw.begin_object()
-                        dw.field_str("type", "input_json_delta")
-                        dw.field_str("partial_json", arguments_delta)
-                        dw.end_object()
-                        dw.end_object()
-                        anthropic_emit_sse(mut out, "content_block_delta", dw.finish())
-                    } else {
-                        for i in 0..enc.buffered_tools.len() {
-                            if enc.buffered_tools[i].tool_index == index {
-                                enc.buffered_tools[i].arg_chunks.push(arguments_delta.clone())
-                                break
-                            }
-                        }
-                    }
-                }
-                _ => {
-                    for i in 0..enc.buffered_tools.len() {
-                        if enc.buffered_tools[i].tool_index == index {
-                            enc.buffered_tools[i].arg_chunks.push(arguments_delta.clone())
-                            break
-                        }
-                    }
+            for i in 0..enc.buffered_tools.len() {
+                if enc.buffered_tools[i].tool_index == index {
+                    enc.buffered_tools[i].arg_chunks.push(arguments_delta.clone())
+                    break
                 }
             }
         }

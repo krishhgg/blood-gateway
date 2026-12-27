@@ -1,5 +1,13 @@
 namespace gw.protocol
 
+/// Marker prefix tagging synthetic `ContentPart.Reasoning { text: "", signature }` carriers
+/// used to round-trip Gemini `thoughtSignature` values attached to non-thought parts (`functionCall`,
+/// ordinary text, or empty final parts) without conflicting with native Anthropic thinking blocks.
+pub const GEMINI_THOUGHT_SIGNATURE_PREFIX: str = "gemini_sig:"
+priv const GEMINI_FC_SIG_PREFIX: str = "gemini_sig:fc:"
+priv const GEMINI_TEXT_SIG_PREFIX: str = "gemini_sig:text:"
+priv const GEMINI_EMPTY_SIG_PREFIX: str = "gemini_sig:empty:"
+
 /// Capability matrix advertised by Google Gemini Generative Language models.
 pub fn gemini_capabilities() -> gw.core.ProviderCapabilities {
     gw.core.ProviderCapabilities {
@@ -239,6 +247,20 @@ priv fn write_gemini_part(
     }
 }
 
+priv fn strip_gemini_sig_prefix(sig: str) -> str {
+    if sig.starts_with(GEMINI_FC_SIG_PREFIX) {
+        std.text.from_utf8_lossy(sig[GEMINI_FC_SIG_PREFIX.len()..sig.len()])
+    } else if sig.starts_with(GEMINI_TEXT_SIG_PREFIX) {
+        std.text.from_utf8_lossy(sig[GEMINI_TEXT_SIG_PREFIX.len()..sig.len()])
+    } else if sig.starts_with(GEMINI_EMPTY_SIG_PREFIX) {
+        std.text.from_utf8_lossy(sig[GEMINI_EMPTY_SIG_PREFIX.len()..sig.len()])
+    } else if sig.starts_with(GEMINI_THOUGHT_SIGNATURE_PREFIX) {
+        std.text.from_utf8_lossy(sig[GEMINI_THOUGHT_SIGNATURE_PREFIX.len()..sig.len()])
+    } else {
+        sig.clone()
+    }
+}
+
 priv fn write_gemini_parts(
     mut w: std.json.Writer,
     parts: Vec<gw.core.ContentPart>,
@@ -246,16 +268,45 @@ priv fn write_gemini_parts(
 ) fails { gw.core.GatewayError } {
     let i: u64 = 0u64
     while i < parts.len() {
-        // Re-attach thoughtSignature carriers (`Reasoning { text: "", signature: .Some(sig) }`)
-        // directly onto the immediately following `functionCall` part.
+        // Re-attach functionCall thoughtSignature carriers onto the immediately following ToolCall.
         if i + 1u64 < parts.len() {
-            if parts[i] is .Reasoning { text, signature: .Some(sig) } && text.is_empty() {
+            if parts[i] is .Reasoning { text, signature: .Some(sig) }
+                && text.is_empty()
+                && sig.starts_with(GEMINI_FC_SIG_PREFIX)
+            {
                 if parts[i + 1u64] is .ToolCall { id, name, arguments_json } {
-                    write_gemini_tool_call_part(mut w, id, name, arguments_json, .Some(sig.clone()))?
+                    let raw_sig = strip_gemini_sig_prefix(sig)
+                    write_gemini_tool_call_part(mut w, id, name, arguments_json, .Some(raw_sig))?
                     i += 2u64
                     continue
                 }
             }
+            // Re-attach text thoughtSignature carriers onto the immediately preceding ordinary Text part.
+            if parts[i] is .Text { text } {
+                if parts[i + 1u64] is .Reasoning { text: rtext, signature: .Some(sig) }
+                    && rtext.is_empty()
+                    && sig.starts_with(GEMINI_TEXT_SIG_PREFIX)
+                {
+                    w.begin_object()
+                    w.field_str("text", text)
+                    w.field_str("thoughtSignature", strip_gemini_sig_prefix(sig))
+                    w.end_object()
+                    i += 2u64
+                    continue
+                }
+            }
+        }
+        // Standalone empty Gemini thoughtSignature carrier (e.g. final empty part with thoughtSignature)
+        if parts[i] is .Reasoning { text, signature: .Some(sig) }
+            && text.is_empty()
+            && sig.starts_with(GEMINI_THOUGHT_SIGNATURE_PREFIX)
+        {
+            w.begin_object()
+            w.field_str("text", "")
+            w.field_str("thoughtSignature", strip_gemini_sig_prefix(sig))
+            w.end_object()
+            i += 1u64
+            continue
         }
         write_gemini_part(mut w, parts[i], tool_id_to_name)?
         i += 1u64
@@ -271,6 +322,13 @@ priv struct GeminiTurn {
 pub fn encode_gemini_request(
     req: gw.core.CanonicalChatRequest,
 ) -> str fails { gw.core.GatewayError } {
+    if req.parallel_tool_calls is .Some(false) {
+        fail gw.core.GatewayError.UnsupportedFeature {
+            provider: "gemini",
+            feature: "disable_parallel_tool_calls",
+        }
+    }
+
     let tool_id_to_name: Map<str, str> = Map.new()
     for msg in req.messages {
         for part in msg.content {
@@ -474,9 +532,38 @@ priv fn gemini_pop_fifo_call_id(mut pending: Map<str, Vec<str>>, name: str) -> O
     first
 }
 
+priv fn gemini_collect_explicit_ids(parts_arr: std.json.DocNode, mut used_ids: Set<str>) {
+    if !parts_arr.is_array() {
+        return
+    }
+    let it = parts_arr.elems()
+    while true {
+        let .Some(part) = it.next(parts_arr) else { break }
+        if part.get("functionCall") is .Some(fc) && fc.get("id") is .Some(v) && v.as_str() is .Some(s) && !s.is_empty() {
+            used_ids.insert(s)
+        }
+        if part.get("functionResponse") is .Some(fr) && fr.get("id") is .Some(v) && v.as_str() is .Some(s) && !s.is_empty() {
+            used_ids.insert(s)
+        }
+    }
+}
+
+priv fn gemini_next_unique_call_id(name: str, mut tool_seq: u32, mut used_ids: Set<str>) -> str {
+    while true {
+        let candidate = "call_${name}_$tool_seq"
+        tool_seq += 1u32
+        if !used_ids.contains(candidate) {
+            used_ids.insert(candidate.clone())
+            return candidate
+        }
+    }
+    "call_${name}_$tool_seq"
+}
+
 priv fn decode_gemini_part_into(
     part: std.json.DocNode,
     mut tool_seq: u32,
+    mut used_ids: Set<str>,
     mut pending_ids: Map<str, Vec<str>>,
     mut out: Vec<gw.core.ContentPart>,
 ) {
@@ -496,18 +583,20 @@ priv fn decode_gemini_part_into(
             .None => .None
         }
         let id = match explicit_id {
-            .Some(eid) => eid
-            .None => "call_${name}_$tool_seq"
+            .Some(eid) => {
+                used_ids.insert(eid.clone())
+                eid
+            }
+            .None => gemini_next_unique_call_id(name, mut tool_seq, mut used_ids)
         }
         let args = match fc.get("args") {
             .Some(v) => doc_node_raw_str(v)
             .None => "{}"
         }
-        tool_seq += 1u32
         gemini_queue_call_id(mut pending_ids, name, id)
-        // Preserve thoughtSignature attached to a Gemini functionCall part via adjacent carrier.
+        // Preserve thoughtSignature attached to a Gemini functionCall part via prefixed carrier.
         if part.get("thoughtSignature") is .Some(sv) && sv.as_str() is .Some(sig) && !sig.is_empty() {
-            out.push(.Reasoning { text: "", signature: .Some(sig) })
+            out.push(.Reasoning { text: "", signature: .Some("${GEMINI_FC_SIG_PREFIX}$sig") })
         }
         out.push(.ToolCall { id, name, arguments_json: args })
         return
@@ -526,6 +615,7 @@ priv fn decode_gemini_part_into(
         }
         let tool_call_id = match explicit_id {
             .Some(eid) => {
+                used_ids.insert(eid.clone())
                 gemini_consume_explicit_call_id(mut pending_ids, name, eid)
                 eid
             }
@@ -590,16 +680,33 @@ priv fn decode_gemini_part_into(
             .Some(th) => th.as_bool() ?? false
             .None => false
         }
-        if is_thought {
-            let sig: Option<str> = match part.get("thoughtSignature") {
-                .Some(s) => s.as_str()
+        let sig_opt: Option<str> = match part.get("thoughtSignature") {
+            .Some(s) => match s.as_str() {
+                .Some(ss) => if !ss.is_empty() { .Some(ss) } else { .None }
                 .None => .None
             }
-            out.push(.Reasoning { text, signature: sig })
+            .None => .None
+        }
+        if is_thought {
+            out.push(.Reasoning { text, signature: sig_opt })
             return
         }
-        out.push(.Text { text })
+        let text_empty = text.is_empty()
+        if !text_empty || sig_opt is .None {
+            out.push(.Text { text })
+        }
+        if sig_opt is .Some(sig) {
+            let carrier = if text_empty {
+                "${GEMINI_EMPTY_SIG_PREFIX}$sig"
+            } else {
+                "${GEMINI_TEXT_SIG_PREFIX}$sig"
+            }
+            out.push(.Reasoning { text: "", signature: .Some(carrier) })
+        }
         return
+    }
+    if part.get("thoughtSignature") is .Some(sv) && sv.as_str() is .Some(sig) && !sig.is_empty() {
+        out.push(.Reasoning { text: "", signature: .Some("${GEMINI_EMPTY_SIG_PREFIX}$sig") })
     }
 }
 
@@ -642,6 +749,14 @@ pub fn decode_gemini_request(
     }
 
     let tool_seq: u32 = 0u32
+    let used_ids: Set<str> = Set.new()
+    let pre_it = contents.elems()
+    while true {
+        let .Some(citem) = pre_it.next(contents) else { break }
+        if citem.get("parts") is .Some(parr) {
+            gemini_collect_explicit_ids(parr, mut used_ids)
+        }
+    }
     let pending_ids: Map<str, Vec<str>> = Map.new()
     let cit = contents.elems()
     while true {
@@ -656,7 +771,7 @@ pub fn decode_gemini_request(
             let pit = parr.elems()
             while true {
                 let .Some(pnode) = pit.next(parr) else { break }
-                decode_gemini_part_into(pnode, mut tool_seq, mut pending_ids, mut parts)
+                decode_gemini_part_into(pnode, mut tool_seq, mut used_ids, mut pending_ids, mut parts)
             }
         }
         let all_tool_results = !parts.is_empty()
@@ -843,12 +958,14 @@ pub fn decode_gemini_response(
     match cand_opt {
         .Some(cand) => {
             let tool_seq: u32 = 0u32
+            let used_ids: Set<str> = Set.new()
             let pending_ids: Map<str, Vec<str>> = Map.new()
             if cand.get("content") is .Some(content) && content.get("parts") is .Some(parr) && parr.is_array() {
+                gemini_collect_explicit_ids(parr, mut used_ids)
                 let pit = parr.elems()
                 while true {
                     let .Some(pnode) = pit.next(parr) else { break }
-                    decode_gemini_part_into(pnode, mut tool_seq, mut pending_ids, mut parts)
+                    decode_gemini_part_into(pnode, mut tool_seq, mut used_ids, mut pending_ids, mut parts)
                 }
             }
             for part in parts {
@@ -1067,10 +1184,20 @@ pub fn decode_gemini_embedding_response(
 // Gemini SSE Stream Decoder & Error Normalization
 // ============================================================================
 
+/// Per-part Gemini `thoughtSignature` record associating each signature with the exact streamed
+/// part kind, event index, and optional `functionCall` identifier that carried it.
+@derive(Eq, Show)
+pub struct GeminiThoughtSignature {
+    pub event_index: u64
+    pub part_kind: str
+    pub tool_call_id: Option<str> = .None
+    pub signature: str
+}
+
 /// Stateful incremental decoder for Gemini `streamGenerateContent?alt=sse` streams.
 /// Supports both standard incremental delta text chunks and cumulative-prefix text chunks
-/// (via `with_cumulative_text`), function calls, thoughts, late usage metadata, safety blocks,
-/// and explicit truncated-EOF reporting.
+/// (via `with_cumulative_text`), collision-free function call IDs, per-part `thoughtSignature`
+/// preservation, thoughts, late usage metadata, safety blocks, and explicit truncated-EOF reporting.
 pub struct GeminiStreamDecoder {
     priv framer: SseFramer
     priv default_model: str
@@ -1081,9 +1208,12 @@ pub struct GeminiStreamDecoder {
     priv finished: bool
     priv has_tool_calls: bool
     priv next_tool_index: u32
+    priv tool_seq: u32
+    priv used_ids: Set<str>
+    priv event_seq: u64
     priv pending_finish: Option<gw.core.FinishReason>
     priv last_usage: Option<gw.core.TokenUsage>
-    priv last_thought_signature: Option<str>
+    priv thought_signatures: Vec<GeminiThoughtSignature>
 }
 
 /// Creates a new `GeminiStreamDecoder` in standard incremental delta mode.
@@ -1098,15 +1228,36 @@ pub fn GeminiStreamDecoder.new(default_model: str) -> GeminiStreamDecoder {
         finished: false,
         has_tool_calls: false,
         next_tool_index: 0u32,
+        tool_seq: 0u32,
+        used_ids: Set.new(),
+        event_seq: 0u64,
         pending_finish: .None,
         last_usage: .None,
-        last_thought_signature: .None,
+        thought_signatures: [],
     }
+}
+
+/// Returns all per-part Gemini `thoughtSignature` records observed so far in stream order.
+pub fn GeminiStreamDecoder.thought_signatures(
+    dec: GeminiStreamDecoder,
+) -> Vec<GeminiThoughtSignature> {
+    dec.thought_signatures.clone()
+}
+
+/// Drains per-part Gemini `thoughtSignature` records observed since the previous call.
+pub fn GeminiStreamDecoder.take_thought_signatures(
+    mut dec: GeminiStreamDecoder,
+) -> Vec<GeminiThoughtSignature> {
+    std.mem.take(mut dec.thought_signatures)
 }
 
 /// Returns the most recent Gemini `thoughtSignature` observed on any streamed part.
 pub fn GeminiStreamDecoder.last_thought_signature(dec: GeminiStreamDecoder) -> Option<str> {
-    dec.last_thought_signature.clone()
+    if dec.thought_signatures.is_empty() {
+        .None
+    } else {
+        .Some(dec.thought_signatures[dec.thought_signatures.len() - 1u64].signature.clone())
+    }
 }
 
 /// Creates a new `GeminiStreamDecoder` that strips previously emitted cumulative text prefixes.
@@ -1172,11 +1323,16 @@ pub fn GeminiStreamDecoder.feed(
 
         if root.get("candidates") is .Some(cands) && cands.is_array() && cands.at(0u64) is .Some(cand) {
             if cand.get("content") is .Some(content) && content.get("parts") is .Some(parr) && parr.is_array() {
+                gemini_collect_explicit_ids(parr, mut dec.used_ids)
                 let pit = parr.elems()
                 while true {
                     let .Some(pnode) = pit.next(parr) else { break }
-                    if pnode.get("thoughtSignature") is .Some(sv) && sv.as_str() is .Some(sig) && !sig.is_empty() {
-                        dec.last_thought_signature = .Some(sig)
+                    let sig_opt: Option<str> = match pnode.get("thoughtSignature") {
+                        .Some(sv) => match sv.as_str() {
+                            .Some(s) => if !s.is_empty() { .Some(s) } else { .None }
+                            .None => .None
+                        }
+                        .None => .None
                     }
                     if pnode.get("functionCall") is .Some(fc) && fc.is_object() {
                         let name = match fc.get("name") {
@@ -1193,13 +1349,29 @@ pub fn GeminiStreamDecoder.feed(
                             }
                             .None => .None
                         }
-                        let id = explicit_id ?? "call_${name}_$idx"
+                        let id = match explicit_id {
+                            .Some(eid) => {
+                                dec.used_ids.insert(eid.clone())
+                                eid
+                            }
+                            .None => gemini_next_unique_call_id(name, mut dec.tool_seq, mut dec.used_ids)
+                        }
+                        if sig_opt is .Some(sig) {
+                            dec.thought_signatures.push(GeminiThoughtSignature {
+                                event_index: dec.event_seq,
+                                part_kind: "function_call",
+                                tool_call_id: .Some(id.clone()),
+                                signature: sig,
+                            })
+                        }
                         let args = match fc.get("args") {
                             .Some(v) => doc_node_raw_str(v)
                             .None => "{}"
                         }
                         out.push(.ToolCallStart { index: idx, id, name })
+                        dec.event_seq += 1u64
                         out.push(.ToolCallArgsDelta { index: idx, arguments_delta: args })
+                        dec.event_seq += 1u64
                     } else if pnode.get("text") is .Some(tv) && tv.as_str() is .Some(raw_text) {
                         let is_thought = match pnode.get("thought") {
                             .Some(th) => th.as_bool() ?? false
@@ -1211,8 +1383,17 @@ pub fn GeminiStreamDecoder.feed(
                                 mut dec.emitted_thought,
                                 raw_text,
                             )
+                            if sig_opt is .Some(sig) {
+                                dec.thought_signatures.push(GeminiThoughtSignature {
+                                    event_index: dec.event_seq,
+                                    part_kind: "thought",
+                                    tool_call_id: .None,
+                                    signature: sig,
+                                })
+                            }
                             if !delta.is_empty() {
                                 out.push(.ReasoningDelta { index: 0u32, text: delta })
+                                dec.event_seq += 1u64
                             }
                         } else {
                             let delta = compute_delta_text(
@@ -1220,10 +1401,27 @@ pub fn GeminiStreamDecoder.feed(
                                 mut dec.emitted_text,
                                 raw_text,
                             )
+                            if sig_opt is .Some(sig) {
+                                let kind = if raw_text.is_empty() { "empty" } else { "text" }
+                                dec.thought_signatures.push(GeminiThoughtSignature {
+                                    event_index: dec.event_seq,
+                                    part_kind: kind,
+                                    tool_call_id: .None,
+                                    signature: sig,
+                                })
+                            }
                             if !delta.is_empty() {
                                 out.push(.TextDelta { index: 0u32, text: delta })
+                                dec.event_seq += 1u64
                             }
                         }
+                    } else if sig_opt is .Some(sig) {
+                        dec.thought_signatures.push(GeminiThoughtSignature {
+                            event_index: dec.event_seq,
+                            part_kind: "empty",
+                            tool_call_id: .None,
+                            signature: sig,
+                        })
                     }
                 }
             }

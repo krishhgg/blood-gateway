@@ -41,7 +41,10 @@ test "Anthropic bidirectional request/response translation with multimodal, thin
         ],
         tool_choice: .Some(.Function { name: "lookup" }),
         parallel_tool_calls: .Some(false),
-        response_format: .JsonSchema { name: "answer", schema_json: r#"{"type":"object","properties":{"ok":{"type":"boolean"}}}"# },
+        response_format: .JsonSchema {
+            name: "answer",
+            schema_json: r#"{"type":"object","properties":{"ok":{"type":"boolean"}},"additionalProperties":false}"#,
+        },
         // Omit max_output_tokens to verify safe defaulting above thinking budget
         max_output_tokens: .None,
         max_reasoning_tokens: .Some(2_048u64),
@@ -194,24 +197,74 @@ test "Anthropic constrained-tool structured output extraction mode works for non
     assert saw_stop
 }
 
-test "Anthropic tool_choice variants (auto, required->any, none) and json_object response_format round-trip" {
+test "Anthropic tool_choice variants, parallel_tool_calls=false fallback, and strict output_config.format validation" {
+    assert !anthropic_capabilities().json_object
+    assert anthropic_capabilities().json_schema
+
     let base = gw.core.CanonicalChatRequest {
         model: "claude-sonnet-4",
         messages: [gw.core.CanonicalMessage.text(.User, "Choose")],
         tools: [gw.core.ToolDefinition { name: "t", parameters_schema_json: r#"{"type":"object"}"# }],
-        response_format: .JsonObject,
+        response_format: .JsonSchema {
+            name: "strict_out",
+            schema_json: r#"{"type":"object","properties":{"v":{"type":"string"}},"additionalProperties":false}"#,
+        },
     }
     let req_auto = gw.core.CanonicalChatRequest { tool_choice: .Some(.Auto), ..base.clone() }
     let w_auto = encode_anthropic_request(req_auto)?
-    // Provider-native wire assertion: JsonObject emits GA output_config.format with type="json_schema"
+    // Provider-native wire assertion: strict JsonSchema emits GA output_config.format (no output_format)
     let doc_auto = std.json.Doc.parse(w_auto)?
     assert doc_auto.root().get("output_format") is .None
     assert doc_auto.root().get("output_config") is .Some(oc)
         && oc.get("format") is .Some(fmt)
         && fmt.get("type") is .Some(ft) && ft.as_str() == .Some("json_schema")
-        && fmt.get("schema") is .Some(sc) && sc.encode() == r#"{"type":"object","additionalProperties":true}"#
+        && fmt.get("schema") is .Some(sc)
+        && sc.get("additionalProperties") is .Some(ap) && ap.as_bool() == .Some(false)
     assert decode_anthropic_request(w_auto)?.tool_choice == .Some(.Auto)
-    assert decode_anthropic_request(w_auto)?.response_format == .JsonObject
+    assert decode_anthropic_request(w_auto)?.response_format is .JsonSchema { .. }
+
+    // Unconstrained JsonObject is explicitly rejected on native Anthropic (matches json_object = false)
+    let req_json_obj = gw.core.CanonicalChatRequest { response_format: .JsonObject, ..base.clone() }
+    assert (try encode_anthropic_request(req_json_obj)).err()
+        == .Some(gw.core.GatewayError.UnsupportedFeature { provider: "anthropic", feature: "json_object" })
+    assert (try encode_upstream_request(.Anthropic, req_json_obj, .None)).err()
+        == .Some(gw.core.GatewayError.UnsupportedFeature { provider: "anthropic", feature: "json_object" })
+
+    // JsonSchema with additionalProperties: true OR omitted additionalProperties on object fails InvalidRequest
+    let req_ap_true = gw.core.CanonicalChatRequest {
+        response_format: .JsonSchema {
+            name: "bad_ap_true",
+            schema_json: r#"{"type":"object","properties":{"v":{"type":"string"}},"additionalProperties":true}"#,
+        },
+        ..base.clone()
+    }
+    assert (try encode_anthropic_request(req_ap_true)).err() is .Some(
+        gw.core.GatewayError.InvalidRequest { param: .Some("response_format.schema"), .. },
+    )
+    let req_ap_missing = gw.core.CanonicalChatRequest {
+        response_format: .JsonSchema {
+            name: "bad_ap_missing",
+            schema_json: r#"{"type":"object","properties":{"v":{"type":"string"}}}"#,
+        },
+        ..base.clone()
+    }
+    assert (try encode_anthropic_request(req_ap_missing)).err() is .Some(
+        gw.core.GatewayError.InvalidRequest { param: .Some("response_format.schema"), .. },
+    )
+
+    // parallel_tool_calls == Some(false) emits tool_choice {type: "auto", disable_parallel_tool_use: true}
+    // even when tool_choice is omitted!
+    let req_no_parallel = gw.core.CanonicalChatRequest {
+        tool_choice: .None,
+        parallel_tool_calls: .Some(false),
+        ..base.clone()
+    }
+    let w_no_parallel = encode_anthropic_request(req_no_parallel)?
+    let doc_np = std.json.Doc.parse(w_no_parallel)?
+    assert doc_np.root().get("tool_choice") is .Some(tc)
+        && tc.get("type") is .Some(tt) && tt.as_str() == .Some("auto")
+        && tc.get("disable_parallel_tool_use") is .Some(dp) && dp.as_bool() == .Some(true)
+    assert decode_anthropic_request(w_no_parallel)?.parallel_tool_calls == .Some(false)
 
     let req_any = gw.core.CanonicalChatRequest { tool_choice: .Some(.Required), ..base.clone() }
     let w_any = encode_anthropic_request(req_any)?
@@ -424,4 +477,170 @@ test "AnthropicSseEncoder keeps interleaved parallel tool deltas strictly inside
     }
     assert args0.into_str_lossy() == "{\"city\":\"NYC\"}"
     assert args1.into_str_lossy() == "{\"tz\":\"EST\"}"
+}
+
+test "AnthropicSseEncoder preserves interleaved parallel tool arguments across intervening text and reasoning" {
+    let enc = AnthropicSseEncoder.new()
+    let wire = std.bytes.Bytes.new()
+    wire.push_str(enc.encode_event(.ResponseStart { id: "msg_interleave_text", model: "claude-sonnet-4" }))
+    // Exact counterexample: ToolCallStart(0) -> ArgsDelta(0) -> ToolCallStart(1) -> TextDelta -> ArgsDelta(0) -> ReasoningDelta -> ArgsDelta(1) -> ResponseDone
+    wire.push_str(enc.encode_event(.ToolCallStart { index: 0u32, id: "toolu_0", name: "lookup" }))
+    wire.push_str(enc.encode_event(.ToolCallArgsDelta { index: 0u32, arguments_delta: "{" }))
+    wire.push_str(enc.encode_event(.ToolCallStart { index: 1u32, id: "toolu_1", name: "check" }))
+    wire.push_str(enc.encode_event(.TextDelta { text: "Checking..." }))
+    wire.push_str(enc.encode_event(.ToolCallArgsDelta { index: 0u32, arguments_delta: "\"x\":1}" }))
+    wire.push_str(enc.encode_event(.ReasoningDelta { text: "Double-checking." }))
+    wire.push_str(enc.encode_event(.ToolCallArgsDelta { index: 1u32, arguments_delta: "{\"y\":2}" }))
+    wire.push_str(enc.encode_event(.ResponseDone {
+        finish_reason: .ToolCalls,
+        usage: .Some(gw.core.TokenUsage { prompt_tokens: 75u64, completion_tokens: 162u64, reasoning_tokens: 1_024u64 }),
+    }))
+
+    // Verify strict Anthropic SSE lifecycle AND inclusive output_tokens (162 + 1024 = 1186) in message_delta
+    let framer = SseFramer.new()
+    let frames = framer.feed(wire.view_of())?
+    framer.finish()?
+
+    let open_block: Option<u64> = .None
+    let closed_blocks: Set<u64> = Set.new()
+    let saw_inclusive_output = false
+    for frame in frames {
+        let doc = std.json.Doc.parse(frame.data)?
+        let ev_type = match doc.root().get("type") {
+            .Some(v) => v.as_str() ?? ""
+            .None => ""
+        }
+        if ev_type == "content_block_start" {
+            assert open_block is .None
+            let idx = match doc.root().get("index") {
+                .Some(v) => v.as_u64() ?? 999u64
+                .None => 999u64
+            }
+            assert !closed_blocks.contains(idx)
+            open_block = .Some(idx)
+        } else if ev_type == "content_block_delta" {
+            let idx = match doc.root().get("index") {
+                .Some(v) => v.as_u64() ?? 999u64
+                .None => 999u64
+            }
+            assert open_block == .Some(idx)
+            assert !closed_blocks.contains(idx)
+        } else if ev_type == "content_block_stop" {
+            let idx = match doc.root().get("index") {
+                .Some(v) => v.as_u64() ?? 999u64
+                .None => 999u64
+            }
+            assert open_block == .Some(idx)
+            open_block = .None
+            closed_blocks.insert(idx)
+        } else if ev_type == "message_delta" {
+            assert open_block is .None
+            if doc.root().get("usage") is .Some(u) && u.get("output_tokens") is .Some(ot) {
+                assert ot.as_u64() == .Some(1_186u64)
+                saw_inclusive_output = true
+            }
+        }
+    }
+    assert open_block is .None
+    assert closed_blocks.len() == 4u64
+    assert saw_inclusive_output
+
+    // Decode back via AnthropicStreamDecoder and assert ZERO lost tool arguments, text, or reasoning
+    let dec = AnthropicStreamDecoder.new()
+    let evs = dec.feed(wire.view_of())?
+    let tail = dec.finish()?
+    for e in move tail { evs.push(move e) }
+    let txt = std.bytes.Bytes.new()
+    let rsn = std.bytes.Bytes.new()
+    let args0 = std.bytes.Bytes.new()
+    let args1 = std.bytes.Bytes.new()
+    for e in evs {
+        match e {
+            .TextDelta { text, .. } => txt.push_str(text)
+            .ReasoningDelta { text, .. } => rsn.push_str(text)
+            .ToolCallArgsDelta { index, arguments_delta } => {
+                if index == 0u32 { args0.push_str(arguments_delta) }
+                if index == 1u32 { args1.push_str(arguments_delta) }
+            }
+            _ => ()
+        }
+    }
+    assert txt.into_str_lossy() == "Checking..."
+    assert rsn.into_str_lossy() == "Double-checking."
+    assert args0.into_str_lossy() == "{\"x\":1}"
+    assert args1.into_str_lossy() == "{\"y\":2}"
+}
+
+test "Anthropic preserves signed empty thinking blocks, rejects malformed max_tokens, and writes inclusive output_tokens" {
+    // 1. Valid signed empty Anthropic thinking block round-trips intact; Gemini synthetic carriers are skipped
+    let signed_empty_req = gw.core.CanonicalChatRequest {
+        model: "claude-sonnet-4",
+        messages: [
+            gw.core.CanonicalMessage.text(.User, "Continue"),
+            gw.core.CanonicalMessage {
+                role: .Assistant,
+                content: [
+                    .Reasoning { text: "", signature: .Some("valid_signature") },
+                    .Reasoning { text: "", signature: .Some("${GEMINI_THOUGHT_SIGNATURE_PREFIX}fc:gem_only") },
+                    .Reasoning { text: "", signature: .None },
+                    .Text { text: "Done." },
+                ],
+            },
+        ],
+    }
+    let wire = encode_anthropic_request(signed_empty_req)?
+    let doc = std.json.Doc.parse(wire)?
+    let .Some(msgs) = doc.root().get("messages") else { assert false; return }
+    let .Some(asst) = msgs.at(1u64) else { assert false; return }
+    let .Some(blocks) = asst.get("content") else { assert false; return }
+    assert blocks.len() == 2u64
+    assert blocks.at(0u64) is .Some(b0)
+        && b0.get("type") is .Some(t0) && t0.as_str() == .Some("thinking")
+        && b0.get("thinking") is .Some(th0) && th0.as_str() == .Some("")
+        && b0.get("signature") is .Some(s0) && s0.as_str() == .Some("valid_signature")
+    let decoded = decode_anthropic_request(wire)?
+    assert decoded.messages[1].content == [
+        .Reasoning { text: "", signature: .Some("valid_signature") },
+        .Text { text: "Done." },
+    ]
+
+    // 2. Malformed, negative, fractional, or zero max_tokens fail InvalidRequest on decode
+    let bad_neg = r#"{"model":"claude-sonnet-4","max_tokens":-5,"messages":[{"role":"user","content":"hi"}]}"#
+    let bad_str = r#"{"model":"claude-sonnet-4","max_tokens":"100","messages":[{"role":"user","content":"hi"}]}"#
+    let bad_flt = r#"{"model":"claude-sonnet-4","max_tokens":12.5,"messages":[{"role":"user","content":"hi"}]}"#
+    let bad_zero = r#"{"model":"claude-sonnet-4","max_tokens":0,"messages":[{"role":"user","content":"hi"}]}"#
+    assert (try decode_anthropic_request(bad_neg)).err() is .Some(
+        gw.core.GatewayError.InvalidRequest { param: .Some("max_tokens"), .. },
+    )
+    assert (try decode_anthropic_request(bad_str)).err() is .Some(
+        gw.core.GatewayError.InvalidRequest { param: .Some("max_tokens"), .. },
+    )
+    assert (try decode_anthropic_request(bad_flt)).err() is .Some(
+        gw.core.GatewayError.InvalidRequest { param: .Some("max_tokens"), .. },
+    )
+    assert (try decode_anthropic_request(bad_zero)).err() is .Some(
+        gw.core.GatewayError.InvalidRequest { param: .Some("max_tokens"), .. },
+    )
+
+    // 3. Cross-provider OpenAI reasoning response (75 input / 1186 output incl 1024 reasoning) -> Anthropic
+    //    must preserve inclusive Anthropic output_tokens == 1186!
+    let openai_reasoning = r#"{
+        "id": "chatcmpl-oai-to-anth",
+        "model": "o4-mini",
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": "Answer"}, "finish_reason": "stop"}],
+        "usage": {
+            "prompt_tokens": 75,
+            "completion_tokens": 1186,
+            "total_tokens": 1261,
+            "completion_tokens_details": {"reasoning_tokens": 1024}
+        }
+    }"#
+    let canonical = decode_openai_chat_response("openai", openai_reasoning)?
+    assert canonical.usage.completion_tokens == 162u64
+    assert canonical.usage.reasoning_tokens == 1_024u64
+    let anth_wire = encode_anthropic_response(canonical)?
+    let anth_doc = std.json.Doc.parse(anth_wire)?
+    assert anth_doc.root().get("usage") is .Some(u)
+        && u.get("input_tokens") is .Some(it) && it.as_u64() == .Some(75u64)
+        && u.get("output_tokens") is .Some(ot) && ot.as_u64() == .Some(1_186u64)
 }
