@@ -2067,6 +2067,147 @@ priv fn run_shared_telemetry_writer_and_retention_suite(tag: str) needs { sql.Db
     }
     assert (try insert_span(cross_trace_parent_span, now_ms - MS_PER_DAY)) is .Err(Error.TenantConflict { .. })
 
+    // Round 4 #1: Topological span ordering within telemetry batches.
+    // (a) Reverse-order `[trace, child_span, parent_span]` in a single batch succeeds with 3 persisted and 0 lost!
+    let topo_org_s = "org-${tag}-topo"
+    let topo_tr = make_sample_trace(
+        "tr-${tag}-topo",
+        "req-${tag}-topo",
+        topo_org_s,
+        "sess-${tag}-topo",
+        "gpt-4o-mini",
+        200u16,
+        now_ms - 2_500i64,
+        "topo-payload",
+    )?
+    let topo_parent_id = must_span("sp-${tag}-topo-parent")?
+    let topo_child_id = must_span("sp-${tag}-topo-child")?
+    let topo_child_span = gw.core.SpanRecord {
+        span_id: topo_child_id.clone(),
+        trace_id: topo_tr.trace.trace_id.clone(),
+        parent_span_id: .Some(topo_parent_id.clone()),
+        tenant: topo_tr.trace.tenant.clone(),
+        name: "llm.child",
+        started_at_ms: now_ms - 2_490i64,
+        finished_at_ms: .Some(now_ms - 2_480i64),
+        duration_ns: .Some(10_000_000u64),
+        outcome: .Some(.Succeeded),
+        retention_class: .HotTelemetry,
+    }
+    let topo_parent_span = gw.core.SpanRecord {
+        span_id: topo_parent_id.clone(),
+        trace_id: topo_tr.trace.trace_id.clone(),
+        parent_span_id: .None,
+        tenant: topo_tr.trace.tenant.clone(),
+        name: "llm.parent",
+        started_at_ms: now_ms - 2_500i64,
+        finished_at_ms: .Some(now_ms - 2_450i64),
+        duration_ns: .Some(50_000_000u64),
+        outcome: .Some(.Succeeded),
+        retention_class: .HotTelemetry,
+    }
+    let topo_writer = TelemetryWriter.new(TelemetryWriterConfig { capacity: 8u64, max_batch_size: 8u64 })?
+    assert topo_writer.enqueue(.Trace { item: topo_tr.clone() })
+    assert topo_writer.enqueue(.Span { span: topo_child_span, created_at_ms: now_ms - 2_480i64 })
+    assert topo_writer.enqueue(.Span { span: topo_parent_span, created_at_ms: now_ms - 2_450i64 })
+    let topo_flush = try topo_writer.flush_batch()
+    let topo_flushed = match topo_flush {
+        .Ok(n) => n
+        .Err(err) => {
+            let _ = TelemetryWriter.close_and_discard(move topo_writer)
+            fail err
+        }
+    }
+    assert topo_flushed == 3u64
+    let topo_stats = TelemetryWriter.shutdown_and_drain(move topo_writer)?
+    assert topo_stats.flushed == 3u64 && topo_stats.flush_errors == 0u64 && topo_stats.lost_items == 0u64
+    let .Some(topo_wf) = get_trace_waterfall(topo_tr.trace.trace_id)? else { assert false }
+    assert topo_wf.spans.len() == 2u64
+    assert topo_wf.spans[0u64].span.span_id == topo_parent_id
+    assert topo_wf.spans[1u64].span.span_id == topo_child_id
+    assert topo_wf.spans[1u64].span.parent_span_id == .Some(topo_parent_id)
+
+    // (b) Missing parent span not in batch/DB fails cleanly with Error.NotFound and rolls back batch!
+    let miss_tr = make_sample_trace(
+        "tr-${tag}-miss-parent",
+        "req-${tag}-miss-parent",
+        topo_org_s,
+        "sess-${tag}-topo",
+        "gpt-4o-mini",
+        200u16,
+        now_ms - 2_400i64,
+        "missing-parent",
+    )?
+    let orphan_span = gw.core.SpanRecord {
+        span_id: must_span("sp-${tag}-orphan")?,
+        trace_id: miss_tr.trace.trace_id.clone(),
+        parent_span_id: .Some(must_span("sp-${tag}-nonexistent")?),
+        tenant: miss_tr.trace.tenant.clone(),
+        name: "orphan.span",
+        started_at_ms: now_ms - 2_400i64,
+        retention_class: .HotTelemetry,
+    }
+    let miss_res = try insert_telemetry_batch(
+        [miss_tr.clone()],
+        [(orphan_span, now_ms - 2_400i64)],
+        [],
+        [],
+    )
+    assert miss_res is .Err(Error.NotFound { entity: "span", .. })
+    assert get_trace(miss_tr.trace.trace_id)? is .None
+
+    // (c) Self-parent and mutual span cycles fail cleanly with Error.InvalidData without persisting anything!
+    let self_span_id = must_span("sp-${tag}-self-cyc")?
+    let self_span = gw.core.SpanRecord {
+        span_id: self_span_id.clone(),
+        trace_id: must_trace(t_fresh_id)?,
+        parent_span_id: .Some(self_span_id),
+        tenant: t_fresh.trace.tenant.clone(),
+        name: "self.cycle",
+        started_at_ms: now_ms - MS_PER_DAY,
+        retention_class: .HotTelemetry,
+    }
+    assert (try insert_span(self_span, now_ms - MS_PER_DAY)) is .Err(Error.InvalidData { field: "parent_span_id", .. })
+
+    let cyc_tr = make_sample_trace(
+        "tr-${tag}-cycle",
+        "req-${tag}-cycle",
+        topo_org_s,
+        "sess-${tag}-topo",
+        "gpt-4o-mini",
+        200u16,
+        now_ms - 2_350i64,
+        "cycle-trace",
+    )?
+    let cyc_a_id = must_span("sp-${tag}-cyc-a")?
+    let cyc_b_id = must_span("sp-${tag}-cyc-b")?
+    let cyc_a = gw.core.SpanRecord {
+        span_id: cyc_a_id.clone(),
+        trace_id: cyc_tr.trace.trace_id.clone(),
+        parent_span_id: .Some(cyc_b_id.clone()),
+        tenant: cyc_tr.trace.tenant.clone(),
+        name: "cycle.a",
+        started_at_ms: now_ms - 2_350i64,
+        retention_class: .HotTelemetry,
+    }
+    let cyc_b = gw.core.SpanRecord {
+        span_id: cyc_b_id,
+        trace_id: cyc_tr.trace.trace_id.clone(),
+        parent_span_id: .Some(cyc_a_id),
+        tenant: cyc_tr.trace.tenant.clone(),
+        name: "cycle.b",
+        started_at_ms: now_ms - 2_340i64,
+        retention_class: .HotTelemetry,
+    }
+    let cyc_res = try insert_telemetry_batch(
+        [cyc_tr.clone()],
+        [(cyc_a, now_ms - 2_350i64), (cyc_b, now_ms - 2_340i64)],
+        [],
+        [],
+    )
+    assert cyc_res is .Err(Error.InvalidData { field: "parent_span_id", .. })
+    assert get_trace(cyc_tr.trace.trace_id)? is .None
+
     let .Some(fresh_wf) = get_trace_waterfall(must_trace(t_fresh_id)?)? else { assert false }
     assert fresh_wf.spans.is_empty() && fresh_wf.attempts.is_empty() && fresh_wf.tool_calls.is_empty()
 
@@ -2126,6 +2267,141 @@ priv fn run_shared_telemetry_writer_and_retention_suite(tag: str) needs { sql.Db
     }
     assert total_req_before == 4u64
 
+    // Round 4 #2: TTL-boundary retention consistency setup:
+    // (a) Exact counterexample: trace at `ttl_cutoff`, tool call at `ttl_cutoff`, parent span at `ttl_cutoff - 1ms`
+    //     -> parent span MUST NOT be deleted while trace & tool call survive!
+    // (b) Long-running trace at `ttl_cutoff - 1ms`, parent span at `ttl_cutoff - 2ms`, tool call at `ttl_cutoff`
+    //     -> entire trace survives because its tool call is still within TTL!
+    // (c) Truly expired trace (40d) with span, attempt, and tool call all at 40d -> all 4 deleted cleanly!
+    let ttl_cutoff = now_ms - 30i64 * MS_PER_DAY
+    let ttl_org_s = "org-${tag}-ttl"
+    let ttl_org = must_org(ttl_org_s)?
+    let sess_edge = "sess-${tag}-ttl-edge"
+    let tr_edge = make_sample_trace(
+        "tr-${tag}-ttl-edge",
+        "req-${tag}-ttl-edge",
+        ttl_org_s,
+        sess_edge,
+        "gpt-4o-mini",
+        200u16,
+        ttl_cutoff,
+        "edge-payload",
+    )?
+    let sp_edge_id = must_span("sp-${tag}-ttl-edge")?
+    let sp_edge = gw.core.SpanRecord {
+        span_id: sp_edge_id.clone(),
+        trace_id: tr_edge.trace.trace_id.clone(),
+        tenant: tr_edge.trace.tenant.clone(),
+        name: "edge.parent",
+        started_at_ms: ttl_cutoff - 1i64,
+        retention_class: .HotTelemetry,
+    }
+    let tc_edge = gw.core.ToolCallRecord {
+        trace_id: tr_edge.trace.trace_id.clone(),
+        span_id: sp_edge_id.clone(),
+        tenant: tr_edge.trace.tenant.clone(),
+        tool_call_id: "call-ttl-edge",
+        tool_name: "lookup",
+        arguments_json: "{\"k\":\"v\"}",
+        is_error: false,
+        started_at_ms: ttl_cutoff,
+    }
+    let _ = insert_telemetry_batch(
+        [tr_edge.clone()],
+        [(sp_edge, ttl_cutoff - 1i64)],
+        [],
+        [(tc_edge, ttl_cutoff)],
+    )?
+
+    let sess_long = "sess-${tag}-ttl-long"
+    let tr_long = make_sample_trace(
+        "tr-${tag}-ttl-long",
+        "req-${tag}-ttl-long",
+        ttl_org_s,
+        sess_long,
+        "gpt-4o-mini",
+        200u16,
+        ttl_cutoff - 1i64,
+        "long-payload",
+    )?
+    let sp_long_id = must_span("sp-${tag}-ttl-long")?
+    let sp_long = gw.core.SpanRecord {
+        span_id: sp_long_id.clone(),
+        trace_id: tr_long.trace.trace_id.clone(),
+        tenant: tr_long.trace.tenant.clone(),
+        name: "long.parent",
+        started_at_ms: ttl_cutoff - 2i64,
+        retention_class: .HotTelemetry,
+    }
+    let tc_long = gw.core.ToolCallRecord {
+        trace_id: tr_long.trace.trace_id.clone(),
+        span_id: sp_long_id.clone(),
+        tenant: tr_long.trace.tenant.clone(),
+        tool_call_id: "call-ttl-long",
+        tool_name: "lookup",
+        arguments_json: "{\"k\":\"v\"}",
+        is_error: false,
+        started_at_ms: ttl_cutoff,
+    }
+    let _ = insert_telemetry_batch(
+        [tr_long.clone()],
+        [(sp_long, ttl_cutoff - 2i64)],
+        [],
+        [(tc_long, ttl_cutoff)],
+    )?
+
+    let sess_exp = "sess-${tag}-ttl-exp"
+    let exp_ts = now_ms - 40i64 * MS_PER_DAY
+    let tr_exp_full = make_sample_trace(
+        "tr-${tag}-ttl-exp",
+        "req-${tag}-ttl-exp",
+        ttl_org_s,
+        sess_exp,
+        "gpt-4o-mini",
+        200u16,
+        exp_ts,
+        "expired-full",
+    )?
+    let sp_exp_id = must_span("sp-${tag}-ttl-exp")?
+    let sp_exp = gw.core.SpanRecord {
+        span_id: sp_exp_id.clone(),
+        trace_id: tr_exp_full.trace.trace_id.clone(),
+        tenant: tr_exp_full.trace.tenant.clone(),
+        name: "expired.parent",
+        started_at_ms: exp_ts,
+        retention_class: .HotTelemetry,
+    }
+    let att_exp = AttemptInsert {
+        trace_id: tr_exp_full.trace.trace_id.clone(),
+        org_id: .Some(ttl_org.clone()),
+        attempt: gw.core.AttemptRecord {
+            attempt_id: must_attempt("att-${tag}-ttl-exp")?,
+            request_id: tr_exp_full.trace.request_id.clone(),
+            attempt_index: 0u32,
+            provider_id: must_provider("prov-openai")?,
+            deployment_id: "dep-1",
+            model: "gpt-4o-mini",
+            started_ns: 1_000u64,
+        },
+        created_at_ms: exp_ts,
+    }
+    let tc_exp = gw.core.ToolCallRecord {
+        trace_id: tr_exp_full.trace.trace_id.clone(),
+        span_id: sp_exp_id,
+        tenant: tr_exp_full.trace.tenant.clone(),
+        tool_call_id: "call-ttl-exp",
+        tool_name: "lookup",
+        arguments_json: "{}",
+        is_error: false,
+        started_at_ms: exp_ts,
+    }
+    let _ = insert_telemetry_batch(
+        [tr_exp_full.clone()],
+        [(sp_exp, exp_ts)],
+        [att_exp],
+        [(tc_exp, exp_ts)],
+    )?
+
     // 3. Retention TTL deletion + raw payload scrubbing while preserving metadata & usage_rollups.
     let report = prune_telemetry(
         now_ms,
@@ -2135,13 +2411,33 @@ priv fn run_shared_telemetry_writer_and_retention_suite(tag: str) needs { sql.Db
             max_telemetry_mb: 0u64,
         },
     )?
-    assert report.traces_deleted_ttl >= 1u64
+    assert report.traces_deleted_ttl >= 2u64
+    assert report.spans_deleted_ttl >= 1u64
+    assert report.attempts_deleted_ttl >= 1u64
+    assert report.tool_calls_deleted_ttl >= 1u64
     assert report.payloads_scrubbed_traces >= 1u64
     assert report.payloads_scrubbed_spans >= 1u64
     assert report.payloads_scrubbed_tool_calls >= 1u64
 
-    // Expired trace (40d) is gone; scrubbed trace (10d) keeps metadata with payloads scrubbed; fresh (1d) keeps payloads.
+    // Expired traces (40d) + all their spans/attempts/tool_calls are gone.
     assert get_trace(must_trace(t_expired_id)?)? is .None
+    assert get_trace(tr_exp_full.trace.trace_id)? is .None
+    assert get_session_tool_timeline(.Some(ttl_org.clone()), sess_exp)?.is_empty()
+
+    // Round 4 #2 counterexample: trace at `cutoff`, tool call at `cutoff`, parent span at `cutoff - 1ms`
+    // MUST preserve the parent span so `get_trace_waterfall` and `get_session_tool_timeline` BOTH return 1 tool call!
+    let .Some(wf_edge) = get_trace_waterfall(tr_edge.trace.trace_id)? else { assert false }
+    assert wf_edge.spans.len() == 1u64 && wf_edge.spans[0u64].span.span_id == sp_edge_id
+    assert wf_edge.tool_calls.len() == 1u64 && wf_edge.tool_calls[0u64].tool_call.tool_call_id == "call-ttl-edge"
+    let tl_edge = get_session_tool_timeline(.Some(ttl_org.clone()), sess_edge)?
+    assert tl_edge.len() == 1u64 && tl_edge[0u64].tool_call.tool_call_id == "call-ttl-edge"
+
+    // Long-running trace at `cutoff - 1ms` with surviving tool call at `cutoff` ALSO keeps its parent span & waterfall!
+    let .Some(wf_long) = get_trace_waterfall(tr_long.trace.trace_id)? else { assert false }
+    assert wf_long.spans.len() == 1u64 && wf_long.spans[0u64].span.span_id == sp_long_id
+    assert wf_long.tool_calls.len() == 1u64 && wf_long.tool_calls[0u64].tool_call.tool_call_id == "call-ttl-long"
+    let tl_long = get_session_tool_timeline(.Some(ttl_org), sess_long)?
+    assert tl_long.len() == 1u64 && tl_long[0u64].tool_call.tool_call_id == "call-ttl-long"
 
     let .Some(wf_scrubbed) = get_trace_waterfall(must_trace(t_scrub_id)?)? else { assert false }
     assert wf_scrubbed.trace.payload_scrubbed

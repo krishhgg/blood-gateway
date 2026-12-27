@@ -69,6 +69,11 @@ pub struct PruneReport {
 }
 
 @derive(sql.Row)
+priv struct TraceIdRow {
+    priv trace_id: str
+}
+
+@derive(sql.Row)
 priv struct TraceFootprintRow {
     priv trace_id: str
     priv est_bytes: i64
@@ -182,51 +187,110 @@ pub fn prune_telemetry(
     let attempts_deleted_ttl: u64 = 0u64
     let tool_calls_deleted_ttl: u64 = 0u64
 
-    // 1. Delete expired telemetry rows past `telemetry_ttl_days` (preserving `usage_rollups`).
+    // 1. Delete expired telemetry traces and ALL of their children consistently past
+    //    `telemetry_ttl_days` (preserving `usage_rollups`). A trace is eligible for TTL deletion
+    //    only when the trace AND every child span, attempt, and tool call are strictly older than
+    //    `ttl_cutoff`, so a surviving trace or tool call never loses its parent span.
     if policy.telemetry_ttl_days > 0u64 {
         let ttl_cutoff = cutoff_ms(now_ms, policy.telemetry_ttl_days)
-        let tx = begin_write_tx("prune_telemetry_ttl")?
-        defer WriteTx.finish(move tx)
-        let (tc_del, att_del, sp_del, tr_del) = provide { sql.InTx(tx.id()) } {
-            let d_tc = sql"""
-                DELETE FROM tool_calls
-                WHERE created_at_ms < $ttl_cutoff
-                   OR trace_id IN (SELECT trace_id FROM traces WHERE created_at_ms < $ttl_cutoff)
-                """.exec() catch {
-                err => fail map_sql_error(err, "prune_telemetry ttl tool_calls")
+        let batch_lim = req_u64_to_i64(policy.prune_batch_size, "prune_batch_size")?
+        let is_pg = sql.Db.dialect() == .Postgres
+        while true {
+            let tx = begin_write_tx("prune_telemetry_ttl")?
+            defer WriteTx.finish(move tx)
+            let (tc_del, att_del, sp_del, tr_del) = provide { sql.InTx(tx.id()) } {
+                let candidate_rows = if is_pg {
+                    sql"""
+                        SELECT t.trace_id
+                        FROM traces t
+                        WHERE t.created_at_ms < $ttl_cutoff
+                          AND NOT EXISTS (SELECT 1 FROM spans s WHERE s.trace_id = t.trace_id AND s.created_at_ms >= $ttl_cutoff)
+                          AND NOT EXISTS (SELECT 1 FROM attempts a WHERE a.trace_id = t.trace_id AND a.created_at_ms >= $ttl_cutoff)
+                          AND NOT EXISTS (SELECT 1 FROM tool_calls tc WHERE tc.trace_id = t.trace_id AND tc.created_at_ms >= $ttl_cutoff)
+                        ORDER BY t.created_at_ms ASC, t.trace_id ASC
+                        LIMIT $batch_lim
+                        FOR UPDATE
+                        """.query_as<TraceIdRow>() catch {
+                        err => fail map_sql_error(err, "prune_telemetry ttl select expired traces")
+                    }
+                } else {
+                    sql"""
+                        SELECT t.trace_id
+                        FROM traces t
+                        WHERE t.created_at_ms < $ttl_cutoff
+                          AND NOT EXISTS (SELECT 1 FROM spans s WHERE s.trace_id = t.trace_id AND s.created_at_ms >= $ttl_cutoff)
+                          AND NOT EXISTS (SELECT 1 FROM attempts a WHERE a.trace_id = t.trace_id AND a.created_at_ms >= $ttl_cutoff)
+                          AND NOT EXISTS (SELECT 1 FROM tool_calls tc WHERE tc.trace_id = t.trace_id AND tc.created_at_ms >= $ttl_cutoff)
+                        ORDER BY t.created_at_ms ASC, t.trace_id ASC
+                        LIMIT $batch_lim
+                        """.query_as<TraceIdRow>() catch {
+                        err => fail map_sql_error(err, "prune_telemetry ttl select expired traces")
+                    }
+                }
+                if candidate_rows.is_empty() {
+                    (0u64, 0u64, 0u64, 0u64)
+                } else {
+                    let locked_ids: Vec<str> = Vec.with_capacity<str>(candidate_rows.len())
+                    for row in candidate_rows {
+                        locked_ids.push(row.trace_id.clone())
+                    }
+                    // On PostgreSQL READ COMMITTED, re-verify after `FOR UPDATE` acquires the
+                    // parent trace row locks (and waits for any in-flight FK child inserts).
+                    let verified_ids: Vec<str> = if is_pg {
+                        let cand_pred = sql.in_list(sql.ident("trace_id"), locked_ids.view_of())
+                        let verified_rows = sql"""
+                            SELECT trace_id
+                            FROM traces
+                            WHERE $cand_pred
+                              AND created_at_ms < $ttl_cutoff
+                              AND NOT EXISTS (SELECT 1 FROM spans s WHERE s.trace_id = traces.trace_id AND s.created_at_ms >= $ttl_cutoff)
+                              AND NOT EXISTS (SELECT 1 FROM attempts a WHERE a.trace_id = traces.trace_id AND a.created_at_ms >= $ttl_cutoff)
+                              AND NOT EXISTS (SELECT 1 FROM tool_calls tc WHERE tc.trace_id = traces.trace_id AND tc.created_at_ms >= $ttl_cutoff)
+                            """.query_as<TraceIdRow>() catch {
+                            err => fail map_sql_error(err, "prune_telemetry ttl verify locked traces")
+                        }
+                        let out: Vec<str> = Vec.with_capacity<str>(verified_rows.len())
+                        for row in verified_rows {
+                            out.push(row.trace_id.clone())
+                        }
+                        out
+                    } else {
+                        move locked_ids
+                    }
+                    if verified_ids.is_empty() {
+                        (0u64, 0u64, 0u64, 0u64)
+                    } else {
+                        let pred = sql.in_list(sql.ident("trace_id"), verified_ids.view_of())
+                        let d_tc = sql"DELETE FROM tool_calls WHERE $pred".exec() catch {
+                            err => fail map_sql_error(err, "prune_telemetry ttl tool_calls")
+                        }
+                        let d_att = sql"DELETE FROM attempts WHERE $pred".exec() catch {
+                            err => fail map_sql_error(err, "prune_telemetry ttl attempts")
+                        }
+                        let d_sp = sql"DELETE FROM spans WHERE $pred".exec() catch {
+                            err => fail map_sql_error(err, "prune_telemetry ttl spans")
+                        }
+                        let d_tr = sql"DELETE FROM traces WHERE $pred".exec() catch {
+                            err => fail map_sql_error(err, "prune_telemetry ttl traces")
+                        }
+                        (
+                            req_i64_to_u64(d_tc, "d_tc")?,
+                            req_i64_to_u64(d_att, "d_att")?,
+                            req_i64_to_u64(d_sp, "d_sp")?,
+                            req_i64_to_u64(d_tr, "d_tr")?,
+                        )
+                    }
+                }
             }
-            let d_att = sql"""
-                DELETE FROM attempts
-                WHERE created_at_ms < $ttl_cutoff
-                   OR trace_id IN (SELECT trace_id FROM traces WHERE created_at_ms < $ttl_cutoff)
-                """.exec() catch {
-                err => fail map_sql_error(err, "prune_telemetry ttl attempts")
+            tx.commit()?
+            tool_calls_deleted_ttl += tc_del
+            attempts_deleted_ttl += att_del
+            spans_deleted_ttl += sp_del
+            traces_deleted_ttl += tr_del
+            if tr_del == 0u64 {
+                break
             }
-            let d_sp = sql"""
-                DELETE FROM spans
-                WHERE created_at_ms < $ttl_cutoff
-                   OR trace_id IN (SELECT trace_id FROM traces WHERE created_at_ms < $ttl_cutoff)
-                """.exec() catch {
-                err => fail map_sql_error(err, "prune_telemetry ttl spans")
-            }
-            let d_tr = sql"""
-                DELETE FROM traces
-                WHERE created_at_ms < $ttl_cutoff
-                """.exec() catch {
-                err => fail map_sql_error(err, "prune_telemetry ttl traces")
-            }
-            (
-                req_i64_to_u64(d_tc, "d_tc")?,
-                req_i64_to_u64(d_att, "d_att")?,
-                req_i64_to_u64(d_sp, "d_sp")?,
-                req_i64_to_u64(d_tr, "d_tr")?,
-            )
         }
-        tx.commit()?
-        tool_calls_deleted_ttl = tc_del
-        attempts_deleted_ttl = att_del
-        spans_deleted_ttl = sp_del
-        traces_deleted_ttl = tr_del
     }
 
     // 2. Scrub raw request/response payloads past `payload_ttl_days`, preserving metadata & rollups.
