@@ -28,6 +28,14 @@ pub struct ChoiceScan {
     pub tool_calls: Vec<ToolCallSummary> = []
 }
 
+/// Error details extracted from a top-level non-null `"error"` envelope on the OpenAI passthrough hot path.
+@derive(Eq, Show)
+pub struct OpenAiScanError {
+    pub message: str
+    pub error_type: Option<str> = .None
+    pub code: Option<str> = .None
+}
+
 /// Lightweight telemetry and accounting extracted from an OpenAI response or SSE stream
 /// without building a full JSON AST.
 /// Top-level `finish_reason` and `tool_calls` reflect choice index 0; `choices` holds all choices.
@@ -39,6 +47,7 @@ pub struct OpenAiResponseScan {
     pub usage: Option<gw.core.TokenUsage> = .None
     pub tool_calls: Vec<ToolCallSummary> = []
     pub choices: Vec<ChoiceScan> = []
+    pub error: Option<OpenAiScanError> = .None
 }
 
 priv fn scan_pull_err(err: std.json.Bad, is_request: bool) -> gw.core.GatewayError {
@@ -395,6 +404,46 @@ priv fn pull_scan_choice_message_or_delta(
     }
 }
 
+priv fn pull_scan_error(mut p: std.json.Pull) -> Option<OpenAiScanError> fails { std.json.Bad } {
+    match p.peek_kind()? {
+        .Null => {
+            p.read_null()?
+            .None
+        }
+        .Str => {
+            let msg = p.read_str()?
+            let resolved = if msg.is_empty() { "upstream OpenAI error" } else { msg }
+            .Some(OpenAiScanError { message: resolved })
+        }
+        .Object => {
+            p.enter_object()?
+            let message = ""
+            let error_type: Option<str> = .None
+            let code: Option<str> = .None
+            while true {
+                let .Some(k) = p.next_field_key()? else { break }
+                if std.json.key_eq(k, "message") {
+                    if pull_read_opt_str(mut p)? is .Some(s) {
+                        message = s
+                    }
+                } else if std.json.key_eq(k, "type") {
+                    error_type = pull_read_opt_str(mut p)?
+                } else if std.json.key_eq(k, "code") {
+                    code = pull_read_opt_str(mut p)?
+                } else {
+                    p.skip_value()?
+                }
+            }
+            let resolved = if message.is_empty() { "upstream OpenAI error" } else { message }
+            .Some(OpenAiScanError { message: resolved, error_type, code })
+        }
+        _ => {
+            p.skip_value()?
+            .Some(OpenAiScanError { message: "upstream OpenAI error" })
+        }
+    }
+}
+
 priv fn pull_scan_response_into(body: [u8], mut out: OpenAiResponseScan) fails { gw.core.GatewayError } {
     let p = std.json.Pull.new(body)
     p.enter_object() catch {
@@ -420,6 +469,14 @@ priv fn pull_scan_response_into(body: [u8], mut out: OpenAiResponseScan) fails {
             }
             if v is .Some(s) && !s.is_empty() {
                 out.model = .Some(s)
+            }
+        } else if std.json.key_eq(key, "error") {
+            let e = pull_scan_error(mut p) catch {
+                bad => fail scan_pull_err(bad, false)
+            }
+            if e is .Some(err) {
+                out.error = .Some(err)
+                out.finish_reason = .Some(.Error)
             }
         } else if std.json.key_eq(key, "usage") {
             let u = pull_scan_usage(mut p) catch {
@@ -581,6 +638,16 @@ pub fn OpenAiSsePassthroughScanner.snapshot(s: OpenAiSsePassthroughScanner) -> O
     s.state.clone()
 }
 
+/// Returns true if an upstream non-null `"error"` envelope was observed on the SSE stream.
+pub fn OpenAiSsePassthroughScanner.has_error(s: OpenAiSsePassthroughScanner) -> bool {
+    s.state.error is .Some(_)
+}
+
+/// Returns the extracted upstream `"error"` envelope details, if one was observed.
+pub fn OpenAiSsePassthroughScanner.error(s: OpenAiSsePassthroughScanner) -> Option<OpenAiScanError> {
+    s.state.error.clone()
+}
+
 /// Feeds an arbitrary chunk of upstream OpenAI SSE bytes and returns the number of JSON frames scanned.
 pub fn OpenAiSsePassthroughScanner.feed(
     mut s: OpenAiSsePassthroughScanner,
@@ -607,12 +674,25 @@ pub fn OpenAiSsePassthroughScanner.feed(
 }
 
 /// Flushes EOF on the passthrough SSE stream and returns the final extracted `OpenAiResponseScan`.
-/// Fails explicitly if the SSE stream ended with a truncated frame or without completion.
+/// Fails explicitly if the SSE stream returned an upstream error envelope, ended with a truncated
+/// frame, or terminated without completion.
 pub fn OpenAiSsePassthroughScanner.finish(
     mut s: OpenAiSsePassthroughScanner,
 ) -> OpenAiResponseScan fails { gw.core.GatewayError } {
     s.framer.finish() catch {
         err => fail err.to_gateway_error("openai")
+    }
+    if s.state.error is .Some(err) {
+        let detail = match err.code {
+            .Some(c) => "[$c] ${err.message}"
+            .None => err.message.clone()
+        }
+        fail gw.core.GatewayError.UpstreamError {
+            provider: "openai",
+            status: 502u16,
+            message: "OpenAI SSE stream returned error: $detail",
+            retryable: false,
+        }
     }
     if !s.done_seen && s.state.finish_reason is .None {
         fail gw.core.GatewayError.UpstreamError {
