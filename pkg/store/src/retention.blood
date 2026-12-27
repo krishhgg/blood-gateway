@@ -74,9 +74,49 @@ priv struct TraceIdRow {
 }
 
 @derive(sql.Row)
+priv struct TraceCandidateRow {
+    priv trace_id: str
+    priv created_at_ms: i64
+}
+
+@derive(sql.Row)
 priv struct TraceFootprintRow {
     priv trace_id: str
+    priv created_at_ms: i64
     priv est_bytes: i64
+}
+
+/// Internal test action for verifying retention loop continuation when a candidate becomes
+/// ineligible between candidate selection and post-lock verification / batch deletion.
+priv enum RetentionTestAction {
+    None
+    RescueTtlCandidateWithSpan {
+        target_trace_id: str
+        span: gw.core.SpanRecord
+        span_created_at_ms: i64
+    }
+    ConcurrentlyDeleteSizeCapCandidate {
+        target_trace_id: str
+    }
+}
+
+priv fn trace_keyset_after(cursor: Option<(i64, str)>) -> sql.Query {
+    match cursor {
+        .Some((ts, id)) => {
+            let ts_eq = ts
+            sql"(t.created_at_ms > $ts OR (t.created_at_ms = $ts_eq AND t.trace_id > $id))"
+        }
+        .None => sql.frag("1 = 1")
+    }
+}
+
+priv fn vec_contains_str(items: [str], needle: str) -> bool {
+    for i in 0u64..items.len() {
+        if items[i] == needle {
+            return true
+        }
+    }
+    false
 }
 
 /// Estimates the current telemetry payload + metadata UTF-8 byte footprint across `traces`,
@@ -178,6 +218,14 @@ pub fn prune_telemetry(
     now_ms: i64,
     policy: RetentionPolicy,
 ) -> PruneReport needs { sql.Db } fails { Error } {
+    prune_telemetry_with_action(now_ms, policy, .None)?
+}
+
+priv fn prune_telemetry_with_action(
+    now_ms: i64,
+    policy: RetentionPolicy,
+    action: RetentionTestAction,
+) -> PruneReport needs { sql.Db } fails { Error } {
     policy.validate()?
 
     let bytes_before = estimate_telemetry_bytes()?
@@ -191,52 +239,83 @@ pub fn prune_telemetry(
     //    `telemetry_ttl_days` (preserving `usage_rollups`). A trace is eligible for TTL deletion
     //    only when the trace AND every child span, attempt, and tool call are strictly older than
     //    `ttl_cutoff`, so a surviving trace or tool call never loses its parent span.
+    //
+    //    Uses a monotonic `(created_at_ms, trace_id)` keyset cursor so:
+    //    - Empty candidate selection terminates the loop cleanly.
+    //    - Empty post-lock verification (e.g., a concurrent writer committed a fresh child for a
+    //      locked candidate on PostgreSQL READ COMMITTED) advances past the rescued candidate and
+    //      continues deleting remaining eligible expired traces without early exit or spinning.
     if policy.telemetry_ttl_days > 0u64 {
         let ttl_cutoff = cutoff_ms(now_ms, policy.telemetry_ttl_days)
         let batch_lim = req_u64_to_i64(policy.prune_batch_size, "prune_batch_size")?
         let is_pg = sql.Db.dialect() == .Postgres
+        let ttl_cursor: Option<(i64, str)> = .None
+        let ttl_action_fired: bool = false
         while true {
+            let cursor_pred = trace_keyset_after(ttl_cursor)
             let tx = begin_write_tx("prune_telemetry_ttl")?
             defer WriteTx.finish(move tx)
-            let (tc_del, att_del, sp_del, tr_del) = provide { sql.InTx(tx.id()) } {
+            let (next_cursor, tc_del, att_del, sp_del, tr_del, fired_now) = provide { sql.InTx(tx.id()) } {
                 let candidate_rows = if is_pg {
                     sql"""
-                        SELECT t.trace_id
+                        SELECT t.trace_id, t.created_at_ms
                         FROM traces t
                         WHERE t.created_at_ms < $ttl_cutoff
+                          AND $cursor_pred
                           AND NOT EXISTS (SELECT 1 FROM spans s WHERE s.trace_id = t.trace_id AND s.created_at_ms >= $ttl_cutoff)
                           AND NOT EXISTS (SELECT 1 FROM attempts a WHERE a.trace_id = t.trace_id AND a.created_at_ms >= $ttl_cutoff)
                           AND NOT EXISTS (SELECT 1 FROM tool_calls tc WHERE tc.trace_id = t.trace_id AND tc.created_at_ms >= $ttl_cutoff)
                         ORDER BY t.created_at_ms ASC, t.trace_id ASC
                         LIMIT $batch_lim
                         FOR UPDATE
-                        """.query_as<TraceIdRow>() catch {
+                        """.query_as<TraceCandidateRow>() catch {
                         err => fail map_sql_error(err, "prune_telemetry ttl select expired traces")
                     }
                 } else {
                     sql"""
-                        SELECT t.trace_id
+                        SELECT t.trace_id, t.created_at_ms
                         FROM traces t
                         WHERE t.created_at_ms < $ttl_cutoff
+                          AND $cursor_pred
                           AND NOT EXISTS (SELECT 1 FROM spans s WHERE s.trace_id = t.trace_id AND s.created_at_ms >= $ttl_cutoff)
                           AND NOT EXISTS (SELECT 1 FROM attempts a WHERE a.trace_id = t.trace_id AND a.created_at_ms >= $ttl_cutoff)
                           AND NOT EXISTS (SELECT 1 FROM tool_calls tc WHERE tc.trace_id = t.trace_id AND tc.created_at_ms >= $ttl_cutoff)
                         ORDER BY t.created_at_ms ASC, t.trace_id ASC
                         LIMIT $batch_lim
-                        """.query_as<TraceIdRow>() catch {
+                        """.query_as<TraceCandidateRow>() catch {
                         err => fail map_sql_error(err, "prune_telemetry ttl select expired traces")
                     }
                 }
                 if candidate_rows.is_empty() {
-                    (0u64, 0u64, 0u64, 0u64)
+                    let no_cursor: Option<(i64, str)> = .None
+                    (no_cursor, 0u64, 0u64, 0u64, 0u64, false)
                 } else {
                     let locked_ids: Vec<str> = Vec.with_capacity<str>(candidate_rows.len())
+                    let last_ts: i64 = 0i64
+                    let last_id = ""
                     for row in candidate_rows {
                         locked_ids.push(row.trace_id.clone())
+                        last_ts = row.created_at_ms
+                        last_id = row.trace_id.clone()
                     }
-                    // On PostgreSQL READ COMMITTED, re-verify after `FOR UPDATE` acquires the
-                    // parent trace row locks (and waits for any in-flight FK child inserts).
-                    let verified_ids: Vec<str> = if is_pg {
+                    let advance_cursor: Option<(i64, str)> = .Some((last_ts, last_id))
+
+                    let did_fire: bool = false
+                    if !ttl_action_fired {
+                        if action is .RescueTtlCandidateWithSpan {
+                            target_trace_id,
+                            span,
+                            span_created_at_ms,
+                        } && vec_contains_str(locked_ids.view_of(), target_trace_id) {
+                            insert_span_body(span, span_created_at_ms)?
+                            did_fire = true
+                        }
+                    }
+
+                    // On PostgreSQL READ COMMITTED (or when a test hook mutates a candidate),
+                    // re-verify after locking the parent trace rows so any newly committed fresh
+                    // child rescues its trace cleanly.
+                    let verified_ids: Vec<str> = if is_pg || did_fire {
                         let cand_pred = sql.in_list(sql.ident("trace_id"), locked_ids.view_of())
                         let verified_rows = sql"""
                             SELECT trace_id
@@ -258,7 +337,7 @@ pub fn prune_telemetry(
                         move locked_ids
                     }
                     if verified_ids.is_empty() {
-                        (0u64, 0u64, 0u64, 0u64)
+                        (advance_cursor, 0u64, 0u64, 0u64, 0u64, did_fire)
                     } else {
                         let pred = sql.in_list(sql.ident("trace_id"), verified_ids.view_of())
                         let d_tc = sql"DELETE FROM tool_calls WHERE $pred".exec() catch {
@@ -274,21 +353,29 @@ pub fn prune_telemetry(
                             err => fail map_sql_error(err, "prune_telemetry ttl traces")
                         }
                         (
+                            advance_cursor,
                             req_i64_to_u64(d_tc, "d_tc")?,
                             req_i64_to_u64(d_att, "d_att")?,
                             req_i64_to_u64(d_sp, "d_sp")?,
                             req_i64_to_u64(d_tr, "d_tr")?,
+                            did_fire,
                         )
                     }
                 }
             }
             tx.commit()?
+            if fired_now {
+                ttl_action_fired = true
+            }
             tool_calls_deleted_ttl += tc_del
             attempts_deleted_ttl += att_del
             spans_deleted_ttl += sp_del
             traces_deleted_ttl += tr_del
-            if tr_del == 0u64 {
-                break
+            match next_cursor {
+                .Some(c) => {
+                    ttl_cursor = .Some(c)
+                }
+                .None => break
             }
         }
     }
@@ -350,17 +437,23 @@ pub fn prune_telemetry(
 
     // 3. Enforce size cap (`max_telemetry_mb` / `max_telemetry_bytes`) via oldest-first pruning.
     // Selects only enough oldest traces per batch to cover `current_bytes - cap_bytes`, avoiding
-    // unnecessary batch overshoot when `prune_batch_size` exceeds the excess footprint.
+    // unnecessary batch overshoot when `prune_batch_size` exceeds the excess footprint, and uses a
+    // monotonic `(created_at_ms, trace_id)` keyset cursor so concurrent deletions of a candidate
+    // batch (`removed == 0`) continue to remaining eligible traces instead of exiting early.
     let traces_deleted_size_cap: u64 = 0u64
     let cap_bytes = policy.effective_max_bytes()
     let current_bytes = estimate_telemetry_bytes()?
     if cap_bytes > 0u64 && current_bytes > cap_bytes {
         let batch_lim = req_u64_to_i64(policy.prune_batch_size, "prune_batch_size")?
+        let size_cursor: Option<(i64, str)> = .None
+        let size_action_fired: bool = false
         while current_bytes > cap_bytes {
             let excess_bytes = current_bytes - cap_bytes
+            let size_cursor_pred = trace_keyset_after(size_cursor)
             let oldest = sql"""
                 SELECT
                     t.trace_id,
+                    t.created_at_ms,
                     (
                         256
                         + OCTET_LENGTH(t.trace_id)
@@ -388,6 +481,7 @@ pub fn prune_telemetry(
                         ), 0)
                     ) AS est_bytes
                 FROM traces t
+                WHERE $size_cursor_pred
                 ORDER BY t.created_at_ms ASC, t.trace_id ASC
                 LIMIT $batch_lim
                 """.query_as<TraceFootprintRow>() catch {
@@ -398,19 +492,29 @@ pub fn prune_telemetry(
             }
             let ids: Vec<str> = Vec.with_capacity<str>(oldest.len())
             let planned_reclaim: u64 = 0u64
+            let last_ts: i64 = 0i64
+            let last_id = ""
             for row in oldest {
                 ids.push(row.trace_id.clone())
+                last_ts = row.created_at_ms
+                last_id = row.trace_id.clone()
                 let row_bytes = if row.est_bytes > 0i64 { row.est_bytes.to_u64() } else { 0u64 }
                 planned_reclaim = std.u64.saturating_add(planned_reclaim, row_bytes)
                 if planned_reclaim >= excess_bytes {
                     break
                 }
             }
+            size_cursor = .Some((last_ts, last_id))
+            if !size_action_fired {
+                if action is .ConcurrentlyDeleteSizeCapCandidate { target_trace_id }
+                    && vec_contains_str(ids.view_of(), target_trace_id)
+                {
+                    let _ = delete_trace_ids_batch([target_trace_id.clone()])?
+                    size_action_fired = true
+                }
+            }
             let removed = delete_trace_ids_batch(ids.view_of())?
             traces_deleted_size_cap += removed
-            if removed == 0u64 {
-                break
-            }
             current_bytes = estimate_telemetry_bytes()?
         }
     }
