@@ -99,14 +99,23 @@ test "OpenAI chat completions multimodal, tools, structured outputs, and metadat
     assert roundtrip.metadata == req.metadata
 }
 
-test "OpenAI legacy /v1/completions and /v1/models round-trip" {
+test "OpenAI legacy /v1/completions single-prompt vs batch rejection and /v1/models round-trip" {
     let comp_req = decode_openai_completion_request(
-        r#"{"model":"gpt-3.5-turbo-instruct","prompt":["Part 1","Part 2"],"max_tokens":64,"stop":"<STOP>"}"#,
+        r#"{"model":"gpt-3.5-turbo-instruct","prompt":["Only prompt"],"max_tokens":64,"stop":"<STOP>"}"#,
     )?
     assert comp_req.model == "gpt-3.5-turbo-instruct"
-    assert comp_req.messages == [gw.core.CanonicalMessage.text(.User, "Part 1\nPart 2")]
+    assert comp_req.messages == [gw.core.CanonicalMessage.text(.User, "Only prompt")]
     assert comp_req.max_output_tokens == .Some(64u64)
     assert comp_req.stop == ["<STOP>"]
+
+    // Multi-element batch prompt arrays must fail explicitly instead of silently concatenating!
+    let batch_res = try decode_openai_completion_request(
+        r#"{"model":"gpt-3.5-turbo-instruct","prompt":["Part 1","Part 2"],"max_tokens":64}"#,
+    )
+    assert batch_res.err() == .Some(gw.core.GatewayError.UnsupportedFeature {
+        provider: "openai",
+        feature: "batch_completions_prompt_array",
+    })
 
     let canonical_resp = gw.core.CanonicalChatResponse {
         id: "cmpl-123",
@@ -371,4 +380,199 @@ test "OpenAI Chat SSE handles 1-byte UTF-8 splits, 6-chunk fragmented parallel t
     }
     let dec_400 = decode_openai_error("openai", 400u16, r#"{"error":{"message":"bad model"}}"#)
     assert !dec_400.is_retryable()
+}
+
+test "OpenAI usage normalization prevents double-counting reasoning and audio tokens across Chat and Responses" {
+    // Published OpenAI reasoning example: 75 input, 1186 output (1024 reasoning), 1261 total
+    let published_chat = r#"{
+        "id": "chatcmpl-reason",
+        "model": "o3-mini",
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": "42"}, "finish_reason": "stop"}],
+        "usage": {
+            "prompt_tokens": 75,
+            "completion_tokens": 1186,
+            "total_tokens": 1261,
+            "completion_tokens_details": {"reasoning_tokens": 1024}
+        }
+    }"#
+    let chat_resp = decode_openai_chat_response("openai", published_chat)?
+    assert chat_resp.usage.prompt_tokens == 75u64
+    assert chat_resp.usage.completion_tokens == 162u64
+    assert chat_resp.usage.reasoning_tokens == 1_024u64
+    assert chat_resp.usage.total_tokens()? == 1_261u64
+
+    // Re-encoding reconstructs OpenAI's inclusive wire counts (1186 completion, 1261 total, 1024 reasoning)
+    let reencoded_chat = encode_openai_chat_response(chat_resp, 1_700_000_000u64)
+    let chat_doc = std.json.Doc.parse(reencoded_chat)?
+    let cu = chat_doc.root().get("usage")
+    assert cu is .Some(u)
+        && u.get("prompt_tokens") is .Some(pt) && pt.as_u64() == .Some(75u64)
+        && u.get("completion_tokens") is .Some(ct) && ct.as_u64() == .Some(1_186u64)
+        && u.get("total_tokens") is .Some(tt) && tt.as_u64() == .Some(1_261u64)
+        && u.get("completion_tokens_details") is .Some(cd)
+        && cd.get("reasoning_tokens") is .Some(rt) && rt.as_u64() == .Some(1_024u64)
+    assert decode_openai_chat_response("openai", reencoded_chat)?.usage == chat_resp.usage
+
+    // Responses API usage round-trip preserves inclusive output_tokens (1186) and reasoning_tokens (1024)
+    let reencoded_responses = encode_openai_responses_response(chat_resp, 1_700_000_000u64)
+    let resp_doc = std.json.Doc.parse(reencoded_responses)?
+    assert resp_doc.root().get("usage") is .Some(ru)
+        && ru.get("input_tokens") is .Some(it) && it.as_u64() == .Some(75u64)
+        && ru.get("output_tokens") is .Some(ot) && ot.as_u64() == .Some(1_186u64)
+        && ru.get("total_tokens") is .Some(tt) && tt.as_u64() == .Some(1_261u64)
+    assert decode_openai_responses_response("openai", reencoded_responses)?.usage == chat_resp.usage
+
+    // Audio input + audio output + reasoning + cached tokens normalize without double counting
+    let audio_chat = r#"{
+        "id": "chatcmpl-audio",
+        "model": "gpt-4o-audio-preview",
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+        "usage": {
+            "prompt_tokens": 150,
+            "completion_tokens": 200,
+            "total_tokens": 350,
+            "prompt_tokens_details": {"cached_tokens": 40, "audio_tokens": 50},
+            "completion_tokens_details": {"reasoning_tokens": 80, "audio_tokens": 30}
+        }
+    }"#
+    let aresp = decode_openai_chat_response("openai", audio_chat)?
+    assert aresp.usage == gw.core.TokenUsage {
+        prompt_tokens: 100u64,
+        completion_tokens: 90u64,
+        cached_prompt_tokens: 40u64,
+        reasoning_tokens: 80u64,
+        audio_input_tokens: 50u64,
+        audio_output_tokens: 30u64,
+    }
+    assert aresp.usage.total_tokens()? == 350u64
+    let a_wire = encode_openai_chat_response(aresp, 1_700_000_000u64)
+    let a_doc = std.json.Doc.parse(a_wire)?
+    assert a_doc.root().get("usage") is .Some(au)
+        && au.get("prompt_tokens") is .Some(pt) && pt.as_u64() == .Some(150u64)
+        && au.get("completion_tokens") is .Some(ct) && ct.as_u64() == .Some(200u64)
+        && au.get("total_tokens") is .Some(tt) && tt.as_u64() == .Some(350u64)
+}
+
+test "OpenAI Responses SSE emits full SDK-compatible event lifecycle and accumulated response.output" {
+    let enc = OpenAiResponsesSseEncoder.new(1_700_000_555u64)
+    let wire = std.bytes.Bytes.new()
+    wire.push_str(enc.encode_event(.ResponseStart { id: "resp_sdk1", model: "o4-mini" }))
+    wire.push_str(enc.encode_event(.ReasoningDelta { text: "Plan " }))
+    wire.push_str(enc.encode_event(.ReasoningDelta { text: "step." }))
+    wire.push_str(enc.encode_event(.TextDelta { text: "Hello " }))
+    wire.push_str(enc.encode_event(.TextDelta { text: "world!" }))
+    wire.push_str(enc.encode_event(.ToolCallStart { index: 0u32, id: "call_sdk1", name: "lookup" }))
+    wire.push_str(enc.encode_event(.ToolCallArgsDelta { index: 0u32, arguments_delta: "{\"id\":" }))
+    wire.push_str(enc.encode_event(.ToolCallArgsDelta { index: 0u32, arguments_delta: "1}" }))
+    wire.push_str(enc.encode_event(.ResponseDone {
+        finish_reason: .ToolCalls,
+        usage: .Some(gw.core.TokenUsage {
+            prompt_tokens: 75u64,
+            completion_tokens: 162u64,
+            reasoning_tokens: 1_024u64,
+        }),
+    }))
+
+    let framer = SseFramer.new()
+    let frames = framer.feed(wire.view_of())?
+    framer.finish()?
+
+    let types: Vec<str> = []
+    for f in frames {
+        let doc = std.json.Doc.parse(f.data)?
+        let t = match doc.root().get("type") {
+            .Some(v) => v.as_str() ?? ""
+            .None => ""
+        }
+        assert f.event == .Some(t.clone())
+        types.push(t)
+    }
+    let expected: Vec<str> = [
+        "response.created",
+        "response.in_progress",
+        "response.output_item.added",
+        "response.reasoning_summary_part.added",
+        "response.reasoning_summary_text.delta",
+        "response.reasoning_summary_text.delta",
+        "response.reasoning_summary_text.done",
+        "response.reasoning_summary_part.done",
+        "response.output_item.done",
+        "response.output_item.added",
+        "response.content_part.added",
+        "response.output_text.delta",
+        "response.output_text.delta",
+        "response.output_text.done",
+        "response.content_part.done",
+        "response.output_item.done",
+        "response.output_item.added",
+        "response.function_call_arguments.delta",
+        "response.function_call_arguments.delta",
+        "response.function_call_arguments.done",
+        "response.output_item.done",
+        "response.completed",
+    ]
+    assert types == expected
+
+    // Verify matching item_id/output_index/content_index on message events (indices 9..15)
+    let msg_added = std.json.Doc.parse(frames[9].data)?
+    let msg_item_id = match msg_added.root().get("item") {
+        .Some(it) => match it.get("id") {
+            .Some(v) => v.as_str() ?? ""
+            .None => ""
+        }
+        .None => ""
+    }
+    assert !msg_item_id.is_empty()
+    let msg_delta = std.json.Doc.parse(frames[11].data)?
+    assert msg_delta.root().get("item_id") is .Some(v) && v.as_str() == .Some(msg_item_id.clone())
+    assert msg_delta.root().get("output_index") is .Some(v) && v.as_u64() == .Some(1u64)
+    assert msg_delta.root().get("content_index") is .Some(v) && v.as_u64() == .Some(0u64)
+
+    // Verify response.completed carries all 3 accumulated output items AND inclusive usage (1186 output)
+    let completed = std.json.Doc.parse(frames[frames.len() - 1u64].data)?
+    let .Some(resp_obj) = completed.root().get("response") else { assert false; return }
+    assert resp_obj.get("output") is .Some(out_arr) && out_arr.len() == 3u64
+        && out_arr.at(0u64) is .Some(o0) && o0.get("type") is .Some(t0) && t0.as_str() == .Some("reasoning")
+        && out_arr.at(1u64) is .Some(o1) && o1.get("type") is .Some(t1) && t1.as_str() == .Some("message")
+        && out_arr.at(2u64) is .Some(o2) && o2.get("type") is .Some(t2) && t2.as_str() == .Some("function_call")
+        && o2.get("arguments") is .Some(a2) && a2.as_str() == .Some("{\"id\":1}")
+    assert resp_obj.get("usage") is .Some(u)
+        && u.get("input_tokens") is .Some(it) && it.as_u64() == .Some(75u64)
+        && u.get("output_tokens") is .Some(ot) && ot.as_u64() == .Some(1_186u64)
+        && u.get("total_tokens") is .Some(tt) && tt.as_u64() == .Some(1_261u64)
+}
+
+test "OpenAI Chat and Responses preserve non-tool text and images in mixed ToolResult messages" {
+    let mixed_req = gw.core.CanonicalChatRequest {
+        model: "gpt-4o",
+        messages: [
+            gw.core.CanonicalMessage {
+                role: .User,
+                content: [
+                    .ToolResult { tool_call_id: "call_mix_1", content: "{\"ok\":true}", is_error: false },
+                    .Text { text: "Now describe this screenshot" },
+                    .ImageUrl { url: "https://example.invalid/shot.png", detail: .High },
+                ],
+            },
+        ],
+    }
+
+    // OpenAI Chat Completions must emit role="tool" AND follow-up role="user" with text + image_url
+    let chat_wire = encode_openai_chat_request(mixed_req)?
+    let chat_doc = std.json.Doc.parse(chat_wire)?
+    let .Some(msgs) = chat_doc.root().get("messages") else { assert false; return }
+    assert msgs.len() == 2u64
+    assert msgs.at(0u64) is .Some(m0) && m0.get("role") is .Some(r0) && r0.as_str() == .Some("tool")
+        && m0.get("tool_call_id") is .Some(id0) && id0.as_str() == .Some("call_mix_1")
+    assert msgs.at(1u64) is .Some(m1) && m1.get("role") is .Some(r1) && r1.as_str() == .Some("user")
+        && m1.get("content") is .Some(c1) && c1.is_array() && c1.len() == 2u64
+
+    // OpenAI Responses API must emit function_call_output AND follow-up message item with input_text + input_image
+    let resp_wire = encode_openai_responses_request(mixed_req)?
+    let resp_doc = std.json.Doc.parse(resp_wire)?
+    let .Some(inp) = resp_doc.root().get("input") else { assert false; return }
+    assert inp.len() == 2u64
+    assert inp.at(0u64) is .Some(i0) && i0.get("type") is .Some(t0) && t0.as_str() == .Some("function_call_output")
+    assert inp.at(1u64) is .Some(i1) && i1.get("type") is .Some(t1) && t1.as_str() == .Some("message")
+        && i1.get("content") is .Some(c1) && c1.is_array() && c1.len() == 2u64
 }

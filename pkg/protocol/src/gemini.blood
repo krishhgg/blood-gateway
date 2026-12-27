@@ -90,9 +90,15 @@ priv fn decode_gemini_usage_node(node: std.json.DocNode) -> gw.core.TokenUsage {
     if !node.is_object() {
         return usage
     }
-    if node.get("promptTokenCount") is .Some(v) && v.as_u64() is .Some(n) {
-        usage.prompt_tokens = n
+    let base_prompt: u64 = match node.get("promptTokenCount") {
+        .Some(v) => v.as_u64() ?? 0u64
+        .None => 0u64
     }
+    let tool_use_prompt: u64 = match node.get("toolUsePromptTokenCount") {
+        .Some(v) => v.as_u64() ?? 0u64
+        .None => 0u64
+    }
+    usage.prompt_tokens = base_prompt.saturating_add(tool_use_prompt)
     if node.get("candidatesTokenCount") is .Some(v) && v.as_u64() is .Some(n) {
         usage.completion_tokens = n
     }
@@ -106,6 +112,29 @@ priv fn decode_gemini_usage_node(node: std.json.DocNode) -> gw.core.TokenUsage {
         usage.cached_prompt_tokens = usage.prompt_tokens
     }
     usage
+}
+
+priv fn write_gemini_tool_call_part(
+    mut w: std.json.Writer,
+    id: str,
+    name: str,
+    arguments_json: str,
+    thought_signature: Option<str>,
+) fails { gw.core.GatewayError } {
+    let args = if arguments_json.trim().is_empty() { "{}" } else { arguments_json.clone() }
+    w.begin_object()
+    w.key("functionCall")
+    w.begin_object()
+    if !id.is_empty() {
+        w.field_str("id", id)
+    }
+    w.field_str("name", name)
+    write_validated_raw_field(mut w, "args", args, "contents.functionCall.args")?
+    w.end_object()
+    if thought_signature is .Some(sig) && !sig.is_empty() {
+        w.field_str("thoughtSignature", sig)
+    }
+    w.end_object()
 }
 
 priv fn write_gemini_part(
@@ -175,15 +204,8 @@ priv fn write_gemini_part(
             }
             w.end_object()
         }
-        .ToolCall { name, arguments_json, .. } => {
-            let args = if arguments_json.trim().is_empty() { "{}" } else { arguments_json.clone() }
-            w.begin_object()
-            w.key("functionCall")
-            w.begin_object()
-            w.field_str("name", name)
-            write_validated_raw_field(mut w, "args", args, "contents.functionCall.args")?
-            w.end_object()
-            w.end_object()
+        .ToolCall { id, name, arguments_json } => {
+            write_gemini_tool_call_part(mut w, id, name, arguments_json, .None)?
         }
         .ToolResult { tool_call_id, content, is_error } => {
             let fn_name: view str = match tool_id_to_name.get_view(tool_call_id) {
@@ -193,6 +215,9 @@ priv fn write_gemini_part(
             w.begin_object()
             w.key("functionResponse")
             w.begin_object()
+            if !tool_call_id.is_empty() {
+                w.field_str("id", tool_call_id)
+            }
             w.field_str("name", fn_name)
             // If tool content is already a valid JSON object, embed it directly; otherwise wrap in {"result": ...}.
             let trimmed = content.trim()
@@ -211,6 +236,29 @@ priv fn write_gemini_part(
             w.end_object()
             w.end_object()
         }
+    }
+}
+
+priv fn write_gemini_parts(
+    mut w: std.json.Writer,
+    parts: Vec<gw.core.ContentPart>,
+    tool_id_to_name: Map<str, str>,
+) fails { gw.core.GatewayError } {
+    let i: u64 = 0u64
+    while i < parts.len() {
+        // Re-attach thoughtSignature carriers (`Reasoning { text: "", signature: .Some(sig) }`)
+        // directly onto the immediately following `functionCall` part.
+        if i + 1u64 < parts.len() {
+            if parts[i] is .Reasoning { text, signature: .Some(sig) } && text.is_empty() {
+                if parts[i + 1u64] is .ToolCall { id, name, arguments_json } {
+                    write_gemini_tool_call_part(mut w, id, name, arguments_json, .Some(sig.clone()))?
+                    i += 2u64
+                    continue
+                }
+            }
+        }
+        write_gemini_part(mut w, parts[i], tool_id_to_name)?
+        i += 1u64
     }
 }
 
@@ -293,9 +341,7 @@ pub fn encode_gemini_request(
         w.field_str("role", turn.role)
         w.key("parts")
         w.begin_array()
-        for part in turn.parts {
-            write_gemini_part(mut w, part, tool_id_to_name)?
-        }
+        write_gemini_parts(mut w, turn.parts, tool_id_to_name)?
         w.end_array()
         w.end_object()
     }
@@ -397,33 +443,93 @@ pub fn encode_gemini_request(
     w.finish()
 }
 
-priv fn decode_gemini_part_node(
+priv fn gemini_queue_call_id(mut pending: Map<str, Vec<str>>, name: str, id: str) {
+    let queue: Vec<str> = pending.remove(name) ?? []
+    queue.push(id.clone())
+    pending.insert(name.clone(), move queue)
+}
+
+priv fn gemini_consume_explicit_call_id(mut pending: Map<str, Vec<str>>, name: str, id: str) {
+    let .Some(queue) = pending.remove(name) else { return }
+    let kept: Vec<str> = []
+    let consumed = false
+    for item in move queue {
+        if !consumed && item == id {
+            consumed = true
+        } else {
+            kept.push(move item)
+        }
+    }
+    if !kept.is_empty() {
+        pending.insert(name.clone(), move kept)
+    }
+}
+
+priv fn gemini_pop_fifo_call_id(mut pending: Map<str, Vec<str>>, name: str) -> Option<str> {
+    let .Some(queue) = pending.remove(name) else { return .None }
+    let first: Option<str> = (try queue.remove(0u64)).ok()
+    if !queue.is_empty() {
+        pending.insert(name.clone(), move queue)
+    }
+    first
+}
+
+priv fn decode_gemini_part_into(
     part: std.json.DocNode,
     mut tool_seq: u32,
-) -> Option<gw.core.ContentPart> {
+    mut pending_ids: Map<str, Vec<str>>,
+    mut out: Vec<gw.core.ContentPart>,
+) {
     if !part.is_object() {
-        return .None
+        return
     }
     if part.get("functionCall") is .Some(fc) && fc.is_object() {
         let name = match fc.get("name") {
             .Some(v) => v.as_str() ?? ""
             .None => ""
         }
-        let id = match fc.get("id") {
-            .Some(v) => v.as_str() ?? "call_gemini_$tool_seq"
-            .None => "call_gemini_$tool_seq"
+        let explicit_id: Option<str> = match fc.get("id") {
+            .Some(v) => match v.as_str() {
+                .Some(s) => if !s.is_empty() { .Some(s) } else { .None }
+                .None => .None
+            }
+            .None => .None
+        }
+        let id = match explicit_id {
+            .Some(eid) => eid
+            .None => "call_${name}_$tool_seq"
         }
         let args = match fc.get("args") {
             .Some(v) => doc_node_raw_str(v)
             .None => "{}"
         }
         tool_seq += 1u32
-        return .Some(.ToolCall { id, name, arguments_json: args })
+        gemini_queue_call_id(mut pending_ids, name, id)
+        // Preserve thoughtSignature attached to a Gemini functionCall part via adjacent carrier.
+        if part.get("thoughtSignature") is .Some(sv) && sv.as_str() is .Some(sig) && !sig.is_empty() {
+            out.push(.Reasoning { text: "", signature: .Some(sig) })
+        }
+        out.push(.ToolCall { id, name, arguments_json: args })
+        return
     }
     if part.get("functionResponse") is .Some(fr) && fr.is_object() {
         let name = match fr.get("name") {
             .Some(v) => v.as_str() ?? ""
             .None => ""
+        }
+        let explicit_id: Option<str> = match fr.get("id") {
+            .Some(v) => match v.as_str() {
+                .Some(s) => if !s.is_empty() { .Some(s) } else { .None }
+                .None => .None
+            }
+            .None => .None
+        }
+        let tool_call_id = match explicit_id {
+            .Some(eid) => {
+                gemini_consume_explicit_call_id(mut pending_ids, name, eid)
+                eid
+            }
+            .None => gemini_pop_fifo_call_id(mut pending_ids, name) ?? name
         }
         let content = match fr.get("response") {
             .Some(r) => {
@@ -442,7 +548,8 @@ priv fn decode_gemini_part_node(
             }
             .None => false
         }
-        return .Some(.ToolResult { tool_call_id: name, content, is_error })
+        out.push(.ToolResult { tool_call_id, content, is_error })
+        return
     }
     if part.get("inlineData") is .Some(inl) && inl.is_object() {
         let mime = match inl.get("mimeType") {
@@ -454,7 +561,8 @@ priv fn decode_gemini_part_node(
             .None => ""
         }
         if mime.starts_with("image/") {
-            return .Some(.ImageBase64 { media_type: mime, data })
+            out.push(.ImageBase64 { media_type: mime, data })
+            return
         } else if mime.starts_with("audio/") {
             let fmt = if mime == "audio/mpeg" {
                 "mp3"
@@ -463,16 +571,19 @@ priv fn decode_gemini_part_node(
             } else {
                 "wav"
             }
-            return .Some(.AudioBase64 { format: fmt, data })
+            out.push(.AudioBase64 { format: fmt, data })
+            return
         }
-        return .Some(.DocumentBase64 { media_type: mime, data, filename: .None })
+        out.push(.DocumentBase64 { media_type: mime, data, filename: .None })
+        return
     }
     if part.get("fileData") is .Some(fd) && fd.is_object() {
         let url = match fd.get("fileUri") {
             .Some(v) => v.as_str() ?? ""
             .None => ""
         }
-        return .Some(.ImageUrl { url, detail: .Auto })
+        out.push(.ImageUrl { url, detail: .Auto })
+        return
     }
     if part.get("text") is .Some(tv) && tv.as_str() is .Some(text) {
         let is_thought = match part.get("thought") {
@@ -484,11 +595,12 @@ priv fn decode_gemini_part_node(
                 .Some(s) => s.as_str()
                 .None => .None
             }
-            return .Some(.Reasoning { text, signature: sig })
+            out.push(.Reasoning { text, signature: sig })
+            return
         }
-        return .Some(.Text { text })
+        out.push(.Text { text })
+        return
     }
-    .None
 }
 
 /// Decodes a Google Generative Language `generateContent` request JSON into `CanonicalChatRequest`.
@@ -530,6 +642,7 @@ pub fn decode_gemini_request(
     }
 
     let tool_seq: u32 = 0u32
+    let pending_ids: Map<str, Vec<str>> = Map.new()
     let cit = contents.elems()
     while true {
         let .Some(citem) = cit.next(contents) else { break }
@@ -539,20 +652,20 @@ pub fn decode_gemini_request(
         }
         let base_role: gw.core.MessageRole = if role_str == "model" { .Assistant } else { .User }
         let parts: Vec<gw.core.ContentPart> = []
-        let all_tool_results = true
         if citem.get("parts") is .Some(parr) && parr.is_array() {
             let pit = parr.elems()
             while true {
                 let .Some(pnode) = pit.next(parr) else { break }
-                if decode_gemini_part_node(pnode, mut tool_seq) is .Some(part) {
-                    if !(part is .ToolResult { .. }) {
-                        all_tool_results = false
-                    }
-                    parts.push(part)
-                }
+                decode_gemini_part_into(pnode, mut tool_seq, mut pending_ids, mut parts)
             }
         }
-        let role = if base_role is .User && !parts.is_empty() && all_tool_results {
+        let all_tool_results = !parts.is_empty()
+        for part in parts {
+            if !(part is .ToolResult { .. }) {
+                all_tool_results = false
+            }
+        }
+        let role = if base_role is .User && all_tool_results {
             gw.core.MessageRole.Tool
         } else {
             base_role
@@ -730,16 +843,17 @@ pub fn decode_gemini_response(
     match cand_opt {
         .Some(cand) => {
             let tool_seq: u32 = 0u32
+            let pending_ids: Map<str, Vec<str>> = Map.new()
             if cand.get("content") is .Some(content) && content.get("parts") is .Some(parr) && parr.is_array() {
                 let pit = parr.elems()
                 while true {
                     let .Some(pnode) = pit.next(parr) else { break }
-                    if decode_gemini_part_node(pnode, mut tool_seq) is .Some(part) {
-                        if part is .ToolCall { .. } {
-                            has_tool_calls = true
-                        }
-                        parts.push(part)
-                    }
+                    decode_gemini_part_into(pnode, mut tool_seq, mut pending_ids, mut parts)
+                }
+            }
+            for part in parts {
+                if part is .ToolCall { .. } {
+                    has_tool_calls = true
                 }
             }
             let raw_fr = match cand.get("finishReason") {
@@ -788,9 +902,7 @@ pub fn encode_gemini_response(
     w.field_str("role", "model")
     w.key("parts")
     w.begin_array()
-    for part in resp.message.content {
-        write_gemini_part(mut w, part, empty_map)?
-    }
+    write_gemini_parts(mut w, resp.message.content, empty_map)?
     w.end_array()
     w.end_object()
     w.field_str("finishReason", finish_reason_to_gemini(resp.finish_reason))
@@ -971,6 +1083,7 @@ pub struct GeminiStreamDecoder {
     priv next_tool_index: u32
     priv pending_finish: Option<gw.core.FinishReason>
     priv last_usage: Option<gw.core.TokenUsage>
+    priv last_thought_signature: Option<str>
 }
 
 /// Creates a new `GeminiStreamDecoder` in standard incremental delta mode.
@@ -987,7 +1100,13 @@ pub fn GeminiStreamDecoder.new(default_model: str) -> GeminiStreamDecoder {
         next_tool_index: 0u32,
         pending_finish: .None,
         last_usage: .None,
+        last_thought_signature: .None,
     }
+}
+
+/// Returns the most recent Gemini `thoughtSignature` observed on any streamed part.
+pub fn GeminiStreamDecoder.last_thought_signature(dec: GeminiStreamDecoder) -> Option<str> {
+    dec.last_thought_signature.clone()
 }
 
 /// Creates a new `GeminiStreamDecoder` that strips previously emitted cumulative text prefixes.
@@ -1056,6 +1175,9 @@ pub fn GeminiStreamDecoder.feed(
                 let pit = parr.elems()
                 while true {
                     let .Some(pnode) = pit.next(parr) else { break }
+                    if pnode.get("thoughtSignature") is .Some(sv) && sv.as_str() is .Some(sig) && !sig.is_empty() {
+                        dec.last_thought_signature = .Some(sig)
+                    }
                     if pnode.get("functionCall") is .Some(fc) && fc.is_object() {
                         let name = match fc.get("name") {
                             .Some(v) => v.as_str() ?? ""
@@ -1064,10 +1186,14 @@ pub fn GeminiStreamDecoder.feed(
                         let idx = dec.next_tool_index
                         dec.next_tool_index += 1u32
                         dec.has_tool_calls = true
-                        let id = match fc.get("id") {
-                            .Some(v) => v.as_str() ?? "call_gemini_$idx"
-                            .None => "call_gemini_$idx"
+                        let explicit_id: Option<str> = match fc.get("id") {
+                            .Some(v) => match v.as_str() {
+                                .Some(s) => if !s.is_empty() { .Some(s) } else { .None }
+                                .None => .None
+                            }
+                            .None => .None
                         }
+                        let id = explicit_id ?? "call_${name}_$idx"
                         let args = match fc.get("args") {
                             .Some(v) => doc_node_raw_str(v)
                             .None => "{}"

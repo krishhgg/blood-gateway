@@ -764,10 +764,15 @@ pub fn encode_openai_chat_request_with(
     w.begin_array()
     for msg in req.messages {
         // OpenAI requires one role="tool" message per tool_call_id.
+        // If a message also carries non-tool content parts (e.g. Anthropic user turn mixing
+        // tool_result with text/images), emit those in a follow-up message instead of dropping them.
         let has_tool_results = false
+        let has_non_tool_parts = false
         for part in msg.content {
             if part is .ToolResult { .. } {
                 has_tool_results = true
+            } else {
+                has_non_tool_parts = true
             }
         }
         if has_tool_results {
@@ -780,11 +785,18 @@ pub fn encode_openai_chat_request_with(
                     w.end_object()
                 }
             }
-            continue
+            if !has_non_tool_parts {
+                continue
+            }
         }
 
+        let follow_role = if has_tool_results && (msg.role is .Tool) {
+            "user"
+        } else {
+            role_to_openai(msg.role)
+        }
         w.begin_object()
-        w.field_str("role", role_to_openai(msg.role))
+        w.field_str("role", follow_role)
         if msg.name is .Some(n) {
             w.field_str("name", n)
         }
@@ -975,19 +987,25 @@ pub fn encode_openai_chat_request(req: gw.core.CanonicalChatRequest) -> str fail
 }
 
 priv fn decode_openai_usage_node(node: std.json.DocNode) -> gw.core.TokenUsage {
-    let usage = gw.core.TokenUsage {}
     if !node.is_object() {
-        return usage
+        return gw.core.TokenUsage {}
     }
+    let raw_prompt: u64 = 0u64
+    let raw_completion: u64 = 0u64
+    let cached_prompt: u64 = 0u64
+    let reasoning: u64 = 0u64
+    let audio_in: u64 = 0u64
+    let audio_out: u64 = 0u64
+
     if node.get("prompt_tokens") is .Some(v) && v.as_u64() is .Some(n) {
-        usage.prompt_tokens = n
+        raw_prompt = n
     } else if node.get("input_tokens") is .Some(v) && v.as_u64() is .Some(n) {
-        usage.prompt_tokens = n
+        raw_prompt = n
     }
     if node.get("completion_tokens") is .Some(v) && v.as_u64() is .Some(n) {
-        usage.completion_tokens = n
+        raw_completion = n
     } else if node.get("output_tokens") is .Some(v) && v.as_u64() is .Some(n) {
-        usage.completion_tokens = n
+        raw_completion = n
     }
     let pdetails: Option<std.json.DocNode> = match node.get("prompt_tokens_details") {
         .Some(v) => .Some(v)
@@ -995,10 +1013,10 @@ priv fn decode_openai_usage_node(node: std.json.DocNode) -> gw.core.TokenUsage {
     }
     if pdetails is .Some(pd) && pd.is_object() {
         if pd.get("cached_tokens") is .Some(v) && v.as_u64() is .Some(n) {
-            usage.cached_prompt_tokens = n
+            cached_prompt = n
         }
         if pd.get("audio_tokens") is .Some(v) && v.as_u64() is .Some(n) {
-            usage.audio_input_tokens = n
+            audio_in = n
         }
     }
     let cdetails: Option<std.json.DocNode> = match node.get("completion_tokens_details") {
@@ -1007,23 +1025,26 @@ priv fn decode_openai_usage_node(node: std.json.DocNode) -> gw.core.TokenUsage {
     }
     if cdetails is .Some(cd) && cd.is_object() {
         if cd.get("reasoning_tokens") is .Some(v) && v.as_u64() is .Some(n) {
-            usage.reasoning_tokens = n
+            reasoning = n
         }
         if cd.get("audio_tokens") is .Some(v) && v.as_u64() is .Some(n) {
-            usage.audio_output_tokens = n
+            audio_out = n
         }
     }
-    if usage.cached_prompt_tokens > usage.prompt_tokens {
-        usage.cached_prompt_tokens = usage.prompt_tokens
-    }
-    usage
+    normalize_openai_usage(raw_prompt, raw_completion, cached_prompt, reasoning, audio_in, audio_out)
 }
 
 priv fn write_openai_usage_object(mut w: std.json.Writer, usage: gw.core.TokenUsage) {
+    // Reconstruct OpenAI inclusive wire counts from additive gw.core.TokenUsage dimensions.
+    let wire_prompt = usage.prompt_tokens.saturating_add(usage.audio_input_tokens)
+    let wire_completion = usage.completion_tokens
+        .saturating_add(usage.reasoning_tokens)
+        .saturating_add(usage.audio_output_tokens)
+    let total = wire_prompt.saturating_add(wire_completion)
+
     w.begin_object()
-    w.field_u64("prompt_tokens", usage.prompt_tokens)
-    w.field_u64("completion_tokens", usage.completion_tokens)
-    let total = usage.prompt_tokens + usage.completion_tokens
+    w.field_u64("prompt_tokens", wire_prompt)
+    w.field_u64("completion_tokens", wire_completion)
     w.field_u64("total_tokens", total)
     if usage.cached_prompt_tokens > 0u64 || usage.audio_input_tokens > 0u64 {
         w.key("prompt_tokens_details")
@@ -1261,29 +1282,35 @@ pub fn decode_openai_completion_request(
     let prompt_text = if prompt_node.is_str() {
         prompt_node.as_str() ?? ""
     } else if prompt_node.is_array() {
-        let buf = std.bytes.Bytes.new()
-        let first = true
-        let it = prompt_node.elems()
-        while true {
-            let .Some(item) = it.next(prompt_node) else { break }
-            match item.as_str() {
-                .Some(s) => {
-                    if !first {
-                        buf.push_byte('\n')
-                    }
-                    buf.push_str(s)
-                    first = false
-                }
+        let count = prompt_node.len()
+        if count == 0u64 {
+            fail gw.core.GatewayError.InvalidRequest {
+                message: "'prompt' array must not be empty",
+                param: .Some("prompt"),
+            }
+        }
+        if count > 1u64 {
+            fail gw.core.GatewayError.UnsupportedFeature {
+                provider: "openai",
+                feature: "batch_completions_prompt_array",
+            }
+        }
+        match prompt_node.at(0u64) {
+            .Some(item) => match item.as_str() {
+                .Some(s) => s
                 .None => fail gw.core.GatewayError.InvalidRequest {
                     message: "'prompt' array elements must be strings",
                     param: .Some("prompt"),
                 }
             }
+            .None => fail gw.core.GatewayError.InvalidRequest {
+                message: "'prompt' array must not be empty",
+                param: .Some("prompt"),
+            }
         }
-        buf.into_str_lossy()
     } else {
         fail gw.core.GatewayError.InvalidRequest {
-            message: "'prompt' must be a string or array of strings",
+            message: "'prompt' must be a string or single-element array of strings",
             param: .Some("prompt"),
         }
     }
@@ -1674,24 +1701,18 @@ pub fn encode_openai_responses_request(
         if msg.role is .System | .Developer {
             continue
         }
-        // Emit function_call_output items for tool results.
+        // Emit function_call_output items for tool results, then emit any remaining non-tool parts
+        // (text, images, files, audio, tool calls) in a follow-up message item so nothing is dropped.
         let has_tool_res = false
         for part in msg.content {
-            if part is .ToolResult { .. } {
+            if part is .ToolResult { tool_call_id, content, .. } {
                 has_tool_res = true
+                w.begin_object()
+                w.field_str("type", "function_call_output")
+                w.field_str("call_id", tool_call_id)
+                w.field_str("output", content)
+                w.end_object()
             }
-        }
-        if has_tool_res {
-            for part in msg.content {
-                if part is .ToolResult { tool_call_id, content, .. } {
-                    w.begin_object()
-                    w.field_str("type", "function_call_output")
-                    w.field_str("call_id", tool_call_id)
-                    w.field_str("output", content)
-                    w.end_object()
-                }
-            }
-            continue
         }
 
         let content_indices: Vec<u64> = []
@@ -1707,9 +1728,14 @@ pub fn encode_openai_responses_request(
         }
 
         if !content_indices.is_empty() {
+            let follow_role = if has_tool_res && (msg.role is .Tool) {
+                "user"
+            } else {
+                role_to_openai(msg.role)
+            }
             w.begin_object()
             w.field_str("type", "message")
-            w.field_str("role", role_to_openai(msg.role))
+            w.field_str("role", follow_role)
             w.key("content")
             w.begin_array()
             let text_kind = if msg.role is .Assistant { "output_text" } else { "input_text" }
@@ -1984,20 +2010,32 @@ pub fn decode_openai_responses_response(
 }
 
 priv fn write_responses_usage_object(mut w: std.json.Writer, usage: gw.core.TokenUsage) {
+    let wire_input = usage.prompt_tokens.saturating_add(usage.audio_input_tokens)
+    let wire_output = usage.completion_tokens
+        .saturating_add(usage.reasoning_tokens)
+        .saturating_add(usage.audio_output_tokens)
+    let total = wire_input.saturating_add(wire_output)
+
     w.begin_object()
-    w.field_u64("input_tokens", usage.prompt_tokens)
-    w.field_u64("output_tokens", usage.completion_tokens)
-    w.field_u64("total_tokens", usage.prompt_tokens + usage.completion_tokens)
-    if usage.cached_prompt_tokens > 0u64 {
+    w.field_u64("input_tokens", wire_input)
+    w.field_u64("output_tokens", wire_output)
+    w.field_u64("total_tokens", total)
+    if usage.cached_prompt_tokens > 0u64 || usage.audio_input_tokens > 0u64 {
         w.key("input_tokens_details")
         w.begin_object()
         w.field_u64("cached_tokens", usage.cached_prompt_tokens)
+        if usage.audio_input_tokens > 0u64 {
+            w.field_u64("audio_tokens", usage.audio_input_tokens)
+        }
         w.end_object()
     }
-    if usage.reasoning_tokens > 0u64 {
+    if usage.reasoning_tokens > 0u64 || usage.audio_output_tokens > 0u64 {
         w.key("output_tokens_details")
         w.begin_object()
         w.field_u64("reasoning_tokens", usage.reasoning_tokens)
+        if usage.audio_output_tokens > 0u64 {
+            w.field_u64("audio_tokens", usage.audio_output_tokens)
+        }
         w.end_object()
     }
     w.end_object()
@@ -2257,13 +2295,37 @@ pub fn OpenAiResponsesStreamDecoder.finish(
     []
 }
 
-/// Stateful encoder converting canonical `StreamEvent`s into OpenAI Responses API SSE frames.
+priv struct ResponsesToolItemState {
+    tool_index: u32
+    output_index: u32
+    item_id: str
+    call_id: str
+    name: str
+    args_buf: std.bytes.Bytes
+    closed: bool
+}
+
+/// Stateful encoder converting canonical `StreamEvent`s into official SDK-compatible
+/// OpenAI Responses API SSE frames (`response.created` -> `response.in_progress` ->
+/// `output_item.added` / `content_part.added` -> `*.delta` -> `*.done` / `output_item.done` ->
+/// `response.completed` with full accumulated `output` array and inclusive `usage`).
 pub struct OpenAiResponsesSseEncoder {
     priv response_id: str
     priv model: str
     priv created_unix: u64
+    priv sequence_number: u64
+    priv started: bool
+    priv next_output_index: u32
+    priv reasoning_output_index: Option<u32>
+    priv reasoning_item_id: str
+    priv reasoning_buf: std.bytes.Bytes
+    priv reasoning_closed: bool
+    priv message_output_index: Option<u32>
+    priv message_item_id: str
+    priv message_text_buf: std.bytes.Bytes
+    priv message_closed: bool
+    priv tool_items: Vec<ResponsesToolItemState>
     priv last_usage: Option<gw.core.TokenUsage>
-    priv tool_output_offset: u32
 }
 
 /// Creates a new `OpenAiResponsesSseEncoder`.
@@ -2272,12 +2334,309 @@ pub fn OpenAiResponsesSseEncoder.new(created_unix: u64) -> OpenAiResponsesSseEnc
         response_id: "resp_gateway",
         model: "",
         created_unix,
+        sequence_number: 0u64,
+        started: false,
+        next_output_index: 0u32,
+        reasoning_output_index: .None,
+        reasoning_item_id: "",
+        reasoning_buf: std.bytes.Bytes.new(),
+        reasoning_closed: false,
+        message_output_index: .None,
+        message_item_id: "",
+        message_text_buf: std.bytes.Bytes.new(),
+        message_closed: false,
+        tool_items: [],
         last_usage: .None,
-        tool_output_offset: 1u32,
     }
 }
 
-/// Encodes one canonical `StreamEvent` into zero or more OpenAI Responses API SSE frames.
+priv fn responses_emit_sse(mut out: std.bytes.Bytes, event_name: str, payload: str) {
+    out.push_str("event: ")
+    out.push_str(event_name)
+    out.push_str("\ndata: ")
+    out.push_str(payload)
+    out.push_str("\n\n")
+}
+
+priv fn responses_next_seq(mut enc: OpenAiResponsesSseEncoder) -> u64 {
+    let seq = enc.sequence_number
+    enc.sequence_number += 1u64
+    seq
+}
+
+priv fn responses_ensure_started(mut enc: OpenAiResponsesSseEncoder, mut out: std.bytes.Bytes) {
+    if enc.started {
+        return
+    }
+    enc.started = true
+
+    let seq0 = responses_next_seq(mut enc)
+    let w0 = std.json.Writer.new()
+    w0.begin_object()
+    w0.field_str("type", "response.created")
+    w0.field_u64("sequence_number", seq0)
+    w0.key("response")
+    w0.begin_object()
+    w0.field_str("id", enc.response_id)
+    w0.field_str("object", "response")
+    w0.field_u64("created_at", enc.created_unix)
+    w0.field_str("model", enc.model)
+    w0.field_str("status", "in_progress")
+    w0.key("output")
+    w0.begin_array()
+    w0.end_array()
+    w0.end_object()
+    w0.end_object()
+    responses_emit_sse(mut out, "response.created", w0.finish())
+
+    let seq1 = responses_next_seq(mut enc)
+    let w1 = std.json.Writer.new()
+    w1.begin_object()
+    w1.field_str("type", "response.in_progress")
+    w1.field_u64("sequence_number", seq1)
+    w1.key("response")
+    w1.begin_object()
+    w1.field_str("id", enc.response_id)
+    w1.field_str("object", "response")
+    w1.field_u64("created_at", enc.created_unix)
+    w1.field_str("model", enc.model)
+    w1.field_str("status", "in_progress")
+    w1.key("output")
+    w1.begin_array()
+    w1.end_array()
+    w1.end_object()
+    w1.end_object()
+    responses_emit_sse(mut out, "response.in_progress", w1.finish())
+}
+
+priv fn responses_close_reasoning(mut enc: OpenAiResponsesSseEncoder, mut out: std.bytes.Bytes) {
+    let .Some(out_idx) = enc.reasoning_output_index else { return }
+    if enc.reasoning_closed {
+        return
+    }
+    enc.reasoning_closed = true
+    let full_text = std.text.from_utf8_lossy(enc.reasoning_buf.view_of())
+
+    let seq_td = responses_next_seq(mut enc)
+    let wtd = std.json.Writer.new()
+    wtd.begin_object()
+    wtd.field_str("type", "response.reasoning_summary_text.done")
+    wtd.field_u64("sequence_number", seq_td)
+    wtd.field_str("item_id", enc.reasoning_item_id)
+    wtd.field_u64("output_index", out_idx.to_u64())
+    wtd.field_u64("summary_index", 0u64)
+    wtd.field_str("text", full_text)
+    wtd.end_object()
+    responses_emit_sse(mut out, "response.reasoning_summary_text.done", wtd.finish())
+
+    let seq_pd = responses_next_seq(mut enc)
+    let wpd = std.json.Writer.new()
+    wpd.begin_object()
+    wpd.field_str("type", "response.reasoning_summary_part.done")
+    wpd.field_u64("sequence_number", seq_pd)
+    wpd.field_str("item_id", enc.reasoning_item_id)
+    wpd.field_u64("output_index", out_idx.to_u64())
+    wpd.field_u64("summary_index", 0u64)
+    wpd.key("part")
+    wpd.begin_object()
+    wpd.field_str("type", "summary_text")
+    wpd.field_str("text", full_text)
+    wpd.end_object()
+    wpd.end_object()
+    responses_emit_sse(mut out, "response.reasoning_summary_part.done", wpd.finish())
+
+    let seq_id = responses_next_seq(mut enc)
+    let wid = std.json.Writer.new()
+    wid.begin_object()
+    wid.field_str("type", "response.output_item.done")
+    wid.field_u64("sequence_number", seq_id)
+    wid.field_u64("output_index", out_idx.to_u64())
+    wid.key("item")
+    wid.begin_object()
+    wid.field_str("id", enc.reasoning_item_id)
+    wid.field_str("type", "reasoning")
+    wid.field_str("status", "completed")
+    wid.key("summary")
+    wid.begin_array()
+    wid.begin_object()
+    wid.field_str("type", "summary_text")
+    wid.field_str("text", full_text)
+    wid.end_object()
+    wid.end_array()
+    wid.end_object()
+    wid.end_object()
+    responses_emit_sse(mut out, "response.output_item.done", wid.finish())
+}
+
+priv fn responses_close_message(mut enc: OpenAiResponsesSseEncoder, mut out: std.bytes.Bytes) {
+    let .Some(out_idx) = enc.message_output_index else { return }
+    if enc.message_closed {
+        return
+    }
+    enc.message_closed = true
+    let full_text = std.text.from_utf8_lossy(enc.message_text_buf.view_of())
+
+    let seq_td = responses_next_seq(mut enc)
+    let wtd = std.json.Writer.new()
+    wtd.begin_object()
+    wtd.field_str("type", "response.output_text.done")
+    wtd.field_u64("sequence_number", seq_td)
+    wtd.field_str("item_id", enc.message_item_id)
+    wtd.field_u64("output_index", out_idx.to_u64())
+    wtd.field_u64("content_index", 0u64)
+    wtd.field_str("text", full_text)
+    wtd.end_object()
+    responses_emit_sse(mut out, "response.output_text.done", wtd.finish())
+
+    let seq_pd = responses_next_seq(mut enc)
+    let wpd = std.json.Writer.new()
+    wpd.begin_object()
+    wpd.field_str("type", "response.content_part.done")
+    wpd.field_u64("sequence_number", seq_pd)
+    wpd.field_str("item_id", enc.message_item_id)
+    wpd.field_u64("output_index", out_idx.to_u64())
+    wpd.field_u64("content_index", 0u64)
+    wpd.key("part")
+    wpd.begin_object()
+    wpd.field_str("type", "output_text")
+    wpd.field_str("text", full_text)
+    wpd.key("annotations")
+    wpd.begin_array()
+    wpd.end_array()
+    wpd.end_object()
+    wpd.end_object()
+    responses_emit_sse(mut out, "response.content_part.done", wpd.finish())
+
+    let seq_id = responses_next_seq(mut enc)
+    let wid = std.json.Writer.new()
+    wid.begin_object()
+    wid.field_str("type", "response.output_item.done")
+    wid.field_u64("sequence_number", seq_id)
+    wid.field_u64("output_index", out_idx.to_u64())
+    wid.key("item")
+    wid.begin_object()
+    wid.field_str("id", enc.message_item_id)
+    wid.field_str("type", "message")
+    wid.field_str("role", "assistant")
+    wid.field_str("status", "completed")
+    wid.key("content")
+    wid.begin_array()
+    wid.begin_object()
+    wid.field_str("type", "output_text")
+    wid.field_str("text", full_text)
+    wid.key("annotations")
+    wid.begin_array()
+    wid.end_array()
+    wid.end_object()
+    wid.end_array()
+    wid.end_object()
+    wid.end_object()
+    responses_emit_sse(mut out, "response.output_item.done", wid.finish())
+}
+
+priv fn responses_close_tools(mut enc: OpenAiResponsesSseEncoder, mut out: std.bytes.Bytes) {
+    for i in 0..enc.tool_items.len() {
+        if enc.tool_items[i].closed {
+            continue
+        }
+        enc.tool_items[i].closed = true
+        let full_args = std.text.from_utf8_lossy(enc.tool_items[i].args_buf.view_of())
+        let item_id = enc.tool_items[i].item_id.clone()
+        let call_id = enc.tool_items[i].call_id.clone()
+        let name = enc.tool_items[i].name.clone()
+        let out_idx = enc.tool_items[i].output_index
+
+        let seq_ad = responses_next_seq(mut enc)
+        let wad = std.json.Writer.new()
+        wad.begin_object()
+        wad.field_str("type", "response.function_call_arguments.done")
+        wad.field_u64("sequence_number", seq_ad)
+        wad.field_str("item_id", item_id)
+        wad.field_u64("output_index", out_idx.to_u64())
+        wad.field_str("arguments", full_args)
+        wad.end_object()
+        responses_emit_sse(mut out, "response.function_call_arguments.done", wad.finish())
+
+        let seq_id = responses_next_seq(mut enc)
+        let wid = std.json.Writer.new()
+        wid.begin_object()
+        wid.field_str("type", "response.output_item.done")
+        wid.field_u64("sequence_number", seq_id)
+        wid.field_u64("output_index", out_idx.to_u64())
+        wid.key("item")
+        wid.begin_object()
+        wid.field_str("id", item_id)
+        wid.field_str("type", "function_call")
+        wid.field_str("status", "completed")
+        wid.field_str("call_id", call_id)
+        wid.field_str("name", name)
+        wid.field_str("arguments", full_args)
+        wid.end_object()
+        wid.end_object()
+        responses_emit_sse(mut out, "response.output_item.done", wid.finish())
+    }
+}
+
+priv fn responses_write_accumulated_output(mut w: std.json.Writer, enc: OpenAiResponsesSseEncoder) {
+    w.key("output")
+    w.begin_array()
+    let total_outputs = enc.next_output_index
+    for target_idx in 0..total_outputs {
+        if enc.reasoning_output_index == .Some(target_idx) {
+            let full_text = std.text.from_utf8_lossy(enc.reasoning_buf.view_of())
+            w.begin_object()
+            w.field_str("id", enc.reasoning_item_id)
+            w.field_str("type", "reasoning")
+            w.field_str("status", "completed")
+            w.key("summary")
+            w.begin_array()
+            w.begin_object()
+            w.field_str("type", "summary_text")
+            w.field_str("text", full_text)
+            w.end_object()
+            w.end_array()
+            w.end_object()
+            continue
+        }
+        if enc.message_output_index == .Some(target_idx) {
+            let full_text = std.text.from_utf8_lossy(enc.message_text_buf.view_of())
+            w.begin_object()
+            w.field_str("id", enc.message_item_id)
+            w.field_str("type", "message")
+            w.field_str("role", "assistant")
+            w.field_str("status", "completed")
+            w.key("content")
+            w.begin_array()
+            w.begin_object()
+            w.field_str("type", "output_text")
+            w.field_str("text", full_text)
+            w.key("annotations")
+            w.begin_array()
+            w.end_array()
+            w.end_object()
+            w.end_array()
+            w.end_object()
+            continue
+        }
+        for i in 0..enc.tool_items.len() {
+            if enc.tool_items[i].output_index == target_idx {
+                let full_args = std.text.from_utf8_lossy(enc.tool_items[i].args_buf.view_of())
+                w.begin_object()
+                w.field_str("id", enc.tool_items[i].item_id)
+                w.field_str("type", "function_call")
+                w.field_str("status", "completed")
+                w.field_str("call_id", enc.tool_items[i].call_id)
+                w.field_str("name", enc.tool_items[i].name)
+                w.field_str("arguments", full_args)
+                w.end_object()
+                break
+            }
+        }
+    }
+    w.end_array()
+}
+
+/// Encodes one canonical `StreamEvent` into official SDK-compatible OpenAI Responses API SSE frames.
 pub fn OpenAiResponsesSseEncoder.encode_event(
     mut enc: OpenAiResponsesSseEncoder,
     event: gw.core.StreamEvent,
@@ -2287,79 +2646,202 @@ pub fn OpenAiResponsesSseEncoder.encode_event(
         .ResponseStart { id, model } => {
             enc.response_id = id.clone()
             enc.model = model.clone()
-            let w = std.json.Writer.new()
-            w.begin_object()
-            w.field_str("type", "response.created")
-            w.key("response")
-            w.begin_object()
-            w.field_str("id", id)
-            w.field_str("object", "response")
-            w.field_u64("created_at", enc.created_unix)
-            w.field_str("model", model)
-            w.field_str("status", "in_progress")
-            w.end_object()
-            w.end_object()
-            out.push_str("event: response.created\ndata: ")
-            out.push_str(w.finish())
-            out.push_str("\n\n")
-        }
-        .TextDelta { text, .. } => {
-            let w = std.json.Writer.new()
-            w.begin_object()
-            w.field_str("type", "response.output_text.delta")
-            w.field_u64("output_index", 0u64)
-            w.field_u64("content_index", 0u64)
-            w.field_str("delta", text)
-            w.end_object()
-            out.push_str("event: response.output_text.delta\ndata: ")
-            out.push_str(w.finish())
-            out.push_str("\n\n")
+            responses_ensure_started(mut enc, mut out)
         }
         .ReasoningDelta { text, .. } => {
+            responses_ensure_started(mut enc, mut out)
+            let out_idx = match enc.reasoning_output_index {
+                .Some(idx) => idx
+                .None => {
+                    let idx = enc.next_output_index
+                    enc.next_output_index += 1u32
+                    let item_id = "rs_${enc.response_id}_$idx"
+                    enc.reasoning_output_index = .Some(idx)
+                    enc.reasoning_item_id = item_id.clone()
+
+                    let seq_add = responses_next_seq(mut enc)
+                    let wa = std.json.Writer.new()
+                    wa.begin_object()
+                    wa.field_str("type", "response.output_item.added")
+                    wa.field_u64("sequence_number", seq_add)
+                    wa.field_u64("output_index", idx.to_u64())
+                    wa.key("item")
+                    wa.begin_object()
+                    wa.field_str("id", item_id)
+                    wa.field_str("type", "reasoning")
+                    wa.field_str("status", "in_progress")
+                    wa.key("summary")
+                    wa.begin_array()
+                    wa.end_array()
+                    wa.end_object()
+                    wa.end_object()
+                    responses_emit_sse(mut out, "response.output_item.added", wa.finish())
+
+                    let seq_pa = responses_next_seq(mut enc)
+                    let wpa = std.json.Writer.new()
+                    wpa.begin_object()
+                    wpa.field_str("type", "response.reasoning_summary_part.added")
+                    wpa.field_u64("sequence_number", seq_pa)
+                    wpa.field_str("item_id", item_id)
+                    wpa.field_u64("output_index", idx.to_u64())
+                    wpa.field_u64("summary_index", 0u64)
+                    wpa.key("part")
+                    wpa.begin_object()
+                    wpa.field_str("type", "summary_text")
+                    wpa.field_str("text", "")
+                    wpa.end_object()
+                    wpa.end_object()
+                    responses_emit_sse(mut out, "response.reasoning_summary_part.added", wpa.finish())
+                    idx
+                }
+            }
+            enc.reasoning_buf.push_str(text)
+            let seq = responses_next_seq(mut enc)
             let w = std.json.Writer.new()
             w.begin_object()
             w.field_str("type", "response.reasoning_summary_text.delta")
-            w.field_u64("output_index", 0u64)
+            w.field_u64("sequence_number", seq)
+            w.field_str("item_id", enc.reasoning_item_id)
+            w.field_u64("output_index", out_idx.to_u64())
+            w.field_u64("summary_index", 0u64)
             w.field_str("delta", text)
             w.end_object()
-            out.push_str("event: response.reasoning_summary_text.delta\ndata: ")
-            out.push_str(w.finish())
-            out.push_str("\n\n")
+            responses_emit_sse(mut out, "response.reasoning_summary_text.delta", w.finish())
+        }
+        .TextDelta { text, .. } => {
+            responses_ensure_started(mut enc, mut out)
+            responses_close_reasoning(mut enc, mut out)
+            let out_idx = match enc.message_output_index {
+                .Some(idx) => idx
+                .None => {
+                    let idx = enc.next_output_index
+                    enc.next_output_index += 1u32
+                    let item_id = "msg_${enc.response_id}_$idx"
+                    enc.message_output_index = .Some(idx)
+                    enc.message_item_id = item_id.clone()
+
+                    let seq_add = responses_next_seq(mut enc)
+                    let wa = std.json.Writer.new()
+                    wa.begin_object()
+                    wa.field_str("type", "response.output_item.added")
+                    wa.field_u64("sequence_number", seq_add)
+                    wa.field_u64("output_index", idx.to_u64())
+                    wa.key("item")
+                    wa.begin_object()
+                    wa.field_str("id", item_id)
+                    wa.field_str("type", "message")
+                    wa.field_str("role", "assistant")
+                    wa.field_str("status", "in_progress")
+                    wa.key("content")
+                    wa.begin_array()
+                    wa.end_array()
+                    wa.end_object()
+                    wa.end_object()
+                    responses_emit_sse(mut out, "response.output_item.added", wa.finish())
+
+                    let seq_pa = responses_next_seq(mut enc)
+                    let wpa = std.json.Writer.new()
+                    wpa.begin_object()
+                    wpa.field_str("type", "response.content_part.added")
+                    wpa.field_u64("sequence_number", seq_pa)
+                    wpa.field_str("item_id", item_id)
+                    wpa.field_u64("output_index", idx.to_u64())
+                    wpa.field_u64("content_index", 0u64)
+                    wpa.key("part")
+                    wpa.begin_object()
+                    wpa.field_str("type", "output_text")
+                    wpa.field_str("text", "")
+                    wpa.key("annotations")
+                    wpa.begin_array()
+                    wpa.end_array()
+                    wpa.end_object()
+                    wpa.end_object()
+                    responses_emit_sse(mut out, "response.content_part.added", wpa.finish())
+                    idx
+                }
+            }
+            enc.message_text_buf.push_str(text)
+            let seq = responses_next_seq(mut enc)
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_str("type", "response.output_text.delta")
+            w.field_u64("sequence_number", seq)
+            w.field_str("item_id", enc.message_item_id)
+            w.field_u64("output_index", out_idx.to_u64())
+            w.field_u64("content_index", 0u64)
+            w.field_str("delta", text)
+            w.end_object()
+            responses_emit_sse(mut out, "response.output_text.delta", w.finish())
         }
         .ToolCallStart { index, id, name } => {
-            let out_idx = enc.tool_output_offset + index
+            responses_ensure_started(mut enc, mut out)
+            responses_close_reasoning(mut enc, mut out)
+            responses_close_message(mut enc, mut out)
+            let out_idx = enc.next_output_index
+            enc.next_output_index += 1u32
+            let item_id = "fc_${enc.response_id}_$out_idx"
+            enc.tool_items.push(ResponsesToolItemState {
+                tool_index: index,
+                output_index: out_idx,
+                item_id: item_id.clone(),
+                call_id: id.clone(),
+                name: name.clone(),
+                args_buf: std.bytes.Bytes.new(),
+                closed: false,
+            })
+
+            let seq = responses_next_seq(mut enc)
             let w = std.json.Writer.new()
             w.begin_object()
             w.field_str("type", "response.output_item.added")
+            w.field_u64("sequence_number", seq)
             w.field_u64("output_index", out_idx.to_u64())
             w.key("item")
             w.begin_object()
+            w.field_str("id", item_id)
             w.field_str("type", "function_call")
+            w.field_str("status", "in_progress")
             w.field_str("call_id", id)
             w.field_str("name", name)
             w.field_str("arguments", "")
             w.end_object()
             w.end_object()
-            out.push_str("event: response.output_item.added\ndata: ")
-            out.push_str(w.finish())
-            out.push_str("\n\n")
+            responses_emit_sse(mut out, "response.output_item.added", w.finish())
         }
         .ToolCallArgsDelta { index, arguments_delta } => {
-            let out_idx = enc.tool_output_offset + index
-            let w = std.json.Writer.new()
-            w.begin_object()
-            w.field_str("type", "response.function_call_arguments.delta")
-            w.field_u64("output_index", out_idx.to_u64())
-            w.field_str("delta", arguments_delta)
-            w.end_object()
-            out.push_str("event: response.function_call_arguments.delta\ndata: ")
-            out.push_str(w.finish())
-            out.push_str("\n\n")
+            responses_ensure_started(mut enc, mut out)
+            let found_pos: Option<u64> = .None
+            for i in 0..enc.tool_items.len() {
+                if enc.tool_items[i].tool_index == index {
+                    found_pos = .Some(i)
+                    break
+                }
+            }
+            if found_pos is .Some(pos) {
+                enc.tool_items[pos].args_buf.push_str(arguments_delta)
+                let item_id = enc.tool_items[pos].item_id.clone()
+                let out_idx = enc.tool_items[pos].output_index
+                let seq = responses_next_seq(mut enc)
+                let w = std.json.Writer.new()
+                w.begin_object()
+                w.field_str("type", "response.function_call_arguments.delta")
+                w.field_u64("sequence_number", seq)
+                w.field_str("item_id", item_id)
+                w.field_u64("output_index", out_idx.to_u64())
+                w.field_str("delta", arguments_delta)
+                w.end_object()
+                responses_emit_sse(mut out, "response.function_call_arguments.delta", w.finish())
+            }
         }
         .UsageUpdate { usage } => {
             enc.last_usage = .Some(usage.clone())
         }
         .ResponseDone { finish_reason, usage } => {
+            responses_ensure_started(mut enc, mut out)
+            responses_close_reasoning(mut enc, mut out)
+            responses_close_message(mut enc, mut out)
+            responses_close_tools(mut enc, mut out)
+
             let final_usage: Option<gw.core.TokenUsage> = match usage {
                 .Some(u) => .Some(u.clone())
                 .None => enc.last_usage.clone()
@@ -2376,9 +2858,11 @@ pub fn OpenAiResponsesSseEncoder.encode_event(
             } else {
                 "completed"
             }
+            let seq = responses_next_seq(mut enc)
             let w = std.json.Writer.new()
             w.begin_object()
             w.field_str("type", ev_name)
+            w.field_u64("sequence_number", seq)
             w.key("response")
             w.begin_object()
             w.field_str("id", enc.response_id)
@@ -2386,22 +2870,17 @@ pub fn OpenAiResponsesSseEncoder.encode_event(
             w.field_u64("created_at", enc.created_unix)
             w.field_str("model", enc.model)
             w.field_str("status", status)
+            responses_write_accumulated_output(mut w, enc)
             if final_usage is .Some(u) {
                 w.key("usage")
                 write_responses_usage_object(mut w, u)
             }
             w.end_object()
             w.end_object()
-            out.push_str("event: ")
-            out.push_str(ev_name)
-            out.push_str("\ndata: ")
-            out.push_str(w.finish())
-            out.push_str("\n\n")
+            responses_emit_sse(mut out, ev_name, w.finish())
         }
         .ErrorEvent { error } => {
-            out.push_str("event: error\ndata: ")
-            out.push_str(encode_openai_error(error))
-            out.push_str("\n\n")
+            responses_emit_sse(mut out, "error", encode_openai_error(error))
         }
     }
     out.into_str_lossy()

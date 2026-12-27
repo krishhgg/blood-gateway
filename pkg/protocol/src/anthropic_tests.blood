@@ -57,7 +57,12 @@ test "Anthropic bidirectional request/response translation with multimodal, thin
     // Consecutive tool messages must be merged into a single Anthropic user turn with 2 tool_result blocks.
     assert root.get("messages") is .Some(ms) && ms.len() == 3u64
     assert root.get("system") is .Some(sys) && sys.len() == 2u64
-    assert root.get("output_format") is .Some(of) && of.get("type") is .Some(ot) && ot.as_str() == .Some("json_schema")
+    // GA Anthropic structured outputs MUST emit `output_config.format` (NOT deprecated top-level `output_format`)
+    assert root.get("output_format") is .None
+    assert root.get("output_config") is .Some(oc)
+        && oc.get("format") is .Some(fmt)
+        && fmt.get("type") is .Some(ft) && ft.as_str() == .Some("json_schema")
+        && fmt.get("schema") is .Some(_)
 
     // Native Anthropic request decode preserves system, multimodal, thinking signature, parallel tools, tool_choice
     let decoded = decode_anthropic_request(wire)?
@@ -198,6 +203,13 @@ test "Anthropic tool_choice variants (auto, required->any, none) and json_object
     }
     let req_auto = gw.core.CanonicalChatRequest { tool_choice: .Some(.Auto), ..base.clone() }
     let w_auto = encode_anthropic_request(req_auto)?
+    // Provider-native wire assertion: JsonObject emits GA output_config.format with type="json_schema"
+    let doc_auto = std.json.Doc.parse(w_auto)?
+    assert doc_auto.root().get("output_format") is .None
+    assert doc_auto.root().get("output_config") is .Some(oc)
+        && oc.get("format") is .Some(fmt)
+        && fmt.get("type") is .Some(ft) && ft.as_str() == .Some("json_schema")
+        && fmt.get("schema") is .Some(sc) && sc.encode() == r#"{"type":"object","additionalProperties":true}"#
     assert decode_anthropic_request(w_auto)?.tool_choice == .Some(.Auto)
     assert decode_anthropic_request(w_auto)?.response_format == .JsonObject
 
@@ -233,7 +245,7 @@ test "Anthropic SSE <-> canonical <-> OpenAI SSE and canonical -> Anthropic SSE 
     sse.push_str("event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":42}}\n\n")
     sse.push_str("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
 
-    // Feed 1 byte at a time into AnthropicStreamDecoder
+    // Feed 1 byte at a time into AnthropicStreamDecoder (also test multi-chunk signature_delta preservation)
     let dec = AnthropicStreamDecoder.new()
     let raw = sse.view_of()
     let events: Vec<gw.core.StreamEvent> = []
@@ -243,6 +255,10 @@ test "Anthropic SSE <-> canonical <-> OpenAI SSE and canonical -> Anthropic SSE 
     }
     let tail = dec.finish()?
     for ev in move tail { events.push(move ev) }
+    assert dec.reasoning_signature(0u32) == .Some("sig_xyz")
+    assert dec.last_reasoning_signature() == .Some("sig_xyz")
+    let sig_deltas = dec.take_signature_deltas()
+    assert sig_deltas == [ReasoningSignatureDelta { block_index: 0u32, signature_delta: "sig_xyz" }]
 
     // Re-encode canonical events into BOTH OpenAI SSE AND Anthropic SSE and decode both back!
     let openai_sse = encode_downstream_sse(.OpenAiChatSse, events, 1_700_000_000u64, true)
@@ -299,4 +315,113 @@ test "Anthropic SSE <-> canonical <-> OpenAI SSE and canonical -> Anthropic SSE 
     let err_400 = decode_anthropic_error(400u16, r#"{"type":"error","error":{"type":"invalid_request_error","message":"bad max_tokens"}}"#)
     assert !err_400.is_retryable()
     assert err_400.http_status() == 400u16
+}
+
+test "Anthropic rejects explicit max_tokens <= thinking budget_tokens instead of silently bumping" {
+    let base = gw.core.CanonicalChatRequest {
+        model: "claude-sonnet-4",
+        messages: [gw.core.CanonicalMessage.text(.User, "Solve this")],
+        max_reasoning_tokens: .Some(2_048u64),
+    }
+
+    // Explicit limit < budget fails InvalidRequest with param="max_tokens"
+    let too_low = gw.core.CanonicalChatRequest { max_output_tokens: .Some(1_024u64), ..base.clone() }
+    assert (try encode_anthropic_request(too_low)).err() is .Some(
+        gw.core.GatewayError.InvalidRequest { param: .Some("max_tokens"), .. },
+    )
+
+    // Explicit limit == budget also fails InvalidRequest with param="max_tokens"
+    let equal_limit = gw.core.CanonicalChatRequest { max_output_tokens: .Some(2_048u64), ..base.clone() }
+    assert (try encode_anthropic_request(equal_limit)).err() is .Some(
+        gw.core.GatewayError.InvalidRequest { param: .Some("max_tokens"), .. },
+    )
+
+    // Explicit limit > budget is respected verbatim
+    let valid_limit = gw.core.CanonicalChatRequest { max_output_tokens: .Some(3_000u64), ..base.clone() }
+    let wire = encode_anthropic_request(valid_limit)?
+    let doc = std.json.Doc.parse(wire)?
+    assert doc.root().get("max_tokens") is .Some(v) && v.as_u64() == .Some(3_000u64)
+}
+
+test "AnthropicSseEncoder keeps interleaved parallel tool deltas strictly inside start..stop boundaries and preserves signature_delta" {
+    let enc = AnthropicSseEncoder.new()
+    let wire = std.bytes.Bytes.new()
+    wire.push_str(enc.encode_event(.ResponseStart { id: "msg_interleaved", model: "claude-sonnet-4" }))
+    wire.push_str(enc.encode_event(.ReasoningDelta { text: "Checking both..." }))
+    wire.push_str(enc.encode_signature_delta("sig_part_1_"))
+    wire.push_str(enc.encode_signature_delta("part_2"))
+    // Interleaved parallel tool calls: tool0 start -> tool0 delta A -> tool1 start -> tool0 delta B -> tool1 delta C -> done
+    wire.push_str(enc.encode_event(.ToolCallStart { index: 0u32, id: "toolu_0", name: "get_weather" }))
+    wire.push_str(enc.encode_event(.ToolCallArgsDelta { index: 0u32, arguments_delta: "{\"city\":" }))
+    wire.push_str(enc.encode_event(.ToolCallStart { index: 1u32, id: "toolu_1", name: "get_time" }))
+    wire.push_str(enc.encode_event(.ToolCallArgsDelta { index: 0u32, arguments_delta: "\"NYC\"}" }))
+    wire.push_str(enc.encode_event(.ToolCallArgsDelta { index: 1u32, arguments_delta: "{\"tz\":\"EST\"}" }))
+    wire.push_str(enc.encode_event(.ResponseDone {
+        finish_reason: .ToolCalls,
+        usage: .Some(gw.core.TokenUsage { prompt_tokens: 50u64, completion_tokens: 20u64 }),
+    }))
+
+    // Verify strict Anthropic block lifecycle invariants directly on the raw SSE frames:
+    // at most one block open at a time, and EVERY content_block_delta belongs to the currently open block.
+    let framer = SseFramer.new()
+    let frames = framer.feed(wire.view_of())?
+    framer.finish()?
+
+    let open_block: Option<u64> = .None
+    let closed_blocks: Set<u64> = Set.new()
+    let saw_delta_count: u64 = 0u64
+    for frame in frames {
+        let doc = std.json.Doc.parse(frame.data)?
+        let ev_type = match doc.root().get("type") {
+            .Some(v) => v.as_str() ?? ""
+            .None => ""
+        }
+        if ev_type == "content_block_start" {
+            assert open_block is .None
+            let idx = match doc.root().get("index") {
+                .Some(v) => v.as_u64() ?? 999u64
+                .None => 999u64
+            }
+            assert !closed_blocks.contains(idx)
+            open_block = .Some(idx)
+        } else if ev_type == "content_block_delta" {
+            let idx = match doc.root().get("index") {
+                .Some(v) => v.as_u64() ?? 999u64
+                .None => 999u64
+            }
+            assert open_block == .Some(idx)
+            assert !closed_blocks.contains(idx)
+            saw_delta_count += 1u64
+        } else if ev_type == "content_block_stop" {
+            let idx = match doc.root().get("index") {
+                .Some(v) => v.as_u64() ?? 999u64
+                .None => 999u64
+            }
+            assert open_block == .Some(idx)
+            open_block = .None
+            closed_blocks.insert(idx)
+        } else if ev_type == "message_delta" || ev_type == "message_stop" {
+            assert open_block is .None
+        }
+    }
+    assert open_block is .None
+    assert closed_blocks.len() == 3u64
+    assert saw_delta_count == 6u64
+
+    // Decode back via AnthropicStreamDecoder and verify zero argument loss AND signature preservation!
+    let dec = AnthropicStreamDecoder.new()
+    let evs = dec.feed(wire.view_of())?
+    let tail = dec.finish()?
+    for e in move tail { evs.push(move e) }
+    assert dec.reasoning_signature(0u32) == .Some("sig_part_1_part_2")
+    let args0 = std.bytes.Bytes.new()
+    let args1 = std.bytes.Bytes.new()
+    for e in evs {
+        if e is .ToolCallArgsDelta { index, arguments_delta } {
+            if index == 0u32 { args0.push_str(arguments_delta) }
+            if index == 1u32 { args1.push_str(arguments_delta) }
+        }
+    }
+    assert args0.into_str_lossy() == "{\"city\":\"NYC\"}"
+    assert args1.into_str_lossy() == "{\"tz\":\"EST\"}"
 }
