@@ -622,9 +622,10 @@ pub fn list_budget_accounts(
 priv fn verify_idempotent_reservation(
     move existing: StoredBudgetReservation,
     req: StrictReserveRequest,
+    sorted: Vec<NormalizedScopeTarget>,
     expected_scope_keys_csv: str,
     expected_period_key: str,
-) -> StoredBudgetReservation fails { Error } {
+) -> StoredBudgetReservation needs { sql.Db } fails { Error } {
     let existing_csv = ""
     for i in 0u64..existing.scope_keys.len() {
         if i > 0u64 { existing_csv.push(",") }
@@ -637,6 +638,29 @@ priv fn verify_idempotent_reservation(
     {
         fail Error.BudgetConflict {
             message: "reservation_id '${req.reservation_id.value()}' already exists with different parameters",
+        }
+    }
+    let res_id_str = req.reservation_id.value().to_owned()
+    let persisted_scopes = sql"""
+        SELECT scope_key, period_key
+        FROM budget_reservation_scopes
+        WHERE reservation_id = $res_id_str
+        ORDER BY sort_order ASC
+        """.query_as<ReservationScopeRow>() catch {
+        err => fail map_sql_error(err, "verify_idempotent_reservation scopes")
+    }
+    if persisted_scopes.len() != sorted.len() {
+        fail Error.BudgetConflict {
+            message: "reservation_id '$res_id_str' already exists with different target scopes",
+        }
+    }
+    for i in 0u64..sorted.len() {
+        if persisted_scopes[i].scope_key != sorted[i].scope_key
+            || persisted_scopes[i].period_key != sorted[i].period_key
+        {
+            fail Error.BudgetConflict {
+                message: "reservation_id '$res_id_str' already exists with different target scope or period",
+            }
         }
     }
     move existing
@@ -664,7 +688,7 @@ priv fn reserve_strict_body(
     }
     if existing_opt is .Some(row) {
         let decoded = decode_reservation_row(row)?
-        return verify_idempotent_reservation(move decoded, req, scope_keys_csv, primary_period)?
+        return verify_idempotent_reservation(move decoded, req, sorted, scope_keys_csv, primary_period)?
     }
 
     // Update every target in deterministic Org -> Project -> User order.
@@ -790,7 +814,7 @@ pub fn reserve_strict(
             let maybe = get_budget_reservation(req.reservation_id)?
             match move maybe {
                 .Some(existing) => {
-                    verify_idempotent_reservation(move existing, req, scope_keys_csv, primary_period)?
+                    verify_idempotent_reservation(move existing, req, sorted, scope_keys_csv, primary_period)?
                 }
                 .None => fail map_sql_error(sql.Error.UniqueViolation, "reserve_strict")
             }
@@ -889,6 +913,19 @@ priv fn settle_strict_body(
         fail Error.ReservationNotFound { reservation_id: res_id_str.clone() }
     }
     if res_row.state == "settled" {
+        let late_opt = sql"""
+            SELECT
+                settlement_id, reservation_id, actual_nano, reserved_nano,
+                overrun_nano, conservative_charge, created_at_ms
+            FROM budget_settlements
+            WHERE settlement_id = $settle_id_str
+            """.query_opt<BudgetSettlementRow>() catch {
+            err => fail map_sql_error(err, "settle_strict recheck settled")
+        }
+        if late_opt is .Some(late_row) {
+            let decoded = decode_settlement_row(late_row)?
+            return verify_idempotent_settlement(move decoded, req)?
+        }
         fail Error.ReservationAlreadySettled { reservation_id: res_id_str.clone() }
     }
     if res_row.state != "reserved" {
@@ -906,6 +943,19 @@ priv fn settle_strict_body(
         err => fail map_sql_error(err, "settle_strict transition reservation")
     }
     if transition_rows == 0i64 {
+        let late_opt = sql"""
+            SELECT
+                settlement_id, reservation_id, actual_nano, reserved_nano,
+                overrun_nano, conservative_charge, created_at_ms
+            FROM budget_settlements
+            WHERE settlement_id = $settle_id_str
+            """.query_opt<BudgetSettlementRow>() catch {
+            err => fail map_sql_error(err, "settle_strict recheck after lost transition")
+        }
+        if late_opt is .Some(late_row) {
+            let decoded = decode_settlement_row(late_row)?
+            return verify_idempotent_settlement(move decoded, req)?
+        }
         fail Error.ReservationAlreadySettled { reservation_id: res_id_str.clone() }
     }
 
@@ -1009,6 +1059,15 @@ pub fn settle_strict(
             match move maybe {
                 .Some(existing) => verify_idempotent_settlement(move existing, req)?
                 .None => fail map_sql_error(sql.Error.UniqueViolation, "settle_strict")
+            }
+        }
+        Error.ReservationAlreadySettled { reservation_id } => {
+            let maybe = get_budget_settlement(req.settlement_id)?
+            match move maybe {
+                .Some(existing) => verify_idempotent_settlement(move existing, req)?
+                .None => fail Error.ReservationAlreadySettled {
+                    reservation_id: reservation_id.clone(),
+                }
             }
         }
         err => fail err
@@ -1392,6 +1451,7 @@ priv fn reconcile_lease_body(
     let next_state = if close_lease { lease_state_to_str(.Reconciled) } else { lease_state_to_str(.Active) }
 
     if total_reserved_release > 0i64 || delta > 0i64 {
+        let max_prev_spent = std.i64.MAX - delta
         let acct_updated = sql"""
             UPDATE budget_accounts
             SET reserved_nano = reserved_nano - $total_reserved_release,
@@ -1400,6 +1460,7 @@ priv fn reconcile_lease_body(
             WHERE scope_key = ${row.scope_key}
               AND period_key = ${row.period_key}
               AND reserved_nano >= $total_reserved_release
+              AND spent_nano <= $max_prev_spent
             """.exec() catch {
             err => fail map_sql_error(err, "reconcile_lease update account")
         }
@@ -1519,12 +1580,36 @@ priv fn expire_lease_conservative_body(
     // Deliberately leave `budget_accounts.reserved_nano` UNTOUCHED so unconfirmed credit
     // is never released without proof from the lease owner.
     let expired_str = lease_state_to_str(.Expired)
-    let _ = sql"""
+    let expired_rows = sql"""
         UPDATE budget_leases
         SET state = $expired_str, updated_at_ms = $now_ms
         WHERE lease_id = $lid AND state = 'active'
         """.exec() catch {
         err => fail map_sql_error(err, "expire_lease_conservative update")
+    }
+    if expired_rows == 0i64 {
+        let latest = sql"""
+            SELECT
+                lease_id, scope_key, org_id, owner_shard, generation,
+                allocated_nano, settled_nano, expires_at_ms, period_key,
+                state, created_at_ms, updated_at_ms
+            FROM budget_leases
+            WHERE lease_id = $lid
+            """.query_one<BudgetLeaseRow>() catch {
+            err => fail map_sql_error(err, "expire_lease_conservative reload")
+        }
+        if latest.state == "expired" {
+            let latest_unconfirmed = latest.allocated_nano - latest.settled_nano
+            return LeaseExpiryReport {
+                lease_id: lease_id.clone(),
+                unconfirmed_held: gw.core.NanoUsd.from_nanos(latest_unconfirmed),
+                state: .Expired,
+            }
+        }
+        fail Error.LeaseNotActive {
+            lease_id: lid.clone(),
+            state: latest.state.clone(),
+        }
     }
 
     LeaseExpiryReport {
@@ -1567,8 +1652,46 @@ priv fn settle_expired_lease_body(
         """.query_opt<BudgetLeaseRow>() catch {
         err => fail map_sql_error(err, "settle_expired_lease_conservatively load")
     }
-    let .Some(row) = maybe_row else {
+    let .Some(initial_row) = maybe_row else {
         fail Error.LeaseNotFound { lease_id: lid.clone() }
+    }
+    if initial_row.state == "reconciled" {
+        return decode_lease_row(initial_row)?
+    }
+    if initial_row.state != "expired" {
+        fail Error.LeaseNotActive {
+            lease_id: lid.clone(),
+            state: initial_row.state.clone(),
+        }
+    }
+
+    // Serialize on `budget_accounts` first (matching acquire_lease/reconcile_lease lock order)
+    // and re-read `budget_leases` so two concurrent PG `READ COMMITTED` callers can never
+    // both observe `'expired'` and double-charge unconfirmed credit.
+    let touched = sql"""
+        UPDATE budget_accounts
+        SET updated_at_ms = $now_ms
+        WHERE scope_key = ${initial_row.scope_key}
+          AND period_key = ${initial_row.period_key}
+        """.exec() catch {
+        err => fail map_sql_error(err, "settle_expired_lease_conservatively lock account")
+    }
+    if touched == 0i64 {
+        fail Error.BudgetNotFound {
+            scope_key: initial_row.scope_key.clone(),
+            period_key: initial_row.period_key.clone(),
+        }
+    }
+
+    let row = sql"""
+        SELECT
+            lease_id, scope_key, org_id, owner_shard, generation,
+            allocated_nano, settled_nano, expires_at_ms, period_key,
+            state, created_at_ms, updated_at_ms
+        FROM budget_leases
+        WHERE lease_id = $lid
+        """.query_one<BudgetLeaseRow>() catch {
+        err => fail map_sql_error(err, "settle_expired_lease_conservatively reload locked")
     }
     if row.state == "reconciled" {
         return decode_lease_row(row)?
@@ -1580,8 +1703,25 @@ priv fn settle_expired_lease_body(
         }
     }
 
+    let reconciled_str = lease_state_to_str(.Reconciled)
+    let lease_updated = sql"""
+        UPDATE budget_leases
+        SET settled_nano = allocated_nano,
+            state = $reconciled_str,
+            updated_at_ms = $now_ms
+        WHERE lease_id = $lid AND state = 'expired'
+        """.exec() catch {
+        err => fail map_sql_error(err, "settle_expired_lease_conservatively update lease")
+    }
+    if lease_updated == 0i64 {
+        fail Error.BudgetConflict {
+            message: "expired lease '$lid' transitioned concurrently before conservative settlement",
+        }
+    }
+
     let unconfirmed = row.allocated_nano - row.settled_nano
     if unconfirmed > 0i64 {
+        let max_prev_spent = std.i64.MAX - unconfirmed
         let acct_updated = sql"""
             UPDATE budget_accounts
             SET reserved_nano = reserved_nano - $unconfirmed,
@@ -1590,6 +1730,7 @@ priv fn settle_expired_lease_body(
             WHERE scope_key = ${row.scope_key}
               AND period_key = ${row.period_key}
               AND reserved_nano >= $unconfirmed
+              AND spent_nano <= $max_prev_spent
             """.exec() catch {
             err => fail map_sql_error(err, "settle_expired_lease_conservatively update account")
         }
@@ -1598,17 +1739,6 @@ priv fn settle_expired_lease_body(
                 message: "failed conservative settlement for expired lease '$lid'",
             }
         }
-    }
-
-    let reconciled_str = lease_state_to_str(.Reconciled)
-    let _ = sql"""
-        UPDATE budget_leases
-        SET settled_nano = allocated_nano,
-            state = $reconciled_str,
-            updated_at_ms = $now_ms
-        WHERE lease_id = $lid AND state = 'expired'
-        """.exec() catch {
-        err => fail map_sql_error(err, "settle_expired_lease_conservatively update lease")
     }
 
     let updated_row = sql"""
