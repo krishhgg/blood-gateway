@@ -210,6 +210,7 @@ pub fn CustomAdapterSpec.render_endpoint(
 priv enum DotExtract {
     Str { value: str }
     U64 { value: u64 }
+    I64 { value: i64 }
     Bool { value: bool }
     Other
 }
@@ -225,6 +226,9 @@ priv fn doc_dot_path_extract_step(
         }
         if node.as_u64() is .Some(n) {
             return .Some(.U64 { value: n })
+        }
+        if node.as_i64() is .Some(n) {
+            return .Some(.I64 { value: n })
         }
         if node.as_bool() is .Some(b) {
             return .Some(.Bool { value: b })
@@ -595,6 +599,50 @@ priv fn doc_opt_bool_at(root: std.json.DocNode, path: Option<str>) -> Option<boo
     }
 }
 
+@derive(Copy, Eq, Show)
+priv enum CustomStatusState {
+    Absent
+    SuccessNonError
+    ErrorCode { code: u16 }
+    OutOfRangeError
+}
+
+priv fn custom_status_state_at(root: std.json.DocNode, path: Option<str>) -> CustomStatusState {
+    let .Some(p) = path else { return .Absent }
+    match doc_dot_path_extract(root, p) {
+        .Some(.U64 { value }) => {
+            if value >= 100u64 && value < 400u64 {
+                .SuccessNonError
+            } else if value >= 400u64 && value <= 599u64 {
+                .ErrorCode { code: value.to_u16() }
+            } else {
+                .OutOfRangeError
+            }
+        }
+        .Some(.I64 { .. }) => .OutOfRangeError
+        _ => .Absent
+    }
+}
+
+priv fn custom_top_error_message(root: std.json.DocNode) -> Option<str> {
+    let .Some(ev) = root.get("error") else { return .None }
+    if ev.is_null() {
+        return .None
+    }
+    if ev.as_str() is .Some(s) && !s.is_empty() {
+        return .Some(s)
+    }
+    if ev.is_object() {
+        if ev.get("message") is .Some(mv) && mv.as_str() is .Some(ms) && !ms.is_empty() {
+            return .Some(ms)
+        }
+        if ev.get("detail") is .Some(dv) && dv.as_str() is .Some(ds) && !ds.is_empty() {
+            return .Some(ds)
+        }
+    }
+    .Some(doc_node_raw_str(ev))
+}
+
 /// Decodes a non-streaming custom provider JSON response via dot-path extractors in `spec`.
 pub fn decode_custom_response(
     spec: CustomAdapterSpec,
@@ -603,7 +651,18 @@ pub fn decode_custom_response(
 ) -> gw.core.CanonicalChatResponse fails { gw.core.GatewayError } {
     let doc = parse_upstream_doc(spec.name, body)?
     let root = doc.root()
-    if doc_opt_str_at(root, .Some(spec.error.message_path.clone())) is .Some(emsg) && !emsg.is_empty() {
+    let status_state = custom_status_state_at(root, spec.error.status_path)
+    let has_top_error = root.get("error") is .Some(ev) && !ev.is_null()
+    let has_err_code = doc_opt_str_at(root, spec.error.code_path) is .Some(c) && !c.is_empty()
+    let has_err_msg = doc_opt_str_at(root, .Some(spec.error.message_path.clone())) is .Some(m) && !m.is_empty()
+    let has_text_payload = doc_dot_path_extract(root, spec.response.text_path) is .Some(.Str { .. })
+    let is_error_payload = match status_state {
+        .ErrorCode { .. } | .OutOfRangeError => true
+        .SuccessNonError => has_top_error || (has_err_code && !has_text_payload)
+        .Absent => has_top_error
+            || (has_err_msg && (!has_text_payload || has_err_code || spec.error.message_path.contains(".")))
+    }
+    if is_error_payload {
         fail decode_custom_error(spec, 502u16, body)
     }
 
@@ -665,15 +724,27 @@ pub fn decode_custom_error(
     http_status: u16,
     body: [u8],
 ) -> gw.core.GatewayError {
-    let status = http_status
+    let fallback_status: u16 = if http_status >= 400u16 && http_status <= 599u16 {
+        http_status
+    } else {
+        502u16
+    }
+    let status = fallback_status
     let message = std.text.from_utf8_lossy(body)
     if (try std.json.Doc.parse_bytes(body)) is .Ok(doc) {
         let root = doc.root()
-        if doc_opt_u64_at(root, spec.error.status_path) is .Some(code) && code >= 100u64 && code <= 599u64 {
-            status = code.to_u16()
+        let status_state = custom_status_state_at(root, spec.error.status_path)
+        status = match status_state {
+            .ErrorCode { code } => code
+            _ => fallback_status
         }
-        if doc_opt_str_at(root, .Some(spec.error.message_path.clone())) is .Some(m) {
+        let top_err_opt = custom_top_error_message(root)
+        if status_state is .SuccessNonError && top_err_opt is .Some(te) {
+            message = te.clone()
+        } else if doc_opt_str_at(root, .Some(spec.error.message_path.clone())) is .Some(m) && !m.is_empty() {
             message = m
+        } else if top_err_opt is .Some(te) {
+            message = te.clone()
         }
         if doc_opt_str_at(root, spec.error.code_path) is .Some(code_str) && !code_str.is_empty() {
             message = "[$code_str] $message"
@@ -734,15 +805,26 @@ priv fn custom_decode_frame_json(
     let doc = parse_upstream_doc(dec.spec.name, payload)?
     let root = doc.root()
 
-    if doc_opt_str_at(root, dec.spec.stream.error_message_path) is .Some(err_msg) && !err_msg.is_empty() {
-        dec.finished = true
-        let status: u16 = 502u16
-        let status_path: Option<str> = match dec.spec.stream.error_status_path {
-            .Some(p) => .Some(p.clone())
-            .None => dec.spec.error.status_path.clone()
+    let stream_status_path: Option<str> = match dec.spec.stream.error_status_path {
+        .Some(p) => .Some(p.clone())
+        .None => dec.spec.error.status_path.clone()
+    }
+    let stream_status_state = custom_status_state_at(root, stream_status_path)
+    let stream_err_msg = doc_opt_str_at(root, dec.spec.stream.error_message_path)
+    let is_stream_err = match stream_status_state {
+        .ErrorCode { .. } | .OutOfRangeError => true
+        .SuccessNonError => root.get("error") is .Some(ev) && !ev.is_null()
+        .Absent => stream_err_msg is .Some(m) && !m.is_empty()
+    }
+    if is_stream_err {
+        let err_msg = match stream_err_msg {
+            .Some(m) => if !m.is_empty() { m } else { custom_top_error_message(root) ?? "upstream custom stream error" }
+            .None => custom_top_error_message(root) ?? "upstream custom stream error"
         }
-        if doc_opt_u64_at(root, status_path) is .Some(code) && code >= 100u64 && code <= 599u64 {
-            status = code.to_u16()
+        dec.finished = true
+        let status: u16 = match stream_status_state {
+            .ErrorCode { code } => code
+            _ => 502u16
         }
         let code_path: Option<str> = match dec.spec.stream.error_code_path {
             .Some(p) => .Some(p.clone())

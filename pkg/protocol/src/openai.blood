@@ -1087,6 +1087,21 @@ priv fn select_openai_primary_choice_pos(choices: std.json.DocNode) -> u64 {
     0u64
 }
 
+priv fn openai_error_status_from_node(err_v: std.json.DocNode) -> u16 {
+    if err_v.is_object() {
+        let raw_opt: Option<u64> = match err_v.get("status") {
+            .Some(sv) => sv.as_u64()
+            .None => match err_v.get("code") {
+                .Some(cv) => cv.as_u64()
+                .None => .None
+            }
+        }
+        validated_http_error_status(raw_opt, 502u16)
+    } else {
+        502u16
+    }
+}
+
 /// Decodes a non-streaming OpenAI `/v1/chat/completions` JSON response into `CanonicalChatResponse`.
 pub fn decode_openai_chat_response(
     provider: str,
@@ -1103,7 +1118,7 @@ pub fn decode_openai_chat_response(
         }
     }
     if root.get("error") is .Some(err_v) && !err_v.is_null() {
-        fail decode_openai_error(provider, 502u16, body)
+        fail decode_openai_error(provider, openai_error_status_from_node(err_v), body)
     }
     let id = match root.get("id") {
         .Some(v) => v.as_str() ?? "chatcmpl-unknown"
@@ -1452,7 +1467,7 @@ pub fn decode_openai_completion_response(
         }
     }
     if root.get("error") is .Some(err_v) && !err_v.is_null() {
-        fail decode_openai_error(provider, 502u16, body)
+        fail decode_openai_error(provider, openai_error_status_from_node(err_v), body)
     }
     let id = match root.get("id") {
         .Some(v) => v.as_str() ?? "cmpl-unknown"
@@ -1948,8 +1963,9 @@ pub fn encode_openai_responses_request(
 }
 
 /// Decodes an OpenAI `/v1/responses` JSON response into `CanonicalChatResponse`.
-/// Rejects top-level error envelopes, missing or non-terminal statuses (`"queued"`, `"in_progress"`, etc.),
-/// and incomplete output items inside `"completed"` responses.
+/// Unconditionally prioritizes top-level non-null `"error"` envelopes (preserving diagnostics),
+/// requires an explicit terminal `"status"`, rejects partial/non-terminal/malformed output item
+/// statuses across all parent statuses, and validates `function_call` JSON arguments.
 pub fn decode_openai_responses_response(
     provider: str,
     body: [u8],
@@ -1964,12 +1980,9 @@ pub fn decode_openai_responses_response(
             retryable: false,
         }
     }
-    let is_failed_response_obj = match root.get("status") {
-        .Some(v) => v.as_str() == .Some("failed")
-        .None => false
-    }
-    if root.get("error") is .Some(err_v) && !err_v.is_null() && !is_failed_response_obj {
-        fail decode_openai_error(provider, 502u16, body)
+    // Unconditional top-level non-null "error" precedence so upstream diagnostics are never dropped.
+    if root.get("error") is .Some(err_v) && !err_v.is_null() {
+        fail decode_openai_error(provider, openai_error_status_from_node(err_v), body)
     }
     let .Some(status_node) = root.get("status") else {
         fail gw.core.GatewayError.UpstreamError {
@@ -1999,6 +2012,28 @@ pub fn decode_openai_responses_response(
             retryable: false,
         }
     }
+    if status == "failed" {
+        let valid_obj = match root.get("object") {
+            .Some(ov) => ov.as_str() == .Some("response")
+            .None => false
+        }
+        let valid_id = match root.get("id") {
+            .Some(iv) => iv.as_str() is .Some(s) && !s.is_empty()
+            .None => false
+        }
+        let valid_out = match root.get("output") {
+            .Some(outv) => outv.is_array()
+            .None => false
+        }
+        if !valid_obj || !valid_id || !valid_out {
+            fail gw.core.GatewayError.UpstreamError {
+                provider: provider.clone(),
+                status: 502u16,
+                message: "OpenAI Responses failed payload missing canonical response fields",
+                retryable: false,
+            }
+        }
+    }
     let id = match root.get("id") {
         .Some(v) => v.as_str() ?? "resp_unknown"
         .None => "resp_unknown"
@@ -2018,19 +2053,49 @@ pub fn decode_openai_responses_response(
         let it = out_arr.elems()
         while true {
             let .Some(item) = it.next(out_arr) else { break }
-            if status == "completed" {
-                if item.get("status") is .Some(ist) && ist.as_str() is .Some(is_str) && is_str != "completed" {
-                    fail gw.core.GatewayError.UpstreamError {
-                        provider: provider.clone(),
-                        status: 502u16,
-                        message: "OpenAI Responses completed response contains non-completed output item with status '$is_str'",
-                        retryable: false,
-                    }
-                }
-            }
             let kind = match item.get("type") {
                 .Some(v) => v.as_str() ?? ""
                 .None => ""
+            }
+            // Validate item status regardless of parent response status ("completed", "incomplete", etc.).
+            let item_status_opt: Option<str> = match item.get("status") {
+                .None => .None
+                .Some(ist) => {
+                    if ist.is_null() {
+                        .None
+                    } else {
+                        match ist.as_str() {
+                            .Some(s) => .Some(s)
+                            .None => fail gw.core.GatewayError.UpstreamError {
+                                provider: provider.clone(),
+                                status: 502u16,
+                                message: "OpenAI Responses output item 'status' must be a string",
+                                retryable: false,
+                            }
+                        }
+                    }
+                }
+            }
+            if item_status_opt is .Some(is_str) {
+                if is_str == "completed" {
+                    ()
+                } else if is_str == "incomplete" {
+                    if status == "completed" || kind == "function_call" {
+                        fail gw.core.GatewayError.UpstreamError {
+                            provider: provider.clone(),
+                            status: 502u16,
+                            message: "OpenAI Responses output item has disallowed status 'incomplete'",
+                            retryable: false,
+                        }
+                    }
+                } else {
+                    fail gw.core.GatewayError.UpstreamError {
+                        provider: provider.clone(),
+                        status: 502u16,
+                        message: "OpenAI Responses output item has non-terminal or invalid status '$is_str'",
+                        retryable: false,
+                    }
+                }
             }
             if kind == "message" {
                 if item.get("content") is .Some(carr) && carr.is_array() {
@@ -2061,8 +2126,26 @@ pub fn decode_openai_responses_response(
                     .None => ""
                 }
                 let args = match item.get("arguments") {
-                    .Some(v) => v.as_str() ?? "{}"
+                    .Some(v) => match v.as_str() {
+                        .Some(s) => s
+                        .None => fail gw.core.GatewayError.UpstreamError {
+                            provider: provider.clone(),
+                            status: 502u16,
+                            message: "OpenAI Responses function_call 'arguments' must be a JSON string",
+                            retryable: false,
+                        }
+                    }
                     .None => "{}"
+                }
+                if !args.trim().is_empty() {
+                    validate_complete_json_bytes(args) catch {
+                        std.json.Bad { .. } => fail gw.core.GatewayError.UpstreamError {
+                            provider: provider.clone(),
+                            status: 502u16,
+                            message: "OpenAI Responses function_call contains truncated or malformed JSON arguments",
+                            retryable: false,
+                        }
+                    }
                 }
                 saw_tool_call = true
                 parts.push(.ToolCall { id: call_id, name, arguments_json: args })
@@ -3244,6 +3327,17 @@ pub fn decode_openai_embedding_response(
 ) -> gw.core.CanonicalEmbeddingResponse fails { gw.core.GatewayError } {
     let doc = parse_upstream_doc(provider, body)?
     let root = doc.root()
+    if !root.is_object() {
+        fail gw.core.GatewayError.UpstreamError {
+            provider: provider.clone(),
+            status: 502u16,
+            message: "expected JSON object for OpenAI embedding response",
+            retryable: false,
+        }
+    }
+    if root.get("error") is .Some(err_v) && !err_v.is_null() {
+        fail decode_openai_error(provider, openai_error_status_from_node(err_v), body)
+    }
     let model = match root.get("model") {
         .Some(v) => v.as_str() ?? ""
         .None => ""
