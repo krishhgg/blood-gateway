@@ -1,0 +1,302 @@
+namespace gw.protocol
+
+test "Anthropic bidirectional request/response translation with multimodal, thinking signature, tools, and prompt-cache costing" {
+    let req = gw.core.CanonicalChatRequest {
+        model: "claude-sonnet-4",
+        messages: [
+            gw.core.CanonicalMessage.text(.System, "System rule 1."),
+            gw.core.CanonicalMessage.text(.Developer, "Developer rule 2."),
+            gw.core.CanonicalMessage {
+                role: .User,
+                content: [
+                    .Text { text: "Analyze image and PDF 🚀" },
+                    .ImageBase64 { media_type: "image/png", data: "iVBORw0=" },
+                    .ImageUrl { url: "https://example.invalid/diagram.jpg", detail: .High },
+                    .DocumentBase64 { media_type: "application/pdf", data: "JVBERi0=", filename: .Some("spec.pdf") },
+                ],
+            },
+            gw.core.CanonicalMessage {
+                role: .Assistant,
+                content: [
+                    .Reasoning { text: "Evaluating tool call...", signature: .Some("sig_abc123") },
+                    .ToolCall { id: "toolu_1", name: "lookup", arguments_json: "{\"k\":\"v1\"}" },
+                    .ToolCall { id: "toolu_2", name: "lookup", arguments_json: "{\"k\":\"v2\"}" },
+                ],
+            },
+            gw.core.CanonicalMessage {
+                role: .Tool,
+                content: [.ToolResult { tool_call_id: "toolu_1", content: "res1", is_error: false }],
+            },
+            gw.core.CanonicalMessage {
+                role: .Tool,
+                content: [.ToolResult { tool_call_id: "toolu_2", content: "err2", is_error: true }],
+            },
+        ],
+        tools: [
+            gw.core.ToolDefinition {
+                name: "lookup",
+                description: .Some("Lookup key"),
+                parameters_schema_json: r#"{"type":"object","properties":{"k":{"type":"string"}}}"#,
+            },
+        ],
+        tool_choice: .Some(.Function { name: "lookup" }),
+        parallel_tool_calls: .Some(false),
+        response_format: .JsonSchema { name: "answer", schema_json: r#"{"type":"object","properties":{"ok":{"type":"boolean"}}}"# },
+        // Omit max_output_tokens to verify safe defaulting above thinking budget
+        max_output_tokens: .None,
+        max_reasoning_tokens: .Some(2_048u64),
+        temperature: .Some(0.3),
+        stop: ["</done>"],
+        user: .Some("user-7"),
+    }
+
+    let wire = encode_anthropic_request(req)?
+    let doc = std.json.Doc.parse(wire)?
+    let root = doc.root()
+    assert root.get("max_tokens") is .Some(mt) && mt.as_u64() == .Some(ANTHROPIC_DEFAULT_MAX_TOKENS)
+    // Consecutive tool messages must be merged into a single Anthropic user turn with 2 tool_result blocks.
+    assert root.get("messages") is .Some(ms) && ms.len() == 3u64
+    assert root.get("system") is .Some(sys) && sys.len() == 2u64
+    assert root.get("output_format") is .Some(of) && of.get("type") is .Some(ot) && ot.as_str() == .Some("json_schema")
+
+    // Native Anthropic request decode preserves system, multimodal, thinking signature, parallel tools, tool_choice
+    let decoded = decode_anthropic_request(wire)?
+    assert decoded.model == "claude-sonnet-4"
+    assert decoded.max_output_tokens == .Some(ANTHROPIC_DEFAULT_MAX_TOKENS)
+    assert decoded.max_reasoning_tokens == .Some(2_048u64)
+    assert decoded.tool_choice == .Some(.Function { name: "lookup" })
+    assert decoded.parallel_tool_calls == .Some(false)
+    assert decoded.response_format is .JsonSchema { .. }
+    assert decoded.user == .Some("user-7")
+    assert decoded.messages[3].content[0] == .Reasoning { text: "Evaluating tool call...", signature: .Some("sig_abc123") }
+
+    // Audio fails explicitly with UnsupportedFeature
+    let audio_req = gw.core.CanonicalChatRequest {
+        model: "claude-sonnet-4",
+        messages: [gw.core.CanonicalMessage { role: .User, content: [.AudioBase64 { format: "wav", data: "AAAA" }] }],
+    }
+    assert (try encode_anthropic_request(audio_req)).err()
+        == .Some(gw.core.GatewayError.UnsupportedFeature { provider: "anthropic", feature: "audio" })
+
+    // Response decode with prompt caching verified against gw.core.calculate_cost!
+    let resp_json = r#"{
+        "id": "msg_01XYZ",
+        "type": "message",
+        "role": "assistant",
+        "model": "claude-sonnet-4",
+        "content": [
+            {"type": "thinking", "thinking": "Step 1", "signature": "sig_final"},
+            {"type": "text", "text": "Here is your answer."},
+            {"type": "tool_use", "id": "toolu_9", "name": "lookup", "input": {"k": "hello"}}
+        ],
+        "stop_reason": "tool_use",
+        "usage": {
+            "input_tokens": 200,
+            "cache_creation_input_tokens": 300,
+            "cache_read_input_tokens": 1500,
+            "output_tokens": 120
+        }
+    }"#
+    let resp = decode_anthropic_response(resp_json)?
+    assert resp.id == "msg_01XYZ"
+    assert resp.finish_reason == .ToolCalls
+    assert resp.message.content[0] == .Reasoning { text: "Step 1", signature: .Some("sig_final") }
+    assert resp.message.content[2] == .ToolCall { id: "toolu_9", name: "lookup", arguments_json: r#"{"k":"hello"}"# }
+    // prompt_tokens = 200 + 300 + 1500 = 2000; cached_prompt_tokens = 1500
+    assert resp.usage.prompt_tokens == 2_000u64
+    assert resp.usage.cached_prompt_tokens == 1_500u64
+    assert resp.usage.completion_tokens == 120u64
+
+    let pricing = gw.core.PricingRevision {
+        revision_id: "rev-1",
+        provider: "anthropic",
+        model: "claude-sonnet-4",
+        effective_from_ms: 0i64,
+        input_per_million: gw.core.NanoUsd.from_dollars(3)?,
+        cached_input_per_million: gw.core.NanoUsd.from_cents(30)?,
+        output_per_million: gw.core.NanoUsd.from_dollars(15)?,
+    }
+    let cost = gw.core.calculate_cost(resp.usage, pricing)?
+    // Uncached: 500 tokens * $3/M = $0.0015 (1_500_000 nanos); Cached: 1500 * $0.30/M = 450_000 nanos; Output: 120 * $15/M = 1_800_000 nanos
+    assert cost.input_cost == gw.core.NanoUsd.from_nanos(1_500_000i64)
+    assert cost.cached_input_cost == gw.core.NanoUsd.from_nanos(450_000i64)
+    assert cost.output_cost == gw.core.NanoUsd.from_nanos(1_800_000i64)
+    assert cost.total_cost == gw.core.NanoUsd.from_nanos(3_750_000i64)
+
+    // Response encode -> decode round-trip preserves exact cache accounting
+    let reencoded_resp = encode_anthropic_response(resp)?
+    let rt_resp = decode_anthropic_response(reencoded_resp)?
+    assert rt_resp.usage.prompt_tokens == 2_000u64
+    assert rt_resp.usage.cached_prompt_tokens == 1_500u64
+    assert rt_resp.usage.completion_tokens == 120u64
+}
+
+test "Anthropic constrained-tool structured output extraction mode works for non-streaming and streaming" {
+    let req = gw.core.CanonicalChatRequest {
+        model: "claude-sonnet-4",
+        messages: [gw.core.CanonicalMessage.text(.User, "Return name and score")],
+        response_format: .JsonSchema {
+            name: "scorecard",
+            schema_json: r#"{"type":"object","properties":{"name":{"type":"string"},"score":{"type":"integer"}}}"#,
+        },
+    }
+    let wire = encode_anthropic_request_with(
+        req,
+        AnthropicEncodeOptions { structured_output_mode: .ConstrainedTool },
+    )?
+    let doc = std.json.Doc.parse(wire)?
+    assert doc.root().get("tool_choice") is .Some(tc)
+        && tc.get("name") is .Some(n)
+        && n.as_str() == .Some(ANTHROPIC_STRUCTURED_TOOL_NAME)
+
+    let resp_wire = r#"{
+        "id": "msg_struct",
+        "type": "message",
+        "role": "assistant",
+        "model": "claude-sonnet-4",
+        "content": [{
+            "type": "tool_use",
+            "id": "toolu_struct",
+            "name": "__structured_output",
+            "input": {"name": "Alice", "score": 99}
+        }],
+        "stop_reason": "tool_use",
+        "usage": {"input_tokens": 10, "output_tokens": 8}
+    }"#
+    let decoded = decode_anthropic_response_with(resp_wire, true)?
+    assert decoded.finish_reason == .Stop
+    assert decoded.message.content == [.Text { text: r#"{"name":"Alice","score":99}"# }]
+
+    // Streaming constrained-tool unwrapping turns __structured_output input_json_delta into TextDelta + .Stop
+    let stream_wire = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m_st\",\"model\":\"claude-sonnet-4\",\"usage\":{\"input_tokens\":10}}}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_s\",\"name\":\"__structured_output\",\"input\":{}}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"name\\\":\\\"Alice\\\"\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\",\\\"score\\\":99}\"}}\n\nevent: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":9}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+    let sdec = AnthropicStreamDecoder.with_constrained_tool_extraction(true)
+    let sevs = sdec.feed(stream_wire)?
+    let stail = sdec.finish()?
+    for e in move stail { sevs.push(move e) }
+    let txt = std.bytes.Bytes.new()
+    let saw_stop = false
+    for e in sevs {
+        match e {
+            .TextDelta { text, .. } => txt.push_str(text)
+            .ResponseDone { finish_reason, .. } => {
+                assert finish_reason == .Stop
+                saw_stop = true
+            }
+            _ => ()
+        }
+    }
+    assert txt.into_str_lossy() == r#"{"name":"Alice","score":99}"#
+    assert saw_stop
+}
+
+test "Anthropic tool_choice variants (auto, required->any, none) and json_object response_format round-trip" {
+    let base = gw.core.CanonicalChatRequest {
+        model: "claude-sonnet-4",
+        messages: [gw.core.CanonicalMessage.text(.User, "Choose")],
+        tools: [gw.core.ToolDefinition { name: "t", parameters_schema_json: r#"{"type":"object"}"# }],
+        response_format: .JsonObject,
+    }
+    let req_auto = gw.core.CanonicalChatRequest { tool_choice: .Some(.Auto), ..base.clone() }
+    let w_auto = encode_anthropic_request(req_auto)?
+    assert decode_anthropic_request(w_auto)?.tool_choice == .Some(.Auto)
+    assert decode_anthropic_request(w_auto)?.response_format == .JsonObject
+
+    let req_any = gw.core.CanonicalChatRequest { tool_choice: .Some(.Required), ..base.clone() }
+    let w_any = encode_anthropic_request(req_any)?
+    assert w_any.contains("\"type\":\"any\"")
+    assert decode_anthropic_request(w_any)?.tool_choice == .Some(.Required)
+
+    let req_none = gw.core.CanonicalChatRequest { tool_choice: .Some(.None), ..base }
+    let w_none = encode_anthropic_request(req_none)?
+    assert decode_anthropic_request(w_none)?.tool_choice == .Some(.None)
+}
+
+test "Anthropic SSE <-> canonical <-> OpenAI SSE and canonical -> Anthropic SSE with 1-byte UTF-8 and 6-chunk tool JSON" {
+    let sse = std.bytes.Bytes.new()
+    sse.push_str("event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_s1\",\"model\":\"claude-sonnet-4\",\"usage\":{\"input_tokens\":100,\"cache_read_input_tokens\":50,\"cache_creation_input_tokens\":25,\"output_tokens\":0}}}\n\n")
+    sse.push_str("event: ping\ndata: {\"type\":\"ping\"}\n\n")
+    sse.push_str("event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n")
+    sse.push_str("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"考慮中 \"}}\n\n")
+    sse.push_str("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig_xyz\"}}\n\n")
+    sse.push_str("event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n")
+    sse.push_str("event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n")
+    sse.push_str("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"Bonjour 🚀 日本語 café\"}}\n\n")
+    sse.push_str("event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":1}\n\n")
+    sse.push_str("event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_a\",\"name\":\"calc\",\"input\":{}}}\n\n")
+    sse.push_str("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\"}}\n\n")
+    sse.push_str("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"\\\"expr\\\":\"}}\n\n")
+    sse.push_str("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"\\\"2\"}}\n\n")
+    sse.push_str("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\" + \"}}\n\n")
+    sse.push_str("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"2\\\"\"}}\n\n")
+    sse.push_str("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"}\"}}\n\n")
+    sse.push_str("event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":2}\n\n")
+    sse.push_str("event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":42}}\n\n")
+    sse.push_str("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+
+    // Feed 1 byte at a time into AnthropicStreamDecoder
+    let dec = AnthropicStreamDecoder.new()
+    let raw = sse.view_of()
+    let events: Vec<gw.core.StreamEvent> = []
+    for i in 0..raw.len {
+        let evs = dec.feed(raw[i..i + 1u64])?
+        for ev in move evs { events.push(move ev) }
+    }
+    let tail = dec.finish()?
+    for ev in move tail { events.push(move ev) }
+
+    // Re-encode canonical events into BOTH OpenAI SSE AND Anthropic SSE and decode both back!
+    let openai_sse = encode_downstream_sse(.OpenAiChatSse, events, 1_700_000_000u64, true)
+    let oai_dec = OpenAiStreamDecoder.new("openai")
+    let oai_events = oai_dec.feed(openai_sse)?
+    let oai_tail = oai_dec.finish()?
+    for ev in move oai_tail { oai_events.push(move ev) }
+
+    let anth_sse = encode_downstream_sse(.AnthropicSse, events, 1_700_000_000u64, true)
+    let anth_dec2 = AnthropicStreamDecoder.new()
+    let anth_events2 = anth_dec2.feed(anth_sse)?
+    let anth_tail2 = anth_dec2.finish()?
+    for ev in move anth_tail2 { anth_events2.push(move ev) }
+
+    // Verify full text, reasoning, fragmented args, and merged cache usage survived round-trip
+    let args = std.bytes.Bytes.new()
+    let txt = std.bytes.Bytes.new()
+    let rsn = std.bytes.Bytes.new()
+    let final_usage: Option<gw.core.TokenUsage> = .None
+    for ev in anth_events2 {
+        match ev {
+            .TextDelta { text, .. } => txt.push_str(text)
+            .ReasoningDelta { text, .. } => rsn.push_str(text)
+            .ToolCallArgsDelta { arguments_delta, .. } => args.push_str(arguments_delta)
+            .ResponseDone { finish_reason, usage } => {
+                assert finish_reason == .ToolCalls
+                final_usage = usage.clone()
+            }
+            _ => ()
+        }
+    }
+    assert txt.into_str_lossy() == "Bonjour 🚀 日本語 café"
+    assert rsn.into_str_lossy() == "考慮中 "
+    assert args.into_str_lossy() == "{\"expr\":\"2 + 2\"}"
+    assert final_usage == .Some(gw.core.TokenUsage {
+        prompt_tokens: 175u64,
+        completion_tokens: 42u64,
+        cached_prompt_tokens: 50u64,
+    })
+
+    // Truncated Anthropic stream (no message_stop) fails explicitly without panic
+    let trunc_dec = AnthropicStreamDecoder.new()
+    let _ = trunc_dec.feed("event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\",\"model\":\"claude\"}}\n\n")?
+    assert (try trunc_dec.finish()).is_err()
+
+    // Error decoding preserves status and retryability
+    let err_529 = decode_anthropic_error(529u16, r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#)
+    assert err_529 == gw.core.GatewayError.UpstreamError {
+        provider: "anthropic",
+        status: 529u16,
+        message: "Overloaded",
+        retryable: true,
+    }
+    let err_400 = decode_anthropic_error(400u16, r#"{"type":"error","error":{"type":"invalid_request_error","message":"bad max_tokens"}}"#)
+    assert !err_400.is_retryable()
+    assert err_400.http_status() == 400u16
+}

@@ -1,0 +1,253 @@
+namespace gw.protocol
+
+test "AcmeInference declarative custom adapter proves zero-recompile URL, auth, non-streaming, SSE, NDJSON, and error translation" {
+    let spec_ndjson = acme_inference_adapter_spec(.Ndjson)
+    spec_ndjson.validate()?
+
+    // URL {{model}} interpolation + CustomHeader auth
+    let ep = spec_ndjson.render_endpoint("acme-nova-3", false, .Some("secret_tok"))
+    assert ep.url == "https://infer.acme-synthetic.invalid/v2/models/acme-nova-3/run"
+    assert ep.headers.lookup("X-Acme-Key") == .Some("AcmeKey secret_tok")
+    assert ep.headers.lookup("X-Acme-Schema-Version") == .Some("2026-01")
+
+    // BearerHeader and QueryParam auth placements
+    let bearer_spec = CustomAdapterSpec { auth: .BearerHeader, ..spec_ndjson.clone() }
+    let ep_bearer = bearer_spec.render_endpoint("acme-nova-3", true, .Some("b_tok"))
+    assert ep_bearer.url == "https://infer.acme-synthetic.invalid/v2/models/acme-nova-3/stream"
+    assert ep_bearer.headers.lookup("Authorization") == .Some("Bearer b_tok")
+
+    let qp_spec = CustomAdapterSpec { auth: .QueryParam { name: "api_key" }, ..spec_ndjson.clone() }
+    let ep_qp = qp_spec.render_endpoint("acme-nova-3", false, .Some("q_tok&x=1"))
+    assert ep_qp.path_and_query == "/v2/models/acme-nova-3/run?api_key=q_tok%26x%3D1"
+
+    // Non-streaming request encode + custom response dot-path decode
+    let req = gw.core.CanonicalChatRequest {
+        model: "acme-nova-3",
+        messages: [
+            gw.core.CanonicalMessage.text(.System, "Act as Acme."),
+            gw.core.CanonicalMessage.text(.User, "Say hello"),
+            gw.core.CanonicalMessage.text(.Assistant, "Hi!"),
+            gw.core.CanonicalMessage.text(.User, "Summarize."),
+        ],
+        max_output_tokens: .Some(300u64),
+        temperature: .Some(0.5),
+    }
+    let req_wire = encode_custom_request(spec_ndjson, req)?
+    let req_doc = std.json.Doc.parse(req_wire)?
+    let rroot = req_doc.root()
+    assert rroot.get("engine_model") is .Some(m) && m.as_str() == .Some("acme-nova-3")
+    assert rroot.get("instruction") is .Some(i) && i.as_str() == .Some("Act as Acme.")
+    assert rroot.get("return_accounting") is .Some(ra) && ra.as_bool() == .Some(true)
+    assert rroot.get("priority") is .Some(pr) && pr.as_str() == .Some("standard")
+    assert rroot.get("limits_max_out") is .Some(lm) && lm.as_u64() == .Some(300u64)
+    assert doc_dot_path_value(rroot, "turns.0.speaker") == .Some(std.json.Value.Str { value: "human" })
+    assert doc_dot_path_value(rroot, "turns.1.speaker") == .Some(std.json.Value.Str { value: "agent" })
+
+    // Non-streaming response decode with nested array dot-path `reply.segments.0.content`
+    let acme_resp_json = r#"{
+        "run_id": "acme_run_42",
+        "engine_model": "acme-nova-3",
+        "reply": {
+            "trace": "Internal reasoning",
+            "segments": [{"content": "Acme answer 🚀 日本語 café"}]
+        },
+        "termination": "TOKEN_LIMIT",
+        "accounting": {
+            "in_tok": 250,
+            "out_tok": 80,
+            "cached_in_tok": 100,
+            "trace_tok": 20
+        }
+    }"#
+    let resp = decode_custom_response(spec_ndjson, "acme-nova-3", acme_resp_json)?
+    assert resp.id == "acme_run_42"
+    assert resp.finish_reason == .Length
+    assert resp.message.content[0] == .Reasoning { text: "Internal reasoning", signature: .None }
+    assert resp.message.content[1] == .Text { text: "Acme answer 🚀 日本語 café" }
+    assert resp.usage == gw.core.TokenUsage {
+        prompt_tokens: 250u64,
+        completion_tokens: 80u64,
+        cached_prompt_tokens: 100u64,
+        reasoning_tokens: 20u64,
+    }
+
+    // NDJSON streaming with 1-byte UTF-8 chunk splits
+    let ndjson_stream = std.bytes.Bytes.new()
+    ndjson_stream.push_str("{\"run_id\":\"r1\",\"engine_model\":\"acme-nova-3\",\"chunk\":{\"trace_delta\":\"考慮 \",\"delta\":\"\"},\"is_final\":false}\n")
+    ndjson_stream.push_str("{\"chunk\":{\"delta\":\"Hello 🚀 \"},\"is_final\":false}\n")
+    ndjson_stream.push_str("{\"chunk\":{\"delta\":\"日本語 café\"},\"termination\":\"COMPLETE\",\"is_final\":true,\"accounting\":{\"in_tok\":40,\"out_tok\":12}}\n")
+
+    let nd_dec = CustomStreamDecoder.new(spec_ndjson, "acme-nova-3")?
+    let nd_raw = ndjson_stream.view_of()
+    let nd_evs: Vec<gw.core.StreamEvent> = []
+    for i in 0..nd_raw.len {
+        let evs = nd_dec.feed(nd_raw[i..i + 1u64])?
+        for e in move evs { nd_evs.push(move e) }
+    }
+    let nd_tail = nd_dec.finish()?
+    for e in move nd_tail { nd_evs.push(move e) }
+
+    let nd_text = std.bytes.Bytes.new()
+    let nd_done = false
+    for e in nd_evs {
+        match e {
+            .TextDelta { text, .. } => nd_text.push_str(text)
+            .ResponseDone { finish_reason, usage } => {
+                nd_done = true
+                assert finish_reason == .Stop
+                assert usage == .Some(gw.core.TokenUsage { prompt_tokens: 40u64, completion_tokens: 12u64 })
+            }
+            _ => ()
+        }
+    }
+    assert nd_text.into_str_lossy() == "Hello 🚀 日本語 café"
+    assert nd_done
+
+    // SSE JSON streaming with 1-byte UTF-8 chunk splits + custom sentinel
+    let spec_sse = acme_inference_adapter_spec(.SseJson { done_sentinel: .Some("[END_ACME]") })
+    let sse_stream = std.bytes.Bytes.new()
+    sse_stream.push_str("data: {\"run_id\":\"s1\",\"engine_model\":\"acme-nova-3\",\"chunk\":{\"delta\":\"SSE 🚀 résumé\"}}\n\n")
+    sse_stream.push_str("data: {\"termination\":\"POLICY_BLOCK\",\"accounting\":{\"in_tok\":15,\"out_tok\":5}}\n\n")
+    sse_stream.push_str("data: [END_ACME]\n\n")
+
+    let sse_dec = CustomStreamDecoder.new(spec_sse, "acme-nova-3")?
+    let sse_raw = sse_stream.view_of()
+    let sse_evs: Vec<gw.core.StreamEvent> = []
+    for i in 0..sse_raw.len {
+        let evs = sse_dec.feed(sse_raw[i..i + 1u64])?
+        for e in move evs { sse_evs.push(move e) }
+    }
+    let sse_tail = sse_dec.finish()?
+    for e in move sse_tail { sse_evs.push(move e) }
+    assert sse_evs[sse_evs.len() - 1u64] == .ResponseDone {
+        finish_reason: .ContentFilter,
+        usage: .Some(gw.core.TokenUsage { prompt_tokens: 15u64, completion_tokens: 5u64 }),
+    }
+
+    // Custom error dot-path extraction
+    let err = decode_custom_error(
+        spec_ndjson,
+        503u16,
+        r#"{"fault":{"http_code":429,"code":"ACME_THROTTLE","detail":"slow down"}}"#,
+    )
+    assert err == gw.core.GatewayError.UpstreamError {
+        provider: "acme-inference",
+        status: 429u16,
+        message: "[ACME_THROTTLE] slow down",
+        retryable: true,
+    }
+
+    // Truncated custom stream fails explicitly without panic
+    let trunc_dec = CustomStreamDecoder.new(spec_ndjson, "acme-nova-3")?
+    let _ = trunc_dec.feed("{\"chunk\":{\"delta\":\"partial")?
+    assert (try trunc_dec.finish()).is_err()
+}
+
+test "Unified codec dispatcher routes chat, embeddings, streaming, cancellation, and errors across all provider kinds" {
+    let custom_spec = acme_inference_adapter_spec(.Ndjson)
+    let base_req = gw.core.CanonicalChatRequest {
+        model: "test-model",
+        messages: [gw.core.CanonicalMessage.text(.User, "Ping")],
+        stream: true,
+    }
+
+    let enc_oai = encode_upstream_request(.OpenAi, base_req, .None)?
+    assert enc_oai.path_and_query == "/v1/chat/completions"
+
+    let enc_anth = encode_upstream_request(.Anthropic, base_req, .None)?
+    assert enc_anth.path_and_query == "/v1/messages"
+    assert enc_anth.headers.lookup("anthropic-version") == .Some(ANTHROPIC_API_VERSION)
+
+    let enc_gem = encode_upstream_request(.Gemini, base_req, .None)?
+    assert enc_gem.path_and_query == "/v1beta/models/test-model:streamGenerateContent?alt=sse"
+
+    let enc_oll = encode_upstream_request(.Ollama, base_req, .None)?
+    assert enc_oll.path_and_query == "/api/chat"
+
+    let enc_cust = encode_upstream_request(.Custom { adapter_name: "acme-inference" }, base_req, .Some(custom_spec.clone()))?
+    assert enc_cust.path_and_query == "/v2/models/test-model/stream"
+
+    // Unified ProviderStreamDecoder end-to-end across Anthropic -> OpenAI SSE and Custom -> Anthropic SSE
+    let anth_dec = ProviderStreamDecoder.new(.Anthropic, "claude-sonnet-4", .None)?
+    let anth_wire = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\",\"model\":\"claude-sonnet-4\",\"usage\":{\"input_tokens\":10}}}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hi\"}}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+    let evs = anth_dec.feed(anth_wire)?
+    let tail = anth_dec.finish()?
+    for e in move tail { evs.push(move e) }
+    let downstream_oai = encode_downstream_sse(.OpenAiChatSse, evs, 1_700_000_000u64, true)
+    assert downstream_oai.contains("\"content\":\"Hi\"")
+    assert downstream_oai.ends_with("data: [DONE]\n\n")
+
+    // Cancellation / ErrorEvent serialization across all downstream formats
+    let cancel_events: Vec<gw.core.StreamEvent> = [
+        .ResponseStart { id: "c1", model: "m1" },
+        .TextDelta { text: "partial" },
+        .ResponseDone { finish_reason: .Cancelled, usage: .None },
+    ]
+    let cancel_oai = encode_downstream_sse(.OpenAiChatSse, cancel_events, 1_700_000_000u64, false)
+    assert cancel_oai.ends_with("data: [DONE]\n\n")
+
+    let err_events: Vec<gw.core.StreamEvent> = [
+        .ErrorEvent { error: gw.core.GatewayError.Timeout { phase: "idle", elapsed_ms: 5_000u64 } },
+    ]
+    let err_oai = encode_downstream_sse(.OpenAiChatSse, err_events, 1_700_000_000u64, false)
+    assert err_oai.contains("gateway_timeout")
+    let err_anth = encode_downstream_sse(.AnthropicSse, err_events, 1_700_000_000u64, false)
+    assert err_anth.contains("event: error")
+
+    // Unified embedding dispatch & error dispatch
+    let emb_req = gw.core.CanonicalEmbeddingRequest { model: "embed-1", inputs: ["hello"] }
+    let emb_gem = encode_upstream_embedding_request(.Gemini, emb_req)?
+    assert emb_gem.path_and_query == "/v1beta/models/embed-1:embedContent"
+    assert (try encode_upstream_embedding_request(.Anthropic, emb_req)).err()
+        == .Some(gw.core.GatewayError.UnsupportedFeature { provider: "anthropic", feature: "embeddings" })
+
+    let uerr = decode_upstream_error(.Custom { adapter_name: "acme-inference" }, 502u16, r#"{"fault":{"http_code":503,"detail":"overloaded"}}"#, .Some(custom_spec))
+    assert uerr.is_retryable()
+}
+
+test "Codec translation hot-path micro-check runs deterministic batch encode, SSE decode, and zero-AST passthrough cleanly" {
+    let req = gw.core.CanonicalChatRequest {
+        model: "gpt-4o",
+        messages: [
+            gw.core.CanonicalMessage.text(.System, "Be fast and exact."),
+            gw.core.CanonicalMessage.text(.User, "Translate and summarize this payload."),
+        ],
+        stream: true,
+        max_output_tokens: .Some(512u64),
+        temperature: .Some(0.2),
+    }
+    let chunk = "data: {\"id\":\"chatcmpl-hot\",\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"token \"},\"finish_reason\":null}]}\n\n"
+    let done_chunk = "data: {\"id\":\"chatcmpl-hot\",\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: {\"id\":\"chatcmpl-hot\",\"model\":\"gpt-4o\",\"choices\":[],\"usage\":{\"prompt_tokens\":24,\"completion_tokens\":64}}\n\ndata: [DONE]\n\n"
+
+    let total_tokens_seen: u64 = 0u64
+    for _ in 0..100 {
+        let encoded = encode_openai_chat_request(req)?
+        let scan = scan_openai_request(encoded)?
+        assert scan.stream
+
+        let anth_encoded = encode_anthropic_request(req)?
+        assert !anth_encoded.is_empty()
+
+        let passthrough = OpenAiSsePassthroughScanner.new()
+        let dec = OpenAiStreamDecoder.new("openai")
+        let enc = OpenAiSseEncoder.new(1_700_000_000u64, true)
+        for _ in 0..8 {
+            let _ = passthrough.feed(chunk)?
+            let evs = dec.feed(chunk)?
+            for e in evs {
+                let _ = enc.encode_event(e)
+            }
+        }
+        let _ = passthrough.feed(done_chunk)?
+        let final_scan = passthrough.finish()?
+        if final_scan.usage is .Some(u) {
+            total_tokens_seen += u.completion_tokens
+        }
+        let end_evs = dec.feed(done_chunk)?
+        for e in end_evs {
+            let _ = enc.encode_event(e)
+        }
+        let _ = dec.finish()?
+    }
+    assert total_tokens_seen == 6_400u64
+}
