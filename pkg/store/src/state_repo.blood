@@ -1442,22 +1442,41 @@ pub fn list_semantic_cache_entries(
     out
 }
 
-/// Increments `hit_count` and stamps `last_hit_at_ms` for a cache entry.
+/// Increments `hit_count` and stamps `last_hit_at_ms` for a cache entry with checked `i64`
+/// overflow protection (`Error.ArithmeticOverflow` on `i64::MAX`, preventing SQLite `REAL` promotion).
 pub fn record_cache_hit(
     cache_key: str,
     hit_at_ms: i64,
 ) -> bool needs { sql.Db } fails { Error } {
+    let max_prev = std.i64.MAX - 1i64
     let tx = begin_state_write_tx("record_cache_hit")?
     defer WriteTx.finish(move tx)
     let changed = provide { sql.InTx(tx.id()) } {
-        sql"""
+        let updated = sql"""
             UPDATE cache_entries
             SET hit_count = hit_count + 1,
                 last_hit_at_ms = $hit_at_ms
             WHERE cache_key = $cache_key
+              AND hit_count <= $max_prev
             """.exec() catch {
             err => fail map_sql_error(err, "record_cache_hit")
         }
+        if updated == 0i64 {
+            let cur_hits = sql"""
+                SELECT hit_count
+                FROM cache_entries
+                WHERE cache_key = $cache_key
+                """.scalar_opt<i64>() catch {
+                err => fail map_sql_error(err, "record_cache_hit check overflow")
+            }
+            if cur_hits is .Some(h) && h > max_prev {
+                fail Error.ArithmeticOverflow {
+                    operation: "record_cache_hit hit_count",
+                    scope_key: cache_key.clone(),
+                }
+            }
+        }
+        updated
     }
     tx.commit()?
     changed > 0i64
@@ -1653,27 +1672,16 @@ pub fn upsert_dataset_item(rec: DatasetItemRecord) needs { sql.Db } fails { Erro
     let tx = begin_state_write_tx("upsert_dataset_item")?
     defer WriteTx.finish(move tx)
     provide { sql.InTx(tx.id()) } {
-        let parent_org = sql"""
-            SELECT org_id
-            FROM datasets
-            WHERE dataset_id = $did
-            """.scalar_opt<str>() catch {
-            err => fail map_sql_error(err, "upsert_dataset_item check dataset owner")
-        }
-        match parent_org {
-            .None => fail Error.NotFound { entity: "dataset", id: did }
-            .Some(owner_org) if owner_org != oid => {
-                fail Error.TenantConflict { entity: "dataset", id: did }
-            }
-            .Some(_) => ()
-        }
-
         let affected = sql"""
             INSERT INTO dataset_items (
                 item_id, dataset_id, org_id, item_index, input_json, expected_json, metadata_json, created_at_ms
-            ) VALUES (
-                ${rec.item_id}, $did, $oid, $idx, ${rec.input_json}, ${rec.expected_json}, ${rec.metadata_json}, ${rec.created_at_ms}
             )
+            SELECT
+                ${rec.item_id}, d.dataset_id, d.org_id, $idx, ${rec.input_json},
+                ${rec.expected_json}, ${rec.metadata_json}, ${rec.created_at_ms}
+            FROM datasets d
+            WHERE d.dataset_id = $did
+              AND d.org_id = $oid
             ON CONFLICT (item_id) DO UPDATE SET
                 item_index = excluded.item_index,
                 input_json = excluded.input_json,
@@ -1685,7 +1693,20 @@ pub fn upsert_dataset_item(rec: DatasetItemRecord) needs { sql.Db } fails { Erro
             err => fail map_sql_error(err, "upsert_dataset_item")
         }
         if affected == 0i64 {
-            fail Error.TenantConflict { entity: "dataset_item", id: rec.item_id.clone() }
+            let parent_org = sql"""
+                SELECT org_id
+                FROM datasets
+                WHERE dataset_id = $did
+                """.scalar_opt<str>() catch {
+                err => fail map_sql_error(err, "upsert_dataset_item check dataset owner")
+            }
+            match parent_org {
+                .None => fail Error.NotFound { entity: "dataset", id: did }
+                .Some(owner_org) if owner_org != oid => {
+                    fail Error.TenantConflict { entity: "dataset", id: did }
+                }
+                .Some(_) => fail Error.TenantConflict { entity: "dataset_item", id: rec.item_id.clone() }
+            }
         }
     }
     tx.commit()?
@@ -1726,9 +1747,13 @@ pub struct PromptRecord {
 }
 
 /// Persisted immutable prompt version snapshot.
+/// `insert_prompt_version` atomically verifies that the parent `prompts` row matches
+/// `(org_id, project_id)` ownership.
 @derive(Eq, Show)
 pub struct PromptVersionRecord {
     pub prompt_id: gw.core.PromptId
+    pub org_id: gw.core.OrgId
+    pub project_id: Option<gw.core.ProjectId> = .None
     pub version: u64
     pub template_text: str
     pub variables_json: str = "[]"
@@ -1751,6 +1776,8 @@ priv struct PromptRow {
 @derive(sql.Row)
 priv struct PromptVersionRow {
     priv prompt_id: str
+    priv org_id: str
+    priv project_id: Option<str>
     priv version: i64
     priv template_text: str
     priv variables_json: str
@@ -1779,8 +1806,15 @@ priv fn decode_prompt_row(row: PromptRow) -> PromptRecord fails { Error } {
 
 priv fn decode_prompt_version_row(row: PromptVersionRow) -> PromptVersionRecord fails { Error } {
     let prompt_id = gw.core.PromptId.from_str(row.prompt_id) catch { err => fail map_id_error(err) }
+    let org_id = gw.core.OrgId.from_str(row.org_id) catch { err => fail map_id_error(err) }
+    let project_id: Option<gw.core.ProjectId> = match row.project_id {
+        .Some(p) => .Some(gw.core.ProjectId.from_str(p) catch { err => fail map_id_error(err) })
+        .None => .None
+    }
     PromptVersionRecord {
         prompt_id,
+        org_id,
+        project_id,
         version: req_i64_to_u64(row.version, "version")?,
         template_text: row.template_text.clone(),
         variables_json: row.variables_json.clone(),
@@ -1843,7 +1877,28 @@ pub fn get_prompt(
     }
 }
 
-/// Inserts an immutable prompt version snapshot.
+@derive(sql.Row)
+priv struct ScopedOwnerRow {
+    priv org_id: str
+    priv project_id: Option<str>
+}
+
+priv fn dataset_proj_match(pid: Option<str>) -> sql.Query {
+    match pid {
+        .Some(v) => sql"d.project_id = $v"
+        .None => sql.frag("d.project_id IS NULL")
+    }
+}
+
+priv fn prompt_proj_match(pid: Option<str>) -> sql.Query {
+    match pid {
+        .Some(v) => sql"p.project_id = $v"
+        .None => sql.frag("p.project_id IS NULL")
+    }
+}
+
+/// Inserts an immutable prompt version snapshot while atomically verifying parent `prompts`
+/// existence and exact `(org_id, project_id)` ownership.
 pub fn insert_prompt_version(rec: PromptVersionRecord) needs { sql.Db } fails { Error } {
     if rec.version == 0u64 {
         fail Error.InvalidData { field: "version", message: "prompt version must be >= 1" }
@@ -1856,21 +1911,45 @@ pub fn insert_prompt_version(rec: PromptVersionRecord) needs { sql.Db } fails { 
     }
     let prid = rec.prompt_id.value().to_owned()
     let ver = req_u64_to_i64(rec.version, "version")?
+    let oid = rec.org_id.value().to_owned()
+    let pid_opt: Option<str> = match rec.project_id {
+        .Some(p) => .Some(p.value().to_owned())
+        .None => .None
+    }
+    let p_proj_pred = prompt_proj_match(pid_opt)
+
     let tx = begin_state_write_tx("insert_prompt_version")?
     defer WriteTx.finish(move tx)
     provide { sql.InTx(tx.id()) } {
-        let _ = sql"""
+        let inserted = sql"""
             INSERT INTO prompt_versions (
                 prompt_id, version, template_text, variables_json, checksum_sha256, created_by, created_at_ms
-            ) VALUES (
-                $prid, $ver, ${rec.template_text}, ${rec.variables_json}, ${rec.checksum_sha256},
-                ${rec.created_by}, ${rec.created_at_ms}
             )
+            SELECT
+                p.prompt_id, $ver, ${rec.template_text}, ${rec.variables_json}, ${rec.checksum_sha256},
+                ${rec.created_by}, ${rec.created_at_ms}
+            FROM prompts p
+            WHERE p.prompt_id = $prid
+              AND p.org_id = $oid
+              AND $p_proj_pred
             """.exec() catch {
             sql.Error.UniqueViolation => {
                 fail Error.AlreadyExists { entity: "prompt_version", id: "$prid:v${rec.version}" }
             }
             err => fail map_sql_error(err, "insert_prompt_version")
+        }
+        if inserted == 0i64 {
+            let prompt_exists = sql"""
+                SELECT 1
+                FROM prompts
+                WHERE prompt_id = $prid
+                """.scalar_opt<i64>() catch {
+                err => fail map_sql_error(err, "insert_prompt_version check parent prompt")
+            }
+            if prompt_exists is .None {
+                fail Error.NotFound { entity: "prompt", id: prid }
+            }
+            fail Error.TenantConflict { entity: "prompt", id: prid }
         }
     }
     tx.commit()?
@@ -1884,9 +1963,12 @@ pub fn get_prompt_version(
     let prid = prompt_id.value().to_owned()
     let ver = req_u64_to_i64(version, "version")?
     let maybe = sql"""
-        SELECT prompt_id, version, template_text, variables_json, checksum_sha256, created_by, created_at_ms
-        FROM prompt_versions
-        WHERE prompt_id = $prid AND version = $ver
+        SELECT
+            pv.prompt_id, p.org_id, p.project_id, pv.version, pv.template_text,
+            pv.variables_json, pv.checksum_sha256, pv.created_by, pv.created_at_ms
+        FROM prompt_versions pv
+        INNER JOIN prompts p ON p.prompt_id = pv.prompt_id
+        WHERE pv.prompt_id = $prid AND pv.version = $ver
         """.query_opt<PromptVersionRow>() catch {
         err => fail map_sql_error(err, "get_prompt_version")
     }
@@ -1902,10 +1984,13 @@ pub fn list_prompt_versions(
 ) -> Vec<PromptVersionRecord> needs { sql.Db } fails { Error } {
     let prid = prompt_id.value().to_owned()
     let rows = sql"""
-        SELECT prompt_id, version, template_text, variables_json, checksum_sha256, created_by, created_at_ms
-        FROM prompt_versions
-        WHERE prompt_id = $prid
-        ORDER BY version ASC
+        SELECT
+            pv.prompt_id, p.org_id, p.project_id, pv.version, pv.template_text,
+            pv.variables_json, pv.checksum_sha256, pv.created_by, pv.created_at_ms
+        FROM prompt_versions pv
+        INNER JOIN prompts p ON p.prompt_id = pv.prompt_id
+        WHERE pv.prompt_id = $prid
+        ORDER BY pv.version ASC
         """.query_as<PromptVersionRow>() catch {
         err => fail map_sql_error(err, "list_prompt_versions")
     }
@@ -2040,8 +2125,16 @@ priv fn decode_eval_result_row(row: EvalResultRow) -> EvalResultRecord fails { E
     }
 }
 
-/// Creates a new evaluation run record.
+/// Creates a new evaluation run record while atomically enforcing that the referenced
+/// `dataset_id` (and optional `prompt_id` / `prompt_version`) exists and matches the run's
+/// `(org_id, project_id)` ownership.
 pub fn create_eval_run(rec: EvalRunRecord) needs { sql.Db } fails { Error } {
+    if rec.prompt_version is .Some(_) && rec.prompt_id is .None {
+        fail Error.InvalidData {
+            field: "prompt_version",
+            message: "prompt_id is required when prompt_version is specified",
+        }
+    }
     let erid = rec.eval_run_id.value().to_owned()
     let oid = rec.org_id.value().to_owned()
     let pid: Option<str> = match rec.project_id {
@@ -2057,23 +2150,125 @@ pub fn create_eval_run(rec: EvalRunRecord) needs { sql.Db } fails { Error } {
     let tot = req_u64_to_i64(rec.total_items, "total_items")?
     let pas = req_u64_to_i64(rec.passed_items, "passed_items")?
     let fal = req_u64_to_i64(rec.failed_items, "failed_items")?
+    let d_proj_pred = dataset_proj_match(pid)
+    let p_proj_pred = prompt_proj_match(pid)
 
     let tx = begin_state_write_tx("create_eval_run")?
     defer WriteTx.finish(move tx)
     provide { sql.InTx(tx.id()) } {
-        let _ = sql"""
-            INSERT INTO eval_runs (
-                eval_run_id, org_id, project_id, dataset_id, prompt_id, prompt_version,
-                model, status, total_items, passed_items, failed_items, total_cost_nano,
-                started_at_ms, finished_at_ms, metadata_json
-            ) VALUES (
-                $erid, $oid, $pid, $did, $prid, $pver,
-                ${rec.model}, ${rec.status}, $tot, $pas, $fal, ${rec.total_cost.amount},
-                ${rec.started_at_ms}, ${rec.finished_at_ms}, ${rec.metadata_json}
-            )
-            """.exec() catch {
-            sql.Error.UniqueViolation => fail Error.AlreadyExists { entity: "eval_run", id: erid }
-            err => fail map_sql_error(err, "create_eval_run")
+        let inserted = match (prid, pver) {
+            (.Some(pr_s), .Some(ver_i64)) => {
+                sql"""
+                    INSERT INTO eval_runs (
+                        eval_run_id, org_id, project_id, dataset_id, prompt_id, prompt_version,
+                        model, status, total_items, passed_items, failed_items, total_cost_nano,
+                        started_at_ms, finished_at_ms, metadata_json
+                    )
+                    SELECT
+                        $erid, $oid, $pid, d.dataset_id, p.prompt_id, pv.version,
+                        ${rec.model}, ${rec.status}, $tot, $pas, $fal, ${rec.total_cost.amount},
+                        ${rec.started_at_ms}, ${rec.finished_at_ms}, ${rec.metadata_json}
+                    FROM datasets d
+                    INNER JOIN prompts p ON p.prompt_id = $pr_s
+                    INNER JOIN prompt_versions pv ON pv.prompt_id = p.prompt_id AND pv.version = $ver_i64
+                    WHERE d.dataset_id = $did
+                      AND d.org_id = $oid
+                      AND $d_proj_pred
+                      AND p.org_id = $oid
+                      AND $p_proj_pred
+                    """.exec() catch {
+                    sql.Error.UniqueViolation => fail Error.AlreadyExists { entity: "eval_run", id: erid }
+                    err => fail map_sql_error(err, "create_eval_run")
+                }
+            }
+            (.Some(pr_s), .None) => {
+                sql"""
+                    INSERT INTO eval_runs (
+                        eval_run_id, org_id, project_id, dataset_id, prompt_id, prompt_version,
+                        model, status, total_items, passed_items, failed_items, total_cost_nano,
+                        started_at_ms, finished_at_ms, metadata_json
+                    )
+                    SELECT
+                        $erid, $oid, $pid, d.dataset_id, p.prompt_id, NULL,
+                        ${rec.model}, ${rec.status}, $tot, $pas, $fal, ${rec.total_cost.amount},
+                        ${rec.started_at_ms}, ${rec.finished_at_ms}, ${rec.metadata_json}
+                    FROM datasets d
+                    INNER JOIN prompts p ON p.prompt_id = $pr_s
+                    WHERE d.dataset_id = $did
+                      AND d.org_id = $oid
+                      AND $d_proj_pred
+                      AND p.org_id = $oid
+                      AND $p_proj_pred
+                    """.exec() catch {
+                    sql.Error.UniqueViolation => fail Error.AlreadyExists { entity: "eval_run", id: erid }
+                    err => fail map_sql_error(err, "create_eval_run")
+                }
+            }
+            _ => {
+                sql"""
+                    INSERT INTO eval_runs (
+                        eval_run_id, org_id, project_id, dataset_id, prompt_id, prompt_version,
+                        model, status, total_items, passed_items, failed_items, total_cost_nano,
+                        started_at_ms, finished_at_ms, metadata_json
+                    )
+                    SELECT
+                        $erid, $oid, $pid, d.dataset_id, NULL, NULL,
+                        ${rec.model}, ${rec.status}, $tot, $pas, $fal, ${rec.total_cost.amount},
+                        ${rec.started_at_ms}, ${rec.finished_at_ms}, ${rec.metadata_json}
+                    FROM datasets d
+                    WHERE d.dataset_id = $did
+                      AND d.org_id = $oid
+                      AND $d_proj_pred
+                    """.exec() catch {
+                    sql.Error.UniqueViolation => fail Error.AlreadyExists { entity: "eval_run", id: erid }
+                    err => fail map_sql_error(err, "create_eval_run")
+                }
+            }
+        }
+        if inserted == 0i64 {
+            let ds_owner = sql"""
+                SELECT org_id, project_id
+                FROM datasets
+                WHERE dataset_id = $did
+                """.query_opt<ScopedOwnerRow>() catch {
+                err => fail map_sql_error(err, "create_eval_run check dataset")
+            }
+            match ds_owner {
+                .None => fail Error.NotFound { entity: "dataset", id: did }
+                .Some(owner) if owner.org_id != oid || owner.project_id != pid => {
+                    fail Error.TenantConflict { entity: "dataset", id: did }
+                }
+                .Some(_) => ()
+            }
+            if prid is .Some(pr_s) {
+                let pr_owner = sql"""
+                    SELECT org_id, project_id
+                    FROM prompts
+                    WHERE prompt_id = $pr_s
+                    """.query_opt<ScopedOwnerRow>() catch {
+                    err => fail map_sql_error(err, "create_eval_run check prompt")
+                }
+                match pr_owner {
+                    .None => fail Error.NotFound { entity: "prompt", id: pr_s }
+                    .Some(owner) if owner.org_id != oid || owner.project_id != pid => {
+                        fail Error.TenantConflict { entity: "prompt", id: pr_s }
+                    }
+                    .Some(_) => ()
+                }
+                if pver is .Some(ver_i64) {
+                    let pv_exists = sql"""
+                        SELECT 1
+                        FROM prompt_versions
+                        WHERE prompt_id = $pr_s AND version = $ver_i64
+                        """.scalar_opt<i64>() catch {
+                        err => fail map_sql_error(err, "create_eval_run check prompt_version")
+                    }
+                    if pv_exists is .None {
+                        fail Error.NotFound { entity: "prompt_version", id: "$pr_s:v${ver_i64}" }
+                    }
+                }
+            }
+            fail Error.TenantConflict { entity: "eval_run", id: erid }
         }
     }
     tx.commit()?
@@ -2155,7 +2350,8 @@ pub fn list_eval_runs(org_id: gw.core.OrgId) -> Vec<EvalRunRecord> needs { sql.D
     out
 }
 
-/// Inserts a per-item evaluation result row.
+/// Inserts a per-item evaluation result row while atomically enforcing that `rec.item_id`
+/// belongs to the same `(dataset_id, org_id)` as the parent `eval_runs` row.
 pub fn insert_eval_result(rec: EvalResultRecord) needs { sql.Db } fails { Error } {
     if rec.result_id.is_empty() {
         fail Error.InvalidData { field: "result_id", message: "must not be empty" }
@@ -2169,16 +2365,48 @@ pub fn insert_eval_result(rec: EvalResultRecord) needs { sql.Db } fails { Error 
     let tx = begin_state_write_tx("insert_eval_result")?
     defer WriteTx.finish(move tx)
     provide { sql.InTx(tx.id()) } {
-        let _ = sql"""
+        let inserted = sql"""
             INSERT INTO eval_results (
                 result_id, eval_run_id, item_id, trace_id, passed, score,
                 output_json, error_message, latency_ns, cost_nano, created_at_ms
-            ) VALUES (
-                ${rec.result_id}, $erid, ${rec.item_id}, $tid, ${rec.passed}, ${rec.score},
-                ${rec.output_json}, ${rec.error_message}, $lat, ${rec.cost.amount}, ${rec.created_at_ms}
             )
+            SELECT
+                ${rec.result_id}, r.eval_run_id, di.item_id, $tid, ${rec.passed}, ${rec.score},
+                ${rec.output_json}, ${rec.error_message}, $lat, ${rec.cost.amount}, ${rec.created_at_ms}
+            FROM eval_runs r
+            INNER JOIN dataset_items di
+                ON di.item_id = ${rec.item_id}
+               AND di.dataset_id = r.dataset_id
+               AND di.org_id = r.org_id
+            WHERE r.eval_run_id = $erid
             """.exec() catch {
+            sql.Error.UniqueViolation => {
+                fail Error.AlreadyExists { entity: "eval_result", id: rec.result_id.clone() }
+            }
             err => fail map_sql_error(err, "insert_eval_result")
+        }
+        if inserted == 0i64 {
+            let run_exists = sql"""
+                SELECT 1
+                FROM eval_runs
+                WHERE eval_run_id = $erid
+                """.scalar_opt<i64>() catch {
+                err => fail map_sql_error(err, "insert_eval_result check eval_run")
+            }
+            if run_exists is .None {
+                fail Error.NotFound { entity: "eval_run", id: erid }
+            }
+            let item_exists = sql"""
+                SELECT 1
+                FROM dataset_items
+                WHERE item_id = ${rec.item_id}
+                """.scalar_opt<i64>() catch {
+                err => fail map_sql_error(err, "insert_eval_result check dataset_item")
+            }
+            if item_exists is .None {
+                fail Error.NotFound { entity: "dataset_item", id: rec.item_id.clone() }
+            }
+            fail Error.TenantConflict { entity: "eval_result", id: rec.result_id.clone() }
         }
     }
     tx.commit()?
