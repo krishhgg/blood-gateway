@@ -69,22 +69,23 @@ pub struct PruneReport {
 }
 
 @derive(sql.Row)
-priv struct TraceIdOnlyRow {
+priv struct TraceFootprintRow {
     priv trace_id: str
+    priv est_bytes: i64
 }
 
-/// Estimates the current telemetry payload + metadata byte footprint across `traces`, `spans`,
-/// `attempts`, and `tool_calls` using dialect-neutral SQL that works identically on SQLite and
-/// PostgreSQL without requiring `VACUUM` to reflect deleted rows immediately.
+/// Estimates the current telemetry payload + metadata UTF-8 byte footprint across `traces`,
+/// `spans`, `attempts`, and `tool_calls` using `OCTET_LENGTH` (dialect-neutral across both
+/// `bsqlite` and PostgreSQL without requiring `VACUUM` to reflect deleted rows immediately).
 pub fn estimate_telemetry_bytes() -> u64 needs { sql.Db } fails { Error } {
     let trace_bytes = sql"""
         SELECT COALESCE(SUM(
             256
-            + LENGTH(trace_id)
-            + LENGTH(request_id)
-            + LENGTH(model)
-            + COALESCE(LENGTH(request_payload), 0)
-            + COALESCE(LENGTH(response_payload), 0)
+            + OCTET_LENGTH(trace_id)
+            + OCTET_LENGTH(request_id)
+            + OCTET_LENGTH(model)
+            + COALESCE(OCTET_LENGTH(request_payload), 0)
+            + COALESCE(OCTET_LENGTH(response_payload), 0)
         ), 0)
         FROM traces
         """.scalar<i64>() catch {
@@ -92,7 +93,7 @@ pub fn estimate_telemetry_bytes() -> u64 needs { sql.Db } fails { Error } {
     }
     let span_bytes = sql"""
         SELECT COALESCE(SUM(
-            128 + LENGTH(span_id) + LENGTH(name) + LENGTH(attributes_json)
+            128 + OCTET_LENGTH(span_id) + OCTET_LENGTH(name) + OCTET_LENGTH(attributes_json)
         ), 0)
         FROM spans
         """.scalar<i64>() catch {
@@ -100,7 +101,7 @@ pub fn estimate_telemetry_bytes() -> u64 needs { sql.Db } fails { Error } {
     }
     let attempt_bytes = sql"""
         SELECT COALESCE(SUM(
-            128 + LENGTH(attempt_id) + LENGTH(deployment_id) + LENGTH(model)
+            128 + OCTET_LENGTH(attempt_id) + OCTET_LENGTH(deployment_id) + OCTET_LENGTH(model)
         ), 0)
         FROM attempts
         """.scalar<i64>() catch {
@@ -109,10 +110,10 @@ pub fn estimate_telemetry_bytes() -> u64 needs { sql.Db } fails { Error } {
     let tool_bytes = sql"""
         SELECT COALESCE(SUM(
             128
-            + LENGTH(tool_call_id)
-            + LENGTH(tool_name)
-            + LENGTH(arguments_json)
-            + COALESCE(LENGTH(result_content), 0)
+            + OCTET_LENGTH(tool_call_id)
+            + OCTET_LENGTH(tool_name)
+            + OCTET_LENGTH(arguments_json)
+            + COALESCE(OCTET_LENGTH(result_content), 0)
         ), 0)
         FROM tool_calls
         """.scalar<i64>() catch {
@@ -284,26 +285,62 @@ pub fn prune_telemetry(
     }
 
     // 3. Enforce size cap (`max_telemetry_mb` / `max_telemetry_bytes`) via oldest-first pruning.
+    // Selects only enough oldest traces per batch to cover `current_bytes - cap_bytes`, avoiding
+    // unnecessary batch overshoot when `prune_batch_size` exceeds the excess footprint.
     let traces_deleted_size_cap: u64 = 0u64
     let cap_bytes = policy.effective_max_bytes()
     let current_bytes = estimate_telemetry_bytes()?
     if cap_bytes > 0u64 && current_bytes > cap_bytes {
         let batch_lim = req_u64_to_i64(policy.prune_batch_size, "prune_batch_size")?
         while current_bytes > cap_bytes {
+            let excess_bytes = current_bytes - cap_bytes
             let oldest = sql"""
-                SELECT trace_id
-                FROM traces
-                ORDER BY created_at_ms ASC, trace_id ASC
+                SELECT
+                    t.trace_id,
+                    (
+                        256
+                        + OCTET_LENGTH(t.trace_id)
+                        + OCTET_LENGTH(t.request_id)
+                        + OCTET_LENGTH(t.model)
+                        + COALESCE(OCTET_LENGTH(t.request_payload), 0)
+                        + COALESCE(OCTET_LENGTH(t.response_payload), 0)
+                        + COALESCE((
+                            SELECT SUM(128 + OCTET_LENGTH(s.span_id) + OCTET_LENGTH(s.name) + OCTET_LENGTH(s.attributes_json))
+                            FROM spans s WHERE s.trace_id = t.trace_id
+                        ), 0)
+                        + COALESCE((
+                            SELECT SUM(128 + OCTET_LENGTH(a.attempt_id) + OCTET_LENGTH(a.deployment_id) + OCTET_LENGTH(a.model))
+                            FROM attempts a WHERE a.trace_id = t.trace_id
+                        ), 0)
+                        + COALESCE((
+                            SELECT SUM(
+                                128
+                                + OCTET_LENGTH(tc.tool_call_id)
+                                + OCTET_LENGTH(tc.tool_name)
+                                + OCTET_LENGTH(tc.arguments_json)
+                                + COALESCE(OCTET_LENGTH(tc.result_content), 0)
+                            )
+                            FROM tool_calls tc WHERE tc.trace_id = t.trace_id
+                        ), 0)
+                    ) AS est_bytes
+                FROM traces t
+                ORDER BY t.created_at_ms ASC, t.trace_id ASC
                 LIMIT $batch_lim
-                """.query_as<TraceIdOnlyRow>() catch {
+                """.query_as<TraceFootprintRow>() catch {
                 err => fail map_sql_error(err, "prune_telemetry oldest traces")
             }
             if oldest.is_empty() {
                 break
             }
             let ids: Vec<str> = Vec.with_capacity<str>(oldest.len())
+            let planned_reclaim: u64 = 0u64
             for row in oldest {
                 ids.push(row.trace_id.clone())
+                let row_bytes = if row.est_bytes > 0i64 { row.est_bytes.to_u64() } else { 0u64 }
+                planned_reclaim = std.u64.saturating_add(planned_reclaim, row_bytes)
+                if planned_reclaim >= excess_bytes {
+                    break
+                }
             }
             let removed = delete_trace_ids_batch(ids.view_of())?
             traces_deleted_size_cap += removed
