@@ -1,0 +1,1076 @@
+namespace gw.spike
+
+/// Configuration for the controlled local synthetic HTTP/SSE upstream server.
+@derive(Eq, Show)
+pub struct UpstreamConfig {
+    pub shards: u32 = 4u32
+    pub max_conns_per_shard: u64 = 2048u64
+    pub ttft_ms: u64 = 0u64
+    pub chunks: u32 = 10u32
+    pub chunk_bytes: u64 = 128u64
+    pub chunk_delay_ms: u64 = 0u64
+    pub tag: str = "primary"
+}
+
+/// Returns the default synthetic upstream configuration.
+pub fn UpstreamConfig.default() -> UpstreamConfig {
+    UpstreamConfig {}
+}
+
+/// Deterministic FNV-1a 64-bit checksum over bytes for SSE payload integrity verification.
+@overflow(wrap)
+pub fn fnv1a_64(bytes: [u8]) -> u64 {
+    let hash: u64 = 14695981039346656037u64
+    for i in 0u64..bytes.len() {
+        hash = (hash ^ bytes[i].to_u64()) * 1099511628211u64
+    }
+    hash
+}
+
+/// Formats deterministic chunk payload data for sequence `seq` with target padding length `chunk_bytes`.
+pub fn format_sse_chunk_data(tag: str, stream_id: u64, seq: u32, chunk_bytes: u64) -> str {
+    let body = std.bytes.Bytes.with_capacity(chunk_bytes + 96u64)
+    body.push_str("seq=")
+    body.push_u64(seq.to_u64())
+    body.push_str("|stream=")
+    body.push_u64(stream_id)
+    body.push_str("|tag=")
+    body.push_str(tag)
+    body.push_str("|pad=")
+    let pad_len = if chunk_bytes > 24u64 { chunk_bytes - 24u64 } else { 8u64 }
+    let alphabet: [u8] = b"abcdefghijklmnopqrstuvwxyz012345"
+    for i in 0u64..pad_len {
+        let idx = (stream_id + seq.to_u64() + i) & 31u64
+        body.push_byte(alphabet[idx])
+    }
+    let chk = fnv1a_64(body.view_of())
+    body.push_str("|chk=")
+    body.push_u64(chk)
+    body.to_str() ?? ""
+}
+
+/// Verifies a received SSE `data:` line against the expected sequence number and FNV-1a checksum.
+/// Returns `.Some(tag)` when valid, or `.None` on corruption or sequence mismatch.
+pub fn verify_sse_chunk_data(data: str, expected_seq: u32) -> Option<str> {
+    let marker = "|chk="
+    let .Some(chk_pos) = (try data.find(marker)).ok() else { return .None }
+    let raw: [u8] = data
+    let payload_slice = raw[0u64..chk_pos]
+    let chk_str = (try std.bytes.to_str(raw[chk_pos + 5u64..raw.len()])).ok() ?? ""
+    let .Some(declared_chk) = (try std.num.parse_u64(chk_str)).ok() else { return .None }
+    if fnv1a_64(payload_slice) != declared_chk {
+        return .None
+    }
+    let expected_prefix = "seq=${expected_seq}|"
+    if !std.text.starts_with(data, expected_prefix) {
+        return .None
+    }
+    let tag_marker = "|tag="
+    let .Some(tag_pos) = (try data.find(tag_marker)).ok() else { return .None }
+    let tag_start = tag_pos + 5u64
+    let pad_marker = "|pad="
+    let .Some(pad_pos) = (try data.find(pad_marker)).ok() else { return .None }
+    if pad_pos < tag_start {
+        return .None
+    }
+    let tag = (try std.bytes.to_str(raw[tag_start..pad_pos])).ok() ?? ""
+    .Some(tag)
+}
+
+/// Strictly verifies a received SSE `data:` line against BOTH the expected `stream_id` AND
+/// `expected_seq` plus the FNV-1a checksum covering `seq|stream|tag|pad`, catching any
+/// cross-stream misdelivery immediately. Returns `.Some(tag)` when valid, or `.None` on mismatch.
+pub fn verify_sse_chunk_for_stream(data: str, expected_stream_id: u64, expected_seq: u32) -> Option<str> {
+    let expected_prefix = "seq=${expected_seq}|stream=${expected_stream_id}|tag="
+    if !std.text.starts_with(data, expected_prefix) {
+        return .None
+    }
+    verify_sse_chunk_data(data, expected_seq)
+}
+
+/// Stateful per-stream SSE frame verifier enforcing exact `stream_id` identity, monotonic
+/// sequence order, FNV-1a payload integrity, and exactly ONE terminal `[DONE]` frame after
+/// `expected_chunks` (rejecting duplicate `[DONE]`, early `[DONE]`, and trailing frames).
+@derive(Eq, Show)
+pub struct SseStreamVerifier {
+    pub expected_stream_id: u64
+    pub expected_chunks: u32
+    pub next_expected_seq: u32 = 0u32
+    pub verified_chunks: u32 = 0u32
+    pub done_count: u32 = 0u32
+    pub corrupted: bool = false
+    pub last_tag: str = ""
+}
+
+/// Processes one decoded SSE `data:` frame against `v`. Returns `.Some(tag)` for valid chunk
+/// frames, `.None` for terminal `[DONE]` or corruption (which sets `v.corrupted = true`).
+pub fn SseStreamVerifier.on_frame(mut v: SseStreamVerifier, data: str) -> Option<str> {
+    if data == "[DONE]" {
+        if v.done_count > 0u32 || v.verified_chunks != v.expected_chunks {
+            v.corrupted = true
+        }
+        v.done_count += 1u32
+        return .None
+    }
+    if v.done_count > 0u32 {
+        v.corrupted = true
+        return .None
+    }
+    match verify_sse_chunk_for_stream(data, v.expected_stream_id, v.next_expected_seq) {
+        .Some(tag) => {
+            v.next_expected_seq += 1u32
+            v.verified_chunks += 1u32
+            v.last_tag = tag.clone()
+            .Some(tag)
+        }
+        .None => {
+            v.corrupted = true
+            .None
+        }
+    }
+}
+
+/// Returns true iff every expected chunk matched `stream_id` in order, zero corruptions occurred,
+/// and exactly one terminal `[DONE]` frame closed the stream.
+pub fn SseStreamVerifier.is_intact(v: SseStreamVerifier) -> bool {
+    !v.corrupted && v.done_count == 1u32 && v.verified_chunks == v.expected_chunks
+}
+
+priv fn push_hex_u64(mut out: std.bytes.Bytes, value: u64) {
+    if value == 0u64 {
+        out.push_byte(48u8)
+        return
+    }
+    let digits: [u8] = b"0123456789abcdef"
+    let buf: [u8; 16] = [0u8; 16]
+    let n: u64 = 0u64
+    let rem = value
+    while rem > 0u64 {
+        buf[n] = digits[rem & 15u64]
+        rem >>= 4u64
+        n += 1u64
+    }
+    loop (i: u64 = n) {
+        if i == 0u64 { break }
+        let pos = i - 1u64
+        out.push_byte(buf[pos])
+        continue(pos)
+    }
+}
+
+priv fn append_http_chunk(mut out: std.bytes.Bytes, payload: [u8]) {
+    if payload.len() == 0u64 {
+        return
+    }
+    push_hex_u64(mut out, payload.len())
+    out.push_str("\r\n")
+    out.push_bytes(payload)
+    out.push_str("\r\n")
+}
+
+priv fn build_chunked_sse_frame(mut out: std.bytes.Bytes, event: str, id: str, data: str) {
+    let sse = std.bytes.Bytes.with_capacity(data.len() + 48u64)
+    http.sse_event(mut sse, event, id, data)
+    append_http_chunk(mut out, sse.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// Upstream telemetry & control handle
+// ---------------------------------------------------------------------------
+
+priv struct UpstreamStatsInner {
+    priv total_requests: std.sync.CachePadded<std.sync.Atomic<u64>>
+    priv healthy_requests: std.sync.CachePadded<std.sync.Atomic<u64>>
+    priv fail_429_requests: std.sync.CachePadded<std.sync.Atomic<u64>>
+    priv fail_503_requests: std.sync.CachePadded<std.sync.Atomic<u64>>
+    priv fail_post_commit_requests: std.sync.CachePadded<std.sync.Atomic<u64>>
+    priv ambiguous_post_requests: std.sync.CachePadded<std.sync.Atomic<u64>>
+    priv ambiguous_post_bodies_bytes: std.sync.CachePadded<std.sync.Atomic<u64>>
+    priv peer_cancelled_streams: std.sync.CachePadded<std.sync.Atomic<u64>>
+    priv active_streams: std.sync.CachePadded<std.sync.Atomic<u64>>
+    priv peak_active_streams: std.sync.CachePadded<std.sync.Atomic<u64>>
+}
+
+/// Snapshot of requests and cancellations observed by a `SyntheticUpstream`.
+@derive(Eq, Show)
+pub struct UpstreamStatsSnapshot {
+    pub total_requests: u64 = 0u64
+    pub healthy_requests: u64 = 0u64
+    pub fail_429_requests: u64 = 0u64
+    pub fail_503_requests: u64 = 0u64
+    pub fail_post_commit_requests: u64 = 0u64
+    pub ambiguous_post_requests: u64 = 0u64
+    pub ambiguous_post_bodies_bytes: u64 = 0u64
+    pub peer_cancelled_streams: u64 = 0u64
+    pub active_streams: u64 = 0u64
+    pub peak_active_streams: u64 = 0u64
+}
+
+priv struct UpstreamHandleInner {
+    priv port: u16
+    priv stop_flag: std.sync.Atomic<u8>
+    priv ready_flag: std.sync.WaitFlag
+    priv done_flag: std.sync.WaitFlag
+    priv wakers: std.sync.Mutex<Vec<std.sys.Waker>>
+    priv stats: UpstreamStatsInner
+}
+
+/// Shareable handle to inspect and stop a running `SyntheticUpstream`.
+pub struct UpstreamHandle {
+    priv inner: std.sync.Shared<UpstreamHandleInner>
+}
+
+priv fn upstream_atomic_max(target: std.sync.Atomic<u64>, val: u64) {
+    let cur = target.load(std.sync.Ordering.Acquire)
+    loop {
+        if val <= cur { break }
+        let (prev, ok) = target.compare_exchange(
+            cur,
+            val,
+            std.sync.Ordering.AcqRel,
+            std.sync.Ordering.Acquire,
+        )
+        if ok { break }
+        cur = prev
+    }
+}
+
+priv fn upstream_handle_new(port: u16) -> UpstreamHandle {
+    let stats = UpstreamStatsInner {
+        total_requests: std.sync.CachePadded.new<std.sync.Atomic<u64>>(std.sync.Atomic.new<u64>(0u64)),
+        healthy_requests: std.sync.CachePadded.new<std.sync.Atomic<u64>>(std.sync.Atomic.new<u64>(0u64)),
+        fail_429_requests: std.sync.CachePadded.new<std.sync.Atomic<u64>>(std.sync.Atomic.new<u64>(0u64)),
+        fail_503_requests: std.sync.CachePadded.new<std.sync.Atomic<u64>>(std.sync.Atomic.new<u64>(0u64)),
+        fail_post_commit_requests: std.sync.CachePadded.new<std.sync.Atomic<u64>>(std.sync.Atomic.new<u64>(0u64)),
+        ambiguous_post_requests: std.sync.CachePadded.new<std.sync.Atomic<u64>>(std.sync.Atomic.new<u64>(0u64)),
+        ambiguous_post_bodies_bytes: std.sync.CachePadded.new<std.sync.Atomic<u64>>(std.sync.Atomic.new<u64>(0u64)),
+        peer_cancelled_streams: std.sync.CachePadded.new<std.sync.Atomic<u64>>(std.sync.Atomic.new<u64>(0u64)),
+        active_streams: std.sync.CachePadded.new<std.sync.Atomic<u64>>(std.sync.Atomic.new<u64>(0u64)),
+        peak_active_streams: std.sync.CachePadded.new<std.sync.Atomic<u64>>(std.sync.Atomic.new<u64>(0u64)),
+    }
+    let inner = UpstreamHandleInner {
+        port,
+        stop_flag: std.sync.Atomic.new<u8>(0u8),
+        ready_flag: std.sync.WaitFlag.new(),
+        done_flag: std.sync.WaitFlag.new(),
+        wakers: std.sync.Mutex.new<Vec<std.sys.Waker>>(Vec.new_linear<std.sys.Waker>()),
+        stats,
+    }
+    UpstreamHandle { inner: std.sync.Shared.new<UpstreamHandleInner>(move inner) }
+}
+
+/// Clones `handle`; release every handle with `UpstreamHandle.release`.
+pub fn UpstreamHandle.share(handle: UpstreamHandle) -> UpstreamHandle {
+    UpstreamHandle { inner: std.sync.Shared.share<UpstreamHandleInner>(handle.inner) }
+}
+
+/// Releases `handle`.
+pub fn UpstreamHandle.release(move handle: UpstreamHandle) {
+    let UpstreamHandle { inner } = move handle
+    std.sync.Shared.release_with<UpstreamHandleInner>(move inner) { move st =>
+        let UpstreamHandleInner { port: _, stop_flag: _, ready_flag, done_flag, wakers, stats: _ } = move st
+        let ws = std.sync.Mutex.into_inner<Vec<std.sys.Waker>>(move wakers)
+        for w in move ws {
+            std.sys.Waker.release(move w)
+        }
+        ready_flag.close()
+        done_flag.close()
+    }
+}
+
+/// Returns the bound TCP port.
+pub fn UpstreamHandle.port(handle: UpstreamHandle) -> u16 {
+    std.sync.Shared.with<UpstreamHandleInner, u16>(handle.inner) { st => st.port }
+}
+
+/// Returns true once shutdown has been requested.
+pub fn UpstreamHandle.is_stopping(handle: UpstreamHandle) -> bool {
+    std.sync.Shared.with<UpstreamHandleInner, bool>(handle.inner) { st =>
+        st.stop_flag.load(std.sync.Ordering.Acquire) != 0u8
+    }
+}
+
+/// Requests shutdown and wakes all upstream shards.
+pub fn UpstreamHandle.shutdown(handle: UpstreamHandle) {
+    std.sync.Shared.with<UpstreamHandleInner, ()>(handle.inner) { st =>
+        st.stop_flag.store(1u8, std.sync.Ordering.Release)
+        let cloned: Vec<std.sys.Waker> = Vec.new_linear<std.sys.Waker>()
+        std.sync.Mutex.with<Vec<std.sys.Waker>, ()>(st.wakers) { list =>
+            for i in 0u64..list.len_linear() {
+                cloned.push_linear(list[i].share())
+            }
+        }
+        for w in move cloned {
+            w.wake()
+            std.sys.Waker.release(move w)
+        }
+    }
+}
+
+/// Waits up to `timeout_ns` for upstream shards to enter their serving loops.
+pub fn UpstreamHandle.wait_ready(handle: UpstreamHandle, timeout_ns: u64) -> bool {
+    std.sync.Shared.with<UpstreamHandleInner, bool>(handle.inner) { st =>
+        st.ready_flag.wait_timeout(timeout_ns)
+    }
+}
+
+/// Returns a snapshot of observed upstream counters.
+pub fn UpstreamHandle.stats(handle: UpstreamHandle) -> UpstreamStatsSnapshot {
+    std.sync.Shared.with<UpstreamHandleInner, UpstreamStatsSnapshot>(handle.inner) { st =>
+        UpstreamStatsSnapshot {
+            total_requests: st.stats.total_requests.value.load(std.sync.Ordering.Acquire),
+            healthy_requests: st.stats.healthy_requests.value.load(std.sync.Ordering.Acquire),
+            fail_429_requests: st.stats.fail_429_requests.value.load(std.sync.Ordering.Acquire),
+            fail_503_requests: st.stats.fail_503_requests.value.load(std.sync.Ordering.Acquire),
+            fail_post_commit_requests: st.stats.fail_post_commit_requests.value.load(std.sync.Ordering.Acquire),
+            ambiguous_post_requests: st.stats.ambiguous_post_requests.value.load(std.sync.Ordering.Acquire),
+            ambiguous_post_bodies_bytes: st.stats.ambiguous_post_bodies_bytes.value.load(std.sync.Ordering.Acquire),
+            peer_cancelled_streams: st.stats.peer_cancelled_streams.value.load(std.sync.Ordering.Acquire),
+            active_streams: st.stats.active_streams.value.load(std.sync.Ordering.Acquire),
+            peak_active_streams: st.stats.peak_active_streams.value.load(std.sync.Ordering.Acquire),
+        }
+    }
+}
+
+priv fn upstream_add_waker(handle: UpstreamHandle, move waker: std.sys.Waker) {
+    let pending: Option<std.sys.Waker> = .Some(move waker)
+    std.sync.Shared.with<UpstreamHandleInner, ()>(handle.inner) { st =>
+        std.sync.Mutex.with<Vec<std.sys.Waker>, ()>(st.wakers) { mut list =>
+            if std.mem.replace<Option<std.sys.Waker>>(mut pending, .None) is .Some(w) {
+                list.push_linear(move w)
+            }
+        }
+    }
+    if move pending is .Some(w) {
+        std.sys.Waker.release(move w)
+    }
+}
+
+priv fn upstream_mark_ready(handle: UpstreamHandle) {
+    std.sync.Shared.with<UpstreamHandleInner, ()>(handle.inner) { st =>
+        st.ready_flag.notify_all()
+    }
+}
+
+priv fn upstream_mark_done(handle: UpstreamHandle) {
+    std.sync.Shared.with<UpstreamHandleInner, ()>(handle.inner) { st =>
+        st.ready_flag.notify_all()
+        st.done_flag.notify_all()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Per-shard non-blocking StreamHandler for synthetic SSE & fault injection
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct ActiveUpstreamStream {
+    priv conn: http.ConnId
+    priv stream_id: u64
+    priv next_seq: u32
+    priv total_chunks: u32
+    priv chunk_bytes: u64
+    priv chunk_delay_ns: u64
+    priv next_due_ns: u64
+    priv abort_after_two: bool
+    priv sent_eof_marker: bool = false
+}
+
+@derive(Copy)
+priv struct UpstreamQueryParams {
+    priv chunks: u32
+    priv chunk_bytes: u64
+    priv ttft_ms: u64
+    priv chunk_delay_ms: u64
+    priv stream_id: u64
+}
+
+priv fn parse_query_params(query: str, defaults: UpstreamConfig, fallback_id: u64) -> UpstreamQueryParams {
+    let out = UpstreamQueryParams {
+        chunks: defaults.chunks,
+        chunk_bytes: defaults.chunk_bytes,
+        ttft_ms: defaults.ttft_ms,
+        chunk_delay_ms: defaults.chunk_delay_ms,
+        stream_id: fallback_id,
+    }
+    if query.len() == 0u64 {
+        return out
+    }
+    for part in std.text.split(query, "&") {
+        if (try part.find("=")).ok() is .Some(eq) {
+            let pb: [u8] = part
+            let k = (try std.bytes.to_str(pb[0u64..eq])).ok() ?? ""
+            let v = (try std.bytes.to_str(pb[eq + 1u64..pb.len()])).ok() ?? ""
+            if (try std.num.parse_u64(v)).ok() is .Some(num) {
+                if k == "chunks" { out.chunks = num.to_u32() }
+                else if k == "chunk_bytes" { out.chunk_bytes = num }
+                else if k == "ttft_ms" { out.ttft_ms = num }
+                else if k == "chunk_delay_ms" { out.chunk_delay_ms = num }
+                else if k == "stream_id" { out.stream_id = num }
+            }
+        }
+    }
+    out
+}
+
+priv struct UpstreamShardHandler {
+    priv config: UpstreamConfig
+    priv handle: UpstreamHandle
+    priv next_stream_id: u64
+    priv earliest_due_ns: u64 = 0u64
+    priv has_queued: bool = false
+    priv streams: Map<u64, ActiveUpstreamStream>
+}
+
+priv fn write_chunked_sse_head(
+    mut tx: std.bytes.Bytes,
+    date: [u8],
+    tag: str,
+    close: bool,
+) {
+    tx.push_str("HTTP/1.1 200 OK\r\n")
+    if date.len() > 0u64 {
+        tx.push_bytes(date)
+    }
+    tx.push_str("Content-Type: text/event-stream\r\nCache-Control: no-cache\r\nTransfer-Encoding: chunked\r\nX-Upstream-Tag: ")
+    tx.push_str(tag)
+    tx.push_str("\r\n")
+    if close {
+        tx.push_str("Connection: close\r\n")
+    }
+    tx.push_str("\r\n")
+}
+
+impl http.StreamHandler for UpstreamShardHandler {
+    fn check_head(
+        mut _h: Self,
+        _head: http.RequestHead,
+        _rx: [u8],
+        _date: [u8],
+        mut _tx: std.bytes.Bytes,
+    ) -> bool {
+        true
+    }
+
+    fn handle(
+        mut h: Self,
+        id: http.ConnId,
+        req: http.WireRequest,
+        rx: [u8],
+        date: [u8],
+        close: bool,
+        mut tx: std.bytes.Bytes,
+    ) -> http.StreamAction {
+        let t_off = req.head.target.off.to_u64()
+        let t_len = req.head.target.len.to_u64()
+        let p_len = req.head.path_len.to_u64()
+        let path = if t_off + p_len <= rx.len() {
+            (try std.bytes.to_str(rx[t_off..t_off + p_len])).ok() ?? "/"
+        } else {
+            "/"
+        }
+        let query = if p_len + 1u64 < t_len && t_off + t_len <= rx.len() {
+            (try std.bytes.to_str(rx[t_off + p_len + 1u64..t_off + t_len])).ok() ?? ""
+        } else {
+            ""
+        }
+
+        std.sync.Shared.with<UpstreamHandleInner, ()>(h.handle.inner) { st =>
+            let _ = st.stats.total_requests.value.fetch_add(1u64, std.sync.Ordering.AcqRel)
+        }
+
+        if path == "/v1/fail-pre-commit-429" {
+            std.sync.Shared.with<UpstreamHandleInner, ()>(h.handle.inner) { st =>
+                let _ = st.stats.fail_429_requests.value.fetch_add(1u64, std.sync.Ordering.AcqRel)
+            }
+            let body = r#"{"error":"rate_limited"}"#
+            tx.push_str("HTTP/1.1 429 Too Many Requests\r\n")
+            if date.len() > 0u64 { tx.push_bytes(date) }
+            tx.push_str("Content-Type: application/json\r\nRetry-After: 1\r\nContent-Length: ")
+            tx.push_u64(body.len())
+            tx.push_str("\r\n")
+            if close { tx.push_str("Connection: close\r\n") }
+            tx.push_str("\r\n")
+            tx.push_str(body)
+            return http.StreamAction.Respond
+        }
+
+        if path == "/v1/fail-pre-commit-503" {
+            std.sync.Shared.with<UpstreamHandleInner, ()>(h.handle.inner) { st =>
+                let _ = st.stats.fail_503_requests.value.fetch_add(1u64, std.sync.Ordering.AcqRel)
+            }
+            let body = r#"{"error":"service_unavailable"}"#
+            tx.push_str("HTTP/1.1 503 Service Unavailable\r\n")
+            if date.len() > 0u64 { tx.push_bytes(date) }
+            tx.push_str("Content-Type: application/json\r\nContent-Length: ")
+            tx.push_u64(body.len())
+            tx.push_str("\r\n")
+            if close { tx.push_str("Connection: close\r\n") }
+            tx.push_str("\r\n")
+            tx.push_str(body)
+            return http.StreamAction.Respond
+        }
+
+        if path == "/v1/bodyless-304" {
+            tx.push_str("HTTP/1.1 304 Not Modified\r\n")
+            if date.len() > 0u64 { tx.push_bytes(date) }
+            tx.push_str("ETag: \"v304-upstream\"\r\nCache-Control: max-age=60\r\nX-Upstream-Tag: ")
+            tx.push_str(h.config.tag)
+            tx.push_str("\r\n")
+            if close { tx.push_str("Connection: close\r\n") }
+            tx.push_str("\r\n")
+            return http.StreamAction.Respond
+        }
+
+        if path == "/v1/error-400-body" {
+            let body = r#"{"error":"bad_request"}"#
+            tx.push_str("HTTP/1.1 400 Bad Request\r\n")
+            if date.len() > 0u64 { tx.push_bytes(date) }
+            tx.push_str("Content-Type: application/json\r\nContent-Length: ")
+            tx.push_u64(body.len())
+            tx.push_str("\r\n")
+            if close { tx.push_str("Connection: close\r\n") }
+            tx.push_str("\r\n")
+            tx.push_str(body)
+            return http.StreamAction.Respond
+        }
+
+        if path == "/v1/fail-ambiguous-post" {
+            // Request body has already been completely read by http.Conn; record received bytes
+            // and close the TCP socket with ZERO response bytes sent to simulate provider crash
+            // after billing/execution began.
+            let body_len = req.body.len.to_u64()
+            std.sync.Shared.with<UpstreamHandleInner, ()>(h.handle.inner) { st =>
+                let _ = st.stats.ambiguous_post_requests.value.fetch_add(1u64, std.sync.Ordering.AcqRel)
+                if body_len > 0u64 {
+                    let _ = st.stats.ambiguous_post_bodies_bytes.value.fetch_add(body_len, std.sync.Ordering.AcqRel)
+                }
+            }
+            // Leaving `tx` empty under `StreamAction.Respond` causes `http.Conn` to close the socket
+            // immediately without emitting any HTTP status line or headers.
+            return http.StreamAction.Respond
+        }
+
+        let sid = h.next_stream_id
+        h.next_stream_id += 1u64
+        let params = parse_query_params(query, h.config, sid)
+        let is_post_commit_fail = path == "/v1/fail-post-commit"
+
+        if is_post_commit_fail {
+            std.sync.Shared.with<UpstreamHandleInner, ()>(h.handle.inner) { st =>
+                let _ = st.stats.fail_post_commit_requests.value.fetch_add(1u64, std.sync.Ordering.AcqRel)
+            }
+        } else {
+            std.sync.Shared.with<UpstreamHandleInner, ()>(h.handle.inner) { st =>
+                let _ = st.stats.healthy_requests.value.fetch_add(1u64, std.sync.Ordering.AcqRel)
+            }
+        }
+
+        // Fast keep-alive pooled path for zero-delay small healthy SSE bursts: emits valid
+        // chunked SSE frames + 0\r\n\r\n terminator so ClientReactorCore reuses upstream sockets!
+        let est_bytes = (params.chunks.to_u64() + 1u64) * (params.chunk_bytes + 64u64)
+        if !is_post_commit_fail
+            && params.ttft_ms == 0u64
+            && params.chunk_delay_ms == 0u64
+            && est_bytes <= 65_536u64
+        {
+            write_chunked_sse_head(mut tx, date, h.config.tag, close)
+            for seq in 0u32..params.chunks {
+                let data = format_sse_chunk_data(h.config.tag, params.stream_id, seq, params.chunk_bytes)
+                build_chunked_sse_frame(mut tx, "message", "${seq}", data)
+            }
+            build_chunked_sse_frame(mut tx, "done", "done", "[DONE]")
+            tx.push_str("0\r\n\r\n")
+            return http.StreamAction.Respond
+        }
+
+        // Incremental streaming path: supports TTFT delay, inter-chunk pacing, large slow-client
+        // streams with TCP backpressure, and mid-stream abrupt close on /v1/fail-post-commit.
+        write_chunked_sse_head(mut tx, date, h.config.tag, true)
+        let now_ns = std.perf.now_ns()
+        let next_seq: u32 = 0u32
+        let first_due_ns = now_ns + params.ttft_ms * 1_000_000u64
+        if params.ttft_ms == 0u64 && params.chunks > 0u32 {
+            let data0 = format_sse_chunk_data(h.config.tag, params.stream_id, 0u32, params.chunk_bytes)
+            build_chunked_sse_frame(mut tx, "message", "0", data0)
+            next_seq = 1u32
+            first_due_ns = now_ns + params.chunk_delay_ms * 1_000_000u64
+        }
+
+        std.sync.Shared.with<UpstreamHandleInner, ()>(h.handle.inner) { st =>
+            let cur = st.stats.active_streams.value.fetch_add(1u64, std.sync.Ordering.AcqRel) + 1u64
+            upstream_atomic_max(st.stats.peak_active_streams.value, cur)
+        }
+        let active = ActiveUpstreamStream {
+            conn: id,
+            stream_id: params.stream_id,
+            next_seq,
+            total_chunks: if is_post_commit_fail { 2u32 } else { params.chunks },
+            chunk_bytes: params.chunk_bytes,
+            chunk_delay_ns: params.chunk_delay_ms * 1_000_000u64,
+            next_due_ns: first_due_ns,
+            abort_after_two: is_post_commit_fail,
+        }
+        if h.earliest_due_ns == 0u64 || first_due_ns < h.earliest_due_ns {
+            h.earliest_due_ns = first_due_ns
+        }
+        let _ = h.streams.put(id.raw(), active)
+        http.StreamAction.StartSse {
+            config: http.SseConfig {
+                max_queue_bytes: 262_144u64,
+                heartbeat_ms: 0u64,
+                write_timeout_ms: 60_000u64,
+            },
+        }
+    }
+
+    fn on_stream_close(mut h: Self, id: http.ConnId, reason: http.StreamCloseReason) {
+        if h.streams.remove(id.raw()) is .Some(entry) {
+            std.sync.Shared.with<UpstreamHandleInner, ()>(h.handle.inner) { st =>
+                let cur = st.stats.active_streams.value.load(std.sync.Ordering.Acquire)
+                loop {
+                    if cur == 0u64 { break }
+                    let (prev, ok) = st.stats.active_streams.value.compare_exchange(
+                        cur,
+                        cur - 1u64,
+                        std.sync.Ordering.AcqRel,
+                        std.sync.Ordering.Acquire,
+                    )
+                    if ok { break }
+                    cur = prev
+                }
+                if !entry.sent_eof_marker && (reason is http.StreamCloseReason.PeerClosed) {
+                    let _ = st.stats.peer_cancelled_streams.value.fetch_add(1u64, std.sync.Ordering.AcqRel)
+                }
+            }
+        }
+    }
+
+    fn on_upgrade_detach(mut _h: Self, move _detached: http.DetachedConn) {
+        // Synthetic upstream does not accept HTTP upgrades; unreachable in normal flow.
+        let (_, _, _) = http.DetachedConn.into_raw(move _detached)
+    }
+}
+
+priv fn pump_upstream_streams(
+    mut reactor: http.Reactor,
+    transport: http.SocketTransport,
+    mut handler: UpstreamShardHandler,
+    now_ms: u64,
+    now_ns: u64,
+) -> Option<u64> needs { std.sys.Net, std.sys.Poll } {
+    if handler.streams.len() == 0u64 {
+        handler.earliest_due_ns = 0u64
+        handler.has_queued = false
+        return .None
+    }
+    if handler.earliest_due_ns > 0u64 && now_ns < handler.earliest_due_ns && !handler.has_queued {
+        let rem_ms = (handler.earliest_due_ns - now_ns + 999_999u64) / 1_000_000u64
+        return .Some(rem_ms)
+    }
+    let keys: Vec<u64> = Vec.with_capacity(handler.streams.len())
+    for k in handler.streams.keys_view() {
+        keys.push(k)
+    }
+    let earliest_wait_ms: Option<u64> = .None
+    let next_earliest_ns: u64 = 0u64
+    let any_queued: bool = false
+    let buf = std.bytes.Bytes.with_capacity(4096u64)
+
+    for k in keys {
+        let .Some(s) = handler.streams.remove(k) else { continue }
+        let .Some(queued) = reactor.stream_queued(s.conn) else {
+            // Stream closed; decrement active_streams cleanly.
+            std.sync.Shared.with<UpstreamHandleInner, ()>(handler.handle.inner) { st =>
+                let cur = st.stats.active_streams.value.load(std.sync.Ordering.Acquire)
+                loop {
+                    if cur == 0u64 { break }
+                    let (prev, ok) = st.stats.active_streams.value.compare_exchange(
+                        cur,
+                        cur - 1u64,
+                        std.sync.Ordering.AcqRel,
+                        std.sync.Ordering.Acquire,
+                    )
+                    if ok { break }
+                    cur = prev
+                }
+            }
+            continue
+        }
+
+        if s.sent_eof_marker {
+            if queued == 0u64 {
+                let _ = reactor.close_stream_sockets(transport, s.conn)
+                std.sync.Shared.with<UpstreamHandleInner, ()>(handler.handle.inner) { st =>
+                    let cur = st.stats.active_streams.value.load(std.sync.Ordering.Acquire)
+                    loop {
+                        if cur == 0u64 { break }
+                        let (prev, ok) = st.stats.active_streams.value.compare_exchange(
+                            cur,
+                            cur - 1u64,
+                            std.sync.Ordering.AcqRel,
+                            std.sync.Ordering.Acquire,
+                        )
+                        if ok { break }
+                        cur = prev
+                    }
+                }
+            } else {
+                any_queued = true
+                let _ = handler.streams.put(k, s)
+            }
+            continue
+        }
+
+        // Backpressure-aware: wait until downstream drains below 64 KiB before generating more chunks.
+        if queued >= 65_536u64 {
+            any_queued = true
+            let _ = handler.streams.put(k, s)
+            continue
+        }
+
+        if now_ns < s.next_due_ns {
+            if next_earliest_ns == 0u64 || s.next_due_ns < next_earliest_ns {
+                next_earliest_ns = s.next_due_ns
+            }
+            let rem_ms = (s.next_due_ns - now_ns + 999_999u64) / 1_000_000u64
+            earliest_wait_ms = match earliest_wait_ms {
+                .None => .Some(rem_ms)
+                .Some(cur) => .Some(if rem_ms < cur { rem_ms } else { cur })
+            }
+            let _ = handler.streams.put(k, s)
+            continue
+        }
+
+        buf.clear()
+        if s.next_seq < s.total_chunks {
+            let data = format_sse_chunk_data(handler.config.tag, s.stream_id, s.next_seq, s.chunk_bytes)
+            build_chunked_sse_frame(mut buf, "message", "${s.next_seq}", data)
+            s.next_seq += 1u32
+            s.next_due_ns = now_ns + s.chunk_delay_ns
+            if next_earliest_ns == 0u64 || s.next_due_ns < next_earliest_ns {
+                next_earliest_ns = s.next_due_ns
+            }
+            if s.chunk_delay_ns == 0u64 && s.next_seq < s.total_chunks {
+                earliest_wait_ms = .Some(0u64)
+            } else if s.chunk_delay_ns > 0u64 {
+                let d_ms = (s.chunk_delay_ns + 999_999u64) / 1_000_000u64
+                earliest_wait_ms = match earliest_wait_ms {
+                    .None => .Some(d_ms)
+                    .Some(cur) => .Some(if d_ms < cur { d_ms } else { cur })
+                }
+            }
+            let push_res = reactor.push_sse_raw_sockets(transport, s.conn, buf.view_of(), now_ms)
+            if push_res is http.SsePush.Sent | http.SsePush.Queued {
+                if push_res is http.SsePush.Queued {
+                    any_queued = true
+                }
+                let _ = handler.streams.put(k, s)
+            } else {
+                std.sync.Shared.with<UpstreamHandleInner, ()>(handler.handle.inner) { st =>
+                    let cur = st.stats.active_streams.value.load(std.sync.Ordering.Acquire)
+                    loop {
+                        if cur == 0u64 { break }
+                        let (prev, ok) = st.stats.active_streams.value.compare_exchange(
+                            cur,
+                            cur - 1u64,
+                            std.sync.Ordering.AcqRel,
+                            std.sync.Ordering.Acquire,
+                        )
+                        if ok { break }
+                        cur = prev
+                    }
+                    let _ = st.stats.peer_cancelled_streams.value.fetch_add(1u64, std.sync.Ordering.AcqRel)
+                }
+            }
+            continue
+        }
+
+        // All data chunks emitted: either abort abruptly (post-commit fault) or finish cleanly.
+        if s.abort_after_two {
+            // Wait until the 2 chunks have flushed to TCP before abruptly closing WITHOUT 0\r\n\r\n.
+            if queued == 0u64 {
+                s.sent_eof_marker = true
+                let _ = reactor.close_stream_sockets(transport, s.conn)
+                std.sync.Shared.with<UpstreamHandleInner, ()>(handler.handle.inner) { st =>
+                    let cur = st.stats.active_streams.value.load(std.sync.Ordering.Acquire)
+                    loop {
+                        if cur == 0u64 { break }
+                        let (prev, ok) = st.stats.active_streams.value.compare_exchange(
+                            cur,
+                            cur - 1u64,
+                            std.sync.Ordering.AcqRel,
+                            std.sync.Ordering.Acquire,
+                        )
+                        if ok { break }
+                        cur = prev
+                    }
+                }
+            } else {
+                any_queued = true
+                let _ = handler.streams.put(k, s)
+            }
+            continue
+        }
+
+        build_chunked_sse_frame(mut buf, "done", "done", "[DONE]")
+        buf.push_str("0\r\n\r\n")
+        s.sent_eof_marker = true
+        match reactor.push_sse_raw_sockets(transport, s.conn, buf.view_of(), now_ms) {
+            http.SsePush.Sent => {
+                let _ = reactor.close_stream_sockets(transport, s.conn)
+                std.sync.Shared.with<UpstreamHandleInner, ()>(handler.handle.inner) { st =>
+                    let cur = st.stats.active_streams.value.load(std.sync.Ordering.Acquire)
+                    loop {
+                        if cur == 0u64 { break }
+                        let (prev, ok) = st.stats.active_streams.value.compare_exchange(
+                            cur,
+                            cur - 1u64,
+                            std.sync.Ordering.AcqRel,
+                            std.sync.Ordering.Acquire,
+                        )
+                        if ok { break }
+                        cur = prev
+                    }
+                }
+            }
+            http.SsePush.Queued => {
+                any_queued = true
+                let _ = handler.streams.put(k, s)
+            }
+            http.SsePush.Overflow | http.SsePush.Stale | http.SsePush.Closed => {
+                std.sync.Shared.with<UpstreamHandleInner, ()>(handler.handle.inner) { st =>
+                    let cur = st.stats.active_streams.value.load(std.sync.Ordering.Acquire)
+                    loop {
+                        if cur == 0u64 { break }
+                        let (prev, ok) = st.stats.active_streams.value.compare_exchange(
+                            cur,
+                            cur - 1u64,
+                            std.sync.Ordering.AcqRel,
+                            std.sync.Ordering.Acquire,
+                        )
+                        if ok { break }
+                        cur = prev
+                    }
+                }
+            }
+        }
+    }
+    handler.earliest_due_ns = next_earliest_ns
+    handler.has_queued = any_queued
+    earliest_wait_ms
+}
+
+priv fn run_upstream_shard(
+    move listener: std.os.Fd,
+    config: UpstreamConfig,
+    handle: UpstreamHandle,
+    shard_id: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    defer std.sys.Net.close_quiet(move listener)
+    let lraw = listener.borrow().raw_fd()
+    let http_cfg = http.Config {
+        idle_ms: 60_000u64,
+        write_ms: 60_000u64,
+        ..http.Config {}
+    }
+    let reactor = http.Reactor.open(http_cfg, lraw, config.max_conns_per_shard)?
+    let transport = http.SocketTransport { listener: lraw }
+    defer reactor.close_sockets(transport)
+
+    let waker = reactor.waker()?
+    upstream_add_waker(handle, move waker)
+
+    let handler = UpstreamShardHandler {
+        config: config.clone(),
+        handle: handle.share(),
+        next_stream_id: (shard_id + 1u64) * 1_000_000u64,
+        streams: Map.new<u64, ActiveUpstreamStream>(),
+    }
+    defer handler.handle.release()
+
+    let date_cache = http.DateCache.new()
+    let next_wait: Option<u64> = .Some(50u64)
+
+    while !reactor.is_drained() && !std.tasks.scope_cancelled() {
+        if handle.is_stopping() && !reactor.is_draining() {
+            let stop_ms = std.sys.Clock.now() / 1_000_000u64
+            reactor.begin_drain_sockets(transport, stop_ms, 500u64)
+        }
+        if reactor.is_drained() {
+            break
+        }
+        let before_ms = std.sys.Clock.now() / 1_000_000u64
+        reactor.wait_until(before_ms, next_wait)?
+        let cur = date_cache.now()
+        let now_ns = std.perf.now_ns()
+        reactor.dispatch_stream_sockets(transport, mut handler, cur)?
+        let pump_wait = pump_upstream_streams(mut reactor, transport, mut handler, cur.ms, now_ns)
+        next_wait = match pump_wait {
+            .Some(ms) => .Some(if ms < 50u64 { ms } else { 50u64 })
+            .None => .Some(50u64)
+        }
+    }
+}
+
+/// Multi-shard `SO_REUSEPORT` synthetic HTTP/SSE upstream server for zero-paid-API testing.
+pub linear struct SyntheticUpstream {
+    priv listeners: Vec<std.os.Fd>
+    priv config: UpstreamConfig
+    priv handle: UpstreamHandle
+}
+
+/// Binds `config.shards` `SO_REUSEPORT` listeners on `127.0.0.1:port` (ephemeral when `port == 0`).
+pub fn SyntheticUpstream.bind(
+    port: u16,
+    config: UpstreamConfig,
+) -> (SyntheticUpstream, UpstreamHandle) needs { std.sys.Net } fails { std.sys.IoError } {
+    let shards = if config.shards == 0u32 { 1u32 } else { config.shards }
+    let fd0 = http.listen_reuseport_on(http.LOOPBACK, port)?
+    if (try std.sys.Net.set_nonblocking(fd0, true)) is .Err(err) {
+        std.sys.Net.close_quiet(move fd0)
+        fail err
+    }
+    let bound_port: u16 = if port == 0u16 {
+        match (try std.sys.Net.local_port(fd0)) {
+            .Ok(p) => p
+            .Err(err) => {
+                std.sys.Net.close_quiet(move fd0)
+                fail err
+            }
+        }
+    } else {
+        port
+    }
+
+    let handle = upstream_handle_new(bound_port)
+    let listeners: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+    listeners.push_linear(move fd0)
+
+    let i: u32 = 1u32
+    while i < shards {
+        let next_res: Result<std.os.Fd, std.sys.IoError> = try {
+            let fi = http.listen_reuseport_on(http.LOOPBACK, bound_port)?
+            if (try std.sys.Net.set_nonblocking(fi, true)) is .Err(nb) {
+                std.sys.Net.close_quiet(move fi)
+                fail nb
+            }
+            Result.Ok(move fi)
+        } catch {
+            err => Result.Err(err)
+        }
+        match move next_res {
+            .Ok(fi) => listeners.push_linear(move fi)
+            .Err(err) => {
+                for l in move listeners {
+                    std.sys.Net.close_quiet(move l)
+                }
+                upstream_mark_done(handle)
+                handle.release()
+                fail err
+            }
+        }
+        i += 1u32
+    }
+
+    let caller = handle.share()
+    (
+        SyntheticUpstream {
+            listeners: move listeners,
+            config: config.clone(),
+            handle: move handle,
+        },
+        move caller,
+    )
+}
+
+/// Closes the synthetic upstream without serving.
+pub fn SyntheticUpstream.close(move server: SyntheticUpstream) needs { std.sys.Net } {
+    let SyntheticUpstream { listeners, config: _, handle } = move server
+    for l in move listeners {
+        std.sys.Net.close_quiet(move l)
+    }
+    upstream_mark_done(handle)
+    handle.release()
+}
+
+/// Serves all synthetic upstream shards until `UpstreamHandle.shutdown()` completes.
+pub fn SyntheticUpstream.run(move server: SyntheticUpstream)
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { std.sys.IoError }
+{
+    let SyntheticUpstream { listeners, config, handle } = move server
+    defer {
+        upstream_mark_done(handle)
+        handle.release()
+    }
+    let count = listeners.len_linear()
+    if count == 1u64 {
+        upstream_mark_ready(handle)
+        let first_err: Option<std.sys.IoError> = .None
+        for only in move listeners {
+            if (try run_upstream_shard(move only, config, handle, 0u64)) is .Err(err) {
+                if first_err is .None { first_err = .Some(err) }
+            }
+        }
+        if first_err is .Some(err) { fail err }
+        return
+    }
+
+    let fd_ch: std.sync.Channel<(u64, std.os.Fd)> = std.sync.Channel.new<(u64, std.os.Fd)>(count)
+    defer fd_ch.close_drain(|move pair: (u64, std.os.Fd)| { std.sys.Net.close_quiet(move pair.1) })
+    let sid: u64 = 0u64
+    for l in move listeners {
+        match fd_ch.try_send((sid, move l)) {
+            .Ok(()) => ()
+            .Err(err) => match move err {
+                .Full { item } | .Closed { item } => {
+                    let (_, fd) = move item
+                    std.sys.Net.close_quiet(move fd)
+                }
+            }
+        }
+        sid += 1u64
+    }
+
+    let first_err: Option<std.sys.IoError> = scope {
+        let tasks: Vec<std.tasks.Task<Option<std.sys.IoError>, std.tasks.NoError>> =
+            Vec.new_linear<std.tasks.Task<Option<std.sys.IoError>, std.tasks.NoError>>()
+        for _i in 0u64..count {
+            let t = fork {
+                let s_cfg = config.clone()
+                match (try fd_ch.recv()) {
+                    .Err(_) => Option<std.sys.IoError>.None
+                    .Ok((id, fd)) => try {
+                        run_upstream_shard(move fd, s_cfg, handle, id)?
+                        Option<std.sys.IoError>.None
+                    } catch {
+                        std.sys.IoError { kind, path } => Option<std.sys.IoError>.Some(std.sys.IoError { kind, path })
+                    }
+                }
+            }
+            tasks.push_linear(move t)
+        }
+        upstream_mark_ready(handle)
+        let err_out: Option<std.sys.IoError> = .None
+        for t in move tasks {
+            match std.tasks.Task.join<Option<std.sys.IoError>, std.tasks.NoError>(move t) {
+                .Ok(.Some(e)) => {
+                    if err_out is .None { err_out = .Some(e) }
+                    handle.shutdown()
+                }
+                .Ok(.None) => ()
+                .Err { .. } => {
+                    if err_out is .None {
+                        err_out = .Some(std.sys.io(std.sys.IoKind.Invalid, "upstream shard task terminated abnormally"))
+                    }
+                    handle.shutdown()
+                }
+            }
+        }
+        err_out
+    }
+    if first_err is .Some(err) {
+        fail err
+    }
+}

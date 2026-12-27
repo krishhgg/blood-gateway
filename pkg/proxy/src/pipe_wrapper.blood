@@ -1,0 +1,1288 @@
+namespace gw.proxy
+
+/// Reusable control handle for a running multi-shard proxy server (Candidate A or Candidate B).
+/// Clone with `Handle.share` and release every handle with `Handle.release`.
+pub struct Handle {
+    priv inner: std.sync.Shared<ProxyHandleInner>
+}
+
+priv struct ProxyHandleInner {
+    priv port: u16
+    priv stop_flag: std.sync.Atomic<u8>
+    /// 0 = pending, 1 = all shards ready, 2 = finished/failed without becoming ready.
+    priv ready_state: std.sync.Atomic<u8>
+    priv ready_flag: std.sync.WaitFlag
+    priv done_flag: std.sync.WaitFlag
+    priv shard_handles: std.sync.Mutex<Vec<http.ServerHandle>>
+    priv shard_wakers: std.sync.Mutex<Vec<std.sys.Waker>>
+    priv budget: GlobalQueueBudget
+    priv metrics: Metrics
+}
+
+priv fn proxy_handle_drop(move inner: ProxyHandleInner) {
+    let ProxyHandleInner {
+        port: _,
+        stop_flag: _,
+        ready_state: _,
+        ready_flag,
+        done_flag,
+        shard_handles,
+        shard_wakers,
+        budget,
+        metrics,
+    } = move inner
+    let hs = std.sync.Mutex.into_inner<Vec<http.ServerHandle>>(move shard_handles)
+    for h in move hs {
+        h.release()
+    }
+    let ws = std.sync.Mutex.into_inner<Vec<std.sys.Waker>>(move shard_wakers)
+    for w in move ws {
+        std.sys.Waker.release(move w)
+    }
+    budget.release()
+    metrics.release()
+    ready_flag.close()
+    done_flag.close()
+}
+
+/// Creates a `Handle` bound to `port`, `budget`, and `metrics`.
+pub fn handle_new(
+    port: u16,
+    budget: GlobalQueueBudget,
+    metrics: Metrics,
+) -> Handle {
+    let inner = ProxyHandleInner {
+        port,
+        stop_flag: std.sync.Atomic.new<u8>(0u8),
+        ready_state: std.sync.Atomic.new<u8>(0u8),
+        ready_flag: std.sync.WaitFlag.new(),
+        done_flag: std.sync.WaitFlag.new(),
+        shard_handles: std.sync.Mutex.new<Vec<http.ServerHandle>>(Vec.new_linear<http.ServerHandle>()),
+        shard_wakers: std.sync.Mutex.new<Vec<std.sys.Waker>>(Vec.new_linear<std.sys.Waker>()),
+        budget: budget.share(),
+        metrics: metrics.share(),
+    }
+    Handle { inner: std.sync.Shared.new<ProxyHandleInner>(move inner) }
+}
+
+/// Clones `handle`; release every handle with `Handle.release`.
+pub fn Handle.share(handle: Handle) -> Handle {
+    Handle { inner: std.sync.Shared.share<ProxyHandleInner>(handle.inner) }
+}
+
+/// Releases `handle`, freeing control resources when the last reference drops.
+pub fn Handle.release(move handle: Handle) {
+    let Handle { inner } = move handle
+    std.sync.Shared.release_with<ProxyHandleInner>(move inner) { move st =>
+        proxy_handle_drop(move st)
+    }
+}
+
+/// Returns the bound TCP port shared by all `SO_REUSEPORT` shards.
+pub fn Handle.port(handle: Handle) -> u16 {
+    std.sync.Shared.with<ProxyHandleInner, u16>(handle.inner) { st => st.port }
+}
+
+/// Returns a shared handle to the server's `GlobalQueueBudget` (caller must release).
+pub fn Handle.budget(handle: Handle) -> GlobalQueueBudget {
+    std.sync.Shared.with<ProxyHandleInner, GlobalQueueBudget>(handle.inner) { st => st.budget.share() }
+}
+
+/// Returns a shared handle to the server's `Metrics` (caller must release).
+pub fn Handle.metrics(handle: Handle) -> Metrics {
+    std.sync.Shared.with<ProxyHandleInner, Metrics>(handle.inner) { st => st.metrics.share() }
+}
+
+/// Returns true once shutdown has been requested.
+pub fn Handle.is_stopping(handle: Handle) -> bool {
+    std.sync.Shared.with<ProxyHandleInner, bool>(handle.inner) { st =>
+        st.stop_flag.load(std.sync.Ordering.Acquire) != 0u8
+    }
+}
+
+/// Registers an underlying `http.ServerHandle` so `Handle.shutdown` wakes and drains it.
+pub fn handle_add_server(handle: Handle, move server_handle: http.ServerHandle) {
+    let pending: Option<http.ServerHandle> = .Some(move server_handle)
+    std.sync.Shared.with<ProxyHandleInner, ()>(handle.inner) { st =>
+        std.sync.Mutex.with<Vec<http.ServerHandle>, ()>(st.shard_handles) { mut list =>
+            if std.mem.replace<Option<http.ServerHandle>>(mut pending, .None) is .Some(h) {
+                list.push_linear(move h)
+            }
+        }
+    }
+    if move pending is .Some(h) {
+        h.release()
+    }
+}
+
+/// Registers a shard `std.sys.Waker` so `Handle.shutdown` wakes manual reactor shards immediately.
+/// If shutdown was already requested before registration, immediately rings the waker so no shard
+/// can miss a stop signal.
+pub fn handle_add_waker(handle: Handle, move waker: std.sys.Waker) {
+    let pending: Option<std.sys.Waker> = .Some(move waker)
+    let wake_now: Option<std.sys.Waker> = std.sync.Shared.with<ProxyHandleInner, Option<std.sys.Waker>>(handle.inner) { st =>
+        let stopping = st.stop_flag.load(std.sync.Ordering.Acquire) != 0u8
+        std.sync.Mutex.with<Vec<std.sys.Waker>, Option<std.sys.Waker>>(st.shard_wakers) { mut list =>
+            if std.mem.replace<Option<std.sys.Waker>>(mut pending, .None) is .Some(w) {
+                let extra: Option<std.sys.Waker> = if stopping { .Some(w.share()) } else { .None }
+                list.push_linear(move w)
+                move extra
+            } else {
+                .None
+            }
+        }
+    }
+    if move wake_now is .Some(w) {
+        w.wake()
+        std.sys.Waker.release(move w)
+    }
+    if move pending is .Some(w) {
+        std.sys.Waker.release(move w)
+    }
+}
+
+/// Marks the server ready to accept requests once all shards have initialized.
+pub fn handle_mark_ready(handle: Handle) {
+    std.sync.Shared.with<ProxyHandleInner, ()>(handle.inner) { st =>
+        let _ = st.ready_state.compare_exchange(
+            0u8,
+            1u8,
+            std.sync.Ordering.AcqRel,
+            std.sync.Ordering.Acquire,
+        )
+        st.ready_flag.notify_all()
+    }
+}
+
+/// Marks the server finished and wakes `wait` callers.
+pub fn handle_mark_done(handle: Handle) {
+    std.sync.Shared.with<ProxyHandleInner, ()>(handle.inner) { st =>
+        let _ = st.ready_state.compare_exchange(
+            0u8,
+            2u8,
+            std.sync.Ordering.AcqRel,
+            std.sync.Ordering.Acquire,
+        )
+        st.ready_flag.notify_all()
+        st.done_flag.notify_all()
+    }
+}
+
+/// Waits up to `timeout_ns` nanoseconds for all shards to bind and enter their serving loops.
+/// Returns `true` ONLY when every shard initialized cleanly; returns `false` on timeout or startup failure.
+pub fn Handle.wait_ready(handle: Handle, timeout_ns: u64) -> bool {
+    std.sync.Shared.with<ProxyHandleInner, bool>(handle.inner) { st =>
+        let signaled = st.ready_flag.wait_timeout(timeout_ns)
+        signaled && st.ready_state.load(std.sync.Ordering.Acquire) == 1u8
+    }
+}
+
+/// Requests graceful shutdown of all shards and rings their wake handles.
+pub fn Handle.shutdown(handle: Handle) {
+    std.sync.Shared.with<ProxyHandleInner, ()>(handle.inner) { st =>
+        st.stop_flag.store(1u8, std.sync.Ordering.Release)
+        let cloned_servers: Vec<http.ServerHandle> = Vec.new_linear<http.ServerHandle>()
+        std.sync.Mutex.with<Vec<http.ServerHandle>, ()>(st.shard_handles) { list =>
+            for i in 0u64..list.len_linear() {
+                cloned_servers.push_linear(list[i].share())
+            }
+        }
+        for h in move cloned_servers {
+            h.shutdown()
+            h.release()
+        }
+        let cloned_wakers: Vec<std.sys.Waker> = Vec.new_linear<std.sys.Waker>()
+        std.sync.Mutex.with<Vec<std.sys.Waker>, ()>(st.shard_wakers) { list =>
+            for i in 0u64..list.len_linear() {
+                cloned_wakers.push_linear(list[i].share())
+            }
+        }
+        for w in move cloned_wakers {
+            w.wake()
+            std.sys.Waker.release(move w)
+        }
+    }
+}
+
+/// Waits up to `timeout_ns` nanoseconds for the proxy server to exit cleanly.
+pub fn Handle.wait_timeout(handle: Handle, timeout_ns: u64) -> bool {
+    std.sync.Shared.with<ProxyHandleInner, bool>(handle.inner) { st =>
+        st.done_flag.wait_timeout(timeout_ns)
+    }
+}
+
+/// Blocks until the proxy server exits cleanly.
+pub fn Handle.wait(handle: Handle) {
+    while !handle.wait_timeout(5_000_000_000u64) {}
+}
+
+// ---------------------------------------------------------------------------
+// Candidate A: http.PipeLane wrapper over http.PipeLane.Live
+// ---------------------------------------------------------------------------
+
+/// Summary of Blood 0.0.23 `http.PipeLane.Live` + `http.Outcome.Pipe` structural blockers
+/// observed directly against the public `http` package API.
+@derive(Copy, Eq, Show)
+pub struct PipeLaneCapabilities {
+    /// `PipeAction.OpenedHead` arrives before downstream headers commit, enabling 429/503 failover.
+    pub supports_pre_commit_status_failover: bool
+    /// `PipeAction.OpenFailed` discards `http.ClientError`, collapsing safe TCP connect failures
+    /// and ambiguous post-write resets into identical `status: 502` / `504`.
+    pub distinguishes_connect_vs_ambiguous_post: bool
+    /// `Outcome.Pipe` hardcodes `EXCHANGE_PULL_MAX_QUEUE_BYTES = 262_144` and
+    /// `EXCHANGE_PULL_HIGH_WATER = 65_536` (`server/exchange.blood:395-408`) and passes only a
+    /// boolean `ready_conns: [ConnId]` filter to `PipeLane.refill` without actual `stream_queued`
+    /// byte counts or flush deltas.
+    pub supports_exact_global_queue_accounting: bool
+    /// Per-stream `max_queue_bytes` is hardcoded to 256 KiB in `exchange_pull_stream_config()`.
+    pub supports_48kib_per_stream_cap: bool
+}
+
+/// Returns the verified Blood 0.0.23 `http.PipeLane.Live` capability matrix.
+pub fn pipe_lane_capabilities() -> PipeLaneCapabilities {
+    PipeLaneCapabilities {
+        supports_pre_commit_status_failover: true,
+        distinguishes_connect_vs_ambiguous_post: false,
+        supports_exact_global_queue_accounting: false,
+        supports_48kib_per_stream_cap: false,
+    }
+}
+
+priv struct PipeAttemptState {
+    priv conn: http.ConnId
+    priv meta: http.RequestMeta
+    priv flight: http.FlightId
+    priv head_only: bool
+    priv minor: u8
+    priv method: http.Method
+    priv request_target: str
+    priv headers: Vec<(str, str)>
+    priv body_bytes: Vec<u8>
+    priv timeout: http.ClientTimeout
+    priv plan: RoutePlan
+    priv guard: AttemptGuard
+    priv response_status: u16 = 0u16
+    priv reserved_bytes: u64 = 0u64
+}
+
+priv struct PipeWrapperState {
+    priv config: TransportConfig
+    priv routes: RouteTable
+    priv budget: GlobalQueueBudget
+    priv metrics: Metrics
+    priv next_req_seq: u64 = 1u64
+    priv stashed_targets: Map<u64, str>
+    priv active: Map<u64, PipeAttemptState>
+    priv ambiguous_post_seen: u64 = 0u64
+}
+
+priv fn pipe_wrapper_state_new(
+    config: TransportConfig,
+    routes: RouteTable,
+    budget: GlobalQueueBudget,
+    metrics: Metrics,
+) -> std.sync.Mutex<PipeWrapperState> {
+    let st = PipeWrapperState {
+        config: config.clone(),
+        routes: routes.clone(),
+        budget: budget.share(),
+        metrics: metrics.share(),
+        next_req_seq: 1u64,
+        stashed_targets: Map.new<u64, str>(),
+        active: Map.new<u64, PipeAttemptState>(),
+        ambiguous_post_seen: 0u64,
+    }
+    std.sync.Mutex.new<PipeWrapperState>(move st)
+}
+
+priv fn pipe_wrapper_state_drop(move slot: std.sync.Mutex<PipeWrapperState>) {
+    let st = std.sync.Mutex.into_inner<PipeWrapperState>(move slot)
+    let PipeWrapperState { budget, metrics, active, .. } = move st
+    let keys: Vec<u64> = []
+    for k in active.keys_view() {
+        keys.push(k)
+    }
+    for k in keys {
+        if active.remove(k) is .Some(entry) {
+            if entry.reserved_bytes > 0u64 {
+                budget.release_bytes(entry.reserved_bytes)
+            }
+            metrics.on_stream_close(false)
+        }
+    }
+    budget.release()
+    metrics.release()
+}
+
+priv fn build_upstream_client_request(
+    method: http.Method,
+    url: str,
+    headers: Vec<(str, str)>,
+    body_bytes: Vec<u8>,
+    timeout: http.ClientTimeout,
+) -> http.ClientRequest {
+    let req = http.ClientRequest.new(method, url).with_timeout(timeout)
+    for i in 0u64..headers.len() {
+        let name = headers[i].0
+        let val = headers[i].1
+        if (try req.with_header(name, val)) is .Ok(updated) {
+            req = move updated
+        } else {
+            req = http.ClientRequest.new(method, url).with_timeout(timeout)
+            break
+        }
+    }
+    if body_bytes.len() > 0u64 {
+        req = req.with_bytes_body(body_bytes.clone())
+    }
+    move req
+}
+
+priv fn copy_client_headers_list(headers: http.ClientHeaders) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let entries: [http.ClientHeader] = headers.entries()
+    for i in 0u64..entries.len() {
+        let name = entries[i].name
+        let val = (try std.bytes.to_str(entries[i].value.view_of())).ok() ?? ""
+        if !name.eq_ignore_ascii_case("host")
+            && !name.eq_ignore_ascii_case("connection")
+            && !name.eq_ignore_ascii_case("keep-alive")
+            && !name.eq_ignore_ascii_case("content-length")
+            && !name.eq_ignore_ascii_case("transfer-encoding")
+        {
+            out.push((name.clone(), val))
+        }
+    }
+    out
+}
+
+priv fn copy_client_body_bytes(body: http.ClientBody) -> Vec<u8> {
+    let out: Vec<u8> = []
+    match body {
+        http.ClientBody.Empty => ()
+        http.ClientBody.Bytes { data } => {
+            out.push_bytes(data.view_of())
+        }
+        http.ClientBody.Text { data } => {
+            out.push_bytes(data)
+        }
+        http.ClientBody.Json { data } => {
+            out.push_bytes(data)
+        }
+    }
+    out
+}
+
+priv fn extract_url_path_query(url: str) -> str {
+    // Strip scheme://authority prefix so fallback attempts preserve exact path+query.
+    if (try url.find("://")).ok() is .Some(scheme_end) {
+        let after_scheme = scheme_end + 3u64
+        let raw: [u8] = url
+        let slash = std.bytes.find_byte(raw, after_scheme, raw.len(), 47u8)
+        if slash < raw.len() {
+            return (try std.bytes.to_str(raw[slash..raw.len()])).ok() ?? "/"
+        }
+    }
+    "/"
+}
+
+priv fn pipe_release_entry(
+    mut st: PipeWrapperState,
+    raw_conn: u64,
+    succeeded: bool,
+    was_client_cancel: bool,
+) {
+    if st.active.remove(raw_conn) is .Some(entry) {
+        if entry.reserved_bytes > 0u64 {
+            st.budget.release_bytes(entry.reserved_bytes)
+        }
+        if was_client_cancel {
+            st.metrics.on_client_disconnect_cancel()
+        }
+        st.metrics.on_stream_close(succeeded)
+    }
+}
+
+priv struct TargetStash {
+    priv inner: std.sync.Shared<std.sync.Mutex<Map<u64, str>>>
+}
+
+priv fn target_stash_new() -> TargetStash {
+    TargetStash {
+        inner: std.sync.Shared.new<std.sync.Mutex<Map<u64, str>>>(
+            std.sync.Mutex.new<Map<u64, str>>(Map.new<u64, str>()),
+        ),
+    }
+}
+
+priv fn TargetStash.share(stash: TargetStash) -> TargetStash {
+    TargetStash { inner: std.sync.Shared.share<std.sync.Mutex<Map<u64, str>>>(stash.inner) }
+}
+
+priv fn TargetStash.release(move stash: TargetStash) {
+    let TargetStash { inner } = move stash
+    std.sync.Shared.release_mutex<Map<u64, str>>(move inner)
+}
+
+priv fn TargetStash.put(stash: TargetStash, key: u64, value: str) {
+    std.sync.Shared.with<std.sync.Mutex<Map<u64, str>>, ()>(stash.inner) { m =>
+        std.sync.Mutex.with<Map<u64, str>, ()>(m) { mut map =>
+            let _ = map.put(key, value.clone())
+        }
+    }
+}
+
+priv fn TargetStash.remove(stash: TargetStash, key: u64) -> Option<str> {
+    std.sync.Shared.with<std.sync.Mutex<Map<u64, str>>, Option<str>>(stash.inner) { m =>
+        std.sync.Mutex.with<Map<u64, str>, Option<str>>(m) { mut map =>
+            map.remove(key)
+        }
+    }
+}
+
+/// Candidate A `http.PipeLane` wrapper intercepting `OpenedHead` / `OpenFailed` / `Chunk` / `refill`
+/// around an inner `http.PipeLane.Live` layer.
+pub layer FailoverPipeLane(
+    config: TransportConfig,
+    routes: RouteTable,
+    budget: GlobalQueueBudget,
+    metrics: Metrics,
+    target_stash: TargetStash,
+): http.PipeLane needs { http.PipeLane } {
+    let state: std.sync.Mutex<PipeWrapperState> = pipe_wrapper_state_new(config, routes, budget, metrics)
+    defer pipe_wrapper_state_drop(move state)
+
+    fn is_active() -> bool {
+        http.PipeLane.is_active()
+    }
+
+    fn claim_reactor(reactor_id: u64) -> bool {
+        http.PipeLane.claim_reactor(reactor_id)
+    }
+
+    fn release_reactor(reactor_id: u64, mut poll: std.sys.Poller) {
+        std.sync.Mutex.with<PipeWrapperState, ()>(state) { mut st =>
+            let keys: Vec<u64> = []
+            for k in st.active.keys_view() {
+                keys.push(k)
+            }
+            for k in keys {
+                pipe_release_entry(mut st, k, false, false)
+            }
+        }
+        http.PipeLane.release_reactor(reactor_id, mut poll)
+    }
+
+    fn next_deadline_ns(reactor_id: u64) -> Option<u64> {
+        http.PipeLane.next_deadline_ns(reactor_id)
+    }
+
+    fn enqueue(
+        reactor_id: u64,
+        conn: http.ConnId,
+        meta: http.RequestMeta,
+        move upstream: http.ClientRequest,
+        flight: http.FlightId,
+        head_only: bool,
+        minor: u8,
+    ) -> bool {
+        let method = upstream.method
+        let timeout = upstream.timeout
+        let headers_list = copy_client_headers_list(upstream.headers)
+        let body_bytes = copy_client_body_bytes(upstream.body)
+        let fallback_target = extract_url_path_query(upstream.url)
+        let stashed = target_stash.remove(conn.raw())
+        let req_target = stashed ?? fallback_target
+
+        let ok = http.PipeLane.enqueue(
+            reactor_id,
+            conn,
+            meta,
+            move upstream,
+            flight,
+            head_only,
+            minor,
+        )
+        if !ok {
+            return false
+        }
+
+        let now_ns = std.perf.now_ns()
+        std.sync.Mutex.with<PipeWrapperState, ()>(state) { mut st =>
+            let seq = st.next_req_seq
+            st.next_req_seq += 1u64
+            let plan = st.routes.resolve(req_target)
+            let prov = if plan.targets.len() > 0u64 { plan.targets[0].provider_id.clone() } else { "primary" }
+            let dep = if plan.targets.len() > 0u64 { plan.targets[0].deployment_id.clone() } else { "dep-0" }
+            let guard = AttemptGuard.new(
+                seq,
+                method,
+                prov,
+                dep,
+                "synthetic-sse",
+                now_ns,
+                plan.policy,
+                plan.targets.len().to_u32(),
+            )
+            st.metrics.on_stream_open()
+            let entry = PipeAttemptState {
+                conn,
+                meta,
+                flight,
+                head_only,
+                minor,
+                method,
+                request_target: req_target,
+                headers: headers_list,
+                body_bytes,
+                timeout,
+                plan,
+                guard,
+                reserved_bytes: 0u64,
+            }
+            let _ = st.active.put(conn.raw(), move entry)
+        }
+        true
+    }
+
+    fn cancel(reactor_id: u64, conn: http.ConnId) {
+        std.sync.Mutex.with<PipeWrapperState, ()>(state) { mut st =>
+            pipe_release_entry(mut st, conn.raw(), false, true)
+        }
+        http.PipeLane.cancel(reactor_id, conn)
+    }
+
+    fn step(
+        reactor_id: u64,
+        mut poll: std.sys.Poller,
+        ready: [std.sys.PollEvent],
+        now_ns: u64,
+        mut out: Vec<http.PipeAction>,
+    ) -> bool {
+        let inner_actions: Vec<http.PipeAction> = []
+        let inner_more = http.PipeLane.step(reactor_id, mut poll, ready, now_ns, mut inner_actions)
+        let need_restep: bool = false
+        let perf_ns = std.perf.now_ns()
+
+        for act in move inner_actions {
+            match move act {
+                http.PipeAction.OpenedHead { conn, meta, status, headers, head_only, minor, has_body } => {
+                    let retry_req: Option<(http.ClientRequest, http.FlightId, bool, u8)> =
+                        std.sync.Mutex.with<PipeWrapperState, Option<(http.ClientRequest, http.FlightId, bool, u8)>>(state) { mut st =>
+                            let raw = conn.raw()
+                            let .Some(entry) = st.active.remove(raw) else { return .None }
+                            match entry.guard.on_upstream_status(status) {
+                                FailoverDecision.RetryFallback { .. } => {
+                                    let next_idx = entry.guard.attempts_dispatched.to_u64()
+                                    if next_idx < entry.plan.targets.len() {
+                                        let next_target = entry.plan.targets[next_idx].clone()
+                                        let next_url = next_target.build_url(entry.request_target)
+                                        entry.guard.advance_to_fallback(
+                                            next_target.provider_id,
+                                            next_target.deployment_id,
+                                            perf_ns,
+                                        )
+                                        st.metrics.on_failover()
+                                        let fb_req = build_upstream_client_request(
+                                            entry.method,
+                                            next_url,
+                                            entry.headers,
+                                            entry.body_bytes,
+                                            entry.timeout,
+                                        )
+                                        let fl = entry.flight
+                                        let ho = entry.head_only
+                                        let mn = entry.minor
+                                        let _ = st.active.put(raw, move entry)
+                                        return .Some((move fb_req, fl, ho, mn))
+                                    }
+                                    let _ = st.active.put(raw, move entry)
+                                    .None
+                                }
+                                FailoverDecision.Commit | FailoverDecision.TerminalError { .. } => {
+                                    entry.response_status = status
+                                    if !has_body {
+                                        if entry.reserved_bytes > 0u64 {
+                                            st.budget.release_bytes(entry.reserved_bytes)
+                                        }
+                                        let ok = entry.guard.mark_completed_status(status, perf_ns)
+                                        st.metrics.on_stream_close(ok)
+                                    } else {
+                                        let _ = st.active.put(raw, move entry)
+                                    }
+                                    .None
+                                }
+                            }
+                        }
+
+                    match move retry_req {
+                        .Some((fb_req, fl, ho, mn)) => {
+                            if has_body {
+                                http.PipeLane.finish_conn(reactor_id, mut poll, conn, true, now_ns)
+                            }
+                            let enq_ok = http.PipeLane.enqueue(
+                                reactor_id,
+                                conn,
+                                meta,
+                                move fb_req,
+                                fl,
+                                ho,
+                                mn,
+                            )
+                            if enq_ok {
+                                need_restep = true
+                            } else {
+                                std.sync.Mutex.with<PipeWrapperState, ()>(state) { mut st =>
+                                    pipe_release_entry(mut st, conn.raw(), false, false)
+                                }
+                                out.push(http.PipeAction.OpenFailed {
+                                    conn,
+                                    meta,
+                                    status: 503u16,
+                                    head_only,
+                                })
+                            }
+                        }
+                        .None => {
+                            out.push(http.PipeAction.OpenedHead {
+                                conn,
+                                meta,
+                                status,
+                                headers,
+                                head_only,
+                                minor,
+                                has_body,
+                            })
+                        }
+                    }
+                }
+                http.PipeAction.OpenFailed { conn, meta, status, head_only } => {
+                    // BLOCKER 1 OF PipeLane.Live:
+                    // `PipeAction.OpenFailed` exposes only `status` (502 or 504), discarding
+                    // `http.ClientError`. For non-idempotent POST requests, a wrapper cannot tell
+                    // whether 502 came from safe TCP connect refusal or an ambiguous post-write
+                    // connection reset, so it must classify POST OpenFailed as ambiguous to stay
+                    // billing-safe under default `retry_ambiguous_post = false`.
+                    let retry_req: Option<(http.ClientRequest, http.FlightId, bool, u8)> =
+                        std.sync.Mutex.with<PipeWrapperState, Option<(http.ClientRequest, http.FlightId, bool, u8)>>(state) { mut st =>
+                            let raw = conn.raw()
+                            let .Some(entry) = st.active.remove(raw) else { return .None }
+                            let kind = if status == 504u16 {
+                                AttemptFailureKind.HeaderTimeout
+                            } else if is_method_idempotent(entry.method) {
+                                AttemptFailureKind.ConnectError
+                            } else {
+                                AttemptFailureKind.PostWriteTransportReset
+                            }
+                            match entry.guard.on_upstream_failure(kind) {
+                                FailoverDecision.RetryFallback { reason } => {
+                                    if reason is FailoverReason.AmbiguousPostOverride {
+                                        st.metrics.on_ambiguous_post_retried()
+                                    }
+                                    let next_idx = entry.guard.attempts_dispatched.to_u64()
+                                    if next_idx < entry.plan.targets.len() {
+                                        let next_target = entry.plan.targets[next_idx].clone()
+                                        let next_url = next_target.build_url(entry.request_target)
+                                        entry.guard.advance_to_fallback(
+                                            next_target.provider_id,
+                                            next_target.deployment_id,
+                                            perf_ns,
+                                        )
+                                        st.metrics.on_failover()
+                                        let fb_req = build_upstream_client_request(
+                                            entry.method,
+                                            next_url,
+                                            entry.headers,
+                                            entry.body_bytes,
+                                            entry.timeout,
+                                        )
+                                        let fl = entry.flight
+                                        let ho = entry.head_only
+                                        let mn = entry.minor
+                                        let _ = st.active.put(raw, move entry)
+                                        return .Some((move fb_req, fl, ho, mn))
+                                    }
+                                    if entry.reserved_bytes > 0u64 {
+                                        st.budget.release_bytes(entry.reserved_bytes)
+                                    }
+                                    st.metrics.on_stream_close(false)
+                                    .None
+                                }
+                                FailoverDecision.TerminalError { ambiguous_billing, .. } => {
+                                    if ambiguous_billing {
+                                        st.ambiguous_post_seen += 1u64
+                                        st.metrics.on_ambiguous_post_blocked()
+                                    }
+                                    if entry.reserved_bytes > 0u64 {
+                                        st.budget.release_bytes(entry.reserved_bytes)
+                                    }
+                                    st.metrics.on_stream_close(false)
+                                    .None
+                                }
+                                FailoverDecision.Commit => {
+                                    if entry.reserved_bytes > 0u64 {
+                                        st.budget.release_bytes(entry.reserved_bytes)
+                                    }
+                                    st.metrics.on_stream_close(false)
+                                    .None
+                                }
+                            }
+                        }
+
+                    match move retry_req {
+                        .Some((fb_req, fl, ho, mn)) => {
+                            let enq_ok = http.PipeLane.enqueue(
+                                reactor_id,
+                                conn,
+                                meta,
+                                move fb_req,
+                                fl,
+                                ho,
+                                mn,
+                            )
+                            if enq_ok {
+                                need_restep = true
+                            } else {
+                                std.sync.Mutex.with<PipeWrapperState, ()>(state) { mut st =>
+                                    pipe_release_entry(mut st, conn.raw(), false, false)
+                                }
+                                out.push(http.PipeAction.OpenFailed { conn, meta, status: 503u16, head_only })
+                            }
+                        }
+                        .None => {
+                            out.push(http.PipeAction.OpenFailed { conn, meta, status, head_only })
+                        }
+                    }
+                }
+                http.PipeAction.Chunk { conn, meta, flight, chunk, done, minor } => {
+                    let chunk_len = chunk.len()
+                    std.sync.Mutex.with<PipeWrapperState, ()>(state) { mut st =>
+                        let raw = conn.raw()
+                        if st.active.remove(raw) is .Some(entry) {
+                            if chunk_len > 0u64 {
+                                entry.guard.on_body_byte_sent(perf_ns)
+                                st.metrics.add_bytes_forwarded(chunk_len)
+                                // Best-effort global budget tracking: PipeLane cannot see actual
+                                // Reactor.stream_queued(conn) bytes (Blocker 2).
+                                let granted = st.budget.try_reserve_up_to(chunk_len, 1u64)
+                                entry.reserved_bytes += granted
+                            }
+                            if done {
+                                if entry.reserved_bytes > 0u64 {
+                                    st.budget.release_bytes(entry.reserved_bytes)
+                                }
+                                let ok = entry.guard.mark_completed_status(entry.response_status, perf_ns)
+                                st.metrics.on_stream_close(ok)
+                            } else {
+                                let _ = st.active.put(raw, move entry)
+                            }
+                        }
+                    }
+                    out.push(http.PipeAction.Chunk { conn, meta, flight, chunk, done, minor })
+                }
+                http.PipeAction.Abort { conn } => {
+                    std.sync.Mutex.with<PipeWrapperState, ()>(state) { mut st =>
+                        let raw = conn.raw()
+                        if st.active.remove(raw) is .Some(entry) {
+                            let _ = entry.guard.on_upstream_failure(.PostCommitError)
+                            st.metrics.on_post_commit_abort()
+                            if entry.reserved_bytes > 0u64 {
+                                st.budget.release_bytes(entry.reserved_bytes)
+                            }
+                            st.metrics.on_stream_close(false)
+                        }
+                    }
+                    out.push(http.PipeAction.Abort { conn })
+                }
+            }
+        }
+        inner_more || need_restep
+    }
+
+    fn refill(
+        reactor_id: u64,
+        mut poll: std.sys.Poller,
+        ready_conns: [http.ConnId],
+        now_ns: u64,
+        mut aborts: Vec<http.ConnId>,
+    ) -> bool {
+        // BLOCKER 2 OF PipeLane.Live:
+        // `Exchange` calls `refill` with every connection where `stream_queued < 65_536`
+        // (hardcoded `EXCHANGE_PULL_HIGH_WATER`), without exposing actual queued bytes.
+        // We release approximate prior chunk accounting when a connection re-enters `ready_conns`
+        // and gate refills while `GlobalQueueBudget` has less than one chunk of headroom.
+        let allowed: Vec<http.ConnId> = []
+        std.sync.Mutex.with<PipeWrapperState, ()>(state) { mut st =>
+            let min_headroom = st.config.effective_read_chunk_bytes()
+            for i in 0u64..ready_conns.len() {
+                let cid = ready_conns[i]
+                let raw = cid.raw()
+                if st.active.remove(raw) is .Some(entry) {
+                    if entry.reserved_bytes > 0u64 {
+                        st.budget.release_bytes(entry.reserved_bytes)
+                        entry.reserved_bytes = 0u64
+                    }
+                    if st.budget.try_reserve(min_headroom) {
+                        st.budget.release_bytes(min_headroom)
+                        allowed.push(cid)
+                    }
+                    let _ = st.active.put(raw, move entry)
+                } else {
+                    allowed.push(cid)
+                }
+            }
+        }
+        let more = http.PipeLane.refill(reactor_id, mut poll, allowed.view_of(), now_ns, mut aborts)
+        if aborts.len() > 0u64 {
+            std.sync.Mutex.with<PipeWrapperState, ()>(state) { mut st =>
+                for i in 0u64..aborts.len() {
+                    pipe_release_entry(mut st, aborts[i].raw(), false, false)
+                }
+            }
+        }
+        more
+    }
+
+    fn finish_conn(
+        reactor_id: u64,
+        mut poll: std.sys.Poller,
+        conn: http.ConnId,
+        abort: bool,
+        now_ns: u64,
+    ) {
+        std.sync.Mutex.with<PipeWrapperState, ()>(state) { mut st =>
+            pipe_release_entry(mut st, conn.raw(), !abort, false)
+        }
+        http.PipeLane.finish_conn(reactor_id, mut poll, conn, abort, now_ns)
+    }
+}
+
+priv layer PipeProxyExchange(
+    config: TransportConfig,
+    routes: RouteTable,
+    target_stash: TargetStash,
+): http.Exchange {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Get, "/*rest", 1u32)?
+        b.add(http.Method.Post, "/*rest", 2u32)?
+        b.add(http.Method.Put, "/*rest", 3u32)?
+        b.add(http.Method.Delete, "/*rest", 4u32)?
+        b.add(http.Method.Patch, "/*rest", 5u32)?
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let req_target = request_target_string(req)
+        let plan = routes.resolve(req_target)
+        if plan.targets.len() == 0u64 {
+            return http.Outcome.Reply(http.Response.status(502u16))
+        }
+        let target_url = plan.targets[0].build_url(req_target)
+        let upstream = http.ClientRequest.new(req.head.method, target_url)
+            .with_timeout(config.to_client_timeout())
+
+        let body_slice = req.body_bytes()
+        if body_slice.len() > 0u64 {
+            let copied: Vec<u8> = []
+            copied.push_bytes(body_slice)
+            upstream = upstream.with_bytes_body(move copied)
+        }
+        if req.header("content-type") is .Some(ct) {
+            if (try upstream.with_header("Content-Type", ct)) is .Ok(u2) {
+                upstream = move u2
+            } else {
+                return http.Outcome.Reply(http.Response.status(400u16))
+            }
+        }
+        if req.header("authorization") is .Some(auth) {
+            if (try upstream.with_header("Authorization", auth)) is .Ok(u2) {
+                upstream = move u2
+            } else {
+                return http.Outcome.Reply(http.Response.status(400u16))
+            }
+        }
+        if req.header("x-stream-id") is .Some(sid) {
+            if (try upstream.with_header("X-Stream-Id", sid)) is .Ok(u2) {
+                upstream = move u2
+            } else {
+                return http.Outcome.Reply(http.Response.status(400u16))
+            }
+        }
+
+        target_stash.put(meta.conn_id.raw(), req_target)
+        http.Outcome.Pipe {
+            upstream: move upstream,
+            flight: http.FlightId.new(meta.request_id),
+        }
+    }
+}
+
+/// Candidate A multi-shard `SO_REUSEPORT` proxy server using `http.BoundServer` + `http.Exchange`
+/// + `FailoverPipeLane` over `http.PipeLane.Live`.
+pub linear struct PipeServer {
+    priv servers: Vec<http.BoundServer>
+    priv config: TransportConfig
+    priv routes: RouteTable
+    priv handle: Handle
+    priv fail_shard_runtime: Option<(u32, u64)> = .None
+}
+
+/// Binds `config.shards` `SO_REUSEPORT` TCP listeners on `addr:port` for Candidate A.
+pub fn PipeServer.bind(
+    addr: u32,
+    port: u16,
+    config: TransportConfig,
+    routes: RouteTable,
+) -> (PipeServer, Handle) needs { std.sys.Net } fails { std.sys.IoError, gw.core.InvalidPolicyError } {
+    pipe_server_bind_internal(addr, port, config, routes, .None)?
+}
+
+priv fn pipe_server_bind_internal(
+    addr: u32,
+    port: u16,
+    config: TransportConfig,
+    routes: RouteTable,
+    fail_shard_runtime: Option<(u32, u64)>,
+) -> (PipeServer, Handle) needs { std.sys.Net } fails { std.sys.IoError, gw.core.InvalidPolicyError } {
+    config.validate()?
+    let budget = GlobalQueueBudget.new(config.max_global_queue_bytes)
+    let metrics = Metrics.new()
+
+    let first_cfg = http.ServerConfig {
+        addr,
+        port,
+        reuseport: true,
+        config: http.Config {
+            idle_ms: config.idle_timeout_ms,
+            write_ms: config.idle_timeout_ms,
+            ..http.Config {}
+        },
+        max_conns: config.max_conns_per_shard,
+        drain_ms: 500u64,
+    }
+    let (s0, h0) = try {
+        http.BoundServer.bind(move first_cfg)?
+    } catch {
+        err => {
+            budget.release()
+            metrics.release()
+            fail err
+        }
+    }
+    let bound_port = h0.port()
+    let handle = handle_new(bound_port, budget, metrics)
+    budget.release()
+    metrics.release()
+    handle_add_server(handle, move h0)
+
+    let servers: Vec<http.BoundServer> = Vec.new_linear<http.BoundServer>()
+    servers.push_linear(move s0)
+
+    let shard_idx: u32 = 1u32
+    while shard_idx < config.shards {
+        let scfg = http.ServerConfig {
+            addr,
+            port: bound_port,
+            reuseport: true,
+            config: http.Config {
+                idle_ms: config.idle_timeout_ms,
+                write_ms: config.idle_timeout_ms,
+                ..http.Config {}
+            },
+            max_conns: config.max_conns_per_shard,
+            drain_ms: 500u64,
+        }
+        match (try http.BoundServer.bind(move scfg)) {
+            .Ok((si, hi)) => {
+                handle_add_server(handle, move hi)
+                servers.push_linear(move si)
+            }
+            .Err(err) => {
+                for s in move servers {
+                    s.close()
+                }
+                handle_mark_done(handle)
+                handle.release()
+                fail err
+            }
+        }
+        shard_idx += 1u32
+    }
+
+    let caller_handle = handle.share()
+    (
+        PipeServer {
+            servers: move servers,
+            config: config.clone(),
+            routes: routes.clone(),
+            handle: move handle,
+            fail_shard_runtime,
+        },
+        move caller_handle,
+    )
+}
+
+/// Closes `server` without running its accept loops.
+pub fn PipeServer.close(move server: PipeServer) needs { std.sys.Net } {
+    let PipeServer { servers, config: _, routes: _, handle, fail_shard_runtime: _ } = move server
+    for s in move servers {
+        s.close()
+    }
+    handle_mark_done(handle)
+    handle.release()
+}
+
+priv layer PipeRuntimeFaultPoll(deadline_ns: u64): std.sys.Poll needs { std.sys.Poll, std.sys.Clock } {
+    fn wait(
+        mut p: std.sys.Poller,
+        mut events: Vec<std.sys.PollEvent>,
+        timeout_ms: Option<u64>,
+    ) -> u64 fails { std.sys.IoError } {
+        let now_ns = std.sys.Clock.now()
+        if now_ns >= deadline_ns {
+            fail std.sys.io(std.sys.IoKind.BrokenPipe, "injected pipe shard runtime failure")
+        }
+        let rem_ms = (deadline_ns - now_ns + 999_999u64) / 1_000_000u64
+        let cap_ms = match timeout_ms {
+            .Some(t) => if t < rem_ms { t } else { rem_ms }
+            .None => rem_ms
+        }
+        std.sys.Poll.wait(mut p, mut events, .Some(cap_ms))?
+    }
+    ..
+}
+
+priv fn pipe_record_fatal_error(
+    slot: std.sync.Shared<std.sync.Mutex<Option<std.sys.IoError>>>,
+    err: std.sys.IoError,
+) {
+    std.sync.Shared.with<std.sync.Mutex<Option<std.sys.IoError>>, ()>(slot) { m =>
+        std.sync.Mutex.with<Option<std.sys.IoError>, ()>(m) { mut cur =>
+            if cur is .None {
+                cur = .Some(std.sys.IoError { kind: err.kind, path: err.path.clone() })
+            }
+        }
+    }
+}
+
+priv fn pipe_take_fatal_error(
+    slot: std.sync.Shared<std.sync.Mutex<Option<std.sys.IoError>>>,
+) -> Option<std.sys.IoError> {
+    std.sync.Shared.with<std.sync.Mutex<Option<std.sys.IoError>>, Option<std.sys.IoError>>(slot) { m =>
+        std.sync.Mutex.with<Option<std.sys.IoError>, Option<std.sys.IoError>>(m) { mut cur =>
+            std.mem.replace<Option<std.sys.IoError>>(mut cur, .None)
+        }
+    }
+}
+
+/// Runs all `SO_REUSEPORT` shards of Candidate A until `Handle.shutdown()` completes.
+/// Any runtime error or unexpected shard exit immediately triggers `handle.shutdown()` so sibling
+/// shards tear down promptly without waiting for an external shutdown signal.
+pub fn PipeServer.run(move server: PipeServer)
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { std.sys.IoError, http.RouteConflict }
+{
+    let PipeServer { servers, config, routes, handle, fail_shard_runtime } = move server
+    defer {
+        handle_mark_done(handle)
+        handle.release()
+    }
+
+    let pipe_cfg = http.PipeConfig {
+        client: config.to_client_reactor_config(),
+        max_in_flight: config.max_conns_per_shard,
+    }
+
+    let shard_count = servers.len_linear()
+    if shard_count == 1u64 {
+        let budget = handle.budget()
+        let metrics = handle.metrics()
+        let stash = target_stash_new()
+        defer budget.release()
+        defer metrics.release()
+        defer stash.release()
+        handle_mark_ready(handle)
+        let first_io: Option<std.sys.IoError> = .None
+        let first_rc: Option<http.RouteConflict> = .None
+        for only in move servers {
+            try {
+                provide {
+                    PipeProxyExchange(config, routes, stash),
+                    http.Ticker.None,
+                    http.SseHub.None,
+                    http.WorkerLane.None,
+                    http.PipeLane.Live(pipe_cfg),
+                } {
+                    provide { FailoverPipeLane(config, routes, budget, metrics, stash) } {
+                        only.run()?
+                    }
+                }
+            } catch {
+                std.sys.IoError { kind, path } => {
+                    handle.shutdown()
+                    if first_io is .None { first_io = .Some(std.sys.IoError { kind, path }) }
+                }
+                rc => {
+                    handle.shutdown()
+                    if first_rc is .None { first_rc = .Some(rc) }
+                }
+            }
+        }
+        if first_io is .Some(err) { fail err }
+        if first_rc is .Some(err) { fail err }
+        return
+    }
+
+    let srv_ch: std.sync.Channel<(u32, http.BoundServer)> = std.sync.Channel.new<(u32, http.BoundServer)>(shard_count)
+    defer srv_ch.close_drain(|move pair: (u32, http.BoundServer)| {
+        let (_, s) = move pair
+        s.close()
+    })
+    let sid: u32 = 0u32
+    for srv in move servers {
+        match srv_ch.try_send((sid, move srv)) {
+            .Ok(()) => ()
+            .Err(err) => match move err {
+                .Full { item } | .Closed { item } => {
+                    let (_, s) = move item
+                    s.close()
+                }
+            }
+        }
+        sid += 1u32
+    }
+
+    let fatal_slot = std.sync.Shared.new<std.sync.Mutex<Option<std.sys.IoError>>>(
+        std.sync.Mutex.new<Option<std.sys.IoError>>(.None),
+    )
+    defer std.sync.Shared.release_mutex<Option<std.sys.IoError>>(move fatal_slot)
+
+    let first_err: Option<std.sys.IoError> = scope {
+        let tasks: Vec<std.tasks.Task<Option<std.sys.IoError>, std.tasks.NoError>> =
+            Vec.new_linear<std.tasks.Task<Option<std.sys.IoError>, std.tasks.NoError>>()
+        for _i in 0u64..shard_count {
+            let t = fork {
+                let s_cfg = config.clone()
+                let s_routes = routes.clone()
+                let s_budget = handle.budget()
+                let s_metrics = handle.metrics()
+                let s_fatal = std.sync.Shared.share<std.sync.Mutex<Option<std.sys.IoError>>>(fatal_slot)
+                defer s_budget.release()
+                defer s_metrics.release()
+                defer std.sync.Shared.release_mutex<Option<std.sys.IoError>>(move s_fatal)
+                let stash = target_stash_new()
+                defer stash.release()
+                let completed: bool = false
+                defer {
+                    if !completed && !handle.is_stopping() {
+                        pipe_record_fatal_error(
+                            s_fatal,
+                            std.sys.io(std.sys.IoKind.Invalid, "pipe shard task exited abnormally"),
+                        )
+                        handle.shutdown()
+                    }
+                }
+                match (try srv_ch.recv()) {
+                    .Err(_) => {
+                        completed = true
+                        let e = std.sys.io(std.sys.IoKind.Invalid, "pipe shard channel closed")
+                        pipe_record_fatal_error(s_fatal, e)
+                        handle.shutdown()
+                        Option<std.sys.IoError>.Some(e)
+                    }
+                    .Ok((shard_idx, srv)) => {
+                        let shard_res: Option<std.sys.IoError> = try {
+                            let fault_delay_opt: Option<u64> = match fail_shard_runtime {
+                                .Some((target_idx, delay_ms)) if target_idx == shard_idx => .Some(delay_ms)
+                                _ => .None
+                            }
+                            match fault_delay_opt {
+                                .Some(delay_ms) => {
+                                    let deadline_ns = std.sys.Clock.now() + delay_ms * 1_000_000u64
+                                    provide { PipeRuntimeFaultPoll(deadline_ns) } {
+                                        provide {
+                                            PipeProxyExchange(s_cfg, s_routes, stash),
+                                            http.Ticker.None,
+                                            http.SseHub.None,
+                                            http.WorkerLane.None,
+                                            http.PipeLane.Live(pipe_cfg),
+                                        } {
+                                            provide { FailoverPipeLane(s_cfg, s_routes, s_budget, s_metrics, stash) } {
+                                                srv.run()?
+                                            }
+                                        }
+                                    }
+                                }
+                                .None => {
+                                    provide {
+                                        PipeProxyExchange(s_cfg, s_routes, stash),
+                                        http.Ticker.None,
+                                        http.SseHub.None,
+                                        http.WorkerLane.None,
+                                        http.PipeLane.Live(pipe_cfg),
+                                    } {
+                                        provide { FailoverPipeLane(s_cfg, s_routes, s_budget, s_metrics, stash) } {
+                                            srv.run()?
+                                        }
+                                    }
+                                }
+                            }
+                            if !handle.is_stopping() {
+                                let early = std.sys.io(
+                                    std.sys.IoKind.Invalid,
+                                    "pipe shard exited unexpectedly before shutdown",
+                                )
+                                pipe_record_fatal_error(s_fatal, early)
+                                handle.shutdown()
+                                Option<std.sys.IoError>.Some(early)
+                            } else {
+                                Option<std.sys.IoError>.None
+                            }
+                        } catch {
+                            std.sys.IoError { kind, path } => {
+                                let err = std.sys.IoError { kind, path }
+                                pipe_record_fatal_error(s_fatal, err)
+                                handle.shutdown()
+                                Option<std.sys.IoError>.Some(err)
+                            }
+                            rc => {
+                                let err = std.sys.io(std.sys.IoKind.Invalid, std.text.show(rc))
+                                pipe_record_fatal_error(s_fatal, err)
+                                handle.shutdown()
+                                Option<std.sys.IoError>.Some(err)
+                            }
+                        }
+                        completed = true
+                        shard_res
+                    }
+                }
+            }
+            tasks.push_linear(move t)
+        }
+        handle_mark_ready(handle)
+        let err_out: Option<std.sys.IoError> = .None
+        for t in move tasks {
+            match std.tasks.Task.join<Option<std.sys.IoError>, std.tasks.NoError>(move t) {
+                .Ok(.Some(e)) => {
+                    if err_out is .None {
+                        err_out = .Some(e)
+                    }
+                    handle.shutdown()
+                }
+                .Ok(.None) => ()
+                .Err { .. } => {
+                    if err_out is .None {
+                        err_out = .Some(std.sys.io(std.sys.IoKind.Invalid, "pipe shard task terminated abnormally"))
+                    }
+                    handle.shutdown()
+                }
+            }
+        }
+        if err_out is .None {
+            err_out = pipe_take_fatal_error(fatal_slot)
+        }
+        err_out
+    }
+    if first_err is .Some(err) {
+        fail err
+    }
+}
