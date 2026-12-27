@@ -1,0 +1,233 @@
+namespace gw.proxy
+
+test "proxy transport config validates defaults and bounds" {
+    let def = TransportConfig.default()
+    def.validate()?
+    assert !def.allow_http
+    assert !def.allow_private_ips
+    assert def.max_global_queue_bytes == 268_435_456u64
+    assert def.per_stream_queue_cap_bytes == 49_152u64
+    // 5,000 streams at 48 KiB fit strictly under the 256 MiB global cap (240 MiB <= 256 MiB).
+    assert 5_000u64 * def.per_stream_queue_cap_bytes <= def.max_global_queue_bytes
+
+    assert (try TransportConfig { shards: 0u32, ..def.clone() }.validate()).is_err()
+    assert (try TransportConfig { max_conns_per_shard: 0u64, ..def.clone() }.validate()).is_err()
+    assert (try TransportConfig { max_global_queue_bytes: 0u64, ..def.clone() }.validate()).is_err()
+    assert (try TransportConfig {
+        max_global_queue_bytes: 16_384u64,
+        per_stream_queue_cap_bytes: 32_768u64,
+        ..def.clone()
+    }.validate()).is_err()
+    assert (try TransportConfig {
+        max_idle_per_host: 100u64,
+        max_idle_total: 50u64,
+        ..def.clone()
+    }.validate()).is_err()
+    assert (try TransportConfig { connect_timeout_ms: 0u64, ..def.clone() }.validate()).is_err()
+    assert (try TransportConfig { headers_timeout_ms: 0u64, ..def.clone() }.validate()).is_err()
+    assert (try TransportConfig { idle_timeout_ms: 0u64, ..def }.validate()).is_err()
+}
+
+test "global queue budget enforces hard ceiling and zero byte leaks across leases" {
+    let budget = GlobalQueueBudget.new(65_536u64)
+    defer budget.release()
+
+    assert budget.limit() == 65_536u64
+    assert budget.used() == 0u64
+    assert budget.available() == 65_536u64
+
+    let l1 = StreamQueueLease.new(49_152u64)
+    let l2 = StreamQueueLease.new(49_152u64)
+
+    let g1 = l1.reserve_read_credit(budget, 0u64, 40_000u64, 1_024u64)
+    assert g1 == 40_000u64
+    assert budget.used() == 40_000u64
+
+    // Only 25,536 bytes remain globally; l2 gets clamped down to exact remaining headroom.
+    let g2 = l2.reserve_read_credit(budget, 0u64, 40_000u64, 1_024u64)
+    assert g2 == 25_536u64
+    assert budget.used() == 65_536u64
+    assert budget.peak() == 65_536u64
+    assert budget.available() == 0u64
+
+    // Further reservation is denied and increments backpressure counters.
+    assert !budget.try_reserve(1u64)
+    assert budget.backpressure_events() == 1u64
+    assert budget.denied_bytes() == 1u64
+    assert budget.used() <= budget.limit()
+
+    // Partial arrival + partial flush releases exact deltas.
+    l1.settle_read_arrival(budget, 16_000u64)
+    assert budget.used() == 41_536u64
+    l1.reconcile_downstream_queued(budget, 4_000u64)
+    assert budget.used() == 29_536u64
+
+    // Disconnect / cleanup releases all remaining bytes with zero leak and zero underflow.
+    l1.release_all(budget)
+    l2.release_all(budget)
+    assert budget.used() == 0u64
+    assert budget.available() == 65_536u64
+    assert budget.total_reserved_bytes() == budget.total_released_bytes()
+    assert budget.underflow_guards() == 0u64
+}
+
+test "attempt guard enforces pre-commit 429/503/connect failover, post-commit no-retry, and ambiguous POST billing protection" {
+    let policy = FailoverPolicy.default()
+    assert !policy.retry_ambiguous_post
+
+    // 1. Pre-commit 429 fails over cleanly to fallback, then commits 200.
+    let g429 = AttemptGuard.new(1u64, http.Method.Post, "primary", "dep-1", "gpt-4o", 1_000u64, policy, 2u32)
+    assert g429.commit_state() == gw.core.CommitState.PreCommit
+    assert g429.on_upstream_status(429u16) == FailoverDecision.RetryFallback { reason: .Status429 }
+    g429.advance_to_fallback("fallback", "dep-2", 2_000u64)
+    assert g429.commit_state() == gw.core.CommitState.PreCommit
+    assert g429.attempts_dispatched == 2u32
+    assert g429.on_upstream_status(200u16) == FailoverDecision.Commit
+    assert g429.commit_state() == gw.core.CommitState.HeadersCommitted
+    g429.on_body_byte_sent(2_500u64)
+    assert g429.commit_state() == gw.core.CommitState.BodyCommitted
+
+    // 2. Post-commit error MUST NEVER retry even when max_attempts / targets would otherwise remain.
+    let gpost = AttemptGuard.new(2u64, http.Method.Post, "primary", "dep-1", "gpt-4o", 1_000u64, policy, 3u32)
+    assert gpost.on_upstream_status(200u16) == FailoverDecision.Commit
+    gpost.on_body_byte_sent(1_500u64)
+    assert gpost.on_upstream_failure(.PostCommitError) == FailoverDecision.TerminalError {
+        status: 502u16,
+        ambiguous_billing: false,
+    }
+    assert !gpost.record.can_retry()
+
+    // 3. Safe pre-write connect failure on POST fails over cleanly.
+    let gconn = AttemptGuard.new(3u64, http.Method.Post, "primary", "dep-1", "gpt-4o", 1_000u64, policy, 2u32)
+    assert gconn.on_upstream_failure(.ConnectError) == FailoverDecision.RetryFallback { reason: .ConnectError }
+    assert !gconn.record.ambiguous_billing
+
+    // 4. Ambiguous POST failure (connection reset after request body transmitted before headers):
+    //    marks ambiguous_billing = true and refuses automatic retry under default policy!
+    let gamb = AttemptGuard.new(4u64, http.Method.Post, "primary", "dep-1", "gpt-4o", 1_000u64, policy, 2u32)
+    assert gamb.on_upstream_failure(.PostWriteTransportReset) == FailoverDecision.TerminalError {
+        status: 502u16,
+        ambiguous_billing: true,
+    }
+    assert gamb.record.ambiguous_billing
+    assert !gamb.record.can_retry()
+
+    // 5. Same ambiguous POST failure retries ONLY when retry_ambiguous_post = true.
+    let opt_in = FailoverPolicy { retry_ambiguous_post: true, ..policy }
+    let gamb_retry = AttemptGuard.new(5u64, http.Method.Post, "primary", "dep-1", "gpt-4o", 1_000u64, opt_in, 2u32)
+    assert gamb_retry.on_upstream_failure(.PostWriteTransportReset) == FailoverDecision.RetryFallback {
+        reason: .AmbiguousPostOverride,
+    }
+    assert gamb_retry.record.ambiguous_billing
+
+    // 6. Idempotent GET transport reset before headers safely fails over without ambiguous billing.
+    let gget = AttemptGuard.new(6u64, http.Method.Get, "primary", "dep-1", "gpt-4o", 1_000u64, policy, 2u32)
+    assert gget.on_upstream_failure(.PostWriteTransportReset) == FailoverDecision.RetryFallback {
+        reason: .ConnectError,
+    }
+    assert !gget.record.ambiguous_billing
+}
+
+test "classify_client_error distinguishes safe connect errors from ambiguous post-write resets" {
+    let conn_err = http.ClientError.Request {
+        method: http.Method.Post,
+        url: "http://127.0.0.1:1/v1/chat/completions",
+        kind: http.RequestError.Connect { detail: "connection refused" },
+    }
+    assert classify_client_error(http.Method.Post, conn_err, false) == .ConnectError
+
+    let trans_err = http.ClientError.Request {
+        method: http.Method.Post,
+        url: "http://127.0.0.1:1/v1/chat/completions",
+        kind: http.RequestError.Transport { detail: "unexpected EOF" },
+    }
+    assert classify_client_error(http.Method.Post, trans_err, false) == .PostWriteTransportReset
+
+    let hdr_timeout = http.ClientError.Request {
+        method: http.Method.Post,
+        url: "http://127.0.0.1:1/v1/chat/completions",
+        kind: http.RequestError.Timeout { phase: http.TimeoutPhase.Header },
+    }
+    assert classify_client_error(http.Method.Post, hdr_timeout, false) == .HeaderTimeout
+
+    let conn_timeout = http.ClientError.Request {
+        method: http.Method.Post,
+        url: "http://127.0.0.1:1/v1/chat/completions",
+        kind: http.RequestError.Timeout { phase: http.TimeoutPhase.Connect },
+    }
+    assert classify_client_error(http.Method.Post, conn_timeout, false) == .ConnectTimeout
+
+    // Once committed, any error is classified PostCommitError.
+    assert classify_client_error(http.Method.Post, conn_err, true) == .PostCommitError
+}
+
+test "global queue budget handles concurrent multi-task contention without exceeding limit or leaking" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let budget = GlobalQueueBudget.new(64_000u64)
+        defer budget.release()
+
+        let b1 = budget.share()
+        let b2 = budget.share()
+        let b3 = budget.share()
+        let b4 = budget.share()
+        defer b1.release()
+        defer b2.release()
+        defer b3.release()
+        defer b4.release()
+
+        let (ok1, ok2, ok3, ok4) = scope {
+            let t1 = fork {
+                let good = true
+                for _i in 0u64..200u64 {
+                    if b1.try_reserve(8_000u64) {
+                        if b1.used() > b1.limit() { good = false }
+                        b1.release_bytes(8_000u64)
+                    }
+                }
+                good
+            }
+            let t2 = fork {
+                let good = true
+                for _i in 0u64..200u64 {
+                    if b2.try_reserve(12_000u64) {
+                        if b2.used() > b2.limit() { good = false }
+                        b2.release_bytes(12_000u64)
+                    }
+                }
+                good
+            }
+            let t3 = fork {
+                let good = true
+                for _i in 0u64..200u64 {
+                    let g = b3.try_reserve_up_to(16_000u64, 1_024u64)
+                    if g > 0u64 {
+                        if b3.used() > b3.limit() { good = false }
+                        b3.release_bytes(g)
+                    }
+                }
+                good
+            }
+            let t4 = fork {
+                let good = true
+                for _i in 0u64..200u64 {
+                    let g = b4.try_reserve_up_to(24_000u64, 2_048u64)
+                    if g > 0u64 {
+                        if b4.used() > b4.limit() { good = false }
+                        b4.release_bytes(g)
+                    }
+                }
+                good
+            }
+            let r1 = match std.tasks.Task.join<bool, std.tasks.NoError>(move t1) { .Ok(v) => v, .Err { .. } => false }
+            let r2 = match std.tasks.Task.join<bool, std.tasks.NoError>(move t2) { .Ok(v) => v, .Err { .. } => false }
+            let r3 = match std.tasks.Task.join<bool, std.tasks.NoError>(move t3) { .Ok(v) => v, .Err { .. } => false }
+            let r4 = match std.tasks.Task.join<bool, std.tasks.NoError>(move t4) { .Ok(v) => v, .Err { .. } => false }
+            (r1, r2, r3, r4)
+        }
+        assert ok1 && ok2 && ok3 && ok4
+        assert budget.used() == 0u64
+        assert budget.peak() <= budget.limit()
+        assert budget.total_reserved_bytes() == budget.total_released_bytes()
+        assert budget.underflow_guards() == 0u64
+    }
+}
