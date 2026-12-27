@@ -1,0 +1,1905 @@
+namespace gw.config
+
+/// Supported configuration document serialization formats.
+@derive(Copy, Eq, Hash, Show)
+pub enum Format {
+    Yaml
+    Toml
+    Json
+}
+
+/// Structured error raised while parsing, interpolating, decoding, or validating a configuration.
+/// Never echoes resolved environment variable values or secret strings.
+@derive(Eq, Show)
+pub enum ConfigLoadError {
+    ParseFailed { format: Format, message: str }
+    DuplicateKey { path: str, key: str }
+    UnknownField { path: str, field: str }
+    MissingField { path: str, field: str }
+    TypeMismatch { path: str, expected: str }
+    InvalidValue { path: str, message: str }
+    MissingEnvVar { path: str, var_name: str }
+    InvalidInterpolation { path: str, message: str }
+    ValidationFailed { errors: Vec<ConfigValidationError> }
+}
+
+/// Empty environment lookup helper that resolves every `${ENV_VAR}` to `.None`.
+pub fn no_env(_name: str) -> Option<str> {
+    .None
+}
+
+/// Infers `Format` from a file path extension (`.yaml`, `.yml`, `.toml`, `.json`).
+pub fn detect_format(path: str) -> Option<Format> {
+    let lower = std.text.ascii_lower_str(path.trim())
+    if lower.ends_with(".yaml") || lower.ends_with(".yml") {
+        .Some(.Yaml)
+    } else if lower.ends_with(".toml") {
+        .Some(.Toml)
+    } else if lower.ends_with(".json") {
+        .Some(.Json)
+    } else {
+        .None
+    }
+}
+
+priv const MAX_CONFIG_DEPTH: u64 = 64
+
+/// Format-agnostic intermediate value tree shared by YAML, TOML, and JSON decoders.
+priv enum ConfigValue {
+    Null
+    Bool { value: bool }
+    Int { value: i64 }
+    Float { value: f64 }
+    Str { value: str, interpolated: bool = false }
+    Array { items: Vec<ConfigValue> }
+    Table { entries: Map<str, ConfigValue> }
+}
+
+priv fn join_path(parent: str, key: str) -> str {
+    if parent.is_empty() {
+        key.clone()
+    } else {
+        "$parent.$key"
+    }
+}
+
+priv fn join_index(parent: str, idx: u64) -> str {
+    if parent.is_empty() {
+        "[$idx]"
+    } else {
+        "$parent[$idx]"
+    }
+}
+
+/// Resolves `${ENV_VAR}` and `${ENV_VAR:-default}` expressions in `raw` in a single pass.
+/// Supports `$$` to emit a literal `$`. Resolved values are never re-interpolated and never echoed in errors.
+pub fn interpolate_env(
+    raw: str,
+    path: str,
+    lookup: str -> Option<str>,
+) -> (str, bool) fails { ConfigLoadError } {
+    let n = raw.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let did_interpolate: bool = false
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        let b = raw.byte(i)
+        if b == '$' {
+            if i + 1 < n && raw.byte(i + 1) == '$' {
+                out.push_byte('$')
+                continue(i + 2)
+            }
+            if i + 1 < n && raw.byte(i + 1) == '{' {
+                let expr_start = i + 2
+                let close_idx = loop (j: u64 = expr_start) {
+                    if j >= n {
+                        fail ConfigLoadError.InvalidInterpolation {
+                            path: path.clone(),
+                            message: "unterminated '$${' interpolation expression",
+                        }
+                    }
+                    if raw.byte(j) == '}' {
+                        break j
+                    }
+                    continue(j + 1)
+                }
+                let inner: view str = raw[expr_start..close_idx]
+                if inner.is_empty() {
+                    fail ConfigLoadError.InvalidInterpolation {
+                        path: path.clone(),
+                        message: "empty '$${}' interpolation expression",
+                    }
+                }
+                let split_at: Option<u64> = {
+                    .Some(inner.find(":-")?)
+                } catch {
+                    NotFound => .None
+                }
+                match split_at {
+                    .Some(sep) => {
+                        let var_name = inner[0..sep].clone()
+                        let fallback = inner[sep + 2..inner.len()].clone()
+                        if !is_valid_env_var_name(var_name) {
+                            fail ConfigLoadError.InvalidInterpolation {
+                                path: path.clone(),
+                                message: "invalid environment variable name in interpolation expression",
+                            }
+                        }
+                        did_interpolate = true
+                        match lookup(var_name) {
+                            .Some(val) if !val.is_empty() => out.push_str(val)
+                            _ => out.push_str(fallback)
+                        }
+                    }
+                    .None => {
+                        let var_name: str = inner.to_owned()
+                        if !is_valid_env_var_name(var_name) {
+                            fail ConfigLoadError.InvalidInterpolation {
+                                path: path.clone(),
+                                message: "invalid environment variable name in interpolation expression",
+                            }
+                        }
+                        did_interpolate = true
+                        match lookup(var_name) {
+                            .Some(val) => out.push_str(val)
+                            .None => {
+                                fail ConfigLoadError.MissingEnvVar {
+                                    path: path.clone(),
+                                    var_name,
+                                }
+                            }
+                        }
+                    }
+                }
+                continue(close_idx + 1)
+            }
+        }
+        out.push_byte(b)
+        continue(i + 1)
+    }
+    let text = out.to_str() catch {
+        std.Malformed { .. } => {
+            fail ConfigLoadError.InvalidInterpolation {
+                path: path.clone(),
+                message: "interpolated string is not valid UTF-8",
+            }
+        }
+    }
+    (text, did_interpolate)
+}
+
+priv fn interpolate_tree(
+    val: ConfigValue,
+    path: str,
+    lookup: str -> Option<str>,
+) -> ConfigValue fails { ConfigLoadError } {
+    match val {
+        .Null => .Null
+        .Bool { value } => .Bool { value }
+        .Int { value } => .Int { value }
+        .Float { value } => .Float { value }
+        .Str { value, interpolated } => {
+            let (resolved, did) = interpolate_env(value, path, lookup)?
+            .Str { value: resolved, interpolated: interpolated || did }
+        }
+        .Array { items } => {
+            let out: Vec<ConfigValue> = Vec.with_capacity(items.len())
+            for i in 0..items.len() {
+                let item_path = join_index(path, i)
+                out.push(interpolate_tree(items[i], item_path, lookup)?)
+            }
+            .Array { items: out }
+        }
+        .Table { entries } => {
+            let out: Map<str, ConfigValue> = Map.new()
+            for key in entries.keys_view() {
+                let .Some(child) = entries.get_view(key) else { continue }
+                let child_path = join_path(path, key)
+                out.insert(key.clone(), interpolate_tree(child, child_path, lookup)?)
+            }
+            .Table { entries: out }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Format adapters: YAML, TOML, JSON -> ConfigValue
+// ---------------------------------------------------------------------------
+
+priv fn convert_yaml_node(
+    doc: yaml.Doc,
+    id: yaml.NodeId,
+    path: str,
+    depth: u64,
+) -> ConfigValue fails { ConfigLoadError } {
+    if depth > MAX_CONFIG_DEPTH {
+        fail ConfigLoadError.ParseFailed {
+            format: .Yaml,
+            message: "configuration exceeds maximum nesting depth ($MAX_CONFIG_DEPTH) at '$path'",
+        }
+    }
+    let resolved = match doc.kind(id) {
+        .Alias => {
+            let .Some(target) = doc.resolve(id) else {
+                fail ConfigLoadError.ParseFailed {
+                    format: .Yaml,
+                    message: "unresolved YAML alias at '$path'",
+                }
+            }
+            target
+        }
+        _ => id
+    }
+    match doc.kind(resolved) {
+        .Doc => {
+            match doc.first_child(resolved) {
+                .Some(child) => convert_yaml_node(doc, child, path, depth + 1)?
+                .None => .Table { entries: Map.new() }
+            }
+        }
+        .Map => {
+            let entries: Map<str, ConfigValue> = Map.new()
+            let cur = doc.first_child(resolved)
+            loop (pair_key: Option<yaml.NodeId> = cur) {
+                let .Some(k_node) = pair_key else { break }
+                let .Some(v_node) = doc.next_child(resolved, k_node) else {
+                    fail ConfigLoadError.ParseFailed {
+                        format: .Yaml,
+                        message: "malformed YAML mapping pair at '$path'",
+                    }
+                }
+                let k_resolved = if doc.kind(k_node) is .Alias {
+                    let .Some(t) = doc.resolve(k_node) else {
+                        fail ConfigLoadError.ParseFailed {
+                            format: .Yaml,
+                            message: "unresolved YAML alias key at '$path'",
+                        }
+                    }
+                    t
+                } else {
+                    k_node
+                }
+                let .Some(key_str) = doc.as_str(k_resolved) else {
+                    fail ConfigLoadError.TypeMismatch {
+                        path: path.clone(),
+                        expected: "string mapping key",
+                    }
+                }
+                if entries.contains(key_str) {
+                    fail ConfigLoadError.DuplicateKey {
+                        path: path.clone(),
+                        key: key_str,
+                    }
+                }
+                let child_path = join_path(path, key_str)
+                let child_val = convert_yaml_node(doc, v_node, child_path, depth + 1)?
+                entries.insert(key_str, child_val)
+                continue(doc.next_child(resolved, v_node))
+            }
+            .Table { entries }
+        }
+        .Seq => {
+            let items: Vec<ConfigValue> = []
+            let cur = doc.first_child(resolved)
+            loop (elem: Option<yaml.NodeId> = cur, idx: u64 = 0) {
+                let .Some(node) = elem else { break }
+                let item_path = join_index(path, idx)
+                items.push(convert_yaml_node(doc, node, item_path, depth + 1)?)
+                continue(doc.next_child(resolved, node), idx + 1)
+            }
+            .Array { items }
+        }
+        .Scalar => {
+            let style = doc.scalar_style(resolved)
+            if style is .Plain {
+                if doc.is_null(resolved) {
+                    return .Null
+                }
+                if doc.as_bool(resolved) is .Some(b) {
+                    return .Bool { value: b }
+                }
+                if doc.as_i64(resolved) is .Some(n) {
+                    return .Int { value: n }
+                }
+                if doc.as_f64(resolved) is .Some(f) {
+                    return .Float { value: f }
+                }
+            }
+            let text = doc.as_str(resolved) ?? ""
+            .Str { value: text }
+        }
+        .Alias => {
+            fail ConfigLoadError.ParseFailed {
+                format: .Yaml,
+                message: "nested YAML alias could not be resolved at '$path'",
+            }
+        }
+    }
+}
+
+priv fn parse_yaml_tree(raw: str) -> ConfigValue fails { ConfigLoadError } {
+    if raw.trim().is_empty() {
+        return .Table { entries: Map.new() }
+    }
+    let opts = yaml.Options {
+        allow_duplicate_keys: false,
+        validate_aliases: true,
+        ..yaml.Options.default()
+    }
+    let doc = yaml.parse_with(raw, opts) catch {
+        yaml.Error { msg, line, col, .. } => {
+            fail ConfigLoadError.ParseFailed {
+                format: .Yaml,
+                message: "line $line col $col: $msg",
+            }
+        }
+    }
+    let .Some(root) = doc.root_id() else {
+        return .Table { entries: Map.new() }
+    }
+    convert_yaml_node(doc, root, "", 0)?
+}
+
+priv fn convert_toml_value(val: toml.Value, path: str, depth: u64) -> ConfigValue fails { ConfigLoadError } {
+    if depth > MAX_CONFIG_DEPTH {
+        fail ConfigLoadError.ParseFailed {
+            format: .Toml,
+            message: "configuration exceeds maximum nesting depth ($MAX_CONFIG_DEPTH) at '$path'",
+        }
+    }
+    match val {
+        .Str { v } => .Str { value: v.clone() }
+        .Int { v } => .Int { value: v }
+        .Float { v } => .Float { value: v }
+        .Bool { v } => .Bool { value: v }
+        .DateTime { raw, .. } => .Str { value: raw.clone() }
+        .Array { items } => {
+            let out: Vec<ConfigValue> = Vec.with_capacity(items.len())
+            for i in 0..items.len() {
+                out.push(convert_toml_value(items[i], join_index(path, i), depth + 1)?)
+            }
+            .Array { items: out }
+        }
+        .Table { entries } => {
+            let map: Map<str, ConfigValue> = Map.new()
+            for entry in entries {
+                if map.contains(entry.key) {
+                    fail ConfigLoadError.DuplicateKey {
+                        path: path.clone(),
+                        key: entry.key.clone(),
+                    }
+                }
+                let child_path = join_path(path, entry.key)
+                let cv = convert_toml_value(entry.value, child_path, depth + 1)?
+                map.insert(entry.key.clone(), cv)
+            }
+            .Table { entries: map }
+        }
+    }
+}
+
+priv fn parse_toml_tree(raw: str) -> ConfigValue fails { ConfigLoadError } {
+    let val = toml.parse(raw) catch {
+        err => {
+            fail ConfigLoadError.ParseFailed {
+                format: .Toml,
+                message: "$err",
+            }
+        }
+    }
+    convert_toml_value(val, "", 0)?
+}
+
+priv fn convert_json_value(val: std.json.Value, path: str, depth: u64) -> ConfigValue fails { ConfigLoadError } {
+    if depth > MAX_CONFIG_DEPTH {
+        fail ConfigLoadError.ParseFailed {
+            format: .Json,
+            message: "configuration exceeds maximum nesting depth ($MAX_CONFIG_DEPTH) at '$path'",
+        }
+    }
+    match val {
+        .Null => .Null
+        .Bool { value } => .Bool { value }
+        .Str { value } => .Str { value: value.clone() }
+        .Number { .. } => {
+            if val.as_i64() is .Some(n) {
+                .Int { value: n }
+            } else if val.as_f64() is .Some(f) {
+                .Float { value: f }
+            } else {
+                fail ConfigLoadError.InvalidValue {
+                    path: path.clone(),
+                    message: "numeric literal is out of 64-bit range",
+                }
+            }
+        }
+        .List { items } => {
+            let out: Vec<ConfigValue> = Vec.with_capacity(items.len())
+            for i in 0..items.len() {
+                out.push(convert_json_value(items.get(i), join_index(path, i), depth + 1)?)
+            }
+            .Array { items: out }
+        }
+        .Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            let map: Map<str, ConfigValue> = Map.new()
+            for i in 0..n {
+                let k = keys.get(i)
+                if map.contains(k) {
+                    fail ConfigLoadError.DuplicateKey {
+                        path: path.clone(),
+                        key: k.clone(),
+                    }
+                }
+                let child_path = join_path(path, k)
+                let cv = convert_json_value(values.get(i), child_path, depth + 1)?
+                map.insert(k.clone(), cv)
+            }
+            .Table { entries: map }
+        }
+    }
+}
+
+priv fn parse_json_tree(raw: str) -> ConfigValue fails { ConfigLoadError } {
+    let val = std.json.Value.parse(raw) catch {
+        err => {
+            fail ConfigLoadError.ParseFailed {
+                format: .Json,
+                message: "$err",
+            }
+        }
+    }
+    convert_json_value(val, "", 0)?
+}
+
+// ---------------------------------------------------------------------------
+// Exact decimal USD string parser -> NanoUsd (no floating-point drift)
+// ---------------------------------------------------------------------------
+
+/// Parses an exact decimal USD string (e.g. `"2.50"`, `"$0.00015"`, `"25"`, `"-1.25"`)
+/// into exact `gw.core.NanoUsd` using checked integer arithmetic (up to 9 fractional digits).
+pub fn parse_usd_to_nanos(raw: str) -> gw.core.NanoUsd fails { ConfigLoadError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        fail ConfigLoadError.InvalidValue { path: "usd", message: "USD amount must not be empty" }
+    }
+    let idx: u64 = 0
+    let negative: bool = false
+    if trimmed.byte(idx) == '-' {
+        negative = true
+        idx += 1
+    } else if trimmed.byte(idx) == '+' {
+        idx += 1
+    }
+    if idx < trimmed.len() && trimmed.byte(idx) == '$' {
+        idx += 1
+    }
+    if idx >= trimmed.len() {
+        fail ConfigLoadError.InvalidValue { path: "usd", message: "USD amount contains no digits" }
+    }
+
+    let whole: u64 = 0
+    let frac: u64 = 0
+    let frac_digits: u64 = 0
+    let saw_dot: bool = false
+    let saw_digit: bool = false
+    let n = trimmed.len()
+    for i in idx..n {
+        let b = trimmed.byte(i)
+        if b == '.' {
+            if saw_dot {
+                fail ConfigLoadError.InvalidValue { path: "usd", message: "USD amount has multiple decimal points" }
+            }
+            saw_dot = true
+            continue
+        }
+        if b == '_' {
+            continue
+        }
+        if !std.text.is_ascii_digit(b) {
+            fail ConfigLoadError.InvalidValue { path: "usd", message: "USD amount contains invalid character" }
+        }
+        saw_digit = true
+        let d = (b - '0').to_u64()
+        if !saw_dot {
+            let mul = std.u64.checked_mul(whole, 10) catch {
+                std.Overflow => fail ConfigLoadError.InvalidValue { path: "usd", message: "USD amount overflows nanoUSD range" }
+            }
+            whole = std.u64.checked_add(mul, d) catch {
+                std.Overflow => fail ConfigLoadError.InvalidValue { path: "usd", message: "USD amount overflows nanoUSD range" }
+            }
+        } else {
+            if frac_digits >= 9 {
+                fail ConfigLoadError.InvalidValue { path: "usd", message: "USD amount supports at most 9 fractional digits" }
+            }
+            frac = frac * 10 + d
+            frac_digits += 1
+        }
+    }
+    if !saw_digit {
+        fail ConfigLoadError.InvalidValue { path: "usd", message: "USD amount contains no digits" }
+    }
+    while frac_digits < 9 {
+        frac *= 10
+        frac_digits += 1
+    }
+    let whole_nanos = std.u64.checked_mul(whole, gw.core.NANO_USD_PER_USD.to_u64()) catch {
+        std.Overflow => fail ConfigLoadError.InvalidValue { path: "usd", message: "USD amount overflows nanoUSD range" }
+    }
+    let total_abs = std.u64.checked_add(whole_nanos, frac) catch {
+        std.Overflow => fail ConfigLoadError.InvalidValue { path: "usd", message: "USD amount overflows nanoUSD range" }
+    }
+    let max_pos = std.i64.MAX.to_u64()
+    if negative {
+        if total_abs > max_pos + 1 {
+            fail ConfigLoadError.InvalidValue { path: "usd", message: "USD amount underflows signed nanoUSD range" }
+        }
+        if total_abs == max_pos + 1 {
+            return gw.core.NanoUsd.from_nanos(std.i64.MIN)
+        }
+        gw.core.NanoUsd.from_nanos(-(total_abs.to_i64()))
+    } else {
+        if total_abs > max_pos {
+            fail ConfigLoadError.InvalidValue { path: "usd", message: "USD amount overflows signed nanoUSD range" }
+        }
+        gw.core.NanoUsd.from_nanos(total_abs.to_i64())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Typed table/scalar decoding helpers (never echoing secret scalar text)
+// ---------------------------------------------------------------------------
+
+priv fn expect_table(val: ConfigValue, path: str) -> view Map<str, ConfigValue> fails { ConfigLoadError } {
+    match val {
+        .Table { entries } => entries
+        _ => fail ConfigLoadError.TypeMismatch { path: path.clone(), expected: "table/object" }
+    }
+}
+
+priv fn expect_array(val: ConfigValue, path: str) -> view Vec<ConfigValue> fails { ConfigLoadError } {
+    match val {
+        .Array { items } => items
+        _ => fail ConfigLoadError.TypeMismatch { path: path.clone(), expected: "array/sequence" }
+    }
+}
+
+priv fn check_allowed_keys(
+    entries: Map<str, ConfigValue>,
+    path: str,
+    allowed: [str],
+) fails { ConfigLoadError } {
+    for key in entries.keys_view() {
+        let ok = for a in allowed {
+            if key == a {
+                break true
+            }
+        } else {
+            false
+        }
+        if !ok {
+            fail ConfigLoadError.UnknownField {
+                path: path.clone(),
+                field: key.clone(),
+            }
+        }
+    }
+}
+
+priv fn decode_str(val: ConfigValue, path: str) -> str fails { ConfigLoadError } {
+    match val {
+        .Str { value, .. } => value.clone()
+        _ => fail ConfigLoadError.TypeMismatch { path: path.clone(), expected: "string" }
+    }
+}
+
+priv fn decode_bool(val: ConfigValue, path: str) -> bool fails { ConfigLoadError } {
+    match val {
+        .Bool { value } => value
+        .Str { value, interpolated: true } => {
+            let trimmed = value.trim()
+            if std.text.eq_ignore_ascii_case(trimmed, "true") {
+                true
+            } else if std.text.eq_ignore_ascii_case(trimmed, "false") {
+                false
+            } else {
+                fail ConfigLoadError.TypeMismatch { path: path.clone(), expected: "boolean" }
+            }
+        }
+        _ => fail ConfigLoadError.TypeMismatch { path: path.clone(), expected: "boolean" }
+    }
+}
+
+priv fn decode_i64(val: ConfigValue, path: str) -> i64 fails { ConfigLoadError } {
+    match val {
+        .Int { value } => value
+        .Str { value, interpolated: true } => {
+            let parsed: Option<i64> = try std.num.parse_i64(value.trim())
+            let .Some(n) = parsed else {
+                fail ConfigLoadError.TypeMismatch { path: path.clone(), expected: "signed 64-bit integer" }
+            }
+            n
+        }
+        _ => fail ConfigLoadError.TypeMismatch { path: path.clone(), expected: "signed 64-bit integer" }
+    }
+}
+
+priv fn decode_u64(val: ConfigValue, path: str) -> u64 fails { ConfigLoadError } {
+    match val {
+        .Int { value } => {
+            if value < 0 {
+                fail ConfigLoadError.InvalidValue { path: path.clone(), message: "must be a non-negative integer" }
+            }
+            value.to_u64()
+        }
+        .Str { value, interpolated: true } => {
+            let parsed: Option<u64> = try std.num.parse_u64(value.trim())
+            let .Some(n) = parsed else {
+                fail ConfigLoadError.TypeMismatch { path: path.clone(), expected: "unsigned 64-bit integer" }
+            }
+            n
+        }
+        _ => fail ConfigLoadError.TypeMismatch { path: path.clone(), expected: "unsigned 64-bit integer" }
+    }
+}
+
+priv fn decode_u32(val: ConfigValue, path: str) -> u32 fails { ConfigLoadError } {
+    let n = decode_u64(val, path)?
+    if n > std.u32.MAX.to_u64() {
+        fail ConfigLoadError.InvalidValue { path: path.clone(), message: "integer exceeds u32 range" }
+    }
+    n.to_u32()
+}
+
+priv fn decode_u16(val: ConfigValue, path: str) -> u16 fails { ConfigLoadError } {
+    let n = decode_u64(val, path)?
+    if n > std.u16.MAX.to_u64() {
+        fail ConfigLoadError.InvalidValue { path: path.clone(), message: "integer exceeds u16 range" }
+    }
+    n.to_u16()
+}
+
+priv fn decode_f64(val: ConfigValue, path: str) -> f64 fails { ConfigLoadError } {
+    match val {
+        .Float { value } => value
+        .Int { value } => value.to_f64()
+        .Str { value, interpolated: true } => {
+            let parsed: Option<f64> = try std.num.parse_f64(value.trim())
+            let .Some(f) = parsed else {
+                fail ConfigLoadError.TypeMismatch { path: path.clone(), expected: "number" }
+            }
+            f
+        }
+        _ => fail ConfigLoadError.TypeMismatch { path: path.clone(), expected: "number" }
+    }
+}
+
+priv fn decode_usd_value(val: ConfigValue, path: str) -> gw.core.NanoUsd fails { ConfigLoadError } {
+    let parsed = match val {
+        .Int { value } => {
+            gw.core.NanoUsd.from_dollars(value) catch {
+                gw.core.MoneyOverflow => {
+                    fail ConfigLoadError.InvalidValue { path: path.clone(), message: "USD amount overflows nanoUSD" }
+                }
+            }
+        }
+        .Float { value } => {
+            if !std.f64.is_finite(value) {
+                fail ConfigLoadError.InvalidValue { path: path.clone(), message: "USD amount must be finite" }
+            }
+            let text = std.text.fmt_f64_fixed_ties_even(value, 9)
+            parse_usd_to_nanos(text) catch {
+                ConfigLoadError.InvalidValue { message, .. } => {
+                    fail ConfigLoadError.InvalidValue { path: path.clone(), message }
+                }
+                other => fail other
+            }
+        }
+        .Str { value, .. } => {
+            parse_usd_to_nanos(value) catch {
+                ConfigLoadError.InvalidValue { message, .. } => {
+                    fail ConfigLoadError.InvalidValue { path: path.clone(), message }
+                }
+                other => fail other
+            }
+        }
+        _ => fail ConfigLoadError.TypeMismatch { path: path.clone(), expected: "USD decimal string or number" }
+    }
+    parsed
+}
+
+priv fn opt_field(entries: Map<str, ConfigValue>, key: str) -> Option<view ConfigValue> {
+    let .Some(v) = entries.get_view(key) else { return .None }
+    if v is .Null {
+        .None
+    } else {
+        .Some(v)
+    }
+}
+
+priv fn req_field(entries: Map<str, ConfigValue>, path: str, key: str) -> view ConfigValue fails { ConfigLoadError } {
+    let .Some(v) = opt_field(entries, key) else {
+        fail ConfigLoadError.MissingField {
+            path: path.clone(),
+            field: key.clone(),
+        }
+    }
+    v
+}
+
+priv fn decode_opt_money_pair(
+    entries: Map<str, ConfigValue>,
+    path: str,
+    nanos_key: str,
+    usd_key: str,
+) -> Option<gw.core.NanoUsd> fails { ConfigLoadError } {
+    let has_nanos = opt_field(entries, nanos_key)
+    let has_usd = opt_field(entries, usd_key)
+    match (has_nanos, has_usd) {
+        (.Some(_), .Some(_)) => {
+            fail ConfigLoadError.InvalidValue {
+                path: join_path(path, nanos_key),
+                message: "specify either '$nanos_key' or '$usd_key', not both",
+            }
+        }
+        (.Some(v), .None) => .Some(gw.core.NanoUsd.from_nanos(decode_i64(v, join_path(path, nanos_key))?))
+        (.None, .Some(v)) => .Some(decode_usd_value(v, join_path(path, usd_key))?)
+        (.None, .None) => .None
+    }
+}
+
+priv fn decode_str_map(val: ConfigValue, path: str) -> Map<str, str> fails { ConfigLoadError } {
+    let entries = expect_table(val, path)?
+    let out: Map<str, str> = Map.new()
+    for k in entries.keys_view() {
+        let .Some(v) = entries.get_view(k) else { continue }
+        out.insert(k.clone(), decode_str(v, join_path(path, k))?)
+    }
+    out
+}
+
+priv fn decode_secret_map(val: ConfigValue, path: str) -> Map<str, SecretString> fails { ConfigLoadError } {
+    let entries = expect_table(val, path)?
+    let out: Map<str, SecretString> = Map.new()
+    for k in entries.keys_view() {
+        let .Some(v) = entries.get_view(k) else { continue }
+        let raw = decode_str(v, join_path(path, k))?
+        out.insert(k.clone(), SecretString.from_str(raw))
+    }
+    out
+}
+
+priv fn decode_str_vec(val: ConfigValue, path: str) -> Vec<str> fails { ConfigLoadError } {
+    let items = expect_array(val, path)?
+    let out: Vec<str> = Vec.with_capacity(items.len())
+    for i in 0..items.len() {
+        out.push(decode_str(items[i], join_index(path, i))?)
+    }
+    out
+}
+
+priv fn decode_u16_vec(val: ConfigValue, path: str) -> Vec<u16> fails { ConfigLoadError } {
+    let items = expect_array(val, path)?
+    let out: Vec<u16> = Vec.with_capacity(items.len())
+    for i in 0..items.len() {
+        out.push(decode_u16(items[i], join_index(path, i))?)
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Section decoders
+// ---------------------------------------------------------------------------
+
+priv fn decode_server(val: ConfigValue, path: str) -> ServerConfig fails { ConfigLoadError } {
+    let t = expect_table(val, path)?
+    let allowed: [str; 10] = [
+        "host",
+        "port",
+        "shard_count",
+        "max_connections",
+        "max_stream_queue_bytes",
+        "idle_timeout_ms",
+        "read_timeout_ms",
+        "write_timeout_ms",
+        "drain_timeout_ms",
+        "trust_proxy_headers",
+    ]
+    check_allowed_keys(t, path, allowed)?
+    let cfg = ServerConfig {}
+    if opt_field(t, "host") is .Some(v) { cfg.host = decode_str(v, join_path(path, "host"))? }
+    if opt_field(t, "port") is .Some(v) { cfg.port = decode_u16(v, join_path(path, "port"))? }
+    if opt_field(t, "shard_count") is .Some(v) { cfg.shard_count = decode_u32(v, join_path(path, "shard_count"))? }
+    if opt_field(t, "max_connections") is .Some(v) { cfg.max_connections = decode_u32(v, join_path(path, "max_connections"))? }
+    if opt_field(t, "max_stream_queue_bytes") is .Some(v) { cfg.max_stream_queue_bytes = decode_u64(v, join_path(path, "max_stream_queue_bytes"))? }
+    if opt_field(t, "idle_timeout_ms") is .Some(v) { cfg.idle_timeout_ms = decode_u64(v, join_path(path, "idle_timeout_ms"))? }
+    if opt_field(t, "read_timeout_ms") is .Some(v) { cfg.read_timeout_ms = decode_u64(v, join_path(path, "read_timeout_ms"))? }
+    if opt_field(t, "write_timeout_ms") is .Some(v) { cfg.write_timeout_ms = decode_u64(v, join_path(path, "write_timeout_ms"))? }
+    if opt_field(t, "drain_timeout_ms") is .Some(v) { cfg.drain_timeout_ms = decode_u64(v, join_path(path, "drain_timeout_ms"))? }
+    if opt_field(t, "trust_proxy_headers") is .Some(v) { cfg.trust_proxy_headers = decode_bool(v, join_path(path, "trust_proxy_headers"))? }
+    cfg
+}
+
+priv fn decode_auth_mode(raw: str, path: str) -> gw.core.AuthMode fails { ConfigLoadError } {
+    let s = std.text.ascii_lower_str(raw.trim())
+    if s == "passthrough" {
+        .Passthrough
+    } else if s == "virtual_key" || s == "virtual-key" || s == "virtualkey" {
+        .VirtualKey
+    } else if s == "local_open" || s == "local-open" || s == "localopen" {
+        .LocalOpen
+    } else {
+        fail ConfigLoadError.InvalidValue {
+            path: path.clone(),
+            message: "expected auth mode 'passthrough', 'virtual_key', or 'local_open'",
+        }
+    }
+}
+
+priv fn decode_auth(val: ConfigValue, path: str) -> AuthConfig fails { ConfigLoadError } {
+    let t = expect_table(val, path)?
+    let allowed: [str; 9] = [
+        "mode",
+        "allow_non_loopback_local_open",
+        "allow_proxy_headers_with_local_open",
+        "authorization_header",
+        "api_key_header",
+        "tenant_org_header",
+        "tenant_project_header",
+        "tenant_user_header",
+        "tenant_session_header",
+    ]
+    check_allowed_keys(t, path, allowed)?
+    let cfg = AuthConfig {}
+    if opt_field(t, "mode") is .Some(v) {
+        let m = decode_str(v, join_path(path, "mode"))?
+        cfg.mode = decode_auth_mode(m, join_path(path, "mode"))?
+    }
+    if opt_field(t, "allow_non_loopback_local_open") is .Some(v) {
+        cfg.allow_non_loopback_local_open = decode_bool(v, join_path(path, "allow_non_loopback_local_open"))?
+    }
+    if opt_field(t, "allow_proxy_headers_with_local_open") is .Some(v) {
+        cfg.allow_proxy_headers_with_local_open = decode_bool(v, join_path(path, "allow_proxy_headers_with_local_open"))?
+    }
+    if opt_field(t, "authorization_header") is .Some(v) {
+        cfg.authorization_header = decode_str(v, join_path(path, "authorization_header"))?
+    }
+    if opt_field(t, "api_key_header") is .Some(v) {
+        cfg.api_key_header = decode_str(v, join_path(path, "api_key_header"))?
+    }
+    if opt_field(t, "tenant_org_header") is .Some(v) {
+        cfg.tenant_org_header = decode_str(v, join_path(path, "tenant_org_header"))?
+    }
+    if opt_field(t, "tenant_project_header") is .Some(v) {
+        cfg.tenant_project_header = decode_str(v, join_path(path, "tenant_project_header"))?
+    }
+    if opt_field(t, "tenant_user_header") is .Some(v) {
+        cfg.tenant_user_header = decode_str(v, join_path(path, "tenant_user_header"))?
+    }
+    if opt_field(t, "tenant_session_header") is .Some(v) {
+        cfg.tenant_session_header = decode_str(v, join_path(path, "tenant_session_header"))?
+    }
+    cfg
+}
+
+priv fn decode_storage_backend(val: ConfigValue, path: str) -> StorageBackend fails { ConfigLoadError } {
+    let t = expect_table(val, path)?
+    let kind_val = req_field(t, path, "kind")?
+    let kind_raw = std.text.ascii_lower_str(decode_str(kind_val, join_path(path, "kind"))?.trim())
+    if kind_raw == "bsqlite" || kind_raw == "sqlite" {
+        let allowed: [str; 5] = ["kind", "state_path", "telemetry_path", "readers", "busy_ms"]
+        check_allowed_keys(t, path, allowed)?
+        let state_path = if opt_field(t, "state_path") is .Some(v) {
+            decode_str(v, join_path(path, "state_path"))?
+        } else {
+            "./data/state.db"
+        }
+        let telemetry_path = if opt_field(t, "telemetry_path") is .Some(v) {
+            decode_str(v, join_path(path, "telemetry_path"))?
+        } else {
+            "./data/telemetry.db"
+        }
+        let readers = if opt_field(t, "readers") is .Some(v) {
+            decode_u32(v, join_path(path, "readers"))?
+        } else {
+            4u32
+        }
+        let busy_ms = if opt_field(t, "busy_ms") is .Some(v) {
+            decode_u64(v, join_path(path, "busy_ms"))?
+        } else {
+            5_000
+        }
+        .Bsqlite { state_path, telemetry_path, readers, busy_ms }
+    } else if kind_raw == "postgres" || kind_raw == "pg" || kind_raw == "postgresql" {
+        let allowed: [str; 5] = ["kind", "url_env", "max_pool_size", "min_idle", "acquire_timeout_ms"]
+        check_allowed_keys(t, path, allowed)?
+        let url_env = if opt_field(t, "url_env") is .Some(v) {
+            decode_str(v, join_path(path, "url_env"))?
+        } else {
+            "BLOOD_GATEWAY_PG_URL"
+        }
+        let max_pool_size = if opt_field(t, "max_pool_size") is .Some(v) {
+            decode_u32(v, join_path(path, "max_pool_size"))?
+        } else {
+            32u32
+        }
+        let min_idle = if opt_field(t, "min_idle") is .Some(v) {
+            decode_u32(v, join_path(path, "min_idle"))?
+        } else {
+            4u32
+        }
+        let acquire_timeout_ms = if opt_field(t, "acquire_timeout_ms") is .Some(v) {
+            decode_u64(v, join_path(path, "acquire_timeout_ms"))?
+        } else {
+            5_000
+        }
+        .Postgres { url_env, max_pool_size, min_idle, acquire_timeout_ms }
+    } else {
+        fail ConfigLoadError.InvalidValue {
+            path: join_path(path, "kind"),
+            message: "expected storage backend kind 'bsqlite' or 'postgres'",
+        }
+    }
+}
+
+priv fn decode_retention(val: ConfigValue, path: str) -> RetentionConfig fails { ConfigLoadError } {
+    let t = expect_table(val, path)?
+    let allowed: [str; 5] = [
+        "telemetry_ttl_days",
+        "payload_ttl_days",
+        "max_telemetry_mb",
+        "prune_interval_secs",
+        "scrub_payloads_before_delete",
+    ]
+    check_allowed_keys(t, path, allowed)?
+    let cfg = RetentionConfig {}
+    if opt_field(t, "telemetry_ttl_days") is .Some(v) {
+        cfg.telemetry_ttl_days = decode_u32(v, join_path(path, "telemetry_ttl_days"))?
+    }
+    if opt_field(t, "payload_ttl_days") is .Some(v) {
+        cfg.payload_ttl_days = decode_u32(v, join_path(path, "payload_ttl_days"))?
+    }
+    if opt_field(t, "max_telemetry_mb") is .Some(v) {
+        cfg.max_telemetry_mb = decode_u64(v, join_path(path, "max_telemetry_mb"))?
+    }
+    if opt_field(t, "prune_interval_secs") is .Some(v) {
+        cfg.prune_interval_secs = decode_u64(v, join_path(path, "prune_interval_secs"))?
+    }
+    if opt_field(t, "scrub_payloads_before_delete") is .Some(v) {
+        cfg.scrub_payloads_before_delete = decode_bool(v, join_path(path, "scrub_payloads_before_delete"))?
+    }
+    cfg
+}
+
+priv fn decode_storage(val: ConfigValue, path: str) -> StorageConfig fails { ConfigLoadError } {
+    let t = expect_table(val, path)?
+    let allowed: [str; 2] = ["backend", "retention"]
+    check_allowed_keys(t, path, allowed)?
+    let cfg = StorageConfig {}
+    if opt_field(t, "backend") is .Some(v) {
+        cfg.backend = decode_storage_backend(v, join_path(path, "backend"))?
+    }
+    if opt_field(t, "retention") is .Some(v) {
+        cfg.retention = decode_retention(v, join_path(path, "retention"))?
+    }
+    cfg
+}
+
+priv fn decode_deadline(val: ConfigValue, path: str) -> gw.core.DeadlinePolicy fails { ConfigLoadError } {
+    let t = expect_table(val, path)?
+    let allowed: [str; 4] = ["connect_ms", "ttft_ms", "idle_ms", "total_ms"]
+    check_allowed_keys(t, path, allowed)?
+    let cfg = gw.core.DeadlinePolicy.default()
+    if opt_field(t, "connect_ms") is .Some(v) { cfg.connect_ms = decode_u64(v, join_path(path, "connect_ms"))? }
+    if opt_field(t, "ttft_ms") is .Some(v) { cfg.ttft_ms = decode_u64(v, join_path(path, "ttft_ms"))? }
+    if opt_field(t, "idle_ms") is .Some(v) { cfg.idle_ms = decode_u64(v, join_path(path, "idle_ms"))? }
+    if opt_field(t, "total_ms") is .Some(v) { cfg.total_ms = decode_u64(v, join_path(path, "total_ms"))? }
+    cfg
+}
+
+priv fn decode_capabilities(val: ConfigValue, path: str) -> gw.core.ProviderCapabilities fails { ConfigLoadError } {
+    let t = expect_table(val, path)?
+    let allowed: [str; 13] = [
+        "streaming",
+        "tools",
+        "parallel_tools",
+        "json_object",
+        "json_schema",
+        "vision",
+        "audio",
+        "documents",
+        "embeddings",
+        "prompt_caching",
+        "reasoning",
+        "responses_api",
+        "max_context_tokens",
+    ]
+    check_allowed_keys(t, path, allowed)?
+    let c = gw.core.ProviderCapabilities {}
+    if opt_field(t, "streaming") is .Some(v) { c.streaming = decode_bool(v, join_path(path, "streaming"))? }
+    if opt_field(t, "tools") is .Some(v) { c.tools = decode_bool(v, join_path(path, "tools"))? }
+    if opt_field(t, "parallel_tools") is .Some(v) { c.parallel_tools = decode_bool(v, join_path(path, "parallel_tools"))? }
+    if opt_field(t, "json_object") is .Some(v) { c.json_object = decode_bool(v, join_path(path, "json_object"))? }
+    if opt_field(t, "json_schema") is .Some(v) { c.json_schema = decode_bool(v, join_path(path, "json_schema"))? }
+    if opt_field(t, "vision") is .Some(v) { c.vision = decode_bool(v, join_path(path, "vision"))? }
+    if opt_field(t, "audio") is .Some(v) { c.audio = decode_bool(v, join_path(path, "audio"))? }
+    if opt_field(t, "documents") is .Some(v) { c.documents = decode_bool(v, join_path(path, "documents"))? }
+    if opt_field(t, "embeddings") is .Some(v) { c.embeddings = decode_bool(v, join_path(path, "embeddings"))? }
+    if opt_field(t, "prompt_caching") is .Some(v) { c.prompt_caching = decode_bool(v, join_path(path, "prompt_caching"))? }
+    if opt_field(t, "reasoning") is .Some(v) { c.reasoning = decode_bool(v, join_path(path, "reasoning"))? }
+    if opt_field(t, "responses_api") is .Some(v) { c.responses_api = decode_bool(v, join_path(path, "responses_api"))? }
+    if opt_field(t, "max_context_tokens") is .Some(v) { c.max_context_tokens = decode_u64(v, join_path(path, "max_context_tokens"))? }
+    c
+}
+
+priv fn decode_custom_adapter(val: ConfigValue, path: str) -> CustomAdapterConfig fails { ConfigLoadError } {
+    let t = expect_table(val, path)?
+    let allowed: [str; 11] = [
+        "chat_path",
+        "embeddings_path",
+        "auth_header",
+        "auth_prefix",
+        "request_model_path",
+        "request_messages_path",
+        "response_text_path",
+        "response_usage_prompt_path",
+        "response_usage_completion_path",
+        "stream_data_prefix",
+        "extra_body_fields",
+    ]
+    check_allowed_keys(t, path, allowed)?
+    let chat_path = decode_str(req_field(t, path, "chat_path")?, join_path(path, "chat_path"))?
+    let cfg = CustomAdapterConfig { chat_path }
+    if opt_field(t, "embeddings_path") is .Some(v) {
+        cfg.embeddings_path = .Some(decode_str(v, join_path(path, "embeddings_path"))?)
+    }
+    if opt_field(t, "auth_header") is .Some(v) {
+        cfg.auth_header = decode_str(v, join_path(path, "auth_header"))?
+    }
+    if opt_field(t, "auth_prefix") is .Some(v) {
+        cfg.auth_prefix = decode_str(v, join_path(path, "auth_prefix"))?
+    }
+    if opt_field(t, "request_model_path") is .Some(v) {
+        cfg.request_model_path = decode_str(v, join_path(path, "request_model_path"))?
+    }
+    if opt_field(t, "request_messages_path") is .Some(v) {
+        cfg.request_messages_path = decode_str(v, join_path(path, "request_messages_path"))?
+    }
+    if opt_field(t, "response_text_path") is .Some(v) {
+        cfg.response_text_path = decode_str(v, join_path(path, "response_text_path"))?
+    }
+    if opt_field(t, "response_usage_prompt_path") is .Some(v) {
+        cfg.response_usage_prompt_path = .Some(decode_str(v, join_path(path, "response_usage_prompt_path"))?)
+    }
+    if opt_field(t, "response_usage_completion_path") is .Some(v) {
+        cfg.response_usage_completion_path = .Some(decode_str(v, join_path(path, "response_usage_completion_path"))?)
+    }
+    if opt_field(t, "stream_data_prefix") is .Some(v) {
+        cfg.stream_data_prefix = .Some(decode_str(v, join_path(path, "stream_data_prefix"))?)
+    }
+    if opt_field(t, "extra_body_fields") is .Some(v) {
+        cfg.extra_body_fields = decode_str_map(v, join_path(path, "extra_body_fields"))?
+    }
+    cfg
+}
+
+priv fn decode_provider_kind(
+    raw: str,
+    adapter_name_opt: Option<str>,
+    path: str,
+) -> gw.core.ProviderKind fails { ConfigLoadError } {
+    let trimmed = raw.trim()
+    let lower = std.text.ascii_lower_str(trimmed)
+    if lower == "openai" {
+        .OpenAi
+    } else if lower == "anthropic" {
+        .Anthropic
+    } else if lower == "gemini" {
+        .Gemini
+    } else if lower == "ollama" {
+        .Ollama
+    } else if lower == "openai-compatible" || lower == "openai_compatible" {
+        .OpenAiCompatible
+    } else if lower == "custom" {
+        let .Some(name) = adapter_name_opt else {
+            fail ConfigLoadError.MissingField {
+                path: path.clone(),
+                field: "adapter_name",
+            }
+        }
+        .Custom { adapter_name: name.clone() }
+    } else if lower.starts_with("custom:") {
+        let name = trimmed[7..trimmed.len()].clone()
+        .Custom { adapter_name: name }
+    } else {
+        fail ConfigLoadError.InvalidValue {
+            path: join_path(path, "kind"),
+            message: "expected provider kind 'openai', 'anthropic', 'gemini', 'ollama', 'openai_compatible', or 'custom'",
+        }
+    }
+}
+
+priv fn decode_provider(val: ConfigValue, path: str) -> ProviderConfig fails { ConfigLoadError } {
+    let t = expect_table(val, path)?
+    let allowed: [str; 11] = [
+        "id",
+        "kind",
+        "adapter_name",
+        "base_url",
+        "api_key_env",
+        "api_key",
+        "timeout",
+        "max_conns",
+        "capabilities",
+        "custom_headers",
+        "custom_adapter",
+    ]
+    check_allowed_keys(t, path, allowed)?
+    let id_raw = decode_str(req_field(t, path, "id")?, join_path(path, "id"))?
+    let id = gw.core.ProviderId.from_str(id_raw) catch {
+        gw.core.InvalidIdError { .. } => {
+            fail ConfigLoadError.InvalidValue {
+                path: join_path(path, "id"),
+                message: "invalid provider_id format",
+            }
+        }
+    }
+    let kind_raw = decode_str(req_field(t, path, "kind")?, join_path(path, "kind"))?
+    let adapter_name_opt: Option<str> = if opt_field(t, "adapter_name") is .Some(v) {
+        .Some(decode_str(v, join_path(path, "adapter_name"))?)
+    } else {
+        .None
+    }
+    let kind = decode_provider_kind(kind_raw, adapter_name_opt, path)?
+    let base_url = decode_str(req_field(t, path, "base_url")?, join_path(path, "base_url"))?
+    let cfg = ProviderConfig { id, kind, base_url }
+    if opt_field(t, "api_key_env") is .Some(v) {
+        cfg.api_key_env = .Some(decode_str(v, join_path(path, "api_key_env"))?)
+    }
+    if opt_field(t, "api_key") is .Some(v) {
+        cfg.api_key = .Some(SecretString.from_str(decode_str(v, join_path(path, "api_key"))?))
+    }
+    if opt_field(t, "timeout") is .Some(v) {
+        cfg.timeout = decode_deadline(v, join_path(path, "timeout"))?
+    }
+    if opt_field(t, "max_conns") is .Some(v) {
+        cfg.max_conns = decode_u32(v, join_path(path, "max_conns"))?
+    }
+    if opt_field(t, "capabilities") is .Some(v) {
+        cfg.capabilities = decode_capabilities(v, join_path(path, "capabilities"))?
+    }
+    if opt_field(t, "custom_headers") is .Some(v) {
+        cfg.custom_headers = decode_secret_map(v, join_path(path, "custom_headers"))?
+    }
+    if opt_field(t, "custom_adapter") is .Some(v) {
+        cfg.custom_adapter = .Some(decode_custom_adapter(v, join_path(path, "custom_adapter"))?)
+    }
+    cfg
+}
+
+priv fn decode_routing_strategy(raw: str, path: str) -> RoutingStrategy fails { ConfigLoadError } {
+    let s = std.text.ascii_lower_str(raw.trim())
+    if s == "priority" {
+        .Priority
+    } else if s == "weighted" {
+        .Weighted
+    } else if s == "round_robin" || s == "round-robin" {
+        .RoundRobin
+    } else if s == "least_latency_ewma" || s == "least-latency-ewma" {
+        .LeastLatencyEwma
+    } else if s == "least_inflight" || s == "least-inflight" {
+        .LeastInflight
+    } else {
+        fail ConfigLoadError.InvalidValue {
+            path: path.clone(),
+            message: "expected strategy 'priority', 'weighted', 'round_robin', 'least_latency_ewma', or 'least_inflight'",
+        }
+    }
+}
+
+priv fn decode_circuit_breaker(val: ConfigValue, path: str) -> CircuitBreakerConfig fails { ConfigLoadError } {
+    let t = expect_table(val, path)?
+    let allowed: [str; 4] = [
+        "failure_threshold",
+        "success_threshold",
+        "open_timeout_ms",
+        "half_open_max_probes",
+    ]
+    check_allowed_keys(t, path, allowed)?
+    let cfg = CircuitBreakerConfig {}
+    if opt_field(t, "failure_threshold") is .Some(v) {
+        cfg.failure_threshold = decode_u32(v, join_path(path, "failure_threshold"))?
+    }
+    if opt_field(t, "success_threshold") is .Some(v) {
+        cfg.success_threshold = decode_u32(v, join_path(path, "success_threshold"))?
+    }
+    if opt_field(t, "open_timeout_ms") is .Some(v) {
+        cfg.open_timeout_ms = decode_u64(v, join_path(path, "open_timeout_ms"))?
+    }
+    if opt_field(t, "half_open_max_probes") is .Some(v) {
+        cfg.half_open_max_probes = decode_u32(v, join_path(path, "half_open_max_probes"))?
+    }
+    cfg
+}
+
+priv fn decode_retry(val: ConfigValue, path: str) -> RetryConfig fails { ConfigLoadError } {
+    let t = expect_table(val, path)?
+    let allowed: [str; 5] = [
+        "max_attempts",
+        "initial_backoff_ms",
+        "max_backoff_ms",
+        "retry_on_status",
+        "retry_on_timeout",
+    ]
+    check_allowed_keys(t, path, allowed)?
+    let cfg = RetryConfig {}
+    if opt_field(t, "max_attempts") is .Some(v) {
+        cfg.max_attempts = decode_u32(v, join_path(path, "max_attempts"))?
+    }
+    if opt_field(t, "initial_backoff_ms") is .Some(v) {
+        cfg.initial_backoff_ms = decode_u64(v, join_path(path, "initial_backoff_ms"))?
+    }
+    if opt_field(t, "max_backoff_ms") is .Some(v) {
+        cfg.max_backoff_ms = decode_u64(v, join_path(path, "max_backoff_ms"))?
+    }
+    if opt_field(t, "retry_on_status") is .Some(v) {
+        cfg.retry_on_status = decode_u16_vec(v, join_path(path, "retry_on_status"))?
+    }
+    if opt_field(t, "retry_on_timeout") is .Some(v) {
+        cfg.retry_on_timeout = decode_bool(v, join_path(path, "retry_on_timeout"))?
+    }
+    cfg
+}
+
+priv fn decode_route_target(val: ConfigValue, path: str) -> RouteTargetConfig fails { ConfigLoadError } {
+    let t = expect_table(val, path)?
+    let allowed: [str; 6] = [
+        "provider_id",
+        "model",
+        "weight",
+        "priority",
+        "circuit_breaker",
+        "retry",
+    ]
+    check_allowed_keys(t, path, allowed)?
+    let pid_raw = decode_str(req_field(t, path, "provider_id")?, join_path(path, "provider_id"))?
+    let provider_id = gw.core.ProviderId.from_str(pid_raw) catch {
+        gw.core.InvalidIdError { .. } => {
+            fail ConfigLoadError.InvalidValue {
+                path: join_path(path, "provider_id"),
+                message: "invalid provider_id format",
+            }
+        }
+    }
+    let model = decode_str(req_field(t, path, "model")?, join_path(path, "model"))?
+    let cfg = RouteTargetConfig { provider_id, model }
+    if opt_field(t, "weight") is .Some(v) {
+        cfg.weight = decode_u32(v, join_path(path, "weight"))?
+    }
+    if opt_field(t, "priority") is .Some(v) {
+        cfg.priority = decode_u32(v, join_path(path, "priority"))?
+    }
+    if opt_field(t, "circuit_breaker") is .Some(v) {
+        cfg.circuit_breaker = decode_circuit_breaker(v, join_path(path, "circuit_breaker"))?
+    }
+    if opt_field(t, "retry") is .Some(v) {
+        cfg.retry = decode_retry(v, join_path(path, "retry"))?
+    }
+    cfg
+}
+
+priv fn decode_route_predicates(val: ConfigValue, path: str) -> RoutePredicates fails { ConfigLoadError } {
+    let t = expect_table(val, path)?
+    let allowed: [str; 8] = [
+        "required_capabilities",
+        "max_cost_per_million_input_nanos",
+        "max_cost_per_million_input_usd",
+        "max_cost_per_million_output_nanos",
+        "max_cost_per_million_output_usd",
+        "max_latency_ms",
+        "match_headers",
+        "required_tags",
+    ]
+    check_allowed_keys(t, path, allowed)?
+    let cfg = RoutePredicates {}
+    if opt_field(t, "required_capabilities") is .Some(v) {
+        cfg.required_capabilities = decode_capabilities(v, join_path(path, "required_capabilities"))?
+    }
+    cfg.max_cost_per_million_input = decode_opt_money_pair(
+        t,
+        path,
+        "max_cost_per_million_input_nanos",
+        "max_cost_per_million_input_usd",
+    )?
+    cfg.max_cost_per_million_output = decode_opt_money_pair(
+        t,
+        path,
+        "max_cost_per_million_output_nanos",
+        "max_cost_per_million_output_usd",
+    )?
+    if opt_field(t, "max_latency_ms") is .Some(v) {
+        cfg.max_latency_ms = .Some(decode_u64(v, join_path(path, "max_latency_ms"))?)
+    }
+    if opt_field(t, "match_headers") is .Some(v) {
+        cfg.match_headers = decode_str_map(v, join_path(path, "match_headers"))?
+    }
+    if opt_field(t, "required_tags") is .Some(v) {
+        cfg.required_tags = decode_str_vec(v, join_path(path, "required_tags"))?
+    }
+    cfg
+}
+
+priv fn decode_route(val: ConfigValue, path: str) -> RouteConfig fails { ConfigLoadError } {
+    let t = expect_table(val, path)?
+    let allowed: [str; 6] = [
+        "id",
+        "model_alias",
+        "strategy",
+        "targets",
+        "predicates",
+        "sticky_session_header",
+    ]
+    check_allowed_keys(t, path, allowed)?
+    let id_raw = decode_str(req_field(t, path, "id")?, join_path(path, "id"))?
+    let id = gw.core.RouteId.from_str(id_raw) catch {
+        gw.core.InvalidIdError { .. } => {
+            fail ConfigLoadError.InvalidValue {
+                path: join_path(path, "id"),
+                message: "invalid route_id format",
+            }
+        }
+    }
+    let model_alias = decode_str(req_field(t, path, "model_alias")?, join_path(path, "model_alias"))?
+    let cfg = RouteConfig { id, model_alias }
+    if opt_field(t, "strategy") is .Some(v) {
+        let s = decode_str(v, join_path(path, "strategy"))?
+        cfg.strategy = decode_routing_strategy(s, join_path(path, "strategy"))?
+    }
+    if opt_field(t, "targets") is .Some(v) {
+        let items = expect_array(v, join_path(path, "targets"))?
+        let targets: Vec<RouteTargetConfig> = Vec.with_capacity(items.len())
+        for i in 0..items.len() {
+            targets.push(decode_route_target(items[i], join_index(join_path(path, "targets"), i))?)
+        }
+        cfg.targets = targets
+    }
+    if opt_field(t, "predicates") is .Some(v) {
+        cfg.predicates = decode_route_predicates(v, join_path(path, "predicates"))?
+    }
+    if opt_field(t, "sticky_session_header") is .Some(v) {
+        cfg.sticky_session_header = .Some(decode_str(v, join_path(path, "sticky_session_header"))?)
+    }
+    cfg
+}
+
+priv fn decode_budget_window(raw: str, path: str) -> gw.core.BudgetWindow fails { ConfigLoadError } {
+    let s = std.text.ascii_lower_str(raw.trim())
+    if s == "hourly" {
+        .Hourly
+    } else if s == "daily" {
+        .Daily
+    } else if s == "monthly" {
+        .Monthly
+    } else if s == "lifetime" {
+        .Lifetime
+    } else {
+        fail ConfigLoadError.InvalidValue {
+            path: path.clone(),
+            message: "expected budget window 'hourly', 'daily', 'monthly', or 'lifetime'",
+        }
+    }
+}
+
+priv fn decode_budget_mode(raw: str, path: str) -> gw.core.BudgetMode fails { ConfigLoadError } {
+    let s = std.text.ascii_lower_str(raw.trim())
+    if s == "strict_tx" || s == "strict-tx" {
+        .StrictTx
+    } else if s == "sharded_lease" || s == "sharded-lease" {
+        .ShardedLease
+    } else {
+        fail ConfigLoadError.InvalidValue {
+            path: path.clone(),
+            message: "expected budget mode 'strict_tx' or 'sharded_lease'",
+        }
+    }
+}
+
+priv fn decode_crash_recovery(raw: str, path: str) -> CrashRecoveryPolicy fails { ConfigLoadError } {
+    let s = std.text.ascii_lower_str(raw.trim())
+    if s == "conservative_charge" || s == "conservative-charge" {
+        .ConservativeCharge
+    } else if s == "release_unsettled" || s == "release-unsettled" {
+        .ReleaseUnsettled
+    } else if s == "expire_to_settled" || s == "expire-to-settled" {
+        .ExpireToSettled
+    } else {
+        fail ConfigLoadError.InvalidValue {
+            path: path.clone(),
+            message: "expected crash_recovery 'conservative_charge', 'release_unsettled', or 'expire_to_settled'",
+        }
+    }
+}
+
+priv fn decode_budget_tier(val: ConfigValue, path: str) -> BudgetTierDefault fails { ConfigLoadError } {
+    let t = expect_table(val, path)?
+    let allowed: [str; 5] = [
+        "window",
+        "hard_limit_nanos",
+        "hard_limit_usd",
+        "soft_limit_nanos",
+        "soft_limit_usd",
+    ]
+    check_allowed_keys(t, path, allowed)?
+    let window: gw.core.BudgetWindow = if opt_field(t, "window") is .Some(v) {
+        decode_budget_window(decode_str(v, join_path(path, "window"))?, join_path(path, "window"))?
+    } else {
+        .Monthly
+    }
+    let .Some(hard_limit) = decode_opt_money_pair(t, path, "hard_limit_nanos", "hard_limit_usd")? else {
+        fail ConfigLoadError.MissingField {
+            path: path.clone(),
+            field: "hard_limit_nanos or hard_limit_usd",
+        }
+    }
+    let soft_limit = decode_opt_money_pair(t, path, "soft_limit_nanos", "soft_limit_usd")?
+    BudgetTierDefault { window, hard_limit, soft_limit }
+}
+
+priv fn decode_budgets(val: ConfigValue, path: str) -> BudgetDefaults fails { ConfigLoadError } {
+    let t = expect_table(val, path)?
+    let allowed: [str; 7] = [
+        "mode",
+        "soft_warning_ratio",
+        "crash_recovery",
+        "reservation_ttl_ms",
+        "org_default",
+        "project_default",
+        "user_default",
+    ]
+    check_allowed_keys(t, path, allowed)?
+    let cfg = BudgetDefaults {}
+    if opt_field(t, "mode") is .Some(v) {
+        cfg.mode = decode_budget_mode(decode_str(v, join_path(path, "mode"))?, join_path(path, "mode"))?
+    }
+    if opt_field(t, "soft_warning_ratio") is .Some(v) {
+        cfg.soft_warning_ratio = decode_f64(v, join_path(path, "soft_warning_ratio"))?
+    }
+    if opt_field(t, "crash_recovery") is .Some(v) {
+        cfg.crash_recovery = decode_crash_recovery(
+            decode_str(v, join_path(path, "crash_recovery"))?,
+            join_path(path, "crash_recovery"),
+        )?
+    }
+    if opt_field(t, "reservation_ttl_ms") is .Some(v) {
+        cfg.reservation_ttl_ms = decode_u64(v, join_path(path, "reservation_ttl_ms"))?
+    }
+    if opt_field(t, "org_default") is .Some(v) {
+        cfg.org_default = .Some(decode_budget_tier(v, join_path(path, "org_default"))?)
+    }
+    if opt_field(t, "project_default") is .Some(v) {
+        cfg.project_default = .Some(decode_budget_tier(v, join_path(path, "project_default"))?)
+    }
+    if opt_field(t, "user_default") is .Some(v) {
+        cfg.user_default = .Some(decode_budget_tier(v, join_path(path, "user_default"))?)
+    }
+    cfg
+}
+
+priv fn decode_cache(val: ConfigValue, path: str) -> CacheConfig fails { ConfigLoadError } {
+    let t = expect_table(val, path)?
+    let allowed: [str; 10] = [
+        "exact_enabled",
+        "exact_ttl_secs",
+        "exact_max_entries",
+        "exact_max_bytes",
+        "semantic_enabled",
+        "semantic_similarity_threshold",
+        "semantic_embedder_route",
+        "semantic_local_dense_fallback",
+        "semantic_max_entries",
+        "semantic_ttl_secs",
+    ]
+    check_allowed_keys(t, path, allowed)?
+    let cfg = CacheConfig {}
+    if opt_field(t, "exact_enabled") is .Some(v) { cfg.exact_enabled = decode_bool(v, join_path(path, "exact_enabled"))? }
+    if opt_field(t, "exact_ttl_secs") is .Some(v) { cfg.exact_ttl_secs = decode_u64(v, join_path(path, "exact_ttl_secs"))? }
+    if opt_field(t, "exact_max_entries") is .Some(v) { cfg.exact_max_entries = decode_u64(v, join_path(path, "exact_max_entries"))? }
+    if opt_field(t, "exact_max_bytes") is .Some(v) { cfg.exact_max_bytes = decode_u64(v, join_path(path, "exact_max_bytes"))? }
+    if opt_field(t, "semantic_enabled") is .Some(v) { cfg.semantic_enabled = decode_bool(v, join_path(path, "semantic_enabled"))? }
+    if opt_field(t, "semantic_similarity_threshold") is .Some(v) {
+        cfg.semantic_similarity_threshold = decode_f64(v, join_path(path, "semantic_similarity_threshold"))?
+    }
+    if opt_field(t, "semantic_embedder_route") is .Some(v) {
+        let rid_raw = decode_str(v, join_path(path, "semantic_embedder_route"))?
+        let rid = gw.core.RouteId.from_str(rid_raw) catch {
+            gw.core.InvalidIdError { .. } => {
+                fail ConfigLoadError.InvalidValue {
+                    path: join_path(path, "semantic_embedder_route"),
+                    message: "invalid route_id format",
+                }
+            }
+        }
+        cfg.semantic_embedder_route = .Some(rid)
+    }
+    if opt_field(t, "semantic_local_dense_fallback") is .Some(v) {
+        cfg.semantic_local_dense_fallback = decode_bool(v, join_path(path, "semantic_local_dense_fallback"))?
+    }
+    if opt_field(t, "semantic_max_entries") is .Some(v) {
+        cfg.semantic_max_entries = decode_u64(v, join_path(path, "semantic_max_entries"))?
+    }
+    if opt_field(t, "semantic_ttl_secs") is .Some(v) {
+        cfg.semantic_ttl_secs = decode_u64(v, join_path(path, "semantic_ttl_secs"))?
+    }
+    cfg
+}
+
+priv fn decode_redaction_mode(raw: str, path: str) -> RedactionMode fails { ConfigLoadError } {
+    let s = std.text.ascii_lower_str(raw.trim())
+    if s == "mask" {
+        .Mask
+    } else if s == "hash" {
+        .Hash
+    } else if s == "drop" {
+        .Drop
+    } else if s == "block" {
+        .Block
+    } else {
+        fail ConfigLoadError.InvalidValue {
+            path: path.clone(),
+            message: "expected redaction mode 'mask', 'hash', 'drop', or 'block'",
+        }
+    }
+}
+
+priv fn decode_redaction(val: ConfigValue, path: str) -> RedactionConfig fails { ConfigLoadError } {
+    let t = expect_table(val, path)?
+    let allowed: [str; 10] = [
+        "request",
+        "response",
+        "streaming",
+        "logs",
+        "cache",
+        "traces",
+        "evals",
+        "mode",
+        "detectors",
+        "custom_regex_rules",
+    ]
+    check_allowed_keys(t, path, allowed)?
+    let cfg = RedactionConfig {}
+    if opt_field(t, "request") is .Some(v) { cfg.request = decode_bool(v, join_path(path, "request"))? }
+    if opt_field(t, "response") is .Some(v) { cfg.response = decode_bool(v, join_path(path, "response"))? }
+    if opt_field(t, "streaming") is .Some(v) { cfg.streaming = decode_bool(v, join_path(path, "streaming"))? }
+    if opt_field(t, "logs") is .Some(v) { cfg.logs = decode_bool(v, join_path(path, "logs"))? }
+    if opt_field(t, "cache") is .Some(v) { cfg.cache = decode_bool(v, join_path(path, "cache"))? }
+    if opt_field(t, "traces") is .Some(v) { cfg.traces = decode_bool(v, join_path(path, "traces"))? }
+    if opt_field(t, "evals") is .Some(v) { cfg.evals = decode_bool(v, join_path(path, "evals"))? }
+    if opt_field(t, "mode") is .Some(v) {
+        cfg.mode = decode_redaction_mode(decode_str(v, join_path(path, "mode"))?, join_path(path, "mode"))?
+    }
+    if opt_field(t, "detectors") is .Some(v) {
+        let dt = expect_table(v, join_path(path, "detectors"))?
+        let det_allowed: [str; 5] = ["email", "ssn", "credit_card_luhn", "phone", "api_keys"]
+        check_allowed_keys(dt, join_path(path, "detectors"), det_allowed)?
+        let dpath = join_path(path, "detectors")
+        if opt_field(dt, "email") is .Some(dv) { cfg.detectors.email = decode_bool(dv, join_path(dpath, "email"))? }
+        if opt_field(dt, "ssn") is .Some(dv) { cfg.detectors.ssn = decode_bool(dv, join_path(dpath, "ssn"))? }
+        if opt_field(dt, "credit_card_luhn") is .Some(dv) {
+            cfg.detectors.credit_card_luhn = decode_bool(dv, join_path(dpath, "credit_card_luhn"))?
+        }
+        if opt_field(dt, "phone") is .Some(dv) { cfg.detectors.phone = decode_bool(dv, join_path(dpath, "phone"))? }
+        if opt_field(dt, "api_keys") is .Some(dv) { cfg.detectors.api_keys = decode_bool(dv, join_path(dpath, "api_keys"))? }
+    }
+    if opt_field(t, "custom_regex_rules") is .Some(v) {
+        let rpath = join_path(path, "custom_regex_rules")
+        let items = expect_array(v, rpath)?
+        let rules: Vec<CustomRegexRule> = Vec.with_capacity(items.len())
+        let rule_allowed: [str; 4] = ["name", "pattern", "replacement", "mode"]
+        for i in 0..items.len() {
+            let ipath = join_index(rpath, i)
+            let rt = expect_table(items[i], ipath)?
+            check_allowed_keys(rt, ipath, rule_allowed)?
+            let name = decode_str(req_field(rt, ipath, "name")?, join_path(ipath, "name"))?
+            let pattern = decode_str(req_field(rt, ipath, "pattern")?, join_path(ipath, "pattern"))?
+            let replacement: Option<str> = if opt_field(rt, "replacement") is .Some(rv) {
+                .Some(decode_str(rv, join_path(ipath, "replacement"))?)
+            } else {
+                .None
+            }
+            let mode: Option<RedactionMode> = if opt_field(rt, "mode") is .Some(mv) {
+                .Some(decode_redaction_mode(decode_str(mv, join_path(ipath, "mode"))?, join_path(ipath, "mode"))?)
+            } else {
+                .None
+            }
+            rules.push(CustomRegexRule { name, pattern, replacement, mode })
+        }
+        cfg.custom_regex_rules = rules
+    }
+    cfg
+}
+
+priv fn decode_policy(val: ConfigValue, path: str) -> PolicyConfig fails { ConfigLoadError } {
+    let t = expect_table(val, path)?
+    let allowed: [str; 4] = ["rate_limits", "budgets", "cache", "redaction"]
+    check_allowed_keys(t, path, allowed)?
+    let cfg = PolicyConfig {}
+    if opt_field(t, "rate_limits") is .Some(v) {
+        let rpath = join_path(path, "rate_limits")
+        let rt = expect_table(v, rpath)?
+        let rl_allowed: [str; 3] = ["rpm", "tpm", "max_concurrency"]
+        check_allowed_keys(rt, rpath, rl_allowed)?
+        if opt_field(rt, "rpm") is .Some(rv) { cfg.rate_limits.rpm = decode_u64(rv, join_path(rpath, "rpm"))? }
+        if opt_field(rt, "tpm") is .Some(rv) { cfg.rate_limits.tpm = decode_u64(rv, join_path(rpath, "tpm"))? }
+        if opt_field(rt, "max_concurrency") is .Some(rv) {
+            cfg.rate_limits.max_concurrency = decode_u32(rv, join_path(rpath, "max_concurrency"))?
+        }
+    }
+    if opt_field(t, "budgets") is .Some(v) {
+        cfg.budgets = decode_budgets(v, join_path(path, "budgets"))?
+    }
+    if opt_field(t, "cache") is .Some(v) {
+        cfg.cache = decode_cache(v, join_path(path, "cache"))?
+    }
+    if opt_field(t, "redaction") is .Some(v) {
+        cfg.redaction = decode_redaction(v, join_path(path, "redaction"))?
+    }
+    cfg
+}
+
+priv fn decode_telemetry(val: ConfigValue, path: str) -> TelemetryConfig fails { ConfigLoadError } {
+    let t = expect_table(val, path)?
+    let allowed: [str; 4] = [
+        "w3c_traceparent",
+        "otlp_export",
+        "inbound_otlp_traces_enabled",
+        "prometheus_metrics_enabled",
+    ]
+    check_allowed_keys(t, path, allowed)?
+    let cfg = TelemetryConfig {}
+    if opt_field(t, "w3c_traceparent") is .Some(v) {
+        cfg.w3c_traceparent = decode_bool(v, join_path(path, "w3c_traceparent"))?
+    }
+    if opt_field(t, "inbound_otlp_traces_enabled") is .Some(v) {
+        cfg.inbound_otlp_traces_enabled = decode_bool(v, join_path(path, "inbound_otlp_traces_enabled"))?
+    }
+    if opt_field(t, "prometheus_metrics_enabled") is .Some(v) {
+        cfg.prometheus_metrics_enabled = decode_bool(v, join_path(path, "prometheus_metrics_enabled"))?
+    }
+    if opt_field(t, "otlp_export") is .Some(v) {
+        let opath = join_path(path, "otlp_export")
+        let ot = expect_table(v, opath)?
+        let otlp_allowed: [str; 7] = [
+            "enabled",
+            "endpoint",
+            "protocol",
+            "compression",
+            "headers_env",
+            "batch_size",
+            "export_timeout_ms",
+        ]
+        check_allowed_keys(ot, opath, otlp_allowed)?
+        if opt_field(ot, "enabled") is .Some(ov) {
+            cfg.otlp_export.enabled = decode_bool(ov, join_path(opath, "enabled"))?
+        }
+        if opt_field(ot, "endpoint") is .Some(ov) {
+            cfg.otlp_export.endpoint = decode_str(ov, join_path(opath, "endpoint"))?
+        }
+        if opt_field(ot, "protocol") is .Some(ov) {
+            let p = std.text.ascii_lower_str(decode_str(ov, join_path(opath, "protocol"))?.trim())
+            if p == "protobuf" || p == "proto" {
+                cfg.otlp_export.protocol = .Protobuf
+            } else if p == "json" {
+                cfg.otlp_export.protocol = .Json
+            } else {
+                fail ConfigLoadError.InvalidValue {
+                    path: join_path(opath, "protocol"),
+                    message: "expected OTLP protocol 'protobuf' or 'json'",
+                }
+            }
+        }
+        if opt_field(ot, "compression") is .Some(ov) {
+            let c = std.text.ascii_lower_str(decode_str(ov, join_path(opath, "compression"))?.trim())
+            if c == "none" {
+                cfg.otlp_export.compression = .None
+            } else if c == "gzip" {
+                cfg.otlp_export.compression = .Gzip
+            } else {
+                fail ConfigLoadError.InvalidValue {
+                    path: join_path(opath, "compression"),
+                    message: "expected OTLP compression 'none' or 'gzip'",
+                }
+            }
+        }
+        if opt_field(ot, "headers_env") is .Some(ov) {
+            cfg.otlp_export.headers_env = .Some(decode_str(ov, join_path(opath, "headers_env"))?)
+        }
+        if opt_field(ot, "batch_size") is .Some(ov) {
+            cfg.otlp_export.batch_size = decode_u32(ov, join_path(opath, "batch_size"))?
+        }
+        if opt_field(ot, "export_timeout_ms") is .Some(ov) {
+            cfg.otlp_export.export_timeout_ms = decode_u64(ov, join_path(opath, "export_timeout_ms"))?
+        }
+    }
+    cfg
+}
+
+priv fn decode_eval(val: ConfigValue, path: str) -> EvalConfig fails { ConfigLoadError } {
+    let t = expect_table(val, path)?
+    let allowed: [str; 3] = ["default_concurrency", "fixture_dir", "default_judge_route"]
+    check_allowed_keys(t, path, allowed)?
+    let cfg = EvalConfig {}
+    if opt_field(t, "default_concurrency") is .Some(v) {
+        cfg.default_concurrency = decode_u32(v, join_path(path, "default_concurrency"))?
+    }
+    if opt_field(t, "fixture_dir") is .Some(v) {
+        cfg.fixture_dir = decode_str(v, join_path(path, "fixture_dir"))?
+    }
+    if opt_field(t, "default_judge_route") is .Some(v) {
+        let rid_raw = decode_str(v, join_path(path, "default_judge_route"))?
+        let rid = gw.core.RouteId.from_str(rid_raw) catch {
+            gw.core.InvalidIdError { .. } => {
+                fail ConfigLoadError.InvalidValue {
+                    path: join_path(path, "default_judge_route"),
+                    message: "invalid route_id format",
+                }
+            }
+        }
+        cfg.default_judge_route = .Some(rid)
+    }
+    cfg
+}
+
+priv fn decode_pricing_override(val: ConfigValue, path: str) -> gw.core.PricingRevision fails { ConfigLoadError } {
+    let t = expect_table(val, path)?
+    let allowed: [str; 20] = [
+        "revision_id",
+        "provider",
+        "model",
+        "effective_from_ms",
+        "input_per_million_nanos",
+        "input_per_million_usd",
+        "output_per_million_nanos",
+        "output_per_million_usd",
+        "cached_input_per_million_nanos",
+        "cached_input_per_million_usd",
+        "reasoning_per_million_nanos",
+        "reasoning_per_million_usd",
+        "image_per_unit_nanos",
+        "image_per_unit_usd",
+        "audio_in_per_million_nanos",
+        "audio_in_per_million_usd",
+        "audio_out_per_million_nanos",
+        "audio_out_per_million_usd",
+        "embedding_per_million_nanos",
+        "embedding_per_million_usd",
+    ]
+    check_allowed_keys(t, path, allowed)?
+    let revision_id = decode_str(req_field(t, path, "revision_id")?, join_path(path, "revision_id"))?
+    let provider = decode_str(req_field(t, path, "provider")?, join_path(path, "provider"))?
+    let model = decode_str(req_field(t, path, "model")?, join_path(path, "model"))?
+    let effective_from_ms = decode_i64(req_field(t, path, "effective_from_ms")?, join_path(path, "effective_from_ms"))?
+    gw.core.PricingRevision {
+        revision_id,
+        provider,
+        model,
+        effective_from_ms,
+        input_per_million: decode_opt_money_pair(t, path, "input_per_million_nanos", "input_per_million_usd")? ?? gw.core.NanoUsd.zero(),
+        output_per_million: decode_opt_money_pair(t, path, "output_per_million_nanos", "output_per_million_usd")? ?? gw.core.NanoUsd.zero(),
+        cached_input_per_million: decode_opt_money_pair(t, path, "cached_input_per_million_nanos", "cached_input_per_million_usd")? ?? gw.core.NanoUsd.zero(),
+        reasoning_per_million: decode_opt_money_pair(t, path, "reasoning_per_million_nanos", "reasoning_per_million_usd")? ?? gw.core.NanoUsd.zero(),
+        image_per_unit: decode_opt_money_pair(t, path, "image_per_unit_nanos", "image_per_unit_usd")? ?? gw.core.NanoUsd.zero(),
+        audio_in_per_million: decode_opt_money_pair(t, path, "audio_in_per_million_nanos", "audio_in_per_million_usd")? ?? gw.core.NanoUsd.zero(),
+        audio_out_per_million: decode_opt_money_pair(t, path, "audio_out_per_million_nanos", "audio_out_per_million_usd")? ?? gw.core.NanoUsd.zero(),
+        embedding_per_million: decode_opt_money_pair(t, path, "embedding_per_million_nanos", "embedding_per_million_usd")? ?? gw.core.NanoUsd.zero(),
+    }
+}
+
+priv fn decode_gateway_config(root: ConfigValue) -> GatewayConfig fails { ConfigLoadError } {
+    if root is .Null {
+        return GatewayConfig.default()
+    }
+    let t = expect_table(root, "")?
+    let allowed: [str; 9] = [
+        "server",
+        "auth",
+        "storage",
+        "providers",
+        "routes",
+        "policy",
+        "telemetry",
+        "eval",
+        "pricing_overrides",
+    ]
+    check_allowed_keys(t, "", allowed)?
+    let cfg = GatewayConfig.default()
+    if opt_field(t, "server") is .Some(v) { cfg.server = decode_server(v, "server")? }
+    if opt_field(t, "auth") is .Some(v) { cfg.auth = decode_auth(v, "auth")? }
+    if opt_field(t, "storage") is .Some(v) { cfg.storage = decode_storage(v, "storage")? }
+    if opt_field(t, "providers") is .Some(v) {
+        let items = expect_array(v, "providers")?
+        let providers: Vec<ProviderConfig> = Vec.with_capacity(items.len())
+        for i in 0..items.len() {
+            providers.push(decode_provider(items[i], join_index("providers", i))?)
+        }
+        cfg.providers = providers
+    }
+    if opt_field(t, "routes") is .Some(v) {
+        let items = expect_array(v, "routes")?
+        let routes: Vec<RouteConfig> = Vec.with_capacity(items.len())
+        for i in 0..items.len() {
+            routes.push(decode_route(items[i], join_index("routes", i))?)
+        }
+        cfg.routes = routes
+    }
+    if opt_field(t, "policy") is .Some(v) { cfg.policy = decode_policy(v, "policy")? }
+    if opt_field(t, "telemetry") is .Some(v) { cfg.telemetry = decode_telemetry(v, "telemetry")? }
+    if opt_field(t, "eval") is .Some(v) { cfg.eval = decode_eval(v, "eval")? }
+    if opt_field(t, "pricing_overrides") is .Some(v) {
+        let items = expect_array(v, "pricing_overrides")?
+        let overrides: Vec<gw.core.PricingRevision> = Vec.with_capacity(items.len())
+        for i in 0..items.len() {
+            overrides.push(decode_pricing_override(items[i], join_index("pricing_overrides", i))?)
+        }
+        cfg.pricing_overrides = overrides
+    }
+    cfg
+}
+
+/// Parses and interpolates a `GatewayConfig` from YAML, TOML, or JSON without running semantic validation.
+pub fn parse_gateway(
+    format: Format,
+    raw: str,
+    lookup: str -> Option<str>,
+) -> GatewayConfig fails { ConfigLoadError } {
+    let tree = match format {
+        .Yaml => parse_yaml_tree(raw)?
+        .Toml => parse_toml_tree(raw)?
+        .Json => parse_json_tree(raw)?
+    }
+    let resolved = interpolate_tree(tree, "", lookup)?
+    decode_gateway_config(resolved)?
+}
+
+/// Parses, interpolates, and semantically validates a `GatewayConfig` from YAML, TOML, or JSON.
+pub fn load_gateway(
+    format: Format,
+    raw: str,
+    lookup: str -> Option<str>,
+) -> GatewayConfig fails { ConfigLoadError } {
+    let cfg = parse_gateway(format, raw, lookup)?
+    let errs = validate_config(cfg)
+    if !errs.is_empty() {
+        fail ConfigLoadError.ValidationFailed { errors: errs }
+    }
+    cfg
+}
+
+/// Parses and interpolates a `GatewayConfig` from YAML without running semantic validation.
+pub fn parse_yaml(raw: str, lookup: str -> Option<str>) -> GatewayConfig fails { ConfigLoadError } {
+    parse_gateway(.Yaml, raw, lookup)?
+}
+
+/// Parses and interpolates a `GatewayConfig` from TOML without running semantic validation.
+pub fn parse_toml(raw: str, lookup: str -> Option<str>) -> GatewayConfig fails { ConfigLoadError } {
+    parse_gateway(.Toml, raw, lookup)?
+}
+
+/// Parses and interpolates a `GatewayConfig` from JSON without running semantic validation.
+pub fn parse_json(raw: str, lookup: str -> Option<str>) -> GatewayConfig fails { ConfigLoadError } {
+    parse_gateway(.Json, raw, lookup)?
+}
+
+/// Parses, interpolates, and validates a `GatewayConfig` from YAML.
+pub fn load_yaml(raw: str, lookup: str -> Option<str>) -> GatewayConfig fails { ConfigLoadError } {
+    load_gateway(.Yaml, raw, lookup)?
+}
+
+/// Parses, interpolates, and validates a `GatewayConfig` from TOML.
+pub fn load_toml(raw: str, lookup: str -> Option<str>) -> GatewayConfig fails { ConfigLoadError } {
+    load_gateway(.Toml, raw, lookup)?
+}
+
+/// Parses, interpolates, and validates a `GatewayConfig` from JSON.
+pub fn load_json(raw: str, lookup: str -> Option<str>) -> GatewayConfig fails { ConfigLoadError } {
+    load_gateway(.Json, raw, lookup)?
+}

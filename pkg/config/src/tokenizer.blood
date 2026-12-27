@@ -1,0 +1,598 @@
+namespace gw.config
+
+/// Provider-family calibration parameters for the pure fallback token estimator.
+@derive(Copy, Eq, Show)
+pub struct TokenizerProfile {
+    /// Multiplicative scaling factor in permille (`1000` = 1.00x).
+    pub scale_permille: u64
+    /// Framing tokens added per chat message turn.
+    pub per_message_tokens: u64
+    /// Priming tokens added once per chat request for assistant turn start.
+    pub reply_priming_tokens: u64
+    /// Extra tokens when a message specifies an explicit `name`.
+    pub per_name_tokens: u64
+    /// Fixed schema wrapper tokens added per declared tool definition.
+    pub per_tool_overhead: u64
+    /// Fixed overhead when tool definitions are attached to a request.
+    pub tools_block_overhead: u64
+}
+
+/// Returns the deterministic tokenizer calibration profile for `kind`.
+pub fn tokenizer_profile(kind: gw.core.ProviderKind) -> TokenizerProfile {
+    match kind {
+        .OpenAi | .OpenAiCompatible => TokenizerProfile {
+            scale_permille: 1_000,
+            per_message_tokens: 4,
+            reply_priming_tokens: 3,
+            per_name_tokens: 1,
+            per_tool_overhead: 12,
+            tools_block_overhead: 16,
+        }
+        .Anthropic => TokenizerProfile {
+            scale_permille: 1_080,
+            per_message_tokens: 5,
+            reply_priming_tokens: 4,
+            per_name_tokens: 2,
+            per_tool_overhead: 16,
+            tools_block_overhead: 24,
+        }
+        .Gemini => TokenizerProfile {
+            scale_permille: 1_030,
+            per_message_tokens: 4,
+            reply_priming_tokens: 3,
+            per_name_tokens: 1,
+            per_tool_overhead: 14,
+            tools_block_overhead: 20,
+        }
+        .Ollama | .Custom { .. } => TokenizerProfile {
+            scale_permille: 1_120,
+            per_message_tokens: 5,
+            reply_priming_tokens: 4,
+            per_name_tokens: 2,
+            per_tool_overhead: 16,
+            tools_block_overhead: 24,
+        }
+    }
+}
+
+priv fn sat_add(a: u64, b: u64) -> u64 {
+    std.u64.checked_add(a, b) catch {
+        std.Overflow => std.u64.MAX
+    }
+}
+
+priv fn ceil_div(n: u64, d: u64) -> u64 {
+    if n == 0 || d == 0 {
+        return 0
+    }
+    ((n - 1) / d) + 1
+}
+
+priv fn scale_ceil(value: u64, num: u64, denom: u64) -> u64 {
+    if value == 0 || num == 0 || denom == 0 {
+        return 0
+    }
+    let prod = std.u64.mul_wide(value, num)
+    let (q, r) = std.u64.div_rem_wide(prod, denom) catch {
+        std.Overflow => return std.u64.MAX
+        std.DivByZero => return std.u64.MAX
+    }
+    if r > 0 {
+        sat_add(q, 1)
+    } else {
+        q
+    }
+}
+
+priv fn is_cjk_or_kana(cp: u32) -> bool {
+    (cp >= 0x3000u32 && cp <= 0x9FFFu32)
+        || (cp >= 0xAC00u32 && cp <= 0xD7AFu32)
+        || (cp >= 0xF900u32 && cp <= 0xFAFFu32)
+        || (cp >= 0xFF00u32 && cp <= 0xFFEFu32)
+}
+
+priv fn is_emoji_or_symbol(cp: u32) -> bool {
+    cp >= 0x10000u32
+        || (cp >= 0x2000u32 && cp <= 0x2FFFu32)
+        || cp == 0x200Du32
+        || cp == 0xFE0Fu32
+}
+
+priv fn is_code_struct_punct(cp: u32) -> bool {
+    cp == '{'
+        || cp == '}'
+        || cp == '['
+        || cp == ']'
+        || cp == '('
+        || cp == ')'
+        || cp == '<'
+        || cp == '>'
+        || cp == '='
+        || cp == ':'
+        || cp == ';'
+        || cp == '/'
+        || cp == '\\'
+        || cp == '|'
+        || cp == '&'
+        || cp == '^'
+        || cp == '~'
+        || cp == '`'
+        || cp == '"'
+        || cp == '\''
+}
+
+@derive(Copy)
+priv enum RunKind {
+    None
+    AsciiWord
+    AsciiDigits
+    AsciiSpace
+    AsciiPunct
+    NonAsciiLetter
+}
+
+priv fn flush_run(kind: RunKind, len: u64, camel_breaks: u64, code_punct_count: u64) -> u64 {
+    if len == 0 {
+        return 0
+    }
+    match kind {
+        .None => 0
+        .AsciiWord => {
+            // Short words are usually 1 BPE token; long words split roughly every 4 chars,
+            // and camelCase transitions inside code identifiers add subword splits.
+            let base = if len <= 4 { 1 } else { ceil_div(len, 4) }
+            sat_add(base, camel_breaks)
+        }
+        .AsciiDigits => ceil_div(len, 3)
+        .AsciiSpace => {
+            // Single inter-word space typically merges with the following token;
+            // indentation runs (4+ spaces) emit extra tokens.
+            if len <= 1 { 0 } else { ceil_div(len - 1, 4) }
+        }
+        .AsciiPunct => {
+            // Structural code/JSON punctuation tokens count aggressively; repeated prose
+            // punctuation clusters pair roughly 2-per-token.
+            let other = len - code_punct_count
+            sat_add(code_punct_count, ceil_div(other, 2))
+        }
+        .NonAsciiLetter => {
+            // Accented Latin, Cyrillic, Greek, Arabic, Devanagari, etc.: ~1 token per 1-2 scalars.
+            scale_ceil(len, 2, 3)
+        }
+    }
+}
+
+/// Estimates token count for arbitrary UTF-8 text using a pure word/subword/punctuation/code-aware
+/// heuristic calibrated for `kind`. Always returns `0` for empty strings and at least `1` for non-empty text.
+pub fn estimate_text_tokens(text: str, kind: gw.core.ProviderKind) -> u64 {
+    if text.is_empty() {
+        return 0
+    }
+    let raw_tokens: u64 = 0
+    let run_kind: RunKind = .None
+    let run_len: u64 = 0
+    let camel_breaks: u64 = 0
+    let code_punct_count: u64 = 0
+    let prev_ascii_lower: bool = false
+
+    for cp in text.chars() {
+        if cp == '\n' {
+            raw_tokens = sat_add(raw_tokens, flush_run(run_kind, run_len, camel_breaks, code_punct_count))
+            run_kind = .None
+            run_len = 0
+            camel_breaks = 0
+            code_punct_count = 0
+            prev_ascii_lower = false
+            raw_tokens = sat_add(raw_tokens, 1)
+            continue
+        }
+        if cp == '\t' {
+            raw_tokens = sat_add(raw_tokens, flush_run(run_kind, run_len, camel_breaks, code_punct_count))
+            run_kind = .None
+            run_len = 0
+            camel_breaks = 0
+            code_punct_count = 0
+            prev_ascii_lower = false
+            raw_tokens = sat_add(raw_tokens, 1)
+            continue
+        }
+        if cp == '\r' {
+            continue
+        }
+        if cp == ' ' {
+            if !(run_kind is .AsciiSpace) {
+                raw_tokens = sat_add(raw_tokens, flush_run(run_kind, run_len, camel_breaks, code_punct_count))
+                run_kind = .AsciiSpace
+                run_len = 0
+                camel_breaks = 0
+                code_punct_count = 0
+            }
+            run_len += 1
+            prev_ascii_lower = false
+            continue
+        }
+        if cp < 128u32 {
+            let b = cp.to_u8()
+            if std.text.is_ascii_alpha(b) {
+                let is_upper = std.text.is_ascii_upper(b)
+                let is_lower = std.text.is_ascii_lower(b)
+                if !(run_kind is .AsciiWord) {
+                    raw_tokens = sat_add(raw_tokens, flush_run(run_kind, run_len, camel_breaks, code_punct_count))
+                    run_kind = .AsciiWord
+                    run_len = 0
+                    camel_breaks = 0
+                    code_punct_count = 0
+                } else if prev_ascii_lower && is_upper {
+                    camel_breaks += 1
+                }
+                run_len += 1
+                prev_ascii_lower = is_lower
+            } else if std.text.is_ascii_digit(b) {
+                if !(run_kind is .AsciiDigits) {
+                    raw_tokens = sat_add(raw_tokens, flush_run(run_kind, run_len, camel_breaks, code_punct_count))
+                    run_kind = .AsciiDigits
+                    run_len = 0
+                    camel_breaks = 0
+                    code_punct_count = 0
+                }
+                run_len += 1
+                prev_ascii_lower = false
+            } else {
+                if !(run_kind is .AsciiPunct) {
+                    raw_tokens = sat_add(raw_tokens, flush_run(run_kind, run_len, camel_breaks, code_punct_count))
+                    run_kind = .AsciiPunct
+                    run_len = 0
+                    camel_breaks = 0
+                    code_punct_count = 0
+                }
+                run_len += 1
+                if is_code_struct_punct(cp) {
+                    code_punct_count += 1
+                }
+                prev_ascii_lower = false
+            }
+        } else if is_cjk_or_kana(cp) {
+            raw_tokens = sat_add(raw_tokens, flush_run(run_kind, run_len, camel_breaks, code_punct_count))
+            run_kind = .None
+            run_len = 0
+            camel_breaks = 0
+            code_punct_count = 0
+            prev_ascii_lower = false
+            // Conservative CJK estimate: 2 tokens per ideograph/syllable to avoid under-reservation.
+            raw_tokens = sat_add(raw_tokens, 2)
+        } else if is_emoji_or_symbol(cp) {
+            raw_tokens = sat_add(raw_tokens, flush_run(run_kind, run_len, camel_breaks, code_punct_count))
+            run_kind = .None
+            run_len = 0
+            camel_breaks = 0
+            code_punct_count = 0
+            prev_ascii_lower = false
+            // 4-byte UTF-8 emojis / supplementary symbols commonly expand to 2-3 BPE tokens.
+            let cost: u64 = if cp >= 0x10000u32 { 3 } else { 2 }
+            raw_tokens = sat_add(raw_tokens, cost)
+        } else {
+            if !(run_kind is .NonAsciiLetter) {
+                raw_tokens = sat_add(raw_tokens, flush_run(run_kind, run_len, camel_breaks, code_punct_count))
+                run_kind = .NonAsciiLetter
+                run_len = 0
+                camel_breaks = 0
+                code_punct_count = 0
+            }
+            run_len += 1
+            prev_ascii_lower = false
+        }
+    }
+
+    raw_tokens = sat_add(raw_tokens, flush_run(run_kind, run_len, camel_breaks, code_punct_count))
+    if raw_tokens == 0 {
+        raw_tokens = 1
+    }
+    let profile = tokenizer_profile(kind)
+    let scaled = scale_ceil(raw_tokens, profile.scale_permille, 1_000)
+    if scaled == 0 { 1 } else { scaled }
+}
+
+/// Estimates vision prompt tokens for an image URL by detail level.
+pub fn estimate_image_tokens(detail: gw.core.ImageDetail) -> u64 {
+    match detail {
+        .Low => 85
+        .Auto => 765
+        .High => 1_105
+    }
+}
+
+/// Estimates vision prompt tokens for a base64-encoded image from its base64 character length.
+pub fn estimate_image_base64_tokens(base64_len: u64) -> u64 {
+    if base64_len == 0 {
+        return 85
+    }
+    let decoded_bytes = (base64_len / 4) * 3
+    if decoded_bytes <= 32_768 {
+        85
+    } else if decoded_bytes <= 131_072 {
+        425
+    } else if decoded_bytes <= 524_288 {
+        765
+    } else {
+        1_105
+    }
+}
+
+/// Conservatively estimates audio input tokens from an audio format slug and base64 payload length.
+pub fn estimate_audio_base64_tokens(format: str, base64_len: u64) -> u64 {
+    if base64_len == 0 {
+        return 0
+    }
+    let decoded_bytes = std.num.max<u64>((base64_len / 4) * 3, 1)
+    let lower = std.text.ascii_lower_str(format.trim())
+    // Conservative byte-rate lower bounds (bytes/sec) so duration is never underestimated.
+    let bytes_per_sec: u64 = if lower == "wav" || lower == "pcm" || lower == "pcm16" || lower == "flac" {
+        16_000
+    } else {
+        // Compressed formats (mp3, opus, ogg, aac, m4a, webm): assume low-bitrate 6 KB/s speech.
+        6_000
+    }
+    let approx_secs = ceil_div(decoded_bytes, bytes_per_sec)
+    // 32 tokens/sec conservative upper bound across OpenAI/Gemini audio tokenizers.
+    std.num.max<u64>(scale_ceil(approx_secs, 32, 1), 32)
+}
+
+/// Conservatively estimates prompt tokens for an attached base64 document payload.
+pub fn estimate_document_base64_tokens(media_type: str, base64_len: u64) -> u64 {
+    if base64_len == 0 {
+        return 0
+    }
+    let decoded_bytes = std.num.max<u64>((base64_len / 4) * 3, 1)
+    let lower = std.text.ascii_lower_str(media_type.trim())
+    if lower.starts_with("text/")
+        || lower == "application/json"
+        || lower == "application/xml"
+        || lower == "application/csv"
+    {
+        // Conservative ~1 token per 3 bytes for plain text / structured documents.
+        std.num.max<u64>(ceil_div(decoded_bytes, 3), 1)
+    } else {
+        // Binary / PDF documents: assume ~1 page per 4 KiB at 600 tokens/page (min 100 tokens).
+        let pages = ceil_div(decoded_bytes, 4_096)
+        std.num.max<u64>(scale_ceil(pages, 600, 1), 100)
+    }
+}
+
+/// Estimates prompt tokens consumed by a list of tool schema definitions.
+pub fn estimate_tool_tokens(
+    tools: [gw.core.ToolDefinition],
+    kind: gw.core.ProviderKind,
+) -> u64 {
+    if tools.len() == 0 {
+        return 0
+    }
+    let profile = tokenizer_profile(kind)
+    let total = profile.tools_block_overhead
+    for tool in tools {
+        total = sat_add(total, profile.per_tool_overhead)
+        total = sat_add(total, estimate_text_tokens(tool.name, kind))
+        if tool.description is .Some(desc) {
+            total = sat_add(total, estimate_text_tokens(desc, kind))
+        }
+        total = sat_add(total, estimate_text_tokens(tool.parameters_schema_json, kind))
+    }
+    total
+}
+
+/// Itemized pre-request token and media unit estimate for a canonical chat request.
+@derive(Copy, Eq, Show)
+pub struct RequestTokenEstimate {
+    pub prompt_tokens: u64
+    pub tool_tokens: u64
+    pub vision_tokens: u64
+    pub document_tokens: u64
+    pub audio_input_tokens: u64
+    pub image_units: u64
+    pub total_input_tokens: u64
+}
+
+/// Estimates prompt, tool, vision, document, and audio input tokens for a `CanonicalChatRequest`.
+pub fn estimate_chat_request_tokens(
+    req: gw.core.CanonicalChatRequest,
+    kind: gw.core.ProviderKind,
+) -> RequestTokenEstimate {
+    let profile = tokenizer_profile(kind)
+    let prompt_tokens = profile.reply_priming_tokens
+    let vision_tokens: u64 = 0
+    let document_tokens: u64 = 0
+    let audio_input_tokens: u64 = 0
+    let image_units: u64 = 0
+
+    for msg in req.messages {
+        prompt_tokens = sat_add(prompt_tokens, profile.per_message_tokens)
+        if msg.name is .Some(name) {
+            prompt_tokens = sat_add(prompt_tokens, profile.per_name_tokens)
+            prompt_tokens = sat_add(prompt_tokens, estimate_text_tokens(name, kind))
+        }
+        for part in msg.content {
+            match part {
+                .Text { text } => {
+                    prompt_tokens = sat_add(prompt_tokens, estimate_text_tokens(text, kind))
+                }
+                .ImageUrl { detail, .. } => {
+                    image_units = sat_add(image_units, 1)
+                    vision_tokens = sat_add(vision_tokens, estimate_image_tokens(detail))
+                }
+                .ImageBase64 { data, .. } => {
+                    image_units = sat_add(image_units, 1)
+                    vision_tokens = sat_add(vision_tokens, estimate_image_base64_tokens(data.len()))
+                }
+                .AudioBase64 { format, data } => {
+                    audio_input_tokens = sat_add(
+                        audio_input_tokens,
+                        estimate_audio_base64_tokens(format, data.len()),
+                    )
+                }
+                .DocumentBase64 { media_type, data, filename } => {
+                    document_tokens = sat_add(
+                        document_tokens,
+                        estimate_document_base64_tokens(media_type, data.len()),
+                    )
+                    if filename is .Some(fname) {
+                        document_tokens = sat_add(document_tokens, estimate_text_tokens(fname, kind))
+                    }
+                }
+                .ToolCall { id, name, arguments_json } => {
+                    prompt_tokens = sat_add(prompt_tokens, 8)
+                    prompt_tokens = sat_add(prompt_tokens, estimate_text_tokens(id, kind))
+                    prompt_tokens = sat_add(prompt_tokens, estimate_text_tokens(name, kind))
+                    prompt_tokens = sat_add(prompt_tokens, estimate_text_tokens(arguments_json, kind))
+                }
+                .ToolResult { tool_call_id, content, .. } => {
+                    prompt_tokens = sat_add(prompt_tokens, 6)
+                    prompt_tokens = sat_add(prompt_tokens, estimate_text_tokens(tool_call_id, kind))
+                    prompt_tokens = sat_add(prompt_tokens, estimate_text_tokens(content, kind))
+                }
+                .Reasoning { text, .. } => {
+                    prompt_tokens = sat_add(prompt_tokens, estimate_text_tokens(text, kind))
+                }
+            }
+        }
+    }
+
+    let tool_tokens = estimate_tool_tokens(req.tools.view_of(), kind)
+    match req.tool_choice {
+        .Some(.Function { name }) => {
+            tool_tokens = sat_add(tool_tokens, 6)
+            tool_tokens = sat_add(tool_tokens, estimate_text_tokens(name, kind))
+        }
+        .Some(.Required) | .Some(.Auto) | .Some(.None) => {
+            tool_tokens = sat_add(tool_tokens, 4)
+        }
+        .None => ()
+    }
+    match req.response_format {
+        .Text => ()
+        .JsonObject => {
+            prompt_tokens = sat_add(prompt_tokens, 8)
+        }
+        .JsonSchema { name, schema_json, .. } => {
+            prompt_tokens = sat_add(prompt_tokens, 16)
+            prompt_tokens = sat_add(prompt_tokens, estimate_text_tokens(name, kind))
+            prompt_tokens = sat_add(prompt_tokens, estimate_text_tokens(schema_json, kind))
+        }
+    }
+
+    let total_input = sat_add(prompt_tokens, tool_tokens)
+    let total_input = sat_add(total_input, vision_tokens)
+    let total_input = sat_add(total_input, document_tokens)
+    RequestTokenEstimate {
+        prompt_tokens,
+        tool_tokens,
+        vision_tokens,
+        document_tokens,
+        audio_input_tokens,
+        image_units,
+        total_input_tokens: total_input,
+    }
+}
+
+/// Estimates total embedding tokens for a `CanonicalEmbeddingRequest`.
+pub fn estimate_embedding_request_tokens(
+    req: gw.core.CanonicalEmbeddingRequest,
+    kind: gw.core.ProviderKind,
+) -> u64 {
+    let total: u64 = 0
+    for text in req.inputs {
+        // Add 2 framing tokens per input item (BOS/EOS).
+        let item_tokens = sat_add(estimate_text_tokens(text, kind), 2)
+        total = sat_add(total, item_tokens)
+    }
+    total
+}
+
+/// Builds a fallback `gw.core.TokenUsage` (marked `UsageSource.Estimated`) when an upstream omits usage.
+pub fn estimate_fallback_chat_usage(
+    req: gw.core.CanonicalChatRequest,
+    completion_text: str,
+    reasoning_text: str,
+    kind: gw.core.ProviderKind,
+) -> gw.core.TokenUsage {
+    let est = estimate_chat_request_tokens(req, kind)
+    gw.core.TokenUsage {
+        prompt_tokens: est.total_input_tokens,
+        completion_tokens: estimate_text_tokens(completion_text, kind),
+        cached_prompt_tokens: 0,
+        reasoning_tokens: estimate_text_tokens(reasoning_text, kind),
+        audio_input_tokens: est.audio_input_tokens,
+        audio_output_tokens: 0,
+        image_units: est.image_units,
+        embedding_tokens: 0,
+        source: .Estimated,
+    }
+}
+
+/// Options controlling conservative pre-request `ReservationBounds` construction.
+@derive(Copy, Eq, Show)
+pub struct ReservationEstimateOptions {
+    /// Fallback upper bound for output tokens when `req.max_output_tokens` is `.None`.
+    pub default_max_output_tokens: Option<u64> = .None
+    /// Fallback upper bound for reasoning tokens when `req.max_reasoning_tokens` is `.None`.
+    pub default_max_reasoning_tokens: Option<u64> = .None
+    /// Upper bound for audio output tokens (defaults to `0` for non-audio-output chat calls).
+    pub default_max_audio_output_tokens: Option<u64> = .Some(0)
+    /// Conservative upward safety margin in basis points (`10_000` = 100%, default `1_500` = +15%).
+    pub safety_margin_bps: u64 = 1_500
+}
+
+priv fn apply_margin(tokens: u64, safety_margin_bps: u64) -> u64 {
+    if tokens == 0 {
+        return 0
+    }
+    let factor = sat_add(10_000, safety_margin_bps)
+    scale_ceil(tokens, factor, 10_000)
+}
+
+/// Builds conservative `gw.core.ReservationBounds` for a `CanonicalChatRequest`.
+/// Leaves `max_output_tokens` / `max_reasoning_tokens` as `.None` when neither the request nor
+/// `options` bounds them so `gw.core.estimate_max_reservation_for` fails closed on hard caps.
+pub fn estimate_chat_reservation_bounds(
+    req: gw.core.CanonicalChatRequest,
+    kind: gw.core.ProviderKind,
+    options: ReservationEstimateOptions = ReservationEstimateOptions {},
+) -> gw.core.ReservationBounds {
+    let est = estimate_chat_request_tokens(req, kind)
+    let max_in = apply_margin(est.total_input_tokens, options.safety_margin_bps)
+    let max_audio_in = apply_margin(est.audio_input_tokens, options.safety_margin_bps)
+    let max_out: Option<u64> = match req.max_output_tokens {
+        .Some(v) => .Some(v)
+        .None => options.default_max_output_tokens
+    }
+    let max_reasoning: Option<u64> = match req.max_reasoning_tokens {
+        .Some(v) => .Some(v)
+        .None => options.default_max_reasoning_tokens
+    }
+    gw.core.ReservationBounds {
+        max_input_tokens: .Some(max_in),
+        max_output_tokens: max_out,
+        max_reasoning_tokens: max_reasoning,
+        image_units: .Some(est.image_units),
+        max_audio_input_tokens: .Some(max_audio_in),
+        max_audio_output_tokens: options.default_max_audio_output_tokens,
+        max_embedding_tokens: .Some(0),
+    }
+}
+
+/// Builds conservative `gw.core.ReservationBounds` for a `CanonicalEmbeddingRequest`.
+pub fn estimate_embedding_reservation_bounds(
+    req: gw.core.CanonicalEmbeddingRequest,
+    kind: gw.core.ProviderKind,
+    options: ReservationEstimateOptions = ReservationEstimateOptions {},
+) -> gw.core.ReservationBounds {
+    let raw_emb = estimate_embedding_request_tokens(req, kind)
+    let max_emb = apply_margin(raw_emb, options.safety_margin_bps)
+    gw.core.ReservationBounds {
+        max_input_tokens: .Some(0),
+        max_output_tokens: .Some(0),
+        max_reasoning_tokens: .Some(0),
+        image_units: .Some(0),
+        max_audio_input_tokens: .Some(0),
+        max_audio_output_tokens: .Some(0),
+        max_embedding_tokens: .Some(max_emb),
+    }
+}
