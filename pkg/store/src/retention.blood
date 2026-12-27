@@ -86,12 +86,22 @@ priv struct TraceFootprintRow {
     priv est_bytes: i64
 }
 
-/// Maximum consecutive distinct zero-deletion size-cap batches reconsidered from `size_cursor = .None`
-/// before advancing the cursor strictly forward.
-priv const MAX_SIZE_CAP_ZERO_DELETE_RETRIES: u64 = 8u64
+/// Maximum pinned (still-present after DELETE) trace IDs tracked directly in SQL `NOT IN`
+/// exclusion lists before engaging the `size_cursor` overflow fallback.
+priv const MAX_SIZE_CAP_PINNED_IDS: u64 = 500u64
 
-/// Internal test action for verifying retention loop continuation when a candidate becomes
-/// ineligible between candidate selection and post-lock verification / batch deletion.
+/// Liveness cap on consecutive vanished-candidate batches (`deleted == 0` with zero rows still
+/// present) before returning cleanly without advancing `size_cursor` or deleting newer traces.
+priv const MAX_SIZE_CAP_VANISHED_RETRIES: u64 = 256u64
+
+/// Exact classification outcome of `delete_trace_ids_batch_checked`.
+priv struct DeleteBatchResult {
+    priv deleted: u64
+    priv still_present_ids: Vec<str>
+}
+
+/// Internal test action for verifying retention loop continuation when a candidate changes
+/// between selection and post-lock verification / batch deletion.
 priv enum RetentionTestAction {
     None
     RescueTtlCandidateWithSpan {
@@ -110,6 +120,17 @@ priv enum RetentionTestAction {
         delete_trace_id: str
         delayed_trace: TraceInsert
     }
+    /// Replays a sequence of `(delete_trace_id, delayed_replacement_trace)` pairs on successive
+    /// size-cap iterations to exercise multi-batch distinct or alternating concurrent zero-delete bursts.
+    ConcurrentZeroDeleteBurst {
+        steps: Vec<(str, TraceInsert)>
+    }
+    /// Simulates genuinely undeletable / pinned traces whose `DELETE FROM traces` skips those IDs
+    /// (leaving them present after lock-and-delete) so child rollback and `pinned_ids` exclusion
+    /// are exercised identically on both `bsqlite` and PostgreSQL.
+    SimulatePinnedTraces {
+        pinned_trace_ids: Vec<str>
+    }
 }
 
 priv fn trace_keyset_after(cursor: Option<(i64, str)>) -> sql.Query {
@@ -119,6 +140,15 @@ priv fn trace_keyset_after(cursor: Option<(i64, str)>) -> sql.Query {
             sql"(t.created_at_ms > $ts OR (t.created_at_ms = $ts_eq AND t.trace_id > $id))"
         }
         .None => sql.frag("1 = 1")
+    }
+}
+
+priv fn trace_not_in_ids(ids: [str]) -> sql.Query {
+    if ids.len() == 0u64 {
+        sql.frag("1 = 1")
+    } else {
+        let in_pred = sql.in_list(sql.ident("trace_id"), ids)
+        sql"NOT ($in_pred)"
     }
 }
 
@@ -195,30 +225,216 @@ priv fn cutoff_ms(now_ms: i64, days: u64) -> i64 {
     std.i64.saturating_sub(now_ms, delta)
 }
 
-priv fn delete_trace_ids_batch(ids: [str]) -> u64 needs { sql.Db } fails { Error } {
+/// Locks currently existing trace rows in `ids` (`FOR UPDATE` on PostgreSQL, `BEGIN IMMEDIATE` on
+/// SQLite), deletes their children and trace rows, and classifies any trace rows that remain
+/// present after `DELETE` (e.g. blocked by a trigger or policy) as `still_present_ids`.
+///
+/// Child integrity guarantee: if any locked trace row remains present after `DELETE`, the partial
+/// transaction is rolled back so pinned traces never lose their child `spans`/`attempts`/`tool_calls`,
+/// and any remaining deletable IDs (`locked_ids \ still_present_ids`) are deleted in a clean commit.
+priv fn delete_trace_ids_batch_checked(
+    ids: [str],
+    skip_delete_ids: [str],
+) -> DeleteBatchResult needs { sql.Db } fails { Error } {
     if ids.len() == 0u64 {
-        return 0u64
+        return DeleteBatchResult { deleted: 0u64, still_present_ids: [] }
     }
-    let tx = begin_write_tx("delete_trace_ids_batch")?
-    defer WriteTx.finish(move tx)
-    let removed = provide { sql.InTx(tx.id()) } {
-        let pred = sql.in_list(sql.ident("trace_id"), ids)
-        let _ = sql"DELETE FROM tool_calls WHERE $pred".exec() catch {
-            err => fail map_sql_error(err, "delete_trace_ids_batch tool_calls")
+    let is_pg = sql.Db.dialect() == .Postgres
+
+    // Pass 1: lock existing rows in deterministic `trace_id` order, attempt deletion, and
+    // classify any rows still present while holding locks.
+    let (pass1_locked, pass1_deleted, pass1_still_present) = {
+        let tx = begin_write_tx("delete_trace_ids_batch")?
+        defer WriteTx.finish(move tx)
+        let (locked_ids, deleted_u64, still_present) = provide { sql.InTx(tx.id()) } {
+            let pred = sql.in_list(sql.ident("trace_id"), ids)
+            let locked_rows = if is_pg {
+                sql"""
+                    SELECT trace_id
+                    FROM traces
+                    WHERE $pred
+                    ORDER BY trace_id ASC
+                    FOR UPDATE
+                    """.query_as<TraceIdRow>() catch {
+                    err => fail map_sql_error(err, "delete_trace_ids_batch lock traces")
+                }
+            } else {
+                sql"""
+                    SELECT trace_id
+                    FROM traces
+                    WHERE $pred
+                    ORDER BY trace_id ASC
+                    """.query_as<TraceIdRow>() catch {
+                    err => fail map_sql_error(err, "delete_trace_ids_batch lock traces")
+                }
+            }
+            let locked: Vec<str> = Vec.with_capacity<str>(locked_rows.len())
+            for row in locked_rows {
+                locked.push(row.trace_id.clone())
+            }
+            if locked.is_empty() {
+                (locked, 0u64, Vec.with_capacity<str>(0u64))
+            } else {
+                let locked_pred = sql.in_list(sql.ident("trace_id"), locked.view_of())
+                let _ = sql"DELETE FROM tool_calls WHERE $locked_pred".exec() catch {
+                    err => fail map_sql_error(err, "delete_trace_ids_batch tool_calls")
+                }
+                let _ = sql"DELETE FROM attempts WHERE $locked_pred".exec() catch {
+                    err => fail map_sql_error(err, "delete_trace_ids_batch attempts")
+                }
+                let _ = sql"DELETE FROM spans WHERE $locked_pred".exec() catch {
+                    err => fail map_sql_error(err, "delete_trace_ids_batch spans")
+                }
+                let skip_pred = trace_not_in_ids(skip_delete_ids)
+                let deleted = sql"DELETE FROM traces WHERE $locked_pred AND $skip_pred".exec() catch {
+                    err => fail map_sql_error(err, "delete_trace_ids_batch traces")
+                }
+                let del_u64 = req_i64_to_u64(deleted, "deleted")?
+                let present: Vec<str> = if del_u64 < locked.len() {
+                    let rem_rows = sql"""
+                        SELECT trace_id
+                        FROM traces
+                        WHERE $locked_pred
+                        ORDER BY trace_id ASC
+                        """.query_as<TraceIdRow>() catch {
+                        err => fail map_sql_error(err, "delete_trace_ids_batch check still_present")
+                    }
+                    let out: Vec<str> = Vec.with_capacity<str>(rem_rows.len())
+                    for row in rem_rows {
+                        out.push(row.trace_id.clone())
+                    }
+                    out
+                } else {
+                    Vec.with_capacity<str>(0u64)
+                }
+                (locked, del_u64, present)
+            }
         }
-        let _ = sql"DELETE FROM attempts WHERE $pred".exec() catch {
-            err => fail map_sql_error(err, "delete_trace_ids_batch attempts")
+        if still_present.is_empty() {
+            // Either every candidate was already removed concurrently (`locked_ids.is_empty()`)
+            // or every locked trace and its children were cleanly deleted.
+            tx.commit()?
         }
-        let _ = sql"DELETE FROM spans WHERE $pred".exec() catch {
-            err => fail map_sql_error(err, "delete_trace_ids_batch spans")
-        }
-        let deleted = sql"DELETE FROM traces WHERE $pred".exec() catch {
-            err => fail map_sql_error(err, "delete_trace_ids_batch traces")
-        }
-        req_i64_to_u64(deleted, "deleted")?
+        // When `still_present` is non-empty, deliberately skip `tx.commit()` so `defer WriteTx.finish`
+        // rolls back the transaction cleanly, keeping pinned traces' child rows completely intact.
+        (locked_ids, deleted_u64, still_present)
     }
-    tx.commit()?
-    removed
+
+    if pass1_still_present.is_empty() {
+        return DeleteBatchResult {
+            deleted: pass1_deleted,
+            still_present_ids: [],
+        }
+    }
+
+    // Build `deletable_ids = pass1_locked \ pass1_still_present` for clean deletion without
+    // touching pinned traces or their children.
+    let deletable_ids: Vec<str> = Vec.with_capacity<str>(pass1_locked.len())
+    for i in 0u64..pass1_locked.len() {
+        let tid = pass1_locked[i].clone()
+        if !vec_contains_str(pass1_still_present.view_of(), tid) {
+            deletable_ids.push(tid)
+        }
+    }
+    if deletable_ids.is_empty() {
+        return DeleteBatchResult {
+            deleted: 0u64,
+            still_present_ids: pass1_still_present,
+        }
+    }
+
+    // Pass 2: cleanly delete only `deletable_ids` (rolling back again if any of them also remain
+    // present under concurrent policy/trigger changes).
+    let tx2 = begin_write_tx("delete_trace_ids_batch_clean")?
+    defer WriteTx.finish(move tx2)
+    let (pass2_deleted, pass2_still_present) = provide { sql.InTx(tx2.id()) } {
+        let pred2 = sql.in_list(sql.ident("trace_id"), deletable_ids.view_of())
+        let locked_rows2 = if is_pg {
+            sql"""
+                SELECT trace_id
+                FROM traces
+                WHERE $pred2
+                ORDER BY trace_id ASC
+                FOR UPDATE
+                """.query_as<TraceIdRow>() catch {
+                err => fail map_sql_error(err, "delete_trace_ids_batch clean lock traces")
+            }
+        } else {
+            sql"""
+                SELECT trace_id
+                FROM traces
+                WHERE $pred2
+                ORDER BY trace_id ASC
+                """.query_as<TraceIdRow>() catch {
+                err => fail map_sql_error(err, "delete_trace_ids_batch clean lock traces")
+            }
+        }
+        let locked2: Vec<str> = Vec.with_capacity<str>(locked_rows2.len())
+        for row in locked_rows2 {
+            locked2.push(row.trace_id.clone())
+        }
+        if locked2.is_empty() {
+            (0u64, Vec.with_capacity<str>(0u64))
+        } else {
+            let lpred2 = sql.in_list(sql.ident("trace_id"), locked2.view_of())
+            let _ = sql"DELETE FROM tool_calls WHERE $lpred2".exec() catch {
+                err => fail map_sql_error(err, "delete_trace_ids_batch clean tool_calls")
+            }
+            let _ = sql"DELETE FROM attempts WHERE $lpred2".exec() catch {
+                err => fail map_sql_error(err, "delete_trace_ids_batch clean attempts")
+            }
+            let _ = sql"DELETE FROM spans WHERE $lpred2".exec() catch {
+                err => fail map_sql_error(err, "delete_trace_ids_batch clean spans")
+            }
+            let skip_pred2 = trace_not_in_ids(skip_delete_ids)
+            let deleted2 = sql"DELETE FROM traces WHERE $lpred2 AND $skip_pred2".exec() catch {
+                err => fail map_sql_error(err, "delete_trace_ids_batch clean traces")
+            }
+            let del2_u64 = req_i64_to_u64(deleted2, "deleted2")?
+            let present2: Vec<str> = if del2_u64 < locked2.len() {
+                let rem_rows2 = sql"""
+                    SELECT trace_id
+                    FROM traces
+                    WHERE $lpred2
+                    ORDER BY trace_id ASC
+                    """.query_as<TraceIdRow>() catch {
+                    err => fail map_sql_error(err, "delete_trace_ids_batch clean check still_present")
+                }
+                let out: Vec<str> = Vec.with_capacity<str>(rem_rows2.len())
+                for row in rem_rows2 {
+                    out.push(row.trace_id.clone())
+                }
+                out
+            } else {
+                Vec.with_capacity<str>(0u64)
+            }
+            (del2_u64, present2)
+        }
+    }
+    if pass2_still_present.is_empty() {
+        tx2.commit()?
+        return DeleteBatchResult {
+            deleted: pass2_deleted,
+            still_present_ids: pass1_still_present,
+        }
+    }
+    // Roll back `tx2` (preserving children of newly pinned rows) and return the combined pinned set.
+    let combined = pass1_still_present
+    for i in 0u64..pass2_still_present.len() {
+        let pid = pass2_still_present[i].clone()
+        if !vec_contains_str(combined.view_of(), pid) {
+            combined.push(pid)
+        }
+    }
+    DeleteBatchResult {
+        deleted: 0u64,
+        still_present_ids: combined,
+    }
+}
+
+priv fn delete_trace_ids_batch(ids: [str]) -> DeleteBatchResult needs { sql.Db } fails { Error } {
+    let no_skips: Vec<str> = []
+    delete_trace_ids_batch_checked(ids, no_skips.view_of())?
 }
 
 /// Applies telemetry TTL deletion, raw payload scrubbing (preserving metadata and `usage_rollups`),
@@ -450,24 +666,35 @@ priv fn prune_telemetry_with_action(
     // 3. Enforce size cap (`max_telemetry_mb` / `max_telemetry_bytes`) via oldest-first pruning.
     // Selects only enough oldest traces per batch to cover `current_bytes - cap_bytes`, avoiding
     // unnecessary batch overshoot when `prune_batch_size` exceeds the excess footprint.
-    // Resets `size_cursor` to `.None` after productive deletions (`removed > 0`) AND on distinct
-    // zero-deletion batches within a bounded retry budget so concurrently committed older traces
-    // are reconsidered oldest-first; advances `size_cursor` when an identical zero-deletion batch
-    // repeats or the retry budget is exhausted, with at most one bounded restart from `.None` if
-    // an empty cursor scan occurs while still above cap.
+    // Uses exact lock-and-check classification from `delete_trace_ids_batch_checked`:
+    // - Genuinely undeletable/pinned rows (`still_present_ids`) are added to `pinned_ids` and
+    //   excluded directly in SQL (`NOT (trace_id IN (...))`) so each pinned row is attempted once
+    //   without skipping delayed older traces (with `size_cursor` used ONLY as an overflow
+    //   fallback if more than `MAX_SIZE_CAP_PINNED_IDS` distinct pinned rows exist).
+    // - Concurrently removed candidates (`deleted == 0 && still_present_ids.is_empty()`) NEVER
+    //   advance `size_cursor`; the next iteration unconditionally reconsiders globally oldest
+    //   remaining eligible traces (bounded against infinite external churn by
+    //   `MAX_SIZE_CAP_VANISHED_RETRIES`, exiting cleanly without deleting newer traces).
     let traces_deleted_size_cap: u64 = 0u64
     let cap_bytes = policy.effective_max_bytes()
     let current_bytes = estimate_telemetry_bytes()?
     if cap_bytes > 0u64 && current_bytes > cap_bytes {
         let batch_lim = req_u64_to_i64(policy.prune_batch_size, "prune_batch_size")?
+        let pinned_ids: Vec<str> = []
+        let pinned_overflowed: bool = false
         let size_cursor: Option<(i64, str)> = .None
         let size_restarted: bool = false
-        let last_zero_batch_ids: Vec<str> = []
-        let zero_delete_retries: u64 = 0u64
+        let vanished_retries: u64 = 0u64
         let size_action_fired: bool = false
+        let burst_step_idx: u64 = 0u64
+        let skip_delete_ids: Vec<str> = match action {
+            .SimulatePinnedTraces { pinned_trace_ids } => pinned_trace_ids.clone()
+            _ => []
+        }
         while current_bytes > cap_bytes {
             let excess_bytes = current_bytes - cap_bytes
             let size_cursor_pred = trace_keyset_after(size_cursor)
+            let pinned_pred = trace_not_in_ids(pinned_ids.view_of())
             let oldest = sql"""
                 SELECT
                     t.trace_id,
@@ -500,6 +727,7 @@ priv fn prune_telemetry_with_action(
                     ) AS est_bytes
                 FROM traces t
                 WHERE $size_cursor_pred
+                  AND $pinned_pred
                 ORDER BY t.created_at_ms ASC, t.trace_id ASC
                 LIMIT $batch_lim
                 """.query_as<TraceFootprintRow>() catch {
@@ -542,8 +770,28 @@ priv fn prune_telemetry_with_action(
                     size_action_fired = true
                 }
             }
-            let removed = delete_trace_ids_batch(ids.view_of())?
-            traces_deleted_size_cap += removed
+            if action is .ConcurrentZeroDeleteBurst { steps } && burst_step_idx < steps.len() {
+                let (del_id, replacement) = steps[burst_step_idx]
+                if vec_contains_str(ids.view_of(), del_id) {
+                    let _ = delete_trace_ids_batch([del_id.clone()])?
+                    insert_trace(replacement)?
+                    burst_step_idx += 1u64
+                }
+            }
+            let res = delete_trace_ids_batch_checked(ids.view_of(), skip_delete_ids.view_of())?
+            traces_deleted_size_cap += res.deleted
+            let batch_overflowed_pinned: bool = false
+            for i in 0u64..res.still_present_ids.len() {
+                let pid = res.still_present_ids[i].clone()
+                if !vec_contains_str(pinned_ids.view_of(), pid) {
+                    if pinned_ids.len() < MAX_SIZE_CAP_PINNED_IDS {
+                        pinned_ids.push(pid)
+                    } else {
+                        pinned_overflowed = true
+                        batch_overflowed_pinned = true
+                    }
+                }
+            }
             if !size_action_fired {
                 if action is .InsertDelayedTraceAfterSizeCapBatch {
                     after_trace_id,
@@ -553,22 +801,34 @@ priv fn prune_telemetry_with_action(
                     size_action_fired = true
                 }
             }
-            if removed > 0u64 {
-                size_cursor = .None
-                size_restarted = false
-                last_zero_batch_ids = []
-                zero_delete_retries = 0u64
-            } else if ids != last_zero_batch_ids
-                && zero_delete_retries < MAX_SIZE_CAP_ZERO_DELETE_RETRIES
-            {
-                size_cursor = .None
-                last_zero_batch_ids = move ids
-                zero_delete_retries += 1u64
-            } else {
-                size_cursor = .Some((last_ts, last_id))
-                last_zero_batch_ids = move ids
-            }
             current_bytes = estimate_telemetry_bytes()?
+            if res.deleted > 0u64 {
+                vanished_retries = 0u64
+                if pinned_overflowed {
+                    size_cursor = .Some((last_ts, last_id))
+                } else {
+                    size_cursor = .None
+                    size_restarted = false
+                }
+            } else if !res.still_present_ids.is_empty() {
+                // Forward progress made by excluding newly confirmed pinned trace ID(s).
+                if batch_overflowed_pinned {
+                    size_cursor = .Some((last_ts, last_id))
+                }
+            } else {
+                // Every candidate in `ids` was already removed by another transaction.
+                // NEVER advance `size_cursor` so globally oldest eligible traces are reconsidered!
+                if !pinned_overflowed {
+                    size_cursor = .None
+                }
+                if current_bytes <= cap_bytes {
+                    break
+                }
+                vanished_retries += 1u64
+                if vanished_retries >= MAX_SIZE_CAP_VANISHED_RETRIES {
+                    break
+                }
+            }
         }
     }
 
