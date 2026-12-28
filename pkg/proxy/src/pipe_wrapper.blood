@@ -397,6 +397,7 @@ priv fn pipe_release_entry(
             st.budget.release_bytes(entry.reserved_bytes)
         }
         if was_client_cancel {
+            entry.guard.mark_client_disconnected(std.perf.now_ns())
             st.metrics.on_client_disconnect_cancel()
         }
         st.metrics.on_stream_close(succeeded)
@@ -438,6 +439,87 @@ priv fn TargetStash.remove(stash: TargetStash, key: u64) -> Option<str> {
             map.remove(key)
         }
     }
+}
+
+priv enum PipeOpenAction {
+    Ignore
+    Forward
+    Retry { request: http.ClientRequest, flight: http.FlightId, head_only: bool, minor: u8 }
+}
+
+// PipeLane.Live checks ticket generations internally. The wrapper sees only the connection
+// and request, so reject callbacks after removal or after the first accepted head.
+priv fn pipe_on_open(
+    mut st: PipeWrapperState,
+    raw: u64,
+    request_id: u64,
+    status: u16,
+    failed: bool,
+    has_body: bool,
+    perf_ns: u64,
+) -> PipeOpenAction {
+    let .Some(entry) = st.active.remove(raw) else { return .Ignore }
+    if entry.meta.request_id != request_id || !entry.guard.record.is_pre_commit() {
+        let _ = st.active.put(raw, move entry)
+        return .Ignore
+    }
+    let decision = if failed {
+        // OpenFailed hides ClientError. A POST reset might have followed transmission.
+        let kind = if status == 504u16 {
+            AttemptFailureKind.HeaderTimeout
+        } else if is_method_idempotent(entry.method) {
+            AttemptFailureKind.ConnectError
+        } else {
+            AttemptFailureKind.PostWriteTransportReset
+        }
+        entry.guard.on_upstream_failure(kind)
+    } else {
+        entry.guard.on_upstream_status(status)
+    }
+    match decision {
+        FailoverDecision.Ignored => {
+            let _ = st.active.put(raw, move entry)
+            return .Ignore
+        }
+        FailoverDecision.RetryFallback { reason } => {
+            let idx = entry.guard.attempts_dispatched.to_u64()
+            if idx < entry.plan.targets.len() {
+                let target = entry.plan.targets[idx].clone()
+                if entry.guard.advance_to_fallback(target.provider_id, target.deployment_id, perf_ns) {
+                    st.metrics.on_failover()
+                    if reason is .AmbiguousPostOverride {
+                        st.metrics.on_ambiguous_post_retried()
+                    }
+                    let action = PipeOpenAction.Retry {
+                        request: build_upstream_client_request(
+                            entry.method, target.build_url(entry.request_target),
+                            entry.headers, entry.body_bytes, entry.timeout,
+                        ),
+                        flight: entry.flight,
+                        head_only: entry.head_only,
+                        minor: entry.minor,
+                    }
+                    let _ = st.active.put(raw, move entry)
+                    return move action
+                }
+            }
+        }
+        FailoverDecision.TerminalError { ambiguous_billing, .. } => {
+            if ambiguous_billing {
+                st.ambiguous_post_seen += 1u64
+                st.metrics.on_ambiguous_post_blocked()
+            }
+        }
+        FailoverDecision.Commit => ()
+    }
+    if has_body {
+        entry.response_status = status
+        let _ = st.active.put(raw, move entry)
+    } else {
+        let ok = !failed && entry.guard.mark_completed_status(status, perf_ns)
+        st.metrics.on_stream_close(ok)
+    }
+    .Forward
 }
 
 /// Candidate A `http.PipeLane` wrapper intercepting `OpenedHead` / `OpenFailed` / `Chunk` / `refill`
@@ -567,56 +649,12 @@ pub layer FailoverPipeLane(
         for act in move inner_actions {
             match move act {
                 http.PipeAction.OpenedHead { conn, meta, status, headers, head_only, minor, has_body } => {
-                    let retry_req: Option<(http.ClientRequest, http.FlightId, bool, u8)> =
-                        std.sync.Mutex.with<PipeWrapperState, Option<(http.ClientRequest, http.FlightId, bool, u8)>>(state) { mut st =>
-                            let raw = conn.raw()
-                            let .Some(entry) = st.active.remove(raw) else { return .None }
-                            match entry.guard.on_upstream_status(status) {
-                                FailoverDecision.RetryFallback { .. } => {
-                                    let next_idx = entry.guard.attempts_dispatched.to_u64()
-                                    if next_idx < entry.plan.targets.len() {
-                                        let next_target = entry.plan.targets[next_idx].clone()
-                                        let next_url = next_target.build_url(entry.request_target)
-                                        entry.guard.advance_to_fallback(
-                                            next_target.provider_id,
-                                            next_target.deployment_id,
-                                            perf_ns,
-                                        )
-                                        st.metrics.on_failover()
-                                        let fb_req = build_upstream_client_request(
-                                            entry.method,
-                                            next_url,
-                                            entry.headers,
-                                            entry.body_bytes,
-                                            entry.timeout,
-                                        )
-                                        let fl = entry.flight
-                                        let ho = entry.head_only
-                                        let mn = entry.minor
-                                        let _ = st.active.put(raw, move entry)
-                                        return .Some((move fb_req, fl, ho, mn))
-                                    }
-                                    let _ = st.active.put(raw, move entry)
-                                    .None
-                                }
-                                FailoverDecision.Commit | FailoverDecision.TerminalError { .. } => {
-                                    entry.response_status = status
-                                    if !has_body {
-                                        if entry.reserved_bytes > 0u64 {
-                                            st.budget.release_bytes(entry.reserved_bytes)
-                                        }
-                                        let ok = entry.guard.mark_completed_status(status, perf_ns)
-                                        st.metrics.on_stream_close(ok)
-                                    } else {
-                                        let _ = st.active.put(raw, move entry)
-                                    }
-                                    .None
-                                }
-                            }
-                        }
-
-                    match move retry_req {
-                        .Some((fb_req, fl, ho, mn)) => {
+                    let action = std.sync.Mutex.with<PipeWrapperState, PipeOpenAction>(state) { mut st =>
+                        pipe_on_open(mut st, conn.raw(), meta.request_id, status, false, has_body, perf_ns)
+                    }
+                    match move action {
+                        .Ignore => ()
+                        .Retry { request: fb_req, flight: fl, head_only: ho, minor: mn } => {
                             if has_body {
                                 http.PipeLane.finish_conn(reactor_id, mut poll, conn, true, now_ns)
                             }
@@ -643,7 +681,7 @@ pub layer FailoverPipeLane(
                                 })
                             }
                         }
-                        .None => {
+                        .Forward => {
                             out.push(http.PipeAction.OpenedHead {
                                 conn,
                                 meta,
@@ -657,80 +695,12 @@ pub layer FailoverPipeLane(
                     }
                 }
                 http.PipeAction.OpenFailed { conn, meta, status, head_only } => {
-                    // BLOCKER 1 OF PipeLane.Live:
-                    // `PipeAction.OpenFailed` exposes only `status` (502 or 504), discarding
-                    // `http.ClientError`. For non-idempotent POST requests, a wrapper cannot tell
-                    // whether 502 came from safe TCP connect refusal or an ambiguous post-write
-                    // connection reset, so it must classify POST OpenFailed as ambiguous to stay
-                    // billing-safe under default `retry_ambiguous_post = false`.
-                    let retry_req: Option<(http.ClientRequest, http.FlightId, bool, u8)> =
-                        std.sync.Mutex.with<PipeWrapperState, Option<(http.ClientRequest, http.FlightId, bool, u8)>>(state) { mut st =>
-                            let raw = conn.raw()
-                            let .Some(entry) = st.active.remove(raw) else { return .None }
-                            let kind = if status == 504u16 {
-                                AttemptFailureKind.HeaderTimeout
-                            } else if is_method_idempotent(entry.method) {
-                                AttemptFailureKind.ConnectError
-                            } else {
-                                AttemptFailureKind.PostWriteTransportReset
-                            }
-                            match entry.guard.on_upstream_failure(kind) {
-                                FailoverDecision.RetryFallback { reason } => {
-                                    if reason is FailoverReason.AmbiguousPostOverride {
-                                        st.metrics.on_ambiguous_post_retried()
-                                    }
-                                    let next_idx = entry.guard.attempts_dispatched.to_u64()
-                                    if next_idx < entry.plan.targets.len() {
-                                        let next_target = entry.plan.targets[next_idx].clone()
-                                        let next_url = next_target.build_url(entry.request_target)
-                                        entry.guard.advance_to_fallback(
-                                            next_target.provider_id,
-                                            next_target.deployment_id,
-                                            perf_ns,
-                                        )
-                                        st.metrics.on_failover()
-                                        let fb_req = build_upstream_client_request(
-                                            entry.method,
-                                            next_url,
-                                            entry.headers,
-                                            entry.body_bytes,
-                                            entry.timeout,
-                                        )
-                                        let fl = entry.flight
-                                        let ho = entry.head_only
-                                        let mn = entry.minor
-                                        let _ = st.active.put(raw, move entry)
-                                        return .Some((move fb_req, fl, ho, mn))
-                                    }
-                                    if entry.reserved_bytes > 0u64 {
-                                        st.budget.release_bytes(entry.reserved_bytes)
-                                    }
-                                    st.metrics.on_stream_close(false)
-                                    .None
-                                }
-                                FailoverDecision.TerminalError { ambiguous_billing, .. } => {
-                                    if ambiguous_billing {
-                                        st.ambiguous_post_seen += 1u64
-                                        st.metrics.on_ambiguous_post_blocked()
-                                    }
-                                    if entry.reserved_bytes > 0u64 {
-                                        st.budget.release_bytes(entry.reserved_bytes)
-                                    }
-                                    st.metrics.on_stream_close(false)
-                                    .None
-                                }
-                                FailoverDecision.Commit => {
-                                    if entry.reserved_bytes > 0u64 {
-                                        st.budget.release_bytes(entry.reserved_bytes)
-                                    }
-                                    st.metrics.on_stream_close(false)
-                                    .None
-                                }
-                            }
-                        }
-
-                    match move retry_req {
-                        .Some((fb_req, fl, ho, mn)) => {
+                    let action = std.sync.Mutex.with<PipeWrapperState, PipeOpenAction>(state) { mut st =>
+                        pipe_on_open(mut st, conn.raw(), meta.request_id, status, true, false, perf_ns)
+                    }
+                    match move action {
+                        .Ignore => ()
+                        .Retry { request: fb_req, flight: fl, head_only: ho, minor: mn } => {
                             let enq_ok = http.PipeLane.enqueue(
                                 reactor_id,
                                 conn,
@@ -749,16 +719,22 @@ pub layer FailoverPipeLane(
                                 out.push(http.PipeAction.OpenFailed { conn, meta, status: 503u16, head_only })
                             }
                         }
-                        .None => {
+                        .Forward => {
                             out.push(http.PipeAction.OpenFailed { conn, meta, status, head_only })
                         }
                     }
                 }
                 http.PipeAction.Chunk { conn, meta, flight, chunk, done, minor } => {
                     let chunk_len = chunk.len()
-                    std.sync.Mutex.with<PipeWrapperState, ()>(state) { mut st =>
+                    let forward = std.sync.Mutex.with<PipeWrapperState, bool>(state) { mut st =>
                         let raw = conn.raw()
                         if st.active.remove(raw) is .Some(entry) {
+                            if entry.meta.request_id != meta.request_id || entry.flight.raw() != flight.raw()
+                                || entry.guard.record.is_pre_commit()
+                            {
+                                let _ = st.active.put(raw, move entry)
+                                return false
+                            }
                             if chunk_len > 0u64 {
                                 entry.guard.on_body_byte_sent(perf_ns)
                                 st.metrics.add_bytes_forwarded(chunk_len)
@@ -776,22 +752,32 @@ pub layer FailoverPipeLane(
                             } else {
                                 let _ = st.active.put(raw, move entry)
                             }
+                            return true
                         }
+                        false
                     }
+                    if !forward { continue }
                     out.push(http.PipeAction.Chunk { conn, meta, flight, chunk, done, minor })
                 }
                 http.PipeAction.Abort { conn } => {
-                    std.sync.Mutex.with<PipeWrapperState, ()>(state) { mut st =>
+                    let forward = std.sync.Mutex.with<PipeWrapperState, bool>(state) { mut st =>
                         let raw = conn.raw()
                         if st.active.remove(raw) is .Some(entry) {
+                            if entry.guard.record.is_pre_commit() {
+                                let _ = st.active.put(raw, move entry)
+                                return false
+                            }
                             let _ = entry.guard.on_upstream_failure(.PostCommitError)
                             st.metrics.on_post_commit_abort()
                             if entry.reserved_bytes > 0u64 {
                                 st.budget.release_bytes(entry.reserved_bytes)
                             }
                             st.metrics.on_stream_close(false)
+                            return true
                         }
+                        false
                     }
+                    if !forward { continue }
                     out.push(http.PipeAction.Abort { conn })
                 }
             }

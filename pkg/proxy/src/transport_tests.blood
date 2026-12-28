@@ -90,7 +90,7 @@ test "attempt guard enforces pre-commit 429/503/connect failover, post-commit no
     let g429 = AttemptGuard.new(1u64, http.Method.Post, "primary", "dep-1", "gpt-4o", 1_000u64, policy, 2u32)
     assert g429.commit_state() == gw.core.CommitState.PreCommit
     assert g429.on_upstream_status(429u16) == FailoverDecision.RetryFallback { reason: .Status429 }
-    g429.advance_to_fallback("fallback", "dep-2", 2_000u64)
+    assert g429.advance_to_fallback("fallback", "dep-2", 2_000u64)
     assert g429.commit_state() == gw.core.CommitState.PreCommit
     assert g429.attempts_dispatched == 2u32
     assert g429.on_upstream_status(200u16) == FailoverDecision.Commit
@@ -162,7 +162,370 @@ test "attempt guard enforces pre-commit 429/503/connect failover, post-commit no
     assert g_tls_opt.record.ambiguous_billing
 }
 
+test "attempt guard refuses direct fallback after body commitment" {
+    let guard = AttemptGuard.new(1u64, http.Method.Get, "primary", "d", "m", 1u64, FailoverPolicy.default(), 2u32)
+    assert guard.on_upstream_status(200u16) == .Commit
+    guard.on_body_byte_sent(2u64)
+    let before = guard.record.clone()
+    assert !guard.advance_to_fallback("fallback", "d2", 3u64)
+    assert guard.record == before
+    assert guard.attempts_dispatched == 1u32
+}
+
+test "attempt guard ignores repeated failures after client disconnect" {
+    let guard = AttemptGuard.new(2u64, http.Method.Post, "primary", "d", "m", 1u64, FailoverPolicy.default(), 2u32)
+    guard.mark_client_disconnected(2u64)
+    let before = guard.record.clone()
+    let first = guard.on_upstream_failure(.ConnectError)
+    let second = guard.on_upstream_failure(.ConnectError)
+    assert first == .Ignored
+    assert second == .Ignored
+    assert guard.record == before
+}
+
+test "attempt guard consumes one decision per fallback and checks both limits" {
+    let policy = FailoverPolicy { max_attempts: 3u32, retry_ambiguous_post: true }
+    let guard = AttemptGuard.new(3u64, http.Method.Post, "p", "d", "m", 1u64, policy, 4u32)
+    assert !guard.advance_to_fallback("p2", "d2", 2u64)
+    assert guard.on_upstream_status(503u16) == .RetryFallback { reason: .Status503 }
+    assert guard.on_upstream_status(429u16) == .Ignored
+    assert guard.on_upstream_failure(.ConnectError) == .Ignored
+    assert guard.record.http_status == .Some(503u16)
+    assert guard.advance_to_fallback("p2", "d2", 3u64)
+    let second = guard.record.clone()
+    assert !guard.advance_to_fallback("p3", "d3", 4u64)
+    assert guard.record == second
+    assert guard.on_upstream_failure(.HeaderTimeout) == .RetryFallback { reason: .AmbiguousPostOverride }
+    assert guard.record.ambiguous_billing
+    assert guard.advance_to_fallback("p3", "d3", 5u64)
+    assert !guard.record.ambiguous_billing
+    assert guard.on_upstream_status(429u16) == .Commit
+    assert !guard.advance_to_fallback("p4", "d4", 6u64)
+    assert guard.attempts_dispatched == 3u32
+
+    let limited = AttemptGuard.new(4u64, http.Method.Post, "p", "d", "m", 1u64, policy, 1u32)
+    assert limited.on_upstream_failure(.TlsError) == .TerminalError { status: 502u16, ambiguous_billing: true }
+    assert !limited.advance_to_fallback("p2", "d2", 2u64)
+    assert limited.attempts_dispatched == 1u32
+}
+
+test "attempt guard preserves the first terminal result across every late callback" {
+    let policy = FailoverPolicy { retry_ambiguous_post: true }
+    for outcome in [gw.core.TerminalOutcome.ClientDisconnected, .Cancelled, .Succeeded, .ProviderError] {
+        let guard = AttemptGuard.new(5u64, http.Method.Post, "p", "d", "m", 1u64, policy, 2u32)
+        assert guard.on_upstream_failure(.ConnectError) == .RetryFallback { reason: .ConnectError }
+        match outcome {
+            .ClientDisconnected => guard.mark_client_disconnected(2u64)
+            .Cancelled => assert guard.on_upstream_failure(.Cancelled) is .TerminalError { .. }
+            .Succeeded => guard.mark_succeeded(2u64)
+            .ProviderError => assert !guard.mark_completed_status(500u16, 2u64)
+            _ => assert false
+        }
+        assert guard.record.outcome == .Some(outcome)
+        let terminal = guard.record.clone()
+        assert guard.on_upstream_status(429u16) == .Ignored
+        assert guard.on_upstream_failure(.HttpStatus { status: 503u16 }) == .Ignored
+        assert guard.on_upstream_failure(.ConnectError) == .Ignored
+        assert guard.on_upstream_failure(.PostWriteTransportReset) == .Ignored
+        assert guard.on_upstream_failure(.Cancelled) == .Ignored
+        guard.on_body_byte_sent(3u64)
+        guard.mark_succeeded(4u64)
+        guard.mark_client_disconnected(5u64)
+        assert !guard.mark_completed_status(200u16, 6u64)
+        assert !guard.advance_to_fallback("p2", "d2", 7u64)
+        assert guard.record == terminal
+        assert guard.attempts_dispatched == 1u32
+    }
+}
+
+test "attempt guard keeps committed and ambiguous failures closed to retry" {
+    let policy = FailoverPolicy { retry_on_503: false, retry_ambiguous_post: true }
+    let guard = AttemptGuard.new(6u64, http.Method.Post, "p", "d", "m", 1u64, policy, 2u32)
+    assert guard.on_upstream_status(503u16) == .Commit
+    assert guard.on_upstream_status(200u16) == .Ignored
+    assert guard.record.http_status == .Some(503u16)
+    assert !guard.advance_to_fallback("p2", "d2", 2u64)
+    assert guard.on_upstream_failure(.TlsError) == .TerminalError { status: 502u16, ambiguous_billing: false }
+    assert guard.on_upstream_failure(.ConnectError) == .Ignored
+    assert !guard.advance_to_fallback("p2", "d2", 3u64)
+
+    let pending = AttemptGuard.new(7u64, http.Method.Get, "p", "d", "m", 1u64, policy, 2u32)
+    assert pending.on_upstream_status(429u16) is .RetryFallback { .. }
+    pending.on_body_byte_sent(2u64)
+    pending.on_body_byte_sent(3u64)
+    assert pending.record.ttft_ns == .Some(2u64)
+    assert !pending.advance_to_fallback("p2", "d2", 4u64)
+
+    let blocked = AttemptGuard.new(8u64, http.Method.Post, "p", "d", "m", 1u64, FailoverPolicy.default(), 2u32)
+    assert blocked.on_upstream_failure(.PostWriteTransportReset) is .TerminalError { ambiguous_billing: true, .. }
+    assert blocked.on_upstream_failure(.DnsError) == .Ignored
+    assert blocked.on_upstream_status(503u16) == .Ignored
+    assert !blocked.advance_to_fallback("p2", "d2", 2u64)
+    assert blocked.record.ambiguous_billing
+}
+
+test "dual reactor discards duplicate opens and stale reads without touching the live ticket" {
+    let cfg = TransportConfig.local_test(1u32)
+    let target = UpstreamTarget { provider_id: "p", deployment_id: "d", base_url: "http://127.0.0.1:9" }
+    let routes = RouteTable.single(target, .Some(target.clone()))
+    let budget = GlobalQueueBudget.new(65_536u64)
+    defer budget.release()
+    let metrics = Metrics.new()
+    defer metrics.release()
+    let sweep = std.sync.Shared.new<std.sync.Atomic<bool>>(std.sync.Atomic.new<bool>(false))
+    defer std.sync.Shared.release<std.sync.Atomic<bool>>(move sweep)
+    let bridge = inbound_bridge_new(cfg, routes, budget, metrics, sweep)
+    defer inbound_bridge_release(move bridge)
+    std.sync.Shared.with<std.sync.Mutex<InboundBridgeState>, ()>(bridge.inner) { m =>
+        std.sync.Mutex.with<InboundBridgeState, ()>(m) { mut st =>
+            let conn = http.RequestMeta {}.conn_id
+            let ticket = http.ReactorTicket { slot: 1u32, gen: 2u32 }
+            let stale = http.ReactorTicket { slot: 1u32, gen: 1u32 }
+            st.metrics.on_stream_open()
+            let stream = InboundStream {
+                conn, attempt_seq: 2u64, ticket: .None, method: http.Method.Get,
+                request_target: "/", headers: [], body_bytes: [], plan: st.routes.default_plan.clone(),
+                guard: AttemptGuard.new(1u64, http.Method.Get, "p", "d", "m", 1u64, FailoverPolicy.default(), 2u32),
+                lease: StreamQueueLease.new(16_384u64), phase: .WaitingHead,
+            }
+            let _ = st.streams.put(conn.raw(), move stream)
+            // A prior attempt fails, the current attempt opens, then repeats both callbacks.
+            inbound_handle_event(mut st, InboundEvent.OpenFailed {
+                conn, attempt_seq: 1u64, ticket: stale,
+                err: http.ClientError.Request { method: http.Method.Get, url: "/", kind: .Cancelled },
+            }, 2u64)
+            for status in [200u16, 503u16] {
+                inbound_handle_event(mut st, InboundEvent.Opened {
+                    conn, attempt_seq: 2u64, ticket, status, headers: http.ClientHeaders.new(), has_body: true,
+                }, 3u64)
+            }
+            inbound_handle_event(mut st, InboundEvent.OpenFailed {
+                conn, attempt_seq: 2u64, ticket,
+                err: http.ClientError.Request { method: http.Method.Get, url: "/", kind: .Cancelled },
+            }, 4u64)
+            let .Some(active) = st.streams.remove(conn.raw()) else {
+                assert false
+                return
+            }
+            assert active.ticket == .Some(ticket) && active.response_status == 200u16
+            active.phase = .Streaming
+            active.read_in_flight = true
+            assert active.lease.reserve_read_credit(st.budget, 0u64, 1024u64, 1u64) == 1024u64
+            let _ = st.streams.put(conn.raw(), move active)
+            inbound_handle_event(mut st, InboundEvent.ReadFailed {
+                conn, attempt_seq: 2u64, ticket: stale,
+                err: http.ClientError.Request { method: http.Method.Get, url: "/", kind: .Cancelled },
+            }, 5u64)
+            for tk in [stale, ticket, ticket] {
+                inbound_handle_event(mut st, InboundEvent.Chunk {
+                    conn, attempt_seq: 2u64, ticket: tk, data: [1u8], done: false,
+                }, 6u64)
+                if tk == stale { assert st.pending_chunk_events == 0u64 }
+            }
+            let .Some(live) = st.streams.remove(conn.raw()) else {
+                assert false
+                return
+            }
+            assert live.ticket == .Some(ticket) && !live.abort_downstream
+            assert live.pending_chunks.len() == 1u64
+            assert live.guard.record.outcome == .None
+            assert st.cmd_outbox.len_linear() == 0u64 && st.ready_outcomes.len() == 1u64
+            live.lease.release_all(st.budget)
+            st.metrics.on_stream_close(true)
+        }
+    }
+    assert budget.used() == 0u64
+    assert metrics.snapshot().failovers_triggered == 0u64
+}
+
+priv fn assert_saturated_stale_head_reclaims_live_read(custom_max_spill: Option<u64>) {
+    let cfg = TransportConfig.local_test(1u32)
+    let target = UpstreamTarget { provider_id: "p", deployment_id: "d", base_url: "http://127.0.0.1:9" }
+    let routes = RouteTable.single(target, .Some(target.clone()))
+    let budget = GlobalQueueBudget.new(65_536u64)
+    defer budget.release()
+    let metrics = Metrics.new()
+    defer metrics.release()
+    let sweep = std.sync.Shared.new<std.sync.Atomic<bool>>(std.sync.Atomic.new<bool>(false))
+    defer std.sync.Shared.release<std.sync.Atomic<bool>>(move sweep)
+    let (bridge, expected_cap): (InboundBridge, u64) = match custom_max_spill {
+        .Some(cap) => (inbound_bridge_new(cfg, routes, budget, metrics, sweep, cap), cap)
+        .None => (inbound_bridge_new(cfg, routes, budget, metrics, sweep), DEFAULT_MAX_SPILL_ITEMS)
+    }
+    defer inbound_bridge_release(move bridge)
+
+    std.sync.Shared.with<std.sync.Mutex<InboundBridgeState>, ()>(bridge.inner) { m =>
+        std.sync.Mutex.with<InboundBridgeState, ()>(m) { mut st =>
+            let conn = http.RequestMeta {}.conn_id
+            let raw = conn.raw()
+            let live_ticket = http.ReactorTicket { slot: 1u32, gen: 2u32 }
+            let stale_ticket = http.ReactorTicket { slot: 1u32, gen: 1u32 }
+            let lease = StreamQueueLease.new(16_384u64)
+            let granted = lease.reserve_read_credit(st.budget, 0u64, 1_024u64, 1_024u64)
+            assert granted == 1_024u64
+            assert st.budget.used() == 1_024u64
+            st.metrics.on_stream_open()
+            let stream = InboundStream {
+                conn,
+                attempt_seq: 2u64,
+                ticket: .Some(live_ticket),
+                method: http.Method.Get,
+                request_target: "/",
+                headers: [],
+                body_bytes: [],
+                plan: st.routes.default_plan.clone(),
+                guard: AttemptGuard.new(1u64, http.Method.Get, "p", "d", "m", 1u64, FailoverPolicy.default(), 2u32),
+                lease,
+                phase: InboundPhase.Streaming,
+                read_in_flight: true,
+            }
+            let _ = st.streams.put(raw, move stream)
+
+            // Queue attempt 2's read, then saturate every remaining slot with teardown commands.
+            assert inbound_try_send_cmd(mut st, OutboundCmd.Read { ticket: live_ticket, max_bytes: granted })
+            let fill_idx: u64 = 1u64
+            while fill_idx < expected_cap {
+                let filler_tk = http.ReactorTicket { slot: 100u32 + fill_idx.to_u32(), gen: 1u32 }
+                assert inbound_try_send_cmd(mut st, OutboundCmd.Close { ticket: filler_tk, abort: true })
+                fill_idx += 1u64
+            }
+            assert st.cmd_outbox.len_linear() == expected_cap
+            assert st.budget.used() == 1_024u64
+            assert !st.needs_out_wake
+            assert !shard_stop_is_set(sweep)
+
+            // A duplicate head for the live ticket must neither close nor evict the queued read.
+            inbound_handle_event(
+                mut st,
+                InboundEvent.Opened {
+                    conn,
+                    attempt_seq: 2u64,
+                    ticket: live_ticket,
+                    status: 200u16,
+                    headers: http.ClientHeaders.new(),
+                    has_body: true,
+                },
+                2u64,
+            )
+            assert st.budget.used() == 1_024u64
+            assert !st.needs_out_wake
+            assert !shard_stop_is_set(sweep)
+            assert st.metrics.snapshot().channel_full_spills == 0u64
+
+            // Inject attempt 1's stale body-bearing head while the outbox is 100% saturated:
+            // closing the stale ticket evicts attempt 2's Read and MUST reclaim its 1,024 B credit
+            // and clear read_in_flight instead of stranding the live stream.
+            inbound_handle_event(
+                mut st,
+                InboundEvent.Opened {
+                    conn,
+                    attempt_seq: 1u64,
+                    ticket: stale_ticket,
+                    status: 200u16,
+                    headers: http.ClientHeaders.new(),
+                    has_body: true,
+                },
+                3u64,
+            )
+            assert st.cmd_outbox.len_linear() == expected_cap
+            assert st.needs_out_wake
+            assert shard_stop_is_set(sweep)
+            assert st.metrics.snapshot().channel_full_spills == 1u64
+
+            let cmds = std.mem.replace<Vec<OutboundCmd>>(mut st.cmd_outbox, Vec.new_linear<OutboundCmd>())
+            let saw_live_read: bool = false
+            let saw_stale_close: bool = false
+            for cmd in move cmds {
+                match move cmd {
+                    OutboundCmd.Read { ticket, max_bytes: _ } => {
+                        if ticket == live_ticket {
+                            saw_live_read = true
+                        }
+                    }
+                    OutboundCmd.Close { ticket, abort } => {
+                        if ticket == stale_ticket && abort {
+                            saw_stale_close = true
+                        }
+                    }
+                    OutboundCmd.Open { cancelled, .. } => {
+                        std.sync.Shared.release<std.sync.Atomic<bool>>(move cancelled)
+                    }
+                    OutboundCmd.CancelAttempt { .. } => ()
+                }
+            }
+            assert !saw_live_read
+            assert saw_stale_close
+
+            assert st.budget.used() == 0u64
+            assert st.paused_on_global == 1u64
+            assert st.pump_queue.len() == 1u64 && st.pump_queue[0] == raw
+
+            let .Some(live) = st.streams.remove(raw) else {
+                assert false
+                return
+            }
+            assert live.attempt_seq == 2u64
+            assert live.ticket == .Some(live_ticket)
+            assert live.phase == InboundPhase.Streaming
+            assert !live.read_in_flight
+            assert live.lease.in_flight_credit == 0u64
+            assert live.lease.total_held() == 0u64
+            assert live.in_pump
+            assert !live.abort_downstream
+            live.lease.release_all(st.budget)
+            st.metrics.on_stream_close(true)
+        }
+    }
+    assert budget.used() == 0u64
+    assert budget.underflow_guards() == 0u64
+    assert metrics.snapshot().active_streams == 0u64
+}
+
+test "dual reactor saturated stale head reclaims evicted live read at 1-slot capacity" {
+    assert_saturated_stale_head_reclaims_live_read(.Some(1u64))
+}
+
+test "dual reactor saturated stale head reclaims evicted live read at default 4096-slot capacity" {
+    assert_saturated_stale_head_reclaims_live_read(.None)
+}
+
+test "pipe wrapper ignores stale and duplicate opens before and after cancellation" {
+    let cfg = TransportConfig.local_test(1u32)
+    let target = UpstreamTarget { provider_id: "p", deployment_id: "d", base_url: "http://127.0.0.1:9" }
+    let routes = RouteTable.single(target, .Some(target.clone()))
+    let budget = GlobalQueueBudget.new(65_536u64)
+    defer budget.release()
+    let metrics = Metrics.new()
+    defer metrics.release()
+    let state = pipe_wrapper_state_new(cfg, routes, budget, metrics)
+    defer pipe_wrapper_state_drop(move state)
+    std.sync.Mutex.with<PipeWrapperState, ()>(state) { mut st =>
+        let meta = http.RequestMeta { request_id: 2u64 }
+        let raw = meta.conn_id.raw()
+        st.metrics.on_stream_open()
+        let entry = PipeAttemptState {
+            conn: meta.conn_id, meta, flight: http.FlightId.new(2u64), head_only: false, minor: 1u8,
+            method: http.Method.Get, request_target: "/", headers: [], body_bytes: [],
+            timeout: st.config.to_client_timeout(), plan: st.routes.default_plan.clone(),
+            guard: AttemptGuard.new(2u64, http.Method.Get, "p", "d", "m", 1u64, FailoverPolicy.default(), 2u32),
+        }
+        let _ = st.active.put(raw, move entry)
+        assert pipe_on_open(mut st, raw, 1u64, 503u16, false, true, 2u64) is .Ignore
+        assert pipe_on_open(mut st, raw, 2u64, 200u16, false, true, 3u64) is .Forward
+        assert pipe_on_open(mut st, raw, 2u64, 429u16, false, true, 4u64) is .Ignore
+        assert pipe_on_open(mut st, raw, 2u64, 502u16, true, false, 5u64) is .Ignore
+        assert st.metrics.snapshot().active_streams == 1u64
+        pipe_release_entry(mut st, raw, false, true)
+        assert pipe_on_open(mut st, raw, 2u64, 502u16, true, false, 6u64) is .Ignore
+    }
+    assert metrics.snapshot().active_streams == 0u64
+    assert metrics.snapshot().failovers_triggered == 0u64
+}
+
 test "classify_client_error distinguishes safe connect errors from ambiguous post-write resets" {
+    let cancelled = http.ClientError.Request { method: http.Method.Get, url: "/", kind: .Cancelled }
+    assert classify_client_error(http.Method.Get, cancelled, false) == .Cancelled
+
     let conn_err = http.ClientError.Request {
         method: http.Method.Post,
         url: "http://127.0.0.1:1/v1/chat/completions",
