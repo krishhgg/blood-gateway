@@ -781,6 +781,8 @@ pub fn FailoverPolicy.is_retryable_status(policy: FailoverPolicy, status: u16) -
 /// Categorized upstream transport/protocol failure fed into `AttemptGuard`.
 @derive(Copy, Eq, Show)
 pub enum AttemptFailureKind {
+    /// Explicit cancellation is terminal even for idempotent requests.
+    Cancelled
     /// Upstream replied with an HTTP status code before downstream headers were committed.
     HttpStatus { status: u16 }
     /// TCP connection failed before any HTTP request bytes were written.
@@ -813,6 +815,8 @@ pub enum FailoverReason {
 /// Outcome produced by `AttemptGuard` on each upstream status or transport error.
 @derive(Copy, Eq, Show)
 pub enum FailoverDecision {
+    /// A duplicate or late callback requires no downstream action.
+    Ignored
     /// Commit downstream response headers/body (no further retries allowed).
     Commit
     /// Suppress attempt N's failure, cancel attempt N, and dispatch attempt N+1 to the next fallback.
@@ -851,8 +855,8 @@ pub fn classify_client_error(
             http.RequestError.Transport { .. }
                 | http.RequestError.BodyRead { .. }
                 | http.RequestError.BadRedirect { .. }
-                | http.RequestError.TooManyRedirects { .. }
-                | http.RequestError.Cancelled => .PostWriteTransportReset
+                | http.RequestError.TooManyRedirects { .. } => .PostWriteTransportReset
+            http.RequestError.Cancelled => .Cancelled
             http.RequestError.InvalidUrl { .. }
                 | http.RequestError.InvalidHeader { .. }
                 | http.RequestError.Insecure
@@ -913,6 +917,8 @@ pub struct AttemptGuard {
     pub method: http.Method
     pub policy: FailoverPolicy
     pub max_targets: u32
+    // A suppressed failure authorizes one dispatch. A terminal outcome never does.
+    priv retry_pending: bool = false
     pub attempts_dispatched: u32
     pub req_seq: u64
 }
@@ -960,103 +966,87 @@ pub fn AttemptGuard.commit_state(guard: AttemptGuard) -> gw.core.CommitState {
     guard.record.commit_state
 }
 
-/// Evaluates an upstream response status code received before downstream headers are committed.
-/// Returns `RetryFallback` only while `PreCommit` with fallback headroom; otherwise advances
-/// `commit_state` monotonically to `HeadersCommitted` and returns `Commit`.
+/// Accept only the first head of a live attempt.
 pub fn AttemptGuard.on_upstream_status(mut guard: AttemptGuard, status: u16) -> FailoverDecision {
+    if guard.record.outcome is .Some(_) || guard.retry_pending || !guard.record.is_pre_commit() {
+        return .Ignored
+    }
     guard.record.http_status = .Some(status)
-    if guard.record.can_retry()
-        && guard.policy.is_retryable_status(status)
-        && guard.has_remaining_fallback()
-    {
-        guard.record.outcome = .Some(gw.core.TerminalOutcome.ProviderError)
-        let reason = if status == 429u16 {
-            FailoverReason.Status429
-        } else {
-            FailoverReason.Status503
-        }
-        return FailoverDecision.RetryFallback { reason }
+    if guard.record.can_retry() && guard.policy.is_retryable_status(status) && guard.has_remaining_fallback() {
+        guard.retry_pending = true
+        let reason = if status == 429u16 { FailoverReason.Status429 } else { FailoverReason.Status503 }
+        return .RetryFallback { reason }
     }
-    if guard.record.commit_state is gw.core.CommitState.PreCommit {
-        if (try guard.record.commit_state.advance(gw.core.CommitState.HeadersCommitted)) is .Ok(next) {
-            guard.record.commit_state = next
-        }
+    if (try guard.record.commit_state.advance(gw.core.CommitState.HeadersCommitted)) is .Ok(next) {
+        guard.record.commit_state = next
     }
-    FailoverDecision.Commit
+    .Commit
 }
 
-/// Advances `commit_state` to `BodyCommitted` when the first downstream body byte is emitted.
+/// Advances commitment on the first downstream byte, revoking any unconsumed retry.
 pub fn AttemptGuard.on_body_byte_sent(mut guard: AttemptGuard, now_ns: u64) {
-    if guard.record.ttft_ns is .None {
+    if guard.record.outcome is .Some(_) || guard.record.commit_state is .BodyCommitted { return }
+    if (try guard.record.commit_state.advance(gw.core.CommitState.BodyCommitted)) is .Ok(next) {
+        guard.retry_pending = false
         guard.record.ttft_ns = .Some(now_ns)
-    }
-    if !(guard.record.commit_state is gw.core.CommitState.BodyCommitted) {
-        if (try guard.record.commit_state.advance(gw.core.CommitState.BodyCommitted)) is .Ok(next) {
-            guard.record.commit_state = next
-        }
+        guard.record.commit_state = next
     }
 }
 
-/// Evaluates an upstream transport or timeout failure against `gw.core.CommitState` and
-/// ambiguous-billing rules.
+/// Evaluates one failure. Only a deliberate billing override may bypass ambiguous billing.
 pub fn AttemptGuard.on_upstream_failure(
     mut guard: AttemptGuard,
     kind: AttemptFailureKind,
 ) -> FailoverDecision {
-    // Once headers or body bytes have been committed downstream, NEVER retry.
-    if !guard.record.commit_state.can_retry() {
-        guard.record.outcome = .Some(gw.core.TerminalOutcome.ProviderError)
-        return FailoverDecision.TerminalError { status: 502u16, ambiguous_billing: false }
+    if guard.record.outcome is .Some(_) { return .Ignored }
+    let may_have_written = match kind {
+        .HttpStatus { status } => return guard.on_upstream_status(status)
+        .Cancelled => {
+            guard.retry_pending = false
+            guard.record.outcome = .Some(.Cancelled)
+            return .TerminalError { status: 502u16, ambiguous_billing: guard.record.ambiguous_billing }
+        }
+        .ConnectError | .DnsError | .ConnectTimeout => false
+        .TlsError | .HeaderTimeout | .PostWriteTransportReset | .PostCommitError => true
     }
+    if !guard.record.is_pre_commit() || kind is .PostCommitError {
+        guard.retry_pending = false
+        guard.record.outcome = .Some(.ProviderError)
+        return .TerminalError { status: 502u16, ambiguous_billing: guard.record.ambiguous_billing }
+    }
+    if guard.retry_pending { return .Ignored }
 
-    match kind {
-        AttemptFailureKind.HttpStatus { status } => guard.on_upstream_status(status)
-        AttemptFailureKind.ConnectError | AttemptFailureKind.DnsError | AttemptFailureKind.ConnectTimeout => {
-            let status = if kind is AttemptFailureKind.ConnectTimeout { 504u16 } else { 502u16 }
-            if guard.record.can_retry() && guard.policy.retry_on_connect_error && guard.has_remaining_fallback() {
-                guard.record.outcome = .Some(gw.core.TerminalOutcome.ProviderError)
-                FailoverDecision.RetryFallback { reason: FailoverReason.ConnectError }
-            } else {
-                guard.record.outcome = .Some(gw.core.TerminalOutcome.ProviderError)
-                FailoverDecision.TerminalError { status, ambiguous_billing: false }
-            }
+    let timeout = kind is .ConnectTimeout || kind is .HeaderTimeout
+    if may_have_written && !is_method_idempotent(guard.method) {
+        guard.record.ambiguous_billing = true
+        if guard.policy.retry_ambiguous_post && guard.has_remaining_fallback() {
+            guard.retry_pending = true
+            return .RetryFallback { reason: .AmbiguousPostOverride }
         }
-        AttemptFailureKind.TlsError | AttemptFailureKind.HeaderTimeout | AttemptFailureKind.PostWriteTransportReset => {
-            let status = if kind is AttemptFailureKind.HeaderTimeout { 504u16 } else { 502u16 }
-            let idempotent = is_method_idempotent(guard.method)
-            if !idempotent {
-                // Request body was transmitted (or, for Blood 0.0.23 RequestError.Tls, may have been
-                // transmitted on an established TLS 1.3 connection before truncation) before headers arrived.
-                guard.record.ambiguous_billing = true
-                guard.record.outcome = .Some(gw.core.TerminalOutcome.ProviderError)
-                // AttemptRecord.can_retry() is now false when ambiguous_billing == true.
-                if !guard.policy.retry_ambiguous_post || !guard.has_remaining_fallback() {
-                    return FailoverDecision.TerminalError { status, ambiguous_billing: true }
-                }
-                return FailoverDecision.RetryFallback { reason: FailoverReason.AmbiguousPostOverride }
-            }
-            if guard.record.can_retry() && guard.policy.retry_on_connect_error && guard.has_remaining_fallback() {
-                guard.record.outcome = .Some(gw.core.TerminalOutcome.ProviderError)
-                FailoverDecision.RetryFallback { reason: FailoverReason.ConnectError }
-            } else {
-                guard.record.outcome = .Some(gw.core.TerminalOutcome.ProviderError)
-                FailoverDecision.TerminalError { status, ambiguous_billing: false }
-            }
-        }
-        AttemptFailureKind.PostCommitError => {
-            guard.record.outcome = .Some(gw.core.TerminalOutcome.ProviderError)
-            FailoverDecision.TerminalError { status: 502u16, ambiguous_billing: false }
-        }
+    } else if guard.record.can_retry() && guard.policy.retry_on_connect_error && guard.has_remaining_fallback() {
+        guard.retry_pending = true
+        return .RetryFallback { reason: .ConnectError }
+    }
+    guard.record.outcome = .Some(.ProviderError)
+    .TerminalError {
+        status: if timeout { 504u16 } else { 502u16 },
+        ambiguous_billing: guard.record.ambiguous_billing,
     }
 }
 
-/// Transitions `guard` to a fresh pre-commit `AttemptRecord` for the next fallback upstream target.
+/// Consumes one RetryFallback decision. A rejected transition leaves the entire attempt intact.
 pub fn AttemptGuard.advance_to_fallback(
     mut guard: AttemptGuard,
     provider_id: str,
     deployment_id: str,
     now_ns: u64,
-) {
+) -> bool {
+    if !guard.retry_pending || guard.record.outcome is .Some(_) || !guard.record.is_pre_commit()
+        || !guard.has_remaining_fallback() || (guard.record.ambiguous_billing && !guard.policy.retry_ambiguous_post)
+    {
+        return false
+    }
+    guard.retry_pending = false
     let next_idx = guard.attempts_dispatched
     guard.attempts_dispatched += 1u32
     guard.record = gw.core.AttemptRecord {
@@ -1070,17 +1060,22 @@ pub fn AttemptGuard.advance_to_fallback(
         commit_state: gw.core.CommitState.PreCommit,
         ambiguous_billing: false,
     }
+    true
 }
 
 /// Marks the active attempt as completed cleanly at `now_ns`.
 pub fn AttemptGuard.mark_succeeded(mut guard: AttemptGuard, now_ns: u64) {
+    if guard.record.outcome is .Some(_) { return }
+    guard.retry_pending = false
     guard.record.finished_ns = .Some(now_ns)
     guard.record.outcome = .Some(gw.core.TerminalOutcome.Succeeded)
 }
 
 /// Records completion of an upstream HTTP response at `now_ns`, classifying `2xx`/`3xx` as
-/// `Succeeded` and `4xx`/`5xx` (or `< 200`) as `ProviderError`. Returns `true` iff succeeded.
+/// `Succeeded` and `4xx`/`5xx` (or `< 200`) as `ProviderError`. Returns `true` only for a new success.
 pub fn AttemptGuard.mark_completed_status(mut guard: AttemptGuard, status: u16, now_ns: u64) -> bool {
+    if guard.record.outcome is .Some(_) { return false }
+    guard.retry_pending = false
     guard.record.finished_ns = .Some(now_ns)
     guard.record.http_status = .Some(status)
     let ok = status >= 200u16 && status < 400u16
@@ -1094,6 +1089,8 @@ pub fn AttemptGuard.mark_completed_status(mut guard: AttemptGuard, status: u16, 
 
 /// Marks the active attempt as terminated by client disconnect at `now_ns`.
 pub fn AttemptGuard.mark_client_disconnected(mut guard: AttemptGuard, now_ns: u64) {
+    if guard.record.outcome is .Some(_) { return }
+    guard.retry_pending = false
     guard.record.finished_ns = .Some(now_ns)
     guard.record.outcome = .Some(gw.core.TerminalOutcome.ClientDisconnected)
 }

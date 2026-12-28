@@ -1961,6 +1961,30 @@ priv fn inbound_abort_from_spill(mut st: InboundBridgeState, raw: u64, attempt_s
     }
 }
 
+priv fn inbound_retry(
+    mut st: InboundBridgeState,
+    move stream: InboundStream,
+    reason: FailoverReason,
+    perf_ns: u64,
+) {
+    let idx = stream.guard.attempts_dispatched.to_u64()
+    if idx < stream.plan.targets.len() {
+        let target = stream.plan.targets[idx].clone()
+        if stream.guard.advance_to_fallback(target.provider_id, target.deployment_id, perf_ns) {
+            if inbound_dispatch_attempt(mut st, mut stream, idx) {
+                st.metrics.on_failover()
+                if reason is .AmbiguousPostOverride {
+                    st.metrics.on_ambiguous_post_retried()
+                }
+                let _ = st.streams.put(stream.conn.raw(), move stream)
+                return
+            }
+        }
+    }
+    let _ = stream.guard.mark_completed_status(503u16, perf_ns)
+    inbound_finish_with_reply(mut st, move stream, http.Response.status(503u16), false)
+}
+
 priv fn inbound_handle_event(mut st: InboundBridgeState, move ev: InboundEvent, perf_ns: u64) {
     match move ev {
         InboundEvent.Opened { conn, attempt_seq, ticket, status, headers, has_body, declared_content_length } => {
@@ -1973,8 +1997,9 @@ priv fn inbound_handle_event(mut st: InboundBridgeState, move ev: InboundEvent, 
                 }
                 return
             }
-            if stream.attempt_seq != attempt_seq {
-                if has_body {
+            if stream.attempt_seq != attempt_seq || stream.phase != .WaitingHead {
+                // A duplicate head can refer to the live body. Only close a stale ticket.
+                if has_body && stream.ticket != .Some(ticket) {
                     shard_stop_signal(st.cancel_sweep_needed)
                     st.needs_out_wake = true
                     let _ = inbound_try_send_cmd(mut st, OutboundCmd.Close { ticket, abort: true })
@@ -1984,32 +2009,15 @@ priv fn inbound_handle_event(mut st: InboundBridgeState, move ev: InboundEvent, 
             }
 
             match stream.guard.on_upstream_status(status) {
-                FailoverDecision.RetryFallback { .. } => {
+                FailoverDecision.Ignored => {
+                    let _ = st.streams.put(raw, move stream)
+                }
+                FailoverDecision.RetryFallback { reason } => {
+                    inbound_release_stream_cancel(mut st, mut stream, has_body)
                     if has_body {
-                        inbound_release_stream_cancel(mut st, mut stream, true)
                         let _ = inbound_try_send_cmd(mut st, OutboundCmd.Close { ticket, abort: true })
-                    } else {
-                        inbound_release_stream_cancel(mut st, mut stream, false)
                     }
-                    let next_idx = stream.guard.attempts_dispatched.to_u64()
-                    if next_idx < stream.plan.targets.len() {
-                        let next_target = stream.plan.targets[next_idx].clone()
-                        stream.guard.advance_to_fallback(
-                            next_target.provider_id,
-                            next_target.deployment_id,
-                            perf_ns,
-                        )
-                        st.metrics.on_failover()
-                        if inbound_dispatch_attempt(mut st, mut stream, next_idx) {
-                            let _ = st.streams.put(raw, move stream)
-                        } else {
-                            let _ = stream.guard.mark_completed_status(503u16, perf_ns)
-                            inbound_finish_with_reply(mut st, move stream, http.Response.status(503u16), false)
-                        }
-                    } else {
-                        let _ = stream.guard.mark_completed_status(status, perf_ns)
-                        inbound_finish_with_reply(mut st, move stream, http.Response.status(status), false)
-                    }
+                    inbound_retry(mut st, move stream, reason, perf_ns)
                 }
                 FailoverDecision.Commit | FailoverDecision.TerminalError { .. } => {
                     if has_body {
@@ -2069,34 +2077,18 @@ priv fn inbound_handle_event(mut st: InboundBridgeState, move ev: InboundEvent, 
         InboundEvent.OpenFailed { conn, attempt_seq, ticket: _, err } => {
             let raw = conn.raw()
             let .Some(stream) = st.streams.remove(raw) else { return }
-            if stream.attempt_seq != attempt_seq {
+            if stream.attempt_seq != attempt_seq || stream.phase != .WaitingHead {
                 let _ = st.streams.put(raw, move stream)
                 return
             }
-            inbound_release_stream_cancel(mut st, mut stream, false)
             let kind = classify_client_error(stream.method, err, false)
             match stream.guard.on_upstream_failure(kind) {
+                FailoverDecision.Ignored => {
+                    let _ = st.streams.put(raw, move stream)
+                }
                 FailoverDecision.RetryFallback { reason } => {
-                    if reason is FailoverReason.AmbiguousPostOverride {
-                        st.metrics.on_ambiguous_post_retried()
-                    }
-                    let next_idx = stream.guard.attempts_dispatched.to_u64()
-                    if next_idx < stream.plan.targets.len() {
-                        let next_target = stream.plan.targets[next_idx].clone()
-                        stream.guard.advance_to_fallback(
-                            next_target.provider_id,
-                            next_target.deployment_id,
-                            perf_ns,
-                        )
-                        st.metrics.on_failover()
-                        if inbound_dispatch_attempt(mut st, mut stream, next_idx) {
-                            let _ = st.streams.put(raw, move stream)
-                        } else {
-                            inbound_finish_with_reply(mut st, move stream, http.Response.status(503u16), false)
-                        }
-                    } else {
-                        inbound_finish_with_reply(mut st, move stream, inbound_build_error_reply(502u16, false), false)
-                    }
+                    inbound_release_stream_cancel(mut st, mut stream, false)
+                    inbound_retry(mut st, move stream, reason, perf_ns)
                 }
                 FailoverDecision.TerminalError { status, ambiguous_billing } => {
                     if ambiguous_billing {
@@ -2114,10 +2106,10 @@ priv fn inbound_handle_event(mut st: InboundBridgeState, move ev: InboundEvent, 
                 }
             }
         }
-        InboundEvent.Chunk { conn, attempt_seq, ticket: _, data, done } => {
+        InboundEvent.Chunk { conn, attempt_seq, ticket, data, done } => {
             let raw = conn.raw()
             let .Some(stream) = st.streams.remove(raw) else { return }
-            if stream.attempt_seq != attempt_seq {
+            if stream.attempt_seq != attempt_seq || stream.ticket != .Some(ticket) || !stream.read_in_flight {
                 let _ = st.streams.put(raw, move stream)
                 return
             }
@@ -2150,10 +2142,10 @@ priv fn inbound_handle_event(mut st: InboundBridgeState, move ev: InboundEvent, 
             inbound_mark_pump(mut st, raw, mut stream)
             let _ = st.streams.put(raw, move stream)
         }
-        InboundEvent.ReadFailed { conn, attempt_seq, ticket: _, err: _ } => {
+        InboundEvent.ReadFailed { conn, attempt_seq, ticket, err: _ } => {
             let raw = conn.raw()
             let .Some(stream) = st.streams.remove(raw) else { return }
-            if stream.attempt_seq != attempt_seq {
+            if stream.attempt_seq != attempt_seq || stream.ticket != .Some(ticket) || !stream.read_in_flight {
                 let _ = st.streams.put(raw, move stream)
                 return
             }
