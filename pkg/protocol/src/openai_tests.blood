@@ -1863,3 +1863,154 @@ test "Structured error codes vs bracketed messages remain distinct and lossless 
         assert doc.root().get("message") is .Some(mv) && mv.as_str() == .Some("[error_code:spoof] retry later")
     }
 }
+
+test "Terminal cache breakdowns preserve inclusive usage at every split across Chat Responses and Gemini" {
+    let cases: Vec<(gw.core.ProviderKind, bool, str)> = [
+        (.OpenAi, false, "data: {\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":50}}\n\ndata: {\"error\":\"busy\",\"usage\":{\"total_tokens\":150,\"prompt_tokens_details\":{\"cached_tokens\":20}}}\n\n"),
+        (.OpenAi, true, "data: {\"type\":\"response.in_progress\",\"response\":{\"usage\":{\"input_tokens\":100,\"output_tokens\":50}}}\n\ndata: {\"type\":\"response.failed\",\"response\":{\"error\":{\"message\":\"busy\"},\"usage\":{\"total_tokens\":150,\"input_tokens_details\":{\"cached_tokens\":20}}}}\n\n"),
+        (.Gemini, false, "data: {\"usageMetadata\":{\"promptTokenCount\":100,\"candidatesTokenCount\":50}}\n\ndata: {\"error\":{\"message\":\"busy\"},\"usageMetadata\":{\"totalTokenCount\":150,\"cachedContentTokenCount\":20}}\n\n"),
+    ]
+    for (kind, responses, wire) in cases {
+        let bytes = std.bytes.of_str("${wire}data: {bad}\n\n")
+        let raw = bytes.view_of()
+        for split in 0..(raw.len + 1u64) {
+            let dec = if responses {
+                ProviderStreamDecoder.openai_responses("openai")
+            } else {
+                ProviderStreamDecoder.new(kind.clone(), "model", .None)?
+            }
+            let events = dec.feed(raw[0..split])?
+            let tail = dec.feed(raw[split..raw.len])?
+            for event in move tail { events.push(move event) }
+            assert dec.finish()?.is_empty()
+            assert events.len() >= 2u64
+            assert events[events.len() - 1u64] is .ErrorEvent { .. }
+            assert events[events.len() - 2u64] is .UsageUpdate { usage } && usage == gw.core.TokenUsage {
+                prompt_tokens: 100u64, completion_tokens: 50u64, cached_prompt_tokens: 20u64,
+            }
+        }
+    }
+}
+
+test "Explicit empty error messages survive every split and every downstream SSE encoder" {
+    let cases: Vec<(str, str)> = [
+        (r#"{"code":"bracket","message":""}"#, ""),
+        (r#"{"code":"bracket","message":"bracket"}"#, "bracket"),
+        (r#"{"code":"bracket"}"#, "bracket"),
+    ]
+    let formats: Vec<DownstreamStreamFormat> = [.OpenAiChatSse, .OpenAiResponsesSse, .AnthropicSse]
+    for (error, expected) in cases {
+        let wire = std.bytes.of_str("data: {\"type\":\"response.failed\",\"response\":{\"error\":$error}}\n\n")
+        let raw = wire.view_of()
+        for split in 0..(raw.len + 1u64) {
+            for format in formats {
+                let dec = ProviderStreamDecoder.openai_responses("openai")
+                let enc = DownstreamSseEncoder.new(format, 0u64, true)
+                let first = translate_stream_chunk(mut dec, mut enc, raw[0..split])?
+                let second = translate_stream_chunk(mut dec, mut enc, raw[split..raw.len])?
+                let framer = SseFramer.new()
+                let frames = framer.feed("$first$second")?
+                let doc = std.json.Doc.parse(frames[0].data)?
+                let err = doc.root().get("error") ?? doc.root()
+                assert err.get("code") is .Some(c) && c.as_str() == .Some("bracket")
+                assert err.get("message") is .Some(m) && m.as_str() == .Some(expected.clone())
+            }
+        }
+    }
+}
+
+test "Chat Responses and passthrough preserve raw details across zero and output-only corrections" {
+    let updates: Vec<str> = [
+        r#"{"input_tokens_details":{"cached_tokens":20,"audio_tokens":4},"output_tokens_details":{"reasoning_tokens":15,"audio_tokens":2}}"#,
+        r#"{"input_tokens":100,"output_tokens":30}"#,
+        r#"{"input_tokens":0,"output_tokens":0}"#,
+        r#"{"input_tokens":100,"output_tokens":45}"#,
+        r#"{"output_tokens_details":{"reasoning_tokens":0}}"#,
+        r#"{"output_tokens":50}"#,
+    ]
+    for responses in [false, true] {
+        let wire = std.bytes.Bytes.new()
+        for update in updates {
+            if responses {
+                wire.push_str("data: {\"type\":\"response.in_progress\",\"response\":{\"usage\":$update}}\n\n")
+            } else {
+                wire.push_str("data: {\"usage\":$update}\n\n")
+            }
+        }
+        if responses {
+            wire.push_str("data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n")
+        } else {
+            wire.push_str("data: [DONE]\n\n")
+        }
+        let raw = wire.view_of()
+        for split in 0..(raw.len + 1u64) {
+            let dec = if responses {
+                ProviderStreamDecoder.openai_responses("openai")
+            } else {
+                ProviderStreamDecoder.new(.OpenAi, "model", .None)?
+            }
+            let events = dec.feed(raw[0..split])?
+            let tail = dec.feed(raw[split..raw.len])?
+            for event in move tail { events.push(move event) }
+            let history: Vec<gw.core.TokenUsage> = []
+            for event in events {
+                if event is .UsageUpdate { usage } { history.push(usage.clone()) }
+            }
+            assert history.len() == 6u64
+            assert history[1].cached_prompt_tokens == 20u64 && history[1].completion_tokens == 13u64
+            assert history[2] == gw.core.TokenUsage {}
+            assert history[3].reasoning_tokens == 15u64 && history[3].total_tokens()? == 145u64
+            let expected = gw.core.TokenUsage {
+                prompt_tokens: 96u64, completion_tokens: 48u64, cached_prompt_tokens: 20u64,
+                audio_input_tokens: 4u64, audio_output_tokens: 2u64,
+            }
+            assert history[5] == expected
+            assert events[events.len() - 1u64] is .ResponseDone { usage, .. } && usage == .Some(expected.clone())
+            if !responses {
+                let scanner = OpenAiSsePassthroughScanner.new()
+                let _ = scanner.feed(raw[0..split])?
+                let _ = scanner.feed(raw[split..raw.len])?
+                assert scanner.finish()?.usage == .Some(expected.clone())
+            }
+        }
+    }
+}
+
+test "Partial provider updates preserve additive counters and deferred cache subsets at every split" {
+    let cases: Vec<(gw.core.ProviderKind, Option<CustomAdapterSpec>, str)> = [
+        (.Gemini, .None, "data: {\"usageMetadata\":{\"cachedContentTokenCount\":20,\"toolUsePromptTokenCount\":10,\"thoughtsTokenCount\":15}}\n\ndata: {\"usageMetadata\":{\"promptTokenCount\":90,\"candidatesTokenCount\":40}}\n\ndata: {\"error\":{\"message\":\"busy\"},\"usageMetadata\":{\"candidatesTokenCount\":50,\"thoughtsTokenCount\":0}}\n\n"),
+        (.Anthropic, .None, "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":70,\"cache_read_input_tokens\":20,\"thinking_tokens\":15}}}\n\ndata: {\"type\":\"message_delta\",\"usage\":{\"cache_creation_input_tokens\":10,\"output_tokens\":40}}\n\ndata: {\"type\":\"error\",\"error\":{\"message\":\"busy\"},\"usage\":{\"output_tokens\":50,\"thinking_tokens\":0}}\n\n"),
+        (.Custom { adapter_name: "acme-inference" }, .Some(acme_inference_adapter_spec(.Ndjson)), "{\"accounting\":{\"cached_in_tok\":20,\"trace_tok\":15}}\n{\"accounting\":{\"in_tok\":100,\"out_tok\":40}}\n{\"error\":\"busy\",\"accounting\":{\"out_tok\":50,\"trace_tok\":0}}\n"),
+    ]
+    for (kind, spec, text) in cases {
+        let wire = std.bytes.of_str(text)
+        let raw = wire.view_of()
+        for split in 0..(raw.len + 1u64) {
+            let dec = ProviderStreamDecoder.new(kind.clone(), "model", spec.clone())?
+            let enc = DownstreamSseEncoder.new(.OpenAiResponsesSse, 0u64, true)
+            let _ = translate_stream_chunk(mut dec, mut enc, raw[0..split])?
+            let _ = translate_stream_chunk(mut dec, mut enc, raw[split..raw.len])?
+            assert enc.last_usage() == .Some(gw.core.TokenUsage {
+                prompt_tokens: 100u64, completion_tokens: 50u64, cached_prompt_tokens: 20u64,
+            })
+        }
+    }
+}
+
+test "Provider error decoders distinguish a present empty message from a missing message" {
+    let body = r#"{"error":{"code":"busy","message":""}}"#
+    let spec = acme_inference_adapter_spec(.Ndjson)
+    let errors: Vec<gw.core.GatewayError> = [
+        decode_openai_error("openai", 502u16, body),
+        decode_anthropic_error(502u16, body),
+        decode_ollama_error(502u16, body),
+        decode_custom_error(spec, 502u16, body),
+        decode_custom_error(spec, 502u16, r#"{"fault":{"code":"busy","detail":""}}"#),
+    ]
+    for err in errors {
+        let doc = std.json.Doc.parse(encode_openai_error(err))?
+        assert doc.root().get("error") is .Some(e)
+            && e.get("code") is .Some(c) && c.as_str() == .Some("busy")
+            && e.get("message") is .Some(m) && m.as_str() == .Some("")
+    }
+}
