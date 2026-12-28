@@ -338,6 +338,157 @@ test "dual reactor discards duplicate opens and stale reads without touching the
     assert metrics.snapshot().failovers_triggered == 0u64
 }
 
+priv fn assert_saturated_stale_head_reclaims_live_read(custom_max_spill: Option<u64>) {
+    let cfg = TransportConfig.local_test(1u32)
+    let target = UpstreamTarget { provider_id: "p", deployment_id: "d", base_url: "http://127.0.0.1:9" }
+    let routes = RouteTable.single(target, .Some(target.clone()))
+    let budget = GlobalQueueBudget.new(65_536u64)
+    defer budget.release()
+    let metrics = Metrics.new()
+    defer metrics.release()
+    let sweep = std.sync.Shared.new<std.sync.Atomic<bool>>(std.sync.Atomic.new<bool>(false))
+    defer std.sync.Shared.release<std.sync.Atomic<bool>>(move sweep)
+    let (bridge, expected_cap): (InboundBridge, u64) = match custom_max_spill {
+        .Some(cap) => (inbound_bridge_new(cfg, routes, budget, metrics, sweep, cap), cap)
+        .None => (inbound_bridge_new(cfg, routes, budget, metrics, sweep), DEFAULT_MAX_SPILL_ITEMS)
+    }
+    defer inbound_bridge_release(move bridge)
+
+    std.sync.Shared.with<std.sync.Mutex<InboundBridgeState>, ()>(bridge.inner) { m =>
+        std.sync.Mutex.with<InboundBridgeState, ()>(m) { mut st =>
+            let conn = http.RequestMeta {}.conn_id
+            let raw = conn.raw()
+            let live_ticket = http.ReactorTicket { slot: 1u32, gen: 2u32 }
+            let stale_ticket = http.ReactorTicket { slot: 1u32, gen: 1u32 }
+            let lease = StreamQueueLease.new(16_384u64)
+            let granted = lease.reserve_read_credit(st.budget, 0u64, 1_024u64, 1_024u64)
+            assert granted == 1_024u64
+            assert st.budget.used() == 1_024u64
+            st.metrics.on_stream_open()
+            let stream = InboundStream {
+                conn,
+                attempt_seq: 2u64,
+                ticket: .Some(live_ticket),
+                method: http.Method.Get,
+                request_target: "/",
+                headers: [],
+                body_bytes: [],
+                plan: st.routes.default_plan.clone(),
+                guard: AttemptGuard.new(1u64, http.Method.Get, "p", "d", "m", 1u64, FailoverPolicy.default(), 2u32),
+                lease,
+                phase: InboundPhase.Streaming,
+                read_in_flight: true,
+            }
+            let _ = st.streams.put(raw, move stream)
+
+            // Queue attempt 2's read, then saturate every remaining slot with teardown commands.
+            assert inbound_try_send_cmd(mut st, OutboundCmd.Read { ticket: live_ticket, max_bytes: granted })
+            let fill_idx: u64 = 1u64
+            while fill_idx < expected_cap {
+                let filler_tk = http.ReactorTicket { slot: 100u32 + fill_idx.to_u32(), gen: 1u32 }
+                assert inbound_try_send_cmd(mut st, OutboundCmd.Close { ticket: filler_tk, abort: true })
+                fill_idx += 1u64
+            }
+            assert st.cmd_outbox.len_linear() == expected_cap
+            assert st.budget.used() == 1_024u64
+            assert !st.needs_out_wake
+            assert !shard_stop_is_set(sweep)
+
+            // A duplicate head for the live ticket must neither close nor evict the queued read.
+            inbound_handle_event(
+                mut st,
+                InboundEvent.Opened {
+                    conn,
+                    attempt_seq: 2u64,
+                    ticket: live_ticket,
+                    status: 200u16,
+                    headers: http.ClientHeaders.new(),
+                    has_body: true,
+                },
+                2u64,
+            )
+            assert st.budget.used() == 1_024u64
+            assert !st.needs_out_wake
+            assert !shard_stop_is_set(sweep)
+            assert st.metrics.snapshot().channel_full_spills == 0u64
+
+            // Inject attempt 1's stale body-bearing head while the outbox is 100% saturated:
+            // closing the stale ticket evicts attempt 2's Read and MUST reclaim its 1,024 B credit
+            // and clear read_in_flight instead of stranding the live stream.
+            inbound_handle_event(
+                mut st,
+                InboundEvent.Opened {
+                    conn,
+                    attempt_seq: 1u64,
+                    ticket: stale_ticket,
+                    status: 200u16,
+                    headers: http.ClientHeaders.new(),
+                    has_body: true,
+                },
+                3u64,
+            )
+            assert st.cmd_outbox.len_linear() == expected_cap
+            assert st.needs_out_wake
+            assert shard_stop_is_set(sweep)
+            assert st.metrics.snapshot().channel_full_spills == 1u64
+
+            let cmds = std.mem.replace<Vec<OutboundCmd>>(mut st.cmd_outbox, Vec.new_linear<OutboundCmd>())
+            let saw_live_read: bool = false
+            let saw_stale_close: bool = false
+            for cmd in move cmds {
+                match move cmd {
+                    OutboundCmd.Read { ticket, max_bytes: _ } => {
+                        if ticket == live_ticket {
+                            saw_live_read = true
+                        }
+                    }
+                    OutboundCmd.Close { ticket, abort } => {
+                        if ticket == stale_ticket && abort {
+                            saw_stale_close = true
+                        }
+                    }
+                    OutboundCmd.Open { cancelled, .. } => {
+                        std.sync.Shared.release<std.sync.Atomic<bool>>(move cancelled)
+                    }
+                    OutboundCmd.CancelAttempt { .. } => ()
+                }
+            }
+            assert !saw_live_read
+            assert saw_stale_close
+
+            assert st.budget.used() == 0u64
+            assert st.paused_on_global == 1u64
+            assert st.pump_queue.len() == 1u64 && st.pump_queue[0] == raw
+
+            let .Some(live) = st.streams.remove(raw) else {
+                assert false
+                return
+            }
+            assert live.attempt_seq == 2u64
+            assert live.ticket == .Some(live_ticket)
+            assert live.phase == InboundPhase.Streaming
+            assert !live.read_in_flight
+            assert live.lease.in_flight_credit == 0u64
+            assert live.lease.total_held() == 0u64
+            assert live.in_pump
+            assert !live.abort_downstream
+            live.lease.release_all(st.budget)
+            st.metrics.on_stream_close(true)
+        }
+    }
+    assert budget.used() == 0u64
+    assert budget.underflow_guards() == 0u64
+    assert metrics.snapshot().active_streams == 0u64
+}
+
+test "dual reactor saturated stale head reclaims evicted live read at 1-slot capacity" {
+    assert_saturated_stale_head_reclaims_live_read(.Some(1u64))
+}
+
+test "dual reactor saturated stale head reclaims evicted live read at default 4096-slot capacity" {
+    assert_saturated_stale_head_reclaims_live_read(.None)
+}
+
 test "pipe wrapper ignores stale and duplicate opens before and after cancellation" {
     let cfg = TransportConfig.local_test(1u32)
     let target = UpstreamTarget { provider_id: "p", deployment_id: "d", base_url: "http://127.0.0.1:9" }
