@@ -1,0 +1,1200 @@
+namespace gw.protocol
+
+test "Anthropic bidirectional request/response translation with multimodal, thinking signature, tools, and prompt-cache costing" {
+    let req = gw.core.CanonicalChatRequest {
+        model: "claude-sonnet-4",
+        messages: [
+            gw.core.CanonicalMessage.text(.System, "System rule 1."),
+            gw.core.CanonicalMessage.text(.Developer, "Developer rule 2."),
+            gw.core.CanonicalMessage {
+                role: .User,
+                content: [
+                    .Text { text: "Analyze image and PDF 🚀" },
+                    .ImageBase64 { media_type: "image/png", data: "iVBORw0=" },
+                    .ImageUrl { url: "https://example.invalid/diagram.jpg", detail: .High },
+                    .DocumentBase64 { media_type: "application/pdf", data: "JVBERi0=", filename: .Some("spec.pdf") },
+                ],
+            },
+            gw.core.CanonicalMessage {
+                role: .Assistant,
+                content: [
+                    .Reasoning { text: "Evaluating tool call...", signature: .Some("sig_abc123") },
+                    .ToolCall { id: "toolu_1", name: "lookup", arguments_json: "{\"k\":\"v1\"}" },
+                    .ToolCall { id: "toolu_2", name: "lookup", arguments_json: "{\"k\":\"v2\"}" },
+                ],
+            },
+            gw.core.CanonicalMessage {
+                role: .Tool,
+                content: [.ToolResult { tool_call_id: "toolu_1", content: "res1", is_error: false }],
+            },
+            gw.core.CanonicalMessage {
+                role: .Tool,
+                content: [.ToolResult { tool_call_id: "toolu_2", content: "err2", is_error: true }],
+            },
+        ],
+        tools: [
+            gw.core.ToolDefinition {
+                name: "lookup",
+                description: .Some("Lookup key"),
+                parameters_schema_json: r#"{"type":"object","properties":{"k":{"type":"string"}}}"#,
+            },
+        ],
+        tool_choice: .Some(.Function { name: "lookup" }),
+        parallel_tool_calls: .Some(false),
+        response_format: .JsonSchema {
+            name: "answer",
+            schema_json: r#"{"type":"object","properties":{"ok":{"type":"boolean"}},"additionalProperties":false}"#,
+        },
+        // Omit max_output_tokens to verify safe defaulting above thinking budget
+        max_output_tokens: .None,
+        max_reasoning_tokens: .Some(2_048u64),
+        temperature: .Some(0.3),
+        stop: ["</done>"],
+        user: .Some("user-7"),
+    }
+
+    let wire = encode_anthropic_request(req)?
+    let doc = std.json.Doc.parse(wire)?
+    let root = doc.root()
+    assert root.get("max_tokens") is .Some(mt) && mt.as_u64() == .Some(ANTHROPIC_DEFAULT_MAX_TOKENS)
+    // Consecutive tool messages must be merged into a single Anthropic user turn with 2 tool_result blocks.
+    assert root.get("messages") is .Some(ms) && ms.len() == 3u64
+    assert root.get("system") is .Some(sys) && sys.len() == 2u64
+    // GA Anthropic structured outputs MUST emit `output_config.format` (NOT deprecated top-level `output_format`)
+    assert root.get("output_format") is .None
+    assert root.get("output_config") is .Some(oc)
+        && oc.get("format") is .Some(fmt)
+        && fmt.get("type") is .Some(ft) && ft.as_str() == .Some("json_schema")
+        && fmt.get("schema") is .Some(_)
+
+    // Native Anthropic request decode preserves system, multimodal, thinking signature, parallel tools, tool_choice
+    let decoded = decode_anthropic_request(wire)?
+    assert decoded.model == "claude-sonnet-4"
+    assert decoded.max_output_tokens == .Some(ANTHROPIC_DEFAULT_MAX_TOKENS)
+    assert decoded.max_reasoning_tokens == .Some(2_048u64)
+    assert decoded.tool_choice == .Some(.Function { name: "lookup" })
+    assert decoded.parallel_tool_calls == .Some(false)
+    assert decoded.response_format is .JsonSchema { .. }
+    assert decoded.user == .Some("user-7")
+    assert decoded.messages[3].content[0] == .Reasoning { text: "Evaluating tool call...", signature: .Some("sig_abc123") }
+
+    // Audio fails explicitly with UnsupportedFeature
+    let audio_req = gw.core.CanonicalChatRequest {
+        model: "claude-sonnet-4",
+        messages: [gw.core.CanonicalMessage { role: .User, content: [.AudioBase64 { format: "wav", data: "AAAA" }] }],
+    }
+    assert (try encode_anthropic_request(audio_req)).err()
+        == .Some(gw.core.GatewayError.UnsupportedFeature { provider: "anthropic", feature: "audio" })
+
+    // Response decode with prompt caching verified against gw.core.calculate_cost!
+    let resp_json = r#"{
+        "id": "msg_01XYZ",
+        "type": "message",
+        "role": "assistant",
+        "model": "claude-sonnet-4",
+        "content": [
+            {"type": "thinking", "thinking": "Step 1", "signature": "sig_final"},
+            {"type": "text", "text": "Here is your answer."},
+            {"type": "tool_use", "id": "toolu_9", "name": "lookup", "input": {"k": "hello"}}
+        ],
+        "stop_reason": "tool_use",
+        "usage": {
+            "input_tokens": 200,
+            "cache_creation_input_tokens": 300,
+            "cache_read_input_tokens": 1500,
+            "output_tokens": 120
+        }
+    }"#
+    let resp = decode_anthropic_response(resp_json)?
+    assert resp.id == "msg_01XYZ"
+    assert resp.finish_reason == .ToolCalls
+    assert resp.message.content[0] == .Reasoning { text: "Step 1", signature: .Some("sig_final") }
+    assert resp.message.content[2] == .ToolCall { id: "toolu_9", name: "lookup", arguments_json: r#"{"k":"hello"}"# }
+    // prompt_tokens = 200 + 300 + 1500 = 2000; cached_prompt_tokens = 1500
+    assert resp.usage.prompt_tokens == 2_000u64
+    assert resp.usage.cached_prompt_tokens == 1_500u64
+    assert resp.usage.completion_tokens == 120u64
+
+    let pricing = gw.core.PricingRevision {
+        revision_id: "rev-1",
+        provider: "anthropic",
+        model: "claude-sonnet-4",
+        effective_from_ms: 0i64,
+        input_per_million: gw.core.NanoUsd.from_dollars(3)?,
+        cached_input_per_million: gw.core.NanoUsd.from_cents(30)?,
+        output_per_million: gw.core.NanoUsd.from_dollars(15)?,
+    }
+    let cost = gw.core.calculate_cost(resp.usage, pricing)?
+    // Uncached: 500 tokens * $3/M = $0.0015 (1_500_000 nanos); Cached: 1500 * $0.30/M = 450_000 nanos; Output: 120 * $15/M = 1_800_000 nanos
+    assert cost.input_cost == gw.core.NanoUsd.from_nanos(1_500_000i64)
+    assert cost.cached_input_cost == gw.core.NanoUsd.from_nanos(450_000i64)
+    assert cost.output_cost == gw.core.NanoUsd.from_nanos(1_800_000i64)
+    assert cost.total_cost == gw.core.NanoUsd.from_nanos(3_750_000i64)
+
+    // Response encode -> decode round-trip preserves exact cache accounting
+    let reencoded_resp = encode_anthropic_response(resp)?
+    let rt_resp = decode_anthropic_response(reencoded_resp)?
+    assert rt_resp.usage.prompt_tokens == 2_000u64
+    assert rt_resp.usage.cached_prompt_tokens == 1_500u64
+    assert rt_resp.usage.completion_tokens == 120u64
+}
+
+test "Anthropic constrained-tool structured output extraction mode works for non-streaming and streaming" {
+    let req = gw.core.CanonicalChatRequest {
+        model: "claude-sonnet-4",
+        messages: [gw.core.CanonicalMessage.text(.User, "Return name and score")],
+        response_format: .JsonSchema {
+            name: "scorecard",
+            schema_json: r#"{"type":"object","properties":{"name":{"type":"string"},"score":{"type":"integer"}}}"#,
+        },
+    }
+    let wire = encode_anthropic_request_with(
+        req,
+        AnthropicEncodeOptions { structured_output_mode: .ConstrainedTool },
+    )?
+    let doc = std.json.Doc.parse(wire)?
+    assert doc.root().get("tool_choice") is .Some(tc)
+        && tc.get("name") is .Some(n)
+        && n.as_str() == .Some(ANTHROPIC_STRUCTURED_TOOL_NAME)
+
+    let resp_wire = r#"{
+        "id": "msg_struct",
+        "type": "message",
+        "role": "assistant",
+        "model": "claude-sonnet-4",
+        "content": [{
+            "type": "tool_use",
+            "id": "toolu_struct",
+            "name": "__structured_output",
+            "input": {"name": "Alice", "score": 99}
+        }],
+        "stop_reason": "tool_use",
+        "usage": {"input_tokens": 10, "output_tokens": 8}
+    }"#
+    let decoded = decode_anthropic_response_with(resp_wire, true)?
+    assert decoded.finish_reason == .Stop
+    assert decoded.message.content == [.Text { text: r#"{"name":"Alice","score":99}"# }]
+
+    // Streaming constrained-tool unwrapping turns __structured_output input_json_delta into TextDelta + .Stop
+    let stream_wire = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m_st\",\"model\":\"claude-sonnet-4\",\"usage\":{\"input_tokens\":10}}}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_s\",\"name\":\"__structured_output\",\"input\":{}}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"name\\\":\\\"Alice\\\"\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\",\\\"score\\\":99}\"}}\n\nevent: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":9}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+    let sdec = AnthropicStreamDecoder.with_constrained_tool_extraction(true)
+    let sevs = sdec.feed(stream_wire)
+    let stail = sdec.finish()?
+    for e in move stail { sevs.push(move e) }
+    let txt = std.bytes.Bytes.new()
+    let saw_stop = false
+    for e in sevs {
+        match e {
+            .TextDelta { text, .. } => txt.push_str(text)
+            .ResponseDone { finish_reason, .. } => {
+                assert finish_reason == .Stop
+                saw_stop = true
+            }
+            _ => ()
+        }
+    }
+    assert txt.into_str_lossy() == r#"{"name":"Alice","score":99}"#
+    assert saw_stop
+}
+
+test "Anthropic tool_choice variants, parallel_tool_calls=false fallback, and strict output_config.format validation" {
+    assert !anthropic_capabilities().json_object
+    assert anthropic_capabilities().json_schema
+
+    let base = gw.core.CanonicalChatRequest {
+        model: "claude-sonnet-4",
+        messages: [gw.core.CanonicalMessage.text(.User, "Choose")],
+        tools: [gw.core.ToolDefinition { name: "t", parameters_schema_json: r#"{"type":"object"}"# }],
+        response_format: .JsonSchema {
+            name: "strict_out",
+            schema_json: r#"{"type":"object","properties":{"v":{"type":"string"}},"additionalProperties":false}"#,
+        },
+    }
+    let req_auto = gw.core.CanonicalChatRequest { tool_choice: .Some(.Auto), ..base.clone() }
+    let w_auto = encode_anthropic_request(req_auto)?
+    // Provider-native wire assertion: strict JsonSchema emits GA output_config.format (no output_format)
+    let doc_auto = std.json.Doc.parse(w_auto)?
+    assert doc_auto.root().get("output_format") is .None
+    assert doc_auto.root().get("output_config") is .Some(oc)
+        && oc.get("format") is .Some(fmt)
+        && fmt.get("type") is .Some(ft) && ft.as_str() == .Some("json_schema")
+        && fmt.get("schema") is .Some(sc)
+        && sc.get("additionalProperties") is .Some(ap) && ap.as_bool() == .Some(false)
+    assert decode_anthropic_request(w_auto)?.tool_choice == .Some(.Auto)
+    assert decode_anthropic_request(w_auto)?.response_format is .JsonSchema { .. }
+
+    // Unconstrained JsonObject is explicitly rejected on native Anthropic (matches json_object = false)
+    let req_json_obj = gw.core.CanonicalChatRequest { response_format: .JsonObject, ..base.clone() }
+    assert (try encode_anthropic_request(req_json_obj)).err()
+        == .Some(gw.core.GatewayError.UnsupportedFeature { provider: "anthropic", feature: "json_object" })
+    assert (try encode_upstream_request(.Anthropic, req_json_obj, .None)).err()
+        == .Some(gw.core.GatewayError.UnsupportedFeature { provider: "anthropic", feature: "json_object" })
+
+    // JsonSchema with additionalProperties: true OR omitted additionalProperties on object fails InvalidRequest
+    let req_ap_true = gw.core.CanonicalChatRequest {
+        response_format: .JsonSchema {
+            name: "bad_ap_true",
+            schema_json: r#"{"type":"object","properties":{"v":{"type":"string"}},"additionalProperties":true}"#,
+        },
+        ..base.clone()
+    }
+    assert (try encode_anthropic_request(req_ap_true)).err() is .Some(
+        gw.core.GatewayError.InvalidRequest { param: .Some("response_format.schema"), .. },
+    )
+    let req_ap_missing = gw.core.CanonicalChatRequest {
+        response_format: .JsonSchema {
+            name: "bad_ap_missing",
+            schema_json: r#"{"type":"object","properties":{"v":{"type":"string"}}}"#,
+        },
+        ..base.clone()
+    }
+    assert (try encode_anthropic_request(req_ap_missing)).err() is .Some(
+        gw.core.GatewayError.InvalidRequest { param: .Some("response_format.schema"), .. },
+    )
+
+    // parallel_tool_calls == Some(false) emits tool_choice {type: "auto", disable_parallel_tool_use: true}
+    // even when tool_choice is omitted!
+    let req_no_parallel = gw.core.CanonicalChatRequest {
+        tool_choice: .None,
+        parallel_tool_calls: .Some(false),
+        ..base.clone()
+    }
+    let w_no_parallel = encode_anthropic_request(req_no_parallel)?
+    let doc_np = std.json.Doc.parse(w_no_parallel)?
+    assert doc_np.root().get("tool_choice") is .Some(tc)
+        && tc.get("type") is .Some(tt) && tt.as_str() == .Some("auto")
+        && tc.get("disable_parallel_tool_use") is .Some(dp) && dp.as_bool() == .Some(true)
+    assert decode_anthropic_request(w_no_parallel)?.parallel_tool_calls == .Some(false)
+
+    let req_any = gw.core.CanonicalChatRequest { tool_choice: .Some(.Required), ..base.clone() }
+    let w_any = encode_anthropic_request(req_any)?
+    assert w_any.contains("\"type\":\"any\"")
+    assert decode_anthropic_request(w_any)?.tool_choice == .Some(.Required)
+
+    let req_none = gw.core.CanonicalChatRequest { tool_choice: .Some(.None), ..base }
+    let w_none = encode_anthropic_request(req_none)?
+    assert decode_anthropic_request(w_none)?.tool_choice == .Some(.None)
+}
+
+test "Anthropic SSE <-> canonical <-> OpenAI SSE and canonical -> Anthropic SSE with 1-byte UTF-8 and 6-chunk tool JSON" {
+    let sse = std.bytes.Bytes.new()
+    sse.push_str("event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_s1\",\"model\":\"claude-sonnet-4\",\"usage\":{\"input_tokens\":100,\"cache_read_input_tokens\":50,\"cache_creation_input_tokens\":25,\"output_tokens\":0}}}\n\n")
+    sse.push_str("event: ping\ndata: {\"type\":\"ping\"}\n\n")
+    sse.push_str("event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n")
+    sse.push_str("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"考慮中 \"}}\n\n")
+    sse.push_str("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig_xyz\"}}\n\n")
+    sse.push_str("event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n")
+    sse.push_str("event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n")
+    sse.push_str("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"Bonjour 🚀 日本語 café\"}}\n\n")
+    sse.push_str("event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":1}\n\n")
+    sse.push_str("event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_a\",\"name\":\"calc\",\"input\":{}}}\n\n")
+    sse.push_str("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\"}}\n\n")
+    sse.push_str("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"\\\"expr\\\":\"}}\n\n")
+    sse.push_str("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"\\\"2\"}}\n\n")
+    sse.push_str("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\" + \"}}\n\n")
+    sse.push_str("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"2\\\"\"}}\n\n")
+    sse.push_str("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"}\"}}\n\n")
+    sse.push_str("event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":2}\n\n")
+    sse.push_str("event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":42}}\n\n")
+    sse.push_str("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+
+    // Feed 1 byte at a time into AnthropicStreamDecoder (also test multi-chunk signature_delta preservation)
+    let dec = AnthropicStreamDecoder.new()
+    let raw = sse.view_of()
+    let events: Vec<gw.core.StreamEvent> = []
+    for i in 0..raw.len {
+        let evs = dec.feed(raw[i..i + 1u64])
+        for ev in move evs { events.push(move ev) }
+    }
+    let tail = dec.finish()?
+    for ev in move tail { events.push(move ev) }
+    assert dec.reasoning_signature(0u32) == .Some("sig_xyz")
+    assert dec.last_reasoning_signature() == .Some("sig_xyz")
+    let sig_deltas = dec.take_signature_deltas()
+    assert sig_deltas == [ReasoningSignatureDelta { block_index: 0u32, signature_delta: "sig_xyz" }]
+
+    // Re-encode canonical events into BOTH OpenAI SSE AND Anthropic SSE and decode both back!
+    let openai_sse = encode_downstream_sse(.OpenAiChatSse, events, 1_700_000_000u64, true)
+    let oai_dec = OpenAiStreamDecoder.new("openai")
+    let oai_events = oai_dec.feed(openai_sse)
+    let oai_tail = oai_dec.finish()?
+    for ev in move oai_tail { oai_events.push(move ev) }
+
+    let anth_sse = encode_downstream_sse(.AnthropicSse, events, 1_700_000_000u64, true)
+    let anth_dec2 = AnthropicStreamDecoder.new()
+    let anth_events2 = anth_dec2.feed(anth_sse)
+    let anth_tail2 = anth_dec2.finish()?
+    for ev in move anth_tail2 { anth_events2.push(move ev) }
+
+    // Verify full text, reasoning, fragmented args, and merged cache usage survived round-trip
+    let args = std.bytes.Bytes.new()
+    let txt = std.bytes.Bytes.new()
+    let rsn = std.bytes.Bytes.new()
+    let final_usage: Option<gw.core.TokenUsage> = .None
+    for ev in anth_events2 {
+        match ev {
+            .TextDelta { text, .. } => txt.push_str(text)
+            .ReasoningDelta { text, .. } => rsn.push_str(text)
+            .ToolCallArgsDelta { arguments_delta, .. } => args.push_str(arguments_delta)
+            .ResponseDone { finish_reason, usage } => {
+                assert finish_reason == .ToolCalls
+                final_usage = usage.clone()
+            }
+            _ => ()
+        }
+    }
+    assert txt.into_str_lossy() == "Bonjour 🚀 日本語 café"
+    assert rsn.into_str_lossy() == "考慮中 "
+    assert args.into_str_lossy() == "{\"expr\":\"2 + 2\"}"
+    assert final_usage == .Some(gw.core.TokenUsage {
+        prompt_tokens: 175u64,
+        completion_tokens: 42u64,
+        cached_prompt_tokens: 50u64,
+    })
+
+    // Truncated Anthropic stream (no message_stop) fails explicitly without panic
+    let trunc_dec = AnthropicStreamDecoder.new()
+    let _ = trunc_dec.feed("event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\",\"model\":\"claude\"}}\n\n")
+    assert (try trunc_dec.finish()).is_err()
+
+    // Error decoding preserves status and retryability
+    let err_529 = decode_anthropic_error(529u16, r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#)
+    assert err_529 == gw.core.GatewayError.UpstreamError {
+        provider: "anthropic",
+        status: 529u16,
+        message: "Overloaded",
+        retryable: true,
+    }
+    let err_400 = decode_anthropic_error(400u16, r#"{"type":"error","error":{"type":"invalid_request_error","message":"bad max_tokens"}}"#)
+    assert !err_400.is_retryable()
+    assert err_400.http_status() == 400u16
+}
+
+test "Anthropic rejects explicit max_tokens <= thinking budget_tokens instead of silently bumping" {
+    let base = gw.core.CanonicalChatRequest {
+        model: "claude-sonnet-4",
+        messages: [gw.core.CanonicalMessage.text(.User, "Solve this")],
+        max_reasoning_tokens: .Some(2_048u64),
+    }
+
+    // Explicit limit < budget fails InvalidRequest with param="max_tokens"
+    let too_low = gw.core.CanonicalChatRequest { max_output_tokens: .Some(1_024u64), ..base.clone() }
+    assert (try encode_anthropic_request(too_low)).err() is .Some(
+        gw.core.GatewayError.InvalidRequest { param: .Some("max_tokens"), .. },
+    )
+
+    // Explicit limit == budget also fails InvalidRequest with param="max_tokens"
+    let equal_limit = gw.core.CanonicalChatRequest { max_output_tokens: .Some(2_048u64), ..base.clone() }
+    assert (try encode_anthropic_request(equal_limit)).err() is .Some(
+        gw.core.GatewayError.InvalidRequest { param: .Some("max_tokens"), .. },
+    )
+
+    // Explicit limit > budget is respected verbatim
+    let valid_limit = gw.core.CanonicalChatRequest { max_output_tokens: .Some(3_000u64), ..base.clone() }
+    let wire = encode_anthropic_request(valid_limit)?
+    let doc = std.json.Doc.parse(wire)?
+    assert doc.root().get("max_tokens") is .Some(v) && v.as_u64() == .Some(3_000u64)
+}
+
+test "AnthropicSseEncoder keeps interleaved parallel tool deltas strictly inside start..stop boundaries and preserves signature_delta" {
+    let enc = AnthropicSseEncoder.new()
+    let wire = std.bytes.Bytes.new()
+    wire.push_str(enc.encode_event(.ResponseStart { id: "msg_interleaved", model: "claude-sonnet-4" }))
+    wire.push_str(enc.encode_event(.ReasoningDelta { text: "Checking both..." }))
+    wire.push_str(enc.encode_signature_delta("sig_part_1_"))
+    wire.push_str(enc.encode_signature_delta("part_2"))
+    // Interleaved parallel tool calls: tool0 start -> tool0 delta A -> tool1 start -> tool0 delta B -> tool1 delta C -> done
+    wire.push_str(enc.encode_event(.ToolCallStart { index: 0u32, id: "toolu_0", name: "get_weather" }))
+    wire.push_str(enc.encode_event(.ToolCallArgsDelta { index: 0u32, arguments_delta: "{\"city\":" }))
+    wire.push_str(enc.encode_event(.ToolCallStart { index: 1u32, id: "toolu_1", name: "get_time" }))
+    wire.push_str(enc.encode_event(.ToolCallArgsDelta { index: 0u32, arguments_delta: "\"NYC\"}" }))
+    wire.push_str(enc.encode_event(.ToolCallArgsDelta { index: 1u32, arguments_delta: "{\"tz\":\"EST\"}" }))
+    wire.push_str(enc.encode_event(.ResponseDone {
+        finish_reason: .ToolCalls,
+        usage: .Some(gw.core.TokenUsage { prompt_tokens: 50u64, completion_tokens: 20u64 }),
+    }))
+
+    // Verify strict Anthropic block lifecycle invariants directly on the raw SSE frames:
+    // at most one block open at a time, and EVERY content_block_delta belongs to the currently open block.
+    let framer = SseFramer.new()
+    let frames = framer.feed(wire.view_of())?
+    framer.finish()?
+
+    let open_block: Option<u64> = .None
+    let closed_blocks: Set<u64> = Set.new()
+    let saw_delta_count: u64 = 0u64
+    for frame in frames {
+        let doc = std.json.Doc.parse(frame.data)?
+        let ev_type = match doc.root().get("type") {
+            .Some(v) => v.as_str() ?? ""
+            .None => ""
+        }
+        if ev_type == "content_block_start" {
+            assert open_block is .None
+            let idx = match doc.root().get("index") {
+                .Some(v) => v.as_u64() ?? 999u64
+                .None => 999u64
+            }
+            assert !closed_blocks.contains(idx)
+            open_block = .Some(idx)
+        } else if ev_type == "content_block_delta" {
+            let idx = match doc.root().get("index") {
+                .Some(v) => v.as_u64() ?? 999u64
+                .None => 999u64
+            }
+            assert open_block == .Some(idx)
+            assert !closed_blocks.contains(idx)
+            saw_delta_count += 1u64
+        } else if ev_type == "content_block_stop" {
+            let idx = match doc.root().get("index") {
+                .Some(v) => v.as_u64() ?? 999u64
+                .None => 999u64
+            }
+            assert open_block == .Some(idx)
+            open_block = .None
+            closed_blocks.insert(idx)
+        } else if ev_type == "message_delta" || ev_type == "message_stop" {
+            assert open_block is .None
+        }
+    }
+    assert open_block is .None
+    assert closed_blocks.len() == 3u64
+    assert saw_delta_count == 6u64
+
+    // Decode back via AnthropicStreamDecoder and verify zero argument loss AND signature preservation!
+    let dec = AnthropicStreamDecoder.new()
+    let evs = dec.feed(wire.view_of())
+    let tail = dec.finish()?
+    for e in move tail { evs.push(move e) }
+    assert dec.reasoning_signature(0u32) == .Some("sig_part_1_part_2")
+    let args0 = std.bytes.Bytes.new()
+    let args1 = std.bytes.Bytes.new()
+    for e in evs {
+        if e is .ToolCallArgsDelta { index, arguments_delta } {
+            if index == 0u32 { args0.push_str(arguments_delta) }
+            if index == 1u32 { args1.push_str(arguments_delta) }
+        }
+    }
+    assert args0.into_str_lossy() == "{\"city\":\"NYC\"}"
+    assert args1.into_str_lossy() == "{\"tz\":\"EST\"}"
+}
+
+test "AnthropicSseEncoder preserves interleaved parallel tool arguments across intervening text and reasoning" {
+    let enc = AnthropicSseEncoder.new()
+    let wire = std.bytes.Bytes.new()
+    wire.push_str(enc.encode_event(.ResponseStart { id: "msg_interleave_text", model: "claude-sonnet-4" }))
+    // Exact counterexample: ToolCallStart(0) -> ArgsDelta(0) -> ToolCallStart(1) -> TextDelta -> ArgsDelta(0) -> ReasoningDelta -> ArgsDelta(1) -> ResponseDone
+    wire.push_str(enc.encode_event(.ToolCallStart { index: 0u32, id: "toolu_0", name: "lookup" }))
+    wire.push_str(enc.encode_event(.ToolCallArgsDelta { index: 0u32, arguments_delta: "{" }))
+    wire.push_str(enc.encode_event(.ToolCallStart { index: 1u32, id: "toolu_1", name: "check" }))
+    wire.push_str(enc.encode_event(.TextDelta { text: "Checking..." }))
+    wire.push_str(enc.encode_event(.ToolCallArgsDelta { index: 0u32, arguments_delta: "\"x\":1}" }))
+    wire.push_str(enc.encode_event(.ReasoningDelta { text: "Double-checking." }))
+    wire.push_str(enc.encode_event(.ToolCallArgsDelta { index: 1u32, arguments_delta: "{\"y\":2}" }))
+    wire.push_str(enc.encode_event(.ResponseDone {
+        finish_reason: .ToolCalls,
+        usage: .Some(gw.core.TokenUsage { prompt_tokens: 75u64, completion_tokens: 162u64, reasoning_tokens: 1_024u64 }),
+    }))
+
+    // Verify strict Anthropic SSE lifecycle AND inclusive output_tokens (162 + 1024 = 1186) in message_delta
+    let framer = SseFramer.new()
+    let frames = framer.feed(wire.view_of())?
+    framer.finish()?
+
+    let open_block: Option<u64> = .None
+    let closed_blocks: Set<u64> = Set.new()
+    let saw_inclusive_output = false
+    for frame in frames {
+        let doc = std.json.Doc.parse(frame.data)?
+        let ev_type = match doc.root().get("type") {
+            .Some(v) => v.as_str() ?? ""
+            .None => ""
+        }
+        if ev_type == "content_block_start" {
+            assert open_block is .None
+            let idx = match doc.root().get("index") {
+                .Some(v) => v.as_u64() ?? 999u64
+                .None => 999u64
+            }
+            assert !closed_blocks.contains(idx)
+            open_block = .Some(idx)
+        } else if ev_type == "content_block_delta" {
+            let idx = match doc.root().get("index") {
+                .Some(v) => v.as_u64() ?? 999u64
+                .None => 999u64
+            }
+            assert open_block == .Some(idx)
+            assert !closed_blocks.contains(idx)
+        } else if ev_type == "content_block_stop" {
+            let idx = match doc.root().get("index") {
+                .Some(v) => v.as_u64() ?? 999u64
+                .None => 999u64
+            }
+            assert open_block == .Some(idx)
+            open_block = .None
+            closed_blocks.insert(idx)
+        } else if ev_type == "message_delta" {
+            assert open_block is .None
+            if doc.root().get("usage") is .Some(u) && u.get("output_tokens") is .Some(ot) {
+                assert ot.as_u64() == .Some(1_186u64)
+                saw_inclusive_output = true
+            }
+        }
+    }
+    assert open_block is .None
+    assert closed_blocks.len() == 4u64
+    assert saw_inclusive_output
+
+    // Decode back via AnthropicStreamDecoder and assert ZERO lost tool arguments, text, or reasoning
+    let dec = AnthropicStreamDecoder.new()
+    let evs = dec.feed(wire.view_of())
+    let tail = dec.finish()?
+    for e in move tail { evs.push(move e) }
+    let txt = std.bytes.Bytes.new()
+    let rsn = std.bytes.Bytes.new()
+    let args0 = std.bytes.Bytes.new()
+    let args1 = std.bytes.Bytes.new()
+    for e in evs {
+        match e {
+            .TextDelta { text, .. } => txt.push_str(text)
+            .ReasoningDelta { text, .. } => rsn.push_str(text)
+            .ToolCallArgsDelta { index, arguments_delta } => {
+                if index == 0u32 { args0.push_str(arguments_delta) }
+                if index == 1u32 { args1.push_str(arguments_delta) }
+            }
+            _ => ()
+        }
+    }
+    assert txt.into_str_lossy() == "Checking..."
+    assert rsn.into_str_lossy() == "Double-checking."
+    assert args0.into_str_lossy() == "{\"x\":1}"
+    assert args1.into_str_lossy() == "{\"y\":2}"
+}
+
+test "Anthropic preserves signed empty thinking blocks, rejects malformed max_tokens, and writes inclusive output_tokens" {
+    // 1. Valid signed empty Anthropic thinking block round-trips intact; Gemini synthetic carriers are skipped
+    let signed_empty_req = gw.core.CanonicalChatRequest {
+        model: "claude-sonnet-4",
+        messages: [
+            gw.core.CanonicalMessage.text(.User, "Continue"),
+            gw.core.CanonicalMessage {
+                role: .Assistant,
+                content: [
+                    .Reasoning { text: "", signature: .Some("valid_signature") },
+                    .Reasoning { text: "", signature: .Some("${GEMINI_THOUGHT_SIGNATURE_PREFIX}fc:gem_only") },
+                    .Reasoning { text: "", signature: .None },
+                    .Text { text: "Done." },
+                ],
+            },
+        ],
+    }
+    let wire = encode_anthropic_request(signed_empty_req)?
+    let doc = std.json.Doc.parse(wire)?
+    let .Some(msgs) = doc.root().get("messages") else { assert false; return }
+    let .Some(asst) = msgs.at(1u64) else { assert false; return }
+    let .Some(blocks) = asst.get("content") else { assert false; return }
+    assert blocks.len() == 2u64
+    assert blocks.at(0u64) is .Some(b0)
+        && b0.get("type") is .Some(t0) && t0.as_str() == .Some("thinking")
+        && b0.get("thinking") is .Some(th0) && th0.as_str() == .Some("")
+        && b0.get("signature") is .Some(s0) && s0.as_str() == .Some("valid_signature")
+    let decoded = decode_anthropic_request(wire)?
+    assert decoded.messages[1].content == [
+        .Reasoning { text: "", signature: .Some("valid_signature") },
+        .Text { text: "Done." },
+    ]
+
+    // 2. Malformed, negative, fractional, or zero max_tokens fail InvalidRequest on decode
+    let bad_neg = r#"{"model":"claude-sonnet-4","max_tokens":-5,"messages":[{"role":"user","content":"hi"}]}"#
+    let bad_str = r#"{"model":"claude-sonnet-4","max_tokens":"100","messages":[{"role":"user","content":"hi"}]}"#
+    let bad_flt = r#"{"model":"claude-sonnet-4","max_tokens":12.5,"messages":[{"role":"user","content":"hi"}]}"#
+    let bad_zero = r#"{"model":"claude-sonnet-4","max_tokens":0,"messages":[{"role":"user","content":"hi"}]}"#
+    assert (try decode_anthropic_request(bad_neg)).err() is .Some(
+        gw.core.GatewayError.InvalidRequest { param: .Some("max_tokens"), .. },
+    )
+    assert (try decode_anthropic_request(bad_str)).err() is .Some(
+        gw.core.GatewayError.InvalidRequest { param: .Some("max_tokens"), .. },
+    )
+    assert (try decode_anthropic_request(bad_flt)).err() is .Some(
+        gw.core.GatewayError.InvalidRequest { param: .Some("max_tokens"), .. },
+    )
+    assert (try decode_anthropic_request(bad_zero)).err() is .Some(
+        gw.core.GatewayError.InvalidRequest { param: .Some("max_tokens"), .. },
+    )
+
+    // 3. Cross-provider OpenAI reasoning response (75 input / 1186 output incl 1024 reasoning) -> Anthropic
+    //    must preserve inclusive Anthropic output_tokens == 1186!
+    let openai_reasoning = r#"{
+        "id": "chatcmpl-oai-to-anth",
+        "model": "o4-mini",
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": "Answer"}, "finish_reason": "stop"}],
+        "usage": {
+            "prompt_tokens": 75,
+            "completion_tokens": 1186,
+            "total_tokens": 1261,
+            "completion_tokens_details": {"reasoning_tokens": 1024}
+        }
+    }"#
+    let canonical = decode_openai_chat_response("openai", openai_reasoning)?
+    assert canonical.usage.completion_tokens == 162u64
+    assert canonical.usage.reasoning_tokens == 1_024u64
+    let anth_wire = encode_anthropic_response(canonical)?
+    let anth_doc = std.json.Doc.parse(anth_wire)?
+    assert anth_doc.root().get("usage") is .Some(u)
+        && u.get("input_tokens") is .Some(it) && it.as_u64() == .Some(75u64)
+        && u.get("output_tokens") is .Some(ot) && ot.as_u64() == .Some(1_186u64)
+}
+
+test "Anthropic validates nested nullable object schemas, strips Gemini carriers from responses, and rejects max_tokens null" {
+    let base = gw.core.CanonicalChatRequest {
+        model: "claude-sonnet-4",
+        messages: [gw.core.CanonicalMessage.text(.User, "Return JSON")],
+    }
+
+    // 1. Nested nullable object schema type: ["object", "null"] missing additionalProperties: false fails InvalidRequest
+    let nullable_missing = gw.core.CanonicalChatRequest {
+        response_format: .JsonSchema {
+            name: "nullable_nested",
+            schema_json: r#"{"type":"object","additionalProperties":false,"properties":{"nested":{"type":["object","null"],"properties":{"v":{"type":"string"}}}}}"#,
+        },
+        ..base.clone()
+    }
+    assert (try encode_anthropic_request(nullable_missing)).err() is .Some(
+        gw.core.GatewayError.InvalidRequest { param: .Some("response_format.schema"), .. },
+    )
+
+    // Nested ["null", "object"] inside items and $defs missing additionalProperties: false also fails
+    let defs_missing = gw.core.CanonicalChatRequest {
+        response_format: .JsonSchema {
+            name: "defs_nullable",
+            schema_json: r#"{"type":"object","additionalProperties":false,"properties":{"arr":{"type":"array","items":{"type":["null","object"]}}}}"#,
+        },
+        ..base.clone()
+    }
+    assert (try encode_anthropic_request(defs_missing)).err() is .Some(
+        gw.core.GatewayError.InvalidRequest { param: .Some("response_format.schema"), .. },
+    )
+
+    // Positive: nested ["object", "null"] WITH additionalProperties: false is accepted
+    let nullable_valid = gw.core.CanonicalChatRequest {
+        response_format: .JsonSchema {
+            name: "nullable_valid",
+            schema_json: r#"{"type":"object","additionalProperties":false,"properties":{"nested":{"type":["object","null"],"additionalProperties":false,"properties":{"v":{"type":"string"}}}}}"#,
+        },
+        ..base
+    }
+    let valid_wire = encode_anthropic_request(nullable_valid)?
+    let valid_doc = std.json.Doc.parse(valid_wire)?
+    assert valid_doc.root().get("output_config") is .Some(oc)
+        && oc.get("format") is .Some(fmt)
+        && fmt.get("type") is .Some(ft) && ft.as_str() == .Some("json_schema")
+
+    // 2. Gemini ordinary text + thoughtSignature decoded and encoded as Anthropic response must NOT leak gemini_sig carrier
+    let gem_resp_wire = r#"{
+        "responseId": "gem_to_anth",
+        "modelVersion": "gemini-2.5-pro",
+        "candidates": [{
+            "content": {
+                "role": "model",
+                "parts": [
+                    {"text": "Hello from Gemini", "thoughtSignature": "sigText"}
+                ]
+            },
+            "finishReason": "STOP"
+        }],
+        "usageMetadata": {"promptTokenCount": 12, "candidatesTokenCount": 5}
+    }"#
+    let gem_canon = decode_gemini_response("gemini-2.5-pro", gem_resp_wire)?
+    let anth_from_gem = encode_anthropic_response(gem_canon)?
+    assert !anth_from_gem.contains("gemini_sig:")
+    let ag_doc = std.json.Doc.parse(anth_from_gem)?
+    let .Some(ag_content) = ag_doc.root().get("content") else { assert false; return }
+    assert ag_content.len() == 1u64
+    assert ag_content.at(0u64) is .Some(b0)
+        && b0.get("type") is .Some(t0) && t0.as_str() == .Some("text")
+        && b0.get("text") is .Some(tx0) && tx0.as_str() == .Some("Hello from Gemini")
+
+    // Genuine signed empty Anthropic thinking block IS preserved on encode_anthropic_response
+    let genuine_empty_resp = gw.core.CanonicalChatResponse {
+        id: "msg_signed_empty",
+        model: "claude-sonnet-4",
+        message: gw.core.CanonicalMessage {
+            role: .Assistant,
+            content: [
+                .Reasoning { text: "", signature: .Some("valid_signature") },
+                .Text { text: "Verified." },
+            ],
+        },
+        finish_reason: .Stop,
+        usage: gw.core.TokenUsage { prompt_tokens: 10u64, completion_tokens: 4u64 },
+    }
+    let genuine_wire = encode_anthropic_response(genuine_empty_resp)?
+    let g_doc = std.json.Doc.parse(genuine_wire)?
+    let .Some(g_content) = g_doc.root().get("content") else { assert false; return }
+    assert g_content.len() == 2u64
+    assert g_content.at(0u64) is .Some(gb0)
+        && gb0.get("type") is .Some(gt0) && gt0.as_str() == .Some("thinking")
+        && gb0.get("thinking") is .Some(gth0) && gth0.as_str() == .Some("")
+        && gb0.get("signature") is .Some(gs0) && gs0.as_str() == .Some("valid_signature")
+
+    // 3. Explicit max_tokens: null fails InvalidRequest; omitted max_tokens decodes to None
+    let explicit_null = r#"{"model":"claude-sonnet-4","max_tokens":null,"messages":[{"role":"user","content":"hi"}]}"#
+    assert (try decode_anthropic_request(explicit_null)).err() is .Some(
+        gw.core.GatewayError.InvalidRequest { param: .Some("max_tokens"), .. },
+    )
+    let omitted = r#"{"model":"claude-sonnet-4","messages":[{"role":"user","content":"hi"}]}"#
+    assert decode_anthropic_request(omitted)?.max_output_tokens is .None
+}
+
+test "Anthropic streaming preserves empty tool inputs ({}) in direct decode and Anthropic -> Responses SSE translation" {
+    let zero_arg_sse = std.bytes.Bytes.new()
+    zero_arg_sse.push_str("event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_zero_arg\",\"model\":\"claude-sonnet-4\",\"usage\":{\"input_tokens\":12}}}\n\n")
+    zero_arg_sse.push_str("event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_ping\",\"name\":\"ping\",\"input\":{}}}\n\n")
+    zero_arg_sse.push_str("event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n")
+    zero_arg_sse.push_str("event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":5}}\n\n")
+    zero_arg_sse.push_str("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+
+    // 1. Direct AnthropicStreamDecoder emits ToolCallArgsDelta with "{}" on content_block_stop
+    let dec = AnthropicStreamDecoder.new()
+    let evs = dec.feed(zero_arg_sse.view_of())
+    let tail = dec.finish()?
+    for e in move tail { evs.push(move e) }
+    let args_buf = std.bytes.Bytes.new()
+    for e in evs {
+        if e is .ToolCallArgsDelta { arguments_delta, .. } {
+            args_buf.push_str(arguments_delta)
+        }
+    }
+    assert args_buf.into_str_lossy() == "{}"
+
+    // 2. Unified Anthropic SSE -> OpenAI Responses SSE emits arguments == "{}" (not "")
+    let pdec = ProviderStreamDecoder.new(.Anthropic, "claude-sonnet-4", .None)?
+    let renc = DownstreamSseEncoder.new(.OpenAiResponsesSse, 1_700_000_800u64, true)
+    let resp_sse = "${translate_stream_chunk(mut pdec, mut renc, zero_arg_sse.view_of())?}${finish_stream_translation(mut pdec, mut renc)?}"
+    let fr = SseFramer.new()
+    let frames = fr.feed(resp_sse)?
+    fr.finish()?
+    let saw_args_done = false
+    let saw_completed_args = false
+    for frame in frames {
+        let d = std.json.Doc.parse(frame.data)?
+        let t = match d.root().get("type") { .Some(v) => v.as_str() ?? "", .None => "" }
+        if t == "response.function_call_arguments.done" {
+            assert d.root().get("arguments") is .Some(a) && a.as_str() == .Some("{}")
+            saw_args_done = true
+        } else if t == "response.completed" {
+            if d.root().get("response") is .Some(r)
+                && r.get("output") is .Some(o)
+                && o.at(0u64) is .Some(fc)
+                && fc.get("arguments") is .Some(a)
+            {
+                assert a.as_str() == .Some("{}")
+                saw_completed_args = true
+            }
+        }
+    }
+    assert saw_args_done
+    assert saw_completed_args
+
+    // 3. Constrained structured output tool with empty input: {} emits TextDelta "{}"
+    let struct_empty = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m_se\",\"model\":\"claude-sonnet-4\",\"usage\":{\"input_tokens\":5}}}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_se\",\"name\":\"__structured_output\",\"input\":{}}}\n\nevent: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":2}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+    let sdec = AnthropicStreamDecoder.with_constrained_tool_extraction(true)
+    let sevs = sdec.feed(struct_empty)
+    let stail = sdec.finish()?
+    for e in move stail { sevs.push(move e) }
+    let stxt = std.bytes.Bytes.new()
+    for e in sevs {
+        if e is .TextDelta { text, .. } {
+            stxt.push_str(text)
+        }
+    }
+    assert stxt.into_str_lossy() == "{}"
+}
+
+test "Anthropic stream decoder and SSE encoder latch terminal state across errors and completions" {
+    // 1. AnthropicStreamDecoder latches on error event and silences trailing text_delta + message_stop
+    let dec = AnthropicStreamDecoder.new()
+    let err_then_ok = "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"busy\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ghost\"}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+    let evs = dec.feed(err_then_ok)
+    assert evs.len() == 1u64
+    assert evs[0] is .ErrorEvent { error: gw.core.GatewayError.UpstreamError { provider: "anthropic", message: "busy", .. } }
+    assert dec.feed("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"later\"}}\n\n").is_empty()
+    assert dec.finish()?.is_empty()
+
+    // 2. AnthropicStreamDecoder latches on message_stop and silences trailing frames
+    let dec2 = AnthropicStreamDecoder.new()
+    let ok_then_ghost = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m_latch\",\"model\":\"claude-sonnet-4\",\"usage\":{\"input_tokens\":5}}}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\nevent: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ghost\"}}\n\n"
+    let evs2 = dec2.feed(ok_then_ghost)
+    let txt = std.bytes.Bytes.new()
+    let done_cnt = 0u64
+    for e in evs2 {
+        match e {
+            .TextDelta { text, .. } => txt.push_str(text)
+            .ResponseDone { finish_reason: .Stop, .. } => done_cnt += 1u64
+            _ => ()
+        }
+    }
+    assert txt.into_str_lossy() == "ok"
+    assert done_cnt == 1u64
+    assert dec2.finish()?.is_empty()
+
+    // 3. AnthropicSseEncoder latches on ErrorEvent, ResponseDone(.Error), and ResponseDone(.Stop)
+    let enc_err = AnthropicSseEncoder.new()
+    assert !enc_err.encode_event(.ErrorEvent {
+        error: gw.core.GatewayError.UpstreamError {
+            provider: "anthropic",
+            status: 503u16,
+            message: "busy",
+            retryable: true,
+        },
+    }).is_empty()
+    assert enc_err.encode_event(.TextDelta { text: "ghost" }).is_empty()
+    assert enc_err.encode_signature_delta_for_block(.Some(0u32), "sig").is_empty()
+    assert enc_err.close_thinking_block(.Some(0u32)).is_empty()
+    assert enc_err.encode_event(.ResponseDone { finish_reason: .Stop, usage: .None }).is_empty()
+
+    let enc_done = AnthropicSseEncoder.new()
+    assert !enc_done.encode_event(.ResponseDone { finish_reason: .Error, usage: .None }).is_empty()
+    assert enc_done.encode_event(.TextDelta { text: "ghost" }).is_empty()
+    assert enc_done.encode_event(.ResponseDone { finish_reason: .Stop, usage: .None }).is_empty()
+}
+
+test "Anthropic stream checks top-level non-null error before event-type dispatch including message_stop" {
+    // 1. message_stop containing top-level non-null "error" translates to error, ZERO stop/[DONE]
+    let stop_with_err = "event: message_stop\ndata: {\"type\":\"message_stop\",\"error\":{\"type\":\"overloaded_error\",\"code\":\"capacity_exceeded\",\"message\":\"busy\",\"status\":503}}\n\n"
+    let dec = AnthropicStreamDecoder.new()
+    let evs = dec.feed(stop_with_err)
+    assert evs.len() == 1u64
+    if evs[0] is .ErrorEvent { error: gw.core.GatewayError.UpstreamError { provider, status, message, retryable } } {
+        assert provider == "anthropic"
+        assert status == 503u16
+        assert retryable
+        assert message.contains("capacity_exceeded") && message.contains("busy")
+    } else {
+        assert false
+    }
+    assert dec.feed("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n").is_empty()
+    assert dec.finish()?.is_empty()
+
+    // Unified Anthropic -> OpenAI Chat SSE: emits error envelope, ZERO finish_reason:"stop", ZERO [DONE]
+    let pdec = ProviderStreamDecoder.new(.Anthropic, "claude-sonnet-4", .None)?
+    let penc = DownstreamSseEncoder.new(.OpenAiChatSse, 1_700_000_000u64, true)
+    let chat_out = "${translate_stream_chunk(mut pdec, mut penc, stop_with_err)?}${finish_stream_translation(mut pdec, mut penc)?}"
+    assert chat_out.contains("\"error\"")
+    assert chat_out.contains("capacity_exceeded")
+    assert chat_out.contains("busy")
+    assert !chat_out.contains("\"finish_reason\":\"stop\"")
+    assert !chat_out.contains("[DONE]")
+
+    // 2. Mid-stream content_block_delta carrying top-level non-null "error" also short-circuits before text emission
+    let mid_stream = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m_e\",\"model\":\"claude-sonnet-4\",\"usage\":{\"input_tokens\":5}}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ghost\"},\"error\":{\"type\":\"api_error\",\"message\":\"backend crash\"}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+    let pdec2 = ProviderStreamDecoder.new(.Anthropic, "claude-sonnet-4", .None)?
+    let penc2 = DownstreamSseEncoder.new(.OpenAiChatSse, 1_700_000_000u64, true)
+    let chat_out2 = "${translate_stream_chunk(mut pdec2, mut penc2, mid_stream)?}${finish_stream_translation(mut pdec2, mut penc2)?}"
+    assert chat_out2.contains("\"error\"")
+    assert chat_out2.contains("backend crash")
+    assert !chat_out2.contains("ghost")
+    assert !chat_out2.contains("\"finish_reason\":\"stop\"")
+    assert !chat_out2.contains("[DONE]")
+}
+
+test "Anthropic stream preserves same-frame UsageUpdate before terminal error" {
+    let err_with_usage = "event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"input_tokens\":100,\"output_tokens\":50},\"error\":{\"type\":\"overloaded_error\",\"message\":\"busy\",\"status\":503}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+    let dec = AnthropicStreamDecoder.new()
+    let evs = dec.feed(err_with_usage)
+    assert evs.len() == 2u64
+    if evs[0] is .UsageUpdate { usage } {
+        assert usage.prompt_tokens == 100u64
+        assert usage.completion_tokens == 50u64
+        assert usage.total_tokens()? == 150u64
+    } else {
+        assert false
+    }
+    assert evs[1] is .ErrorEvent { error: gw.core.GatewayError.UpstreamError { provider: "anthropic", status: 503u16, message: "busy", retryable: true } }
+    assert dec.finish()?.is_empty()
+
+    // Unified translation retains 150 total tokens on downstream Anthropic/Chat/Responses encoders without success stop
+    for fmt in [DownstreamStreamFormat.AnthropicSse, .OpenAiChatSse, .OpenAiResponsesSse] {
+        let pdec = ProviderStreamDecoder.new(.Anthropic, "claude-sonnet-4", .None)?
+        let penc = DownstreamSseEncoder.new(fmt, 1_700_000_000u64, true)
+        let out = "${translate_stream_chunk(mut pdec, mut penc, err_with_usage)?}${finish_stream_translation(mut pdec, mut penc)?}"
+        assert penc.last_usage() is .Some(u) && u.total_tokens()? == 150u64
+        assert out.contains("busy")
+        assert !out.contains("message_stop")
+        assert !out.contains("\"finish_reason\":\"stop\"")
+        assert !out.contains("[DONE]")
+        assert !out.contains("response.completed")
+    }
+}
+
+test "Anthropic stream preserves accumulated usage across empty usage objects, keeps explicit zero counters, and is chunking-invariant over malformed trailing SSE bytes" {
+    // 1. 100 input + 50 output followed by error frame with empty usage:{} keeps last_usage == 150
+    let empty_u = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m_eu\",\"model\":\"claude-sonnet-4\",\"usage\":{\"input_tokens\":100}}}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{},\"usage\":{\"output_tokens\":50}}\n\nevent: error\ndata: {\"type\":\"error\",\"usage\":{},\"error\":{\"type\":\"overloaded_error\",\"message\":\"busy\"}}\n\n"
+    let pa = ProviderStreamDecoder.new(.Anthropic, "claude-sonnet-4", .None)?
+    let ea = DownstreamSseEncoder.new(.AnthropicSse, 1_700_000_000u64, true)
+    let _ = translate_stream_chunk(mut pa, mut ea, empty_u)?
+    let _ = finish_stream_translation(mut pa, mut ea)?
+    assert ea.last_usage() is .Some(u) && u.prompt_tokens == 100u64 && u.completion_tokens == 50u64 && u.total_tokens()? == 150u64
+
+    // Explicit 0/0 usage still emits UsageUpdate(0, 0)
+    let az = AnthropicStreamDecoder.new()
+    let azevs = az.feed("event: error\ndata: {\"type\":\"error\",\"usage\":{\"input_tokens\":0,\"output_tokens\":0},\"error\":{\"type\":\"api_error\",\"message\":\"boom\"}}\n\n")
+    assert azevs.len() == 2u64
+    assert azevs[0] is .UsageUpdate { usage: gw.core.TokenUsage { prompt_tokens: 0u64, completion_tokens: 0u64, .. } }
+    assert azevs[1] is .ErrorEvent { .. }
+
+    // 2. Chunking invariance when invalid trailing UTF-8 follows terminal error frame in same chunk
+    let valid_err = "event: error\ndata: {\"type\":\"error\",\"usage\":{\"input_tokens\":100,\"output_tokens\":50},\"error\":{\"type\":\"overloaded_error\",\"message\":\"busy\"}}\n\n"
+    let bad_tail = std.bytes.Bytes.new()
+    bad_tail.push_str("data: ")
+    bad_tail.push_byte(0xFFu8)
+    bad_tail.push_str("\n\n")
+    let combined = std.bytes.Bytes.new()
+    combined.push_str(valid_err)
+    combined.push_bytes(bad_tail.view_of())
+
+    let a1 = AnthropicStreamDecoder.new()
+    let ev1 = a1.feed(combined.view_of())
+    assert a1.finish()?.is_empty()
+
+    let a2 = AnthropicStreamDecoder.new()
+    let ev2 = a2.feed(valid_err)
+    assert a2.feed(bad_tail.view_of()).is_empty()
+    assert a2.finish()?.is_empty()
+    assert ev1 == ev2
+    assert ev1.len() == 2u64
+}
+
+test "Anthropic message_start usage is emitted and retained before immediate terminal failure with empty usage" {
+    let start_then_err = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m_start_u\",\"model\":\"claude-sonnet-4\",\"usage\":{\"input_tokens\":149,\"output_tokens\":1}}}\n\nevent: error\ndata: {\"type\":\"error\",\"usage\":{},\"error\":{\"type\":\"overloaded_error\",\"message\":\"busy\"}}\n\n"
+    for fmt in [DownstreamStreamFormat.OpenAiResponsesSse, .OpenAiChatSse, .AnthropicSse] {
+        let pdec = ProviderStreamDecoder.new(.Anthropic, "claude-sonnet-4", .None)?
+        let penc = DownstreamSseEncoder.new(fmt, 1_700_000_000u64, true)
+        let out = "${translate_stream_chunk(mut pdec, mut penc, start_then_err)?}${finish_stream_translation(mut pdec, mut penc)?}"
+        assert penc.last_usage() is .Some(u)
+            && u.prompt_tokens == 149u64
+            && u.completion_tokens == 1u64
+            && u.total_tokens()? == 150u64
+        assert out.contains("busy")
+        assert !out.contains("message_stop")
+        assert !out.contains("response.completed")
+        assert !out.contains("[DONE]")
+    }
+}
+
+test "Anthropic thinking and output updates never double count at any split" {
+    let updates: Vec<(str, str)> = [
+        (r#"{"input_tokens":100,"output_tokens":30,"thinking_tokens":20}"#, r#"{"output_tokens":50}"#),
+        (r#"{"input_tokens":100,"output_tokens":50}"#, r#"{"thinking_tokens":20}"#),
+        (r#"{"thinking_tokens":20,"cache_creation_input_tokens":10,"cache_read_input_tokens":0}"#, r#"{"input_tokens":90,"output_tokens":50}"#),
+    ]
+    let formats: Vec<DownstreamStreamFormat> = [.OpenAiChatSse, .OpenAiResponsesSse, .AnthropicSse]
+    for (start, delta) in updates {
+        let wire = std.bytes.of_str("data: {\"type\":\"message_start\",\"message\":{\"usage\":$start}}\n\ndata: {\"type\":\"message_delta\",\"usage\":$delta}\n\ndata: {\"type\":\"message_stop\"}\n\ndata: {bad}\n\n")
+        let raw = wire.view_of()
+        for split in 0..(raw.len + 1u64) {
+            let dec = ProviderStreamDecoder.new(.Anthropic, "model", .None)?
+            let events = dec.feed(raw[0..split])?
+            let tail = dec.feed(raw[split..raw.len])?
+            for event in move tail { events.push(move event) }
+            let expected = gw.core.TokenUsage {
+                prompt_tokens: 100u64, completion_tokens: 30u64, reasoning_tokens: 20u64,
+            }
+            assert events[events.len() - 1u64] is .ResponseDone { usage, .. } && usage == .Some(expected.clone())
+            for format in formats {
+                let enc = DownstreamSseEncoder.new(format, 0u64, true)
+                let output = std.bytes.Bytes.new()
+                for event in events { output.push_str(enc.encode_event(event)) }
+                assert enc.last_usage() == .Some(expected.clone())
+                let text = output.into_str_lossy()
+                if format is .AnthropicSse {
+                    assert text.contains("\"output_tokens\":50")
+                } else {
+                    assert text.contains("\"total_tokens\":150")
+                }
+            }
+        }
+    }
+}
+
+test "Anthropic cache-read-only update preserves base input and cache creation" {
+    let wire = std.bytes.of_str("data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":70,\"cache_creation_input_tokens\":10,\"output_tokens\":50}}}\n\ndata: {\"type\":\"message_delta\",\"usage\":{\"cache_read_input_tokens\":20}}\n\ndata: {\"type\":\"message_stop\"}\n\n")
+    let raw = wire.view_of()
+    for split in 0..(raw.len + 1u64) {
+        let dec = AnthropicStreamDecoder.new()
+        let events = dec.feed(raw[0..split])
+        let tail = dec.feed(raw[split..raw.len])
+        for event in move tail { events.push(move event) }
+        assert events[events.len() - 1u64] is .ResponseDone { usage, .. } && usage == .Some(gw.core.TokenUsage {
+            prompt_tokens: 100u64, cached_prompt_tokens: 20u64, completion_tokens: 50u64,
+        })
+    }
+}
+
+test "Anthropic maps model_context_window_exceeded to Length and never maps pause_turn or unknown stop_reason to Stop" {
+    // Non-streaming
+    let ctx_resp = decode_anthropic_response(
+        r#"{"id":"m1","type":"message","role":"assistant","model":"claude-sonnet-4","content":[{"type":"text","text":"partial"}],"stop_reason":"model_context_window_exceeded","usage":{"input_tokens":10,"output_tokens":5}}"#,
+    )?
+    assert ctx_resp.finish_reason == .Length
+
+    let pause_resp = decode_anthropic_response(
+        r#"{"id":"m2","type":"message","role":"assistant","model":"claude-sonnet-4","content":[{"type":"text","text":"pausing"}],"stop_reason":"pause_turn","usage":{"input_tokens":10,"output_tokens":5}}"#,
+    )?
+    assert pause_resp.finish_reason == .Error
+
+    let unk_resp = decode_anthropic_response(
+        r#"{"id":"m3","type":"message","role":"assistant","model":"claude-sonnet-4","content":[{"type":"text","text":"x"}],"stop_reason":"unknown_future_stop","usage":{"input_tokens":10,"output_tokens":5}}"#,
+    )?
+    assert unk_resp.finish_reason == .Error
+
+    // Streaming
+    for (wire_reason, expected) in [
+        ("model_context_window_exceeded", gw.core.FinishReason.Length),
+        ("pause_turn", gw.core.FinishReason.Error),
+        ("unknown_future_stop", gw.core.FinishReason.Error),
+    ] {
+        let sse = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"ms\",\"model\":\"claude-sonnet-4\",\"usage\":{\"input_tokens\":5}}}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"$wire_reason\"},\"usage\":{\"output_tokens\":3}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+        let dec = AnthropicStreamDecoder.new()
+        let evs = dec.feed(sse)
+        assert dec.finish()?.is_empty()
+        assert evs[evs.len() - 1u64] is .ResponseDone { finish_reason, .. } && finish_reason == expected
+    }
+}
+
+test "Anthropic fails closed with UnsupportedFeature on unsupported document sources, non-text tool_result blocks, and server tools" {
+    // 1. Document with url, text, content, or file source fails closed with UnsupportedFeature
+    let doc_url = r#"{"model":"claude-sonnet-4","max_tokens":64,"messages":[{"role":"user","content":[{"type":"document","source":{"type":"url","url":"https://example.invalid/spec.pdf"}}]}]}"#
+    assert (try decode_anthropic_request(doc_url)).err() is .Some(
+        gw.core.GatewayError.UnsupportedFeature { provider: "anthropic", .. },
+    )
+    let doc_text = r#"{"model":"claude-sonnet-4","max_tokens":64,"messages":[{"role":"user","content":[{"type":"document","source":{"type":"text","media_type":"text/plain","data":"plain text body"}}]}]}"#
+    assert (try decode_anthropic_request(doc_text)).err() is .Some(
+        gw.core.GatewayError.UnsupportedFeature { provider: "anthropic", .. },
+    )
+    let doc_file = r#"{"model":"claude-sonnet-4","max_tokens":64,"messages":[{"role":"user","content":[{"type":"document","source":{"type":"file","file_id":"file_123"}}]}]}"#
+    assert (try decode_anthropic_request(doc_file)).err() is .Some(
+        gw.core.GatewayError.UnsupportedFeature { provider: "anthropic", .. },
+    )
+    // Valid base64 document still succeeds
+    let doc_b64 = r#"{"model":"claude-sonnet-4","max_tokens":64,"messages":[{"role":"user","content":[{"type":"document","title":"spec.pdf","source":{"type":"base64","media_type":"application/pdf","data":"JVBERi0="}}]}]}"#
+    let ok_doc = decode_anthropic_request(doc_b64)?
+    assert ok_doc.messages[0].content[0] == .DocumentBase64 {
+        media_type: "application/pdf",
+        data: "JVBERi0=",
+        filename: .Some("spec.pdf"),
+    }
+
+    // 2. tool_result content arrays with images or non-text blocks fail closed with UnsupportedFeature
+    let tr_img = r#"{"model":"claude-sonnet-4","max_tokens":64,"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":[{"type":"text","text":"screenshot:"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"iVBOR"}}]}]}]}"#
+    assert (try decode_anthropic_request(tr_img)).err() is .Some(
+        gw.core.GatewayError.UnsupportedFeature { provider: "anthropic", .. },
+    )
+    let tr_doc = r#"{"model":"claude-sonnet-4","max_tokens":64,"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":[{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"JVBERi0="}}]}]}]}"#
+    assert (try decode_anthropic_request(tr_doc)).err() is .Some(
+        gw.core.GatewayError.UnsupportedFeature { provider: "anthropic", .. },
+    )
+    // Text-only tool_result content array still succeeds
+    let tr_text = r#"{"model":"claude-sonnet-4","max_tokens":64,"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":[{"type":"text","text":"hello "},{"type":"text","text":"world"}]}]}]}"#
+    let ok_tr = decode_anthropic_request(tr_text)?
+    assert ok_tr.messages[0].content[0] == .ToolResult {
+        tool_call_id: "toolu_1",
+        content: "hello world",
+        is_error: false,
+    }
+
+    // 3. Server tools fail closed with UnsupportedFeature instead of becoming fake client functions
+    let srv_search = r#"{"model":"claude-sonnet-4","max_tokens":64,"tools":[{"type":"web_search_20250305","name":"web_search","max_uses":5}],"messages":[{"role":"user","content":"search"}]}"#
+    assert (try decode_anthropic_request(srv_search)).err() is .Some(
+        gw.core.GatewayError.UnsupportedFeature { provider: "anthropic", .. },
+    )
+    let srv_bash = r#"{"model":"claude-sonnet-4","max_tokens":64,"tools":[{"type":"bash_20250124","name":"bash"}],"messages":[{"role":"user","content":"run"}]}"#
+    assert (try decode_anthropic_request(srv_bash)).err() is .Some(
+        gw.core.GatewayError.UnsupportedFeature { provider: "anthropic", .. },
+    )
+    // Custom tools with explicit type: "custom" still succeed
+    let custom_tool = r#"{"model":"claude-sonnet-4","max_tokens":64,"tools":[{"type":"custom","name":"calc","input_schema":{"type":"object","properties":{"x":{"type":"number"}}}}],"messages":[{"role":"user","content":"calc"}]}"#
+    let ok_custom = decode_anthropic_request(custom_tool)?
+    assert ok_custom.tools.len() == 1u64 && ok_custom.tools[0].name == "calc"
+}
+
+test "Truncated upstream tool arguments fail Anthropic and Gemini response encoding with 502 UpstreamError instead of 400 InvalidRequest" {
+    let openai_trunc = r#"{
+        "id": "chatcmpl-trunc",
+        "model": "gpt-4o",
+        "choices": [{
+            "index": 0,
+            "message": {
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [{
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {"name": "lookup", "arguments": "{\"city\":\"Par"}
+                }]
+            },
+            "finish_reason": "length"
+        }],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 5}
+    }"#
+    let canonical = decode_openai_chat_response("openai", openai_trunc)?
+    let anth_err = (try encode_downstream_response(.AnthropicMessages, canonical, 1_700_000_000u64)).err()
+    assert anth_err is .Some(gw.core.GatewayError.UpstreamError { status: 502u16, .. })
+    if anth_err is .Some(e) {
+        assert e.http_status() == 502u16
+    }
+
+    let gem_err = (try encode_gemini_response(canonical)).err()
+    assert gem_err is .Some(gw.core.GatewayError.UpstreamError { status: 502u16, .. })
+
+    // Client-supplied malformed tool_use arguments in a request still blame the client (400 InvalidRequest)
+    let bad_client_req = gw.core.CanonicalChatRequest {
+        model: "claude-sonnet-4",
+        messages: [
+            gw.core.CanonicalMessage.text(.User, "hi"),
+            gw.core.CanonicalMessage {
+                role: .Assistant,
+                content: [.ToolCall { id: "t1", name: "lookup", arguments_json: "{\"broken" }],
+            },
+        ],
+    }
+    assert (try encode_anthropic_request(bad_client_req)).err() is .Some(gw.core.GatewayError.InvalidRequest { .. })
+}
+
+test "Anthropic decodes tool type null as custom tool and preserves late usage after error event" {
+    // 1. Tool with explicit "type": null behaves identically to omitted "type" (custom client tool)
+    let tool_null_type = r#"{"model":"claude-sonnet-4","max_tokens":64,"tools":[{"type":null,"name":"get_weather","description":"Weather","input_schema":{"type":"object","properties":{"city":{"type":"string"}}}}],"messages":[{"role":"user","content":"weather"}]}"#
+    let req = decode_anthropic_request(tool_null_type)?
+    assert req.tools.len() == 1u64
+    assert req.tools[0].name == "get_weather"
+    assert req.tools[0].description == .Some("Weather")
+
+    // Tool with "type": null still requires input_schema
+    let tool_null_no_schema = r#"{"model":"claude-sonnet-4","max_tokens":64,"tools":[{"type":null,"name":"broken"}],"messages":[{"role":"user","content":"hi"}]}"#
+    assert (try decode_anthropic_request(tool_null_no_schema)).err() is .Some(
+        gw.core.GatewayError.InvalidRequest { param: .Some("tools"), .. },
+    )
+
+    // Unknown non-null server tool type still fails closed with UnsupportedFeature
+    let srv_tool = r#"{"model":"claude-sonnet-4","max_tokens":64,"tools":[{"type":"web_search_20250305","name":"web_search"}],"messages":[{"role":"user","content":"search"}]}"#
+    assert (try decode_anthropic_request(srv_tool)).err() is .Some(
+        gw.core.GatewayError.UnsupportedFeature { provider: "anthropic", feature: "tool_type_web_search_20250305" },
+    )
+
+    // 2. Late usage-only message_delta after Anthropic error event is accumulated into last_usage()
+    let wire = std.bytes.of_str("event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"busy\"}}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{},\"usage\":{\"input_tokens\":9,\"output_tokens\":4}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+    let raw = wire.view_of()
+    let expected = gw.core.TokenUsage { prompt_tokens: 9u64, completion_tokens: 4u64 }
+    for split in [0u64, raw.len / 2u64, raw.len] {
+        let pdec = ProviderStreamDecoder.new(.Anthropic, "claude-sonnet-4", .None)?
+        let penc = DownstreamSseEncoder.new(.AnthropicSse, 1_700_000_000u64, true)
+        let o1 = translate_stream_chunk(mut pdec, mut penc, raw[0..split])?
+        let o2 = translate_stream_chunk(mut pdec, mut penc, raw[split..raw.len])?
+        let o3 = finish_stream_translation(mut pdec, mut penc)?
+        let out = "$o1$o2$o3"
+        assert out.contains("busy")
+        assert !out.contains("message_stop")
+        assert pdec.last_usage() == .Some(expected.clone())
+        assert penc.last_usage() == .Some(expected.clone())
+    }
+}

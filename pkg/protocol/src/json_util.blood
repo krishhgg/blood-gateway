@@ -1,0 +1,786 @@
+namespace gw.protocol
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn trim_ascii_bytes(bytes: [u8]) -> [u8] {
+    let start: u64 = 0u64
+    let end: u64 = bytes.len
+    while start < end && is_ascii_ws(bytes[start]) {
+        start += 1u64
+    }
+    while end > start && is_ascii_ws(bytes[end - 1u64]) {
+        end -= 1u64
+    }
+    bytes[start..end]
+}
+
+priv fn bytes_eq_str(bytes: [u8], want: str) -> bool {
+    let wlen = want.len()
+    if bytes.len != wlen {
+        return false
+    }
+    for i in 0..wlen {
+        if bytes[i] != want.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.into_str() catch {
+        std.Malformed { .. } => s.clone()
+    }
+}
+
+priv fn validate_complete_json_bytes(bytes: [u8]) fails { std.json.Bad } {
+    let at: u64 = std.json.skip_ws(bytes, 0u64)
+    if at >= bytes.len {
+        // Trigger a standard Bad error via Value.parse_bytes on empty input.
+        let _ = std.json.Value.parse_bytes(bytes)?
+        return
+    }
+    std.json.skip_value(bytes, mut at)?
+    let trailing = std.json.skip_ws(bytes, at)
+    if trailing != bytes.len {
+        // Re-parse to get exact trailing-token std.json.Bad diagnostic.
+        let _ = std.json.Value.parse_bytes(bytes)?
+    }
+}
+
+priv fn validate_json_str(raw: str, param: str) fails { gw.core.GatewayError } {
+    validate_complete_json_bytes(raw) catch {
+        std.json.Bad { .. } => fail gw.core.GatewayError.InvalidRequest {
+            message: "invalid JSON value for '$param'",
+            param: .Some(param.clone()),
+        }
+    }
+}
+
+priv fn parse_request_doc(body: [u8]) -> std.json.Doc fails { gw.core.GatewayError } {
+    std.json.Doc.parse_bytes(body) catch {
+        bad => fail gw.core.GatewayError.InvalidRequest {
+            message: "malformed JSON request body: ${bad.format()}",
+            param: .None,
+        }
+    }
+}
+
+priv fn parse_upstream_doc(provider: str, body: [u8]) -> std.json.Doc fails { gw.core.GatewayError } {
+    std.json.Doc.parse_bytes(body) catch {
+        bad => fail new_upstream_error(
+            provider,
+            502u16,
+            .None,
+            "malformed JSON response from '$provider': ${bad.format()}",
+            false,
+        )
+    }
+}
+
+priv fn parse_upstream_value(provider: str, body: [u8]) -> std.json.Value fails { gw.core.GatewayError } {
+    std.json.Value.parse_bytes(body) catch {
+        bad => fail new_upstream_error(
+            provider,
+            502u16,
+            .None,
+            "malformed JSON response from '$provider': ${bad.format()}",
+            false,
+        )
+    }
+}
+
+// A total output cap or qualitative reasoning effort cannot enforce a separate positive token budget.
+// Budget 0 means thinking disabled (consistent with gw.core.ProviderCapabilities.validate_chat_request).
+priv fn reject_reasoning_budget(provider: str, req: gw.core.CanonicalChatRequest) fails { gw.core.GatewayError } {
+    if req.max_reasoning_tokens is .Some(budget) && budget > 0u64 {
+        fail gw.core.GatewayError.UnsupportedFeature {
+            provider: provider.clone(),
+            feature: "max_reasoning_tokens",
+        }
+    }
+}
+
+priv fn doc_node_as_u64(v: std.json.DocNode) -> Option<u64> {
+    if !v.is_number() {
+        return .None
+    }
+    parse_json_number_u64(v.raw_bytes())
+}
+
+priv fn parse_opt_u64_field(
+    obj: std.json.DocNode,
+    key: str,
+    param: str,
+) -> Option<u64> fails { gw.core.GatewayError } {
+    let .Some(v) = obj.get(key) else { return .None }
+    if v.is_null() {
+        return .None
+    }
+    match doc_node_as_u64(v) {
+        .Some(n) => .Some(n)
+        .None => fail gw.core.GatewayError.InvalidRequest {
+            message: "'$param' must be a non-negative integer",
+            param: .Some(param.clone()),
+        }
+    }
+}
+
+/// Parses a validated JSON number slice into `Option<u64>`, accepting whole-valued float and
+/// scientific-notation numbers (such as `10.0` or `1e2`) with exact decimal arithmetic so
+/// zero-AST pull scanners match `std.json.DocNode.as_u64()`.
+priv fn parse_json_number_u64(raw: [u8]) -> Option<u64> {
+    if raw.len == 0u64 {
+        return .None
+    }
+    let is_plain = for i in 0..raw.len {
+        let b = raw[i]
+        if b < '0' || b > '9' {
+            break false
+        }
+    } else {
+        true
+    }
+    if is_plain {
+        return parse_ascii_u64(raw)
+    }
+
+    let pos: u64 = 0u64
+    let negative = false
+    if raw[pos] == '-' {
+        negative = true
+        pos += 1u64
+    }
+    if pos >= raw.len {
+        return .None
+    }
+
+    let sig_digits: Vec<u8> = []
+    let seen_digit = false
+    let seen_nonzero = false
+    let seen_dot = false
+    let trailing_zeros: u64 = 0u64
+    let frac_digits: u64 = 0u64
+
+    while pos < raw.len {
+        let b = raw[pos]
+        if b >= '0' && b <= '9' {
+            seen_digit = true
+            if seen_dot {
+                frac_digits += 1u64
+            }
+            if b == '0' {
+                if seen_nonzero {
+                    trailing_zeros += 1u64
+                }
+            } else {
+                if !seen_nonzero {
+                    seen_nonzero = true
+                } else {
+                    if trailing_zeros > 20u64 || sig_digits.len() + trailing_zeros >= 21u64 {
+                        return .None
+                    }
+                    while trailing_zeros > 0u64 {
+                        sig_digits.push('0')
+                        trailing_zeros -= 1u64
+                    }
+                }
+                if sig_digits.len() >= 20u64 {
+                    return .None
+                }
+                sig_digits.push(b)
+            }
+            pos += 1u64
+        } else if b == '.' && !seen_dot {
+            seen_dot = true
+            pos += 1u64
+        } else {
+            break
+        }
+    }
+
+    let exp_neg = false
+    let exp_mag: u64 = 0u64
+    let exp_overflow = false
+    if pos < raw.len && (raw[pos] == 'e' || raw[pos] == 'E') {
+        pos += 1u64
+        if pos < raw.len && (raw[pos] == '+' || raw[pos] == '-') {
+            exp_neg = raw[pos] == '-'
+            pos += 1u64
+        }
+        if pos >= raw.len {
+            return .None
+        }
+        while pos < raw.len {
+            let b = raw[pos]
+            if b < '0' || b > '9' {
+                return .None
+            }
+            let d = (b - '0').to_u64()
+            if !exp_overflow {
+                match try std.u64.checked_mul(exp_mag, 10u64) {
+                    .Ok(m) => match try std.u64.checked_add(m, d) {
+                        .Ok(v) => exp_mag = v
+                        .Err(_) => exp_overflow = true
+                    }
+                    .Err(_) => exp_overflow = true
+                }
+            }
+            pos += 1u64
+        }
+    }
+
+    if pos != raw.len || !seen_digit {
+        return .None
+    }
+
+    if !seen_nonzero {
+        return .Some(0u64)
+    }
+    if negative {
+        return .None
+    }
+
+    let scale: u64 = if exp_neg {
+        if exp_overflow {
+            return .None
+        }
+        let neg_total = std.u64.checked_add(frac_digits, exp_mag) catch {
+            std.Overflow => return .None
+        }
+        if trailing_zeros < neg_total {
+            return .None
+        }
+        trailing_zeros - neg_total
+    } else {
+        if exp_overflow {
+            return .None
+        }
+        let pos_total = std.u64.checked_add(exp_mag, trailing_zeros) catch {
+            std.Overflow => return .None
+        }
+        if pos_total < frac_digits {
+            return .None
+        }
+        pos_total - frac_digits
+    }
+
+    if scale > 20u64 {
+        return .None
+    }
+
+    let acc: u64 = 0u64
+    for i in 0..sig_digits.len() {
+        let digit = (sig_digits[i] - '0').to_u64()
+        let mul = std.u64.checked_mul(acc, 10u64) catch {
+            std.Overflow => return .None
+        }
+        acc = std.u64.checked_add(mul, digit) catch {
+            std.Overflow => return .None
+        }
+    }
+    for _ in 0..scale {
+        acc = std.u64.checked_mul(acc, 10u64) catch {
+            std.Overflow => return .None
+        }
+    }
+    .Some(acc)
+}
+
+priv fn is_http_status_retryable(status: u16) -> bool {
+    status == 408u16
+        || status == 429u16
+        || status == 500u16
+        || status == 502u16
+        || status == 503u16
+        || status == 504u16
+        || status == 529u16
+}
+
+/// Validates and narrows an extracted numeric upstream error status code to `u16` strictly
+/// within the HTTP error range `400..=599`, falling back to `fallback` (typically `502u16`)
+/// for any out-of-range value (e.g. `< 400`, `>= 600`, or `65937`).
+priv fn validated_http_error_status(raw_code: Option<u64>, fallback: u16) -> u16 {
+    match raw_code {
+        .Some(n) => if n >= 400u64 && n <= 599u64 { n.to_u16() } else { fallback }
+        .None => fallback
+    }
+}
+
+priv const ERROR_CODE_TAG_PREFIX: str = "[error_code:"
+
+priv fn starts_with_escaped_error_code_prefix(s: str) -> bool {
+    let slen = s.len()
+    let plen = ERROR_CODE_TAG_PREFIX.len()
+    let i: u64 = 0u64
+    while i < slen && s.byte(i) == '\\' {
+        i += 1u64
+    }
+    if slen < i + plen {
+        return false
+    }
+    for j in 0..plen {
+        if s.byte(i + j) != ERROR_CODE_TAG_PREFIX.byte(j) {
+            return false
+        }
+    }
+    true
+}
+
+/// Bijectively encodes an optional structured upstream error `code` and verbatim `message`
+/// into a single `GatewayError.UpstreamError.message` string.
+/// - `Some(c)` (non-empty): escapes `\` -> `\\` and `]` -> `\]` in `c`, producing
+///   `[error_code:<escaped>] <message>` (or `[error_code:<escaped>]` when `message` is empty).
+/// - `None` (or empty): leaves ordinary messages (including `[bracket] ...`) completely
+///   unchanged; if `message` matches `^\\*\[error_code:`, prepends one `\` so it can never
+///   collide with a structured code tag.
+pub fn encode_upstream_error_diagnostic(code: Option<str>, message: str) -> str {
+    if code is .Some(c) && !c.is_empty() {
+        let esc = std.bytes.Bytes.with_capacity(c.len() + 4u64)
+        for i in 0..c.len() {
+            let b = c.byte(i)
+            if b == '\\' || b == ']' {
+                esc.push_byte('\\')
+            }
+            esc.push_byte(b)
+        }
+        let escaped_code = esc.into_str_lossy()
+        if message.is_empty() {
+            "[error_code:$escaped_code]"
+        } else {
+            "[error_code:$escaped_code] $message"
+        }
+    } else if starts_with_escaped_error_code_prefix(message) {
+        "\\$message"
+    } else {
+        message.clone()
+    }
+}
+
+/// Exact inverse of `encode_upstream_error_diagnostic`, recovering `(Option<code_str>, message)`
+/// without fabricating codes from code-less bracketed messages or leaking escape backslashes.
+pub fn decode_upstream_error_diagnostic(encoded: str) -> (Option<str>, str) {
+    let owned = std.bytes.of_str(encoded)
+    let bytes = owned.view_of()
+    let plen = ERROR_CODE_TAG_PREFIX.len()
+
+    if encoded.starts_with(ERROR_CODE_TAG_PREFIX) {
+        let code_buf = std.bytes.Bytes.new()
+        let i: u64 = plen
+        while i < bytes.len {
+            let b = bytes[i]
+            if b == '\\' {
+                if i + 1u64 < bytes.len {
+                    code_buf.push_byte(bytes[i + 1u64])
+                    i += 2u64
+                } else {
+                    break
+                }
+            } else if b == ']' {
+                let code_str = code_buf.into_str_lossy()
+                if !code_str.is_empty() {
+                    if i + 1u64 == bytes.len {
+                        return (.Some(code_str), "")
+                    }
+                    if i + 1u64 < bytes.len && bytes[i + 1u64] == ' ' {
+                        let rest = std.text.from_utf8_lossy(bytes[(i + 2u64)..bytes.len])
+                        return (.Some(code_str), rest)
+                    }
+                }
+                break
+            } else {
+                code_buf.push_byte(b)
+                i += 1u64
+            }
+        }
+    }
+
+    if bytes.len > plen && bytes[0] == '\\' && starts_with_escaped_error_code_prefix(encoded) {
+        let unescaped = std.text.from_utf8_lossy(bytes[1..bytes.len])
+        return (.None, unescaped)
+    }
+
+    (.None, encoded.clone())
+}
+
+/// Single canonical constructor for `GatewayError.UpstreamError` across `gw.protocol`.
+/// Always encodes `(code, message)` through `encode_upstream_error_diagnostic` so raw
+/// upstream strings can never bypass escaping or spoof structured error codes downstream.
+pub fn new_upstream_error(
+    provider: str,
+    status: u16,
+    code: Option<str>,
+    message: str,
+    retryable: bool,
+) -> gw.core.GatewayError {
+    upstream_error_from_fields(provider, status, code, .Some(message.clone()), retryable)
+}
+
+// A bare tag is the legacy code-only diagnostic. The separator after the tag
+// records that a message field was present, even when it was the empty string.
+priv fn upstream_error_from_fields(
+    provider: str,
+    status: u16,
+    code: Option<str>,
+    message: Option<str>,
+    retryable: bool,
+) -> gw.core.GatewayError {
+    let diagnostic = encode_upstream_error_diagnostic(code, message ?? "")
+    if message is .Some("") && code is .Some(c) && !c.is_empty() {
+        diagnostic = "$diagnostic "
+    }
+    gw.core.GatewayError.UpstreamError {
+        provider: provider.clone(),
+        status,
+        message: diagnostic,
+        retryable,
+    }
+}
+
+/// Resolves `(Option<structured_code>, verbatim_message)` from a `GatewayError` for all
+/// downstream wire encoders (OpenAI Responses SSE, OpenAI Chat SSE / HTTP, and Anthropic SSE / HTTP),
+/// preserving structured error codes in native fields and messages verbatim with zero bracket ambiguity.
+priv fn resolve_gateway_error_code_and_message(
+    err: gw.core.GatewayError,
+) -> (Option<str>, str) {
+    match err {
+        .UpstreamError { message, .. } => {
+            let (code, text) = decode_upstream_error_diagnostic(message)
+            if code is .Some(c) && text.is_empty() && message.ends_with("]") {
+                return (.Some(c.clone()), c.clone())
+            }
+            (code, text)
+        }
+        _ => (.None, err.message())
+    }
+}
+
+priv fn is_json_number_neg_one(v: std.json.DocNode) -> bool {
+    if !v.is_number() {
+        return false
+    }
+    let raw = v.raw_bytes()
+    if raw.len < 2u64 || raw[0] != '-' {
+        return false
+    }
+    parse_json_number_u64(raw[1..raw.len]) == .Some(1u64)
+}
+
+@derive(Copy, Eq)
+priv enum StreamDecodePhase {
+    Active
+    DrainingUsage
+    Done
+}
+
+priv fn parse_openai_finish_reason(raw: str) -> Option<gw.core.FinishReason> {
+    if raw.is_empty() {
+        .None
+    } else if raw == "stop"
+        || raw == "eos"
+        || raw == "eos_token"
+        || raw == "stop_sequence"
+        || raw == "end_turn"
+    {
+        .Some(.Stop)
+    } else if raw == "length" || raw == "max_tokens" || raw == "model_length" {
+        .Some(.Length)
+    } else if raw == "tool_calls" || raw == "function_call" {
+        .Some(.ToolCalls)
+    } else if raw == "content_filter" {
+        .Some(.ContentFilter)
+    } else if raw == "cancelled" || raw == "canceled" {
+        .Some(.Cancelled)
+    } else if raw == "error" {
+        .Some(.Error)
+    } else {
+        .Some(.Error)
+    }
+}
+
+priv fn finish_reason_to_openai(reason: gw.core.FinishReason) -> str {
+    match reason {
+        .Stop => "stop"
+        .Length => "length"
+        .ToolCalls => "tool_calls"
+        .ContentFilter => "content_filter"
+        .Cancelled => "stop"
+        .Error => "stop"
+    }
+}
+
+/// Rejects `.Error` / `.Cancelled` canonical responses on non-streaming wire formats that lack
+/// native failed/cancelled completion statuses (OpenAI Chat, OpenAI legacy Completions, Gemini,
+/// Anthropic Messages), attributing the failure neutrally to `"upstream"` rather than blaming the downstream
+/// encoder's protocol name.
+priv fn reject_non_streaming_terminal_failure(
+    finish_reason: gw.core.FinishReason,
+) fails { gw.core.GatewayError } {
+    if finish_reason is .Error {
+        fail gw.core.GatewayError.UpstreamError {
+            provider: "upstream",
+            status: 502u16,
+            message: "upstream generation failed",
+            retryable: false,
+        }
+    }
+    if finish_reason is .Cancelled {
+        fail gw.core.GatewayError.UpstreamError {
+            provider: "upstream",
+            status: 499u16,
+            message: "upstream generation cancelled",
+            retryable: false,
+        }
+    }
+}
+
+/// Parses a `data:<media_type>;base64,<data>` URI into `(media_type, base64_data)`.
+priv fn parse_data_uri(uri: str) -> Option<(str, str)> {
+    if !uri.starts_with("data:") {
+        return .None
+    }
+    let marker = ";base64,"
+    let pos = uri.find(marker) catch {
+        NotFound => return .None
+    }
+    if pos <= 5u64 {
+        return .None
+    }
+    let media_type = std.text.from_utf8_slice(uri[5u64..pos]) catch {
+        std.Malformed { .. } => return .None
+    }
+    let data = std.text.from_utf8_slice(uri[pos + marker.len()..uri.len()]) catch {
+        std.Malformed { .. } => return .None
+    }
+    .Some((media_type, data))
+}
+
+priv fn infer_media_type_from_url(url: str, fallback: str) -> str {
+    let lower = ascii_lower(url)
+    if lower.ends_with(".png") {
+        "image/png"
+    } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+        "image/jpeg"
+    } else if lower.ends_with(".webp") {
+        "image/webp"
+    } else if lower.ends_with(".gif") {
+        "image/gif"
+    } else if lower.ends_with(".pdf") {
+        "application/pdf"
+    } else if lower.ends_with(".mp3") {
+        "audio/mpeg"
+    } else if lower.ends_with(".wav") {
+        "audio/wav"
+    } else {
+        fallback.clone()
+    }
+}
+
+priv fn write_validated_raw_field(
+    mut w: std.json.Writer,
+    key: str,
+    raw_json: str,
+    param: str,
+) fails { gw.core.GatewayError } {
+    w.field_raw(key, raw_json) catch {
+        std.json.Bad { .. } => fail gw.core.GatewayError.InvalidRequest {
+            message: "invalid JSON for '$param'",
+            param: .Some(param.clone()),
+        }
+    }
+}
+
+priv fn write_validated_response_raw_field(
+    mut w: std.json.Writer,
+    key: str,
+    raw_json: str,
+    context: str,
+) fails { gw.core.GatewayError } {
+    w.field_raw(key, raw_json) catch {
+        std.json.Bad { .. } => fail new_upstream_error(
+            "upstream",
+            502u16,
+            .None,
+            "upstream response contains invalid or truncated JSON for '$context'",
+            false,
+        )
+    }
+}
+
+priv fn write_validated_raw_value(
+    mut w: std.json.Writer,
+    raw_json: str,
+    param: str,
+) fails { gw.core.GatewayError } {
+    w.raw(raw_json) catch {
+        std.json.Bad { .. } => fail gw.core.GatewayError.InvalidRequest {
+            message: "invalid JSON for '$param'",
+            param: .Some(param.clone()),
+        }
+    }
+}
+
+/// Encodes a float vector as standard base64 of little-endian IEEE-754 float32 values
+/// (matching OpenAI `/v1/embeddings` `encoding_format: "base64"`).
+priv fn encode_f32_base64(values: Vec<f64>) -> str {
+    let raw = std.bytes.Bytes.with_capacity(values.len() * 4u64)
+    for i in 0..values.len() {
+        let f = values[i].to_f32()
+        raw.push_u32_le(f.to_bits())
+    }
+    std.enc.base64_str(raw.view_of(), .Standard)
+}
+
+/// Decodes a standard base64 string of little-endian IEEE-754 float32 values into `Vec<f64>`.
+priv fn decode_f32_base64(provider: str, b64: str) -> Vec<f64> fails { gw.core.GatewayError } {
+    let decoded = std.enc.base64_decode_vec(b64, .Standard) catch {
+        std.Malformed { .. } => fail gw.core.GatewayError.UpstreamError {
+            provider: provider.clone(),
+            status: 502u16,
+            message: "invalid base64 embedding payload",
+            retryable: false,
+        }
+    }
+    if decoded.len() % 4u64 != 0u64 {
+        fail gw.core.GatewayError.UpstreamError {
+            provider: provider.clone(),
+            status: 502u16,
+            message: "base64 embedding byte length (${decoded.len()}) is not a multiple of 4",
+            retryable: false,
+        }
+    }
+    let count = decoded.len() / 4u64
+    let out: Vec<f64> = Vec.with_capacity(count)
+    let bytes = decoded.view_of()
+    for i in 0..count {
+        let bits = std.bytes.load_u32_le(bytes, i * 4u64)
+        out.push(std.f32.from_bits(bits).to_f64())
+    }
+    out
+}
+
+priv fn doc_node_raw_str(node: std.json.DocNode) -> str {
+    node.encode()
+}
+
+priv fn concat_text_parts(parts: Vec<gw.core.ContentPart>) -> str {
+    let buf = std.bytes.Bytes.new()
+    for part in parts {
+        if part is .Text { text } {
+            buf.push_str(text)
+        }
+    }
+    buf.into_str_lossy()
+}
+
+priv fn is_url_unreserved(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z')
+        || (b >= 'a' && b <= 'z')
+        || (b >= '0' && b <= '9')
+        || b == '-'
+        || b == '_'
+        || b == '.'
+        || b == '~'
+}
+
+priv fn hex_upper_nibble(n: u8) -> u8 {
+    if n < 10u8 { '0' + n } else { 'A' + (n - 10u8) }
+}
+
+/// Sparse wire counters. A missing field leaves its previous value intact, including
+/// breakdowns received before their inclusive counts. Totals are derived, never merged.
+@derive(Eq)
+priv struct WireUsage {
+    input: Option<u64> = .None
+    output: Option<u64> = .None
+    cached: Option<u64> = .None
+    reasoning: Option<u64> = .None
+    audio_in: Option<u64> = .None
+    audio_out: Option<u64> = .None
+    cache_creation: Option<u64> = .None
+    tool_prompt: Option<u64> = .None
+}
+
+priv fn merge_usage_fields(mut raw: WireUsage, update: WireUsage) -> bool {
+    if update == (WireUsage {}) {
+        return false
+    }
+    if update.input is .Some(n) { raw.input = .Some(n) }
+    if update.output is .Some(n) { raw.output = .Some(n) }
+    if update.cached is .Some(n) { raw.cached = .Some(n) }
+    if update.reasoning is .Some(n) { raw.reasoning = .Some(n) }
+    if update.audio_in is .Some(n) { raw.audio_in = .Some(n) }
+    if update.audio_out is .Some(n) { raw.audio_out = .Some(n) }
+    if update.cache_creation is .Some(n) { raw.cache_creation = .Some(n) }
+    if update.tool_prompt is .Some(n) { raw.tool_prompt = .Some(n) }
+    true
+}
+
+priv fn usage_counter(node: std.json.DocNode, key: str) -> Option<u64> {
+    match node.get(key) {
+        .Some(v) => doc_node_as_u64(v)
+        .None => .None
+    }
+}
+
+priv fn bounded_tokens(subset: u64, total: u64) -> u64 {
+    if subset > total { total } else { subset }
+}
+
+/// OpenAI counts include audio and reasoning. Bound details only in the emitted
+/// snapshot, so a later correction to either inclusive count can restore them.
+priv fn normalize_openai_usage(raw: WireUsage) -> Option<gw.core.TokenUsage> {
+    if raw == (WireUsage {}) { return .None }
+    let input = raw.input ?? (raw.audio_in ?? 0u64)
+    let output = raw.output ?? (raw.reasoning ?? 0u64).saturating_add(raw.audio_out ?? 0u64)
+    let audio_in = bounded_tokens(raw.audio_in ?? 0u64, input)
+    let reasoning = bounded_tokens(raw.reasoning ?? 0u64, output)
+    let audio_out = bounded_tokens(raw.audio_out ?? 0u64, output - reasoning)
+    .Some(gw.core.TokenUsage {
+        prompt_tokens: input - audio_in,
+        completion_tokens: output - reasoning - audio_out,
+        cached_prompt_tokens: bounded_tokens(raw.cached ?? 0u64, input - audio_in),
+        reasoning_tokens: reasoning,
+        audio_input_tokens: audio_in,
+        audio_output_tokens: audio_out,
+    })
+}
+
+/// Gemini and custom adapters report reasoning separately from generated text.
+priv fn normalize_additive_usage(raw: WireUsage) -> Option<gw.core.TokenUsage> {
+    if raw == (WireUsage {}) { return .None }
+    let prompt = (raw.input ?? 0u64).saturating_add(raw.tool_prompt ?? 0u64)
+    .Some(gw.core.TokenUsage {
+        prompt_tokens: prompt,
+        completion_tokens: raw.output ?? 0u64,
+        cached_prompt_tokens: bounded_tokens(raw.cached ?? 0u64, prompt),
+        reasoning_tokens: raw.reasoning ?? 0u64,
+    })
+}
+
+/// Percent-encodes a query parameter component per RFC 3986 unreserved characters.
+priv fn percent_encode_query_component(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if is_url_unreserved(b) {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex_upper_nibble((b >> 4u8) & 0x0Fu8))
+            out.push_byte(hex_upper_nibble(b & 0x0Fu8))
+        }
+    }
+    out.into_str_lossy()
+}

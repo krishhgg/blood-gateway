@@ -1,0 +1,639 @@
+namespace gw.protocol
+
+/// Encoded upstream HTTP request metadata and JSON body produced by the unified codec dispatcher.
+@derive(Eq, Show)
+pub struct EncodedUpstreamRequest {
+    pub path_and_query: str
+    pub content_type: str = "application/json"
+    pub headers: Map<str, str> = Map.new()
+    pub body: str
+}
+
+/// Wire SSE protocol used when streaming canonical `StreamEvent`s to a downstream client.
+@derive(Copy, Eq, Hash, Show)
+pub enum DownstreamStreamFormat {
+    OpenAiChatSse
+    OpenAiResponsesSse
+    AnthropicSse
+}
+
+/// Wire JSON protocol used when serializing a non-streaming `CanonicalChatResponse` to a client.
+@derive(Copy, Eq, Hash, Show)
+pub enum DownstreamResponseFormat {
+    OpenAiChat
+    OpenAiLegacyCompletion
+    OpenAiResponses
+    AnthropicMessages
+}
+
+priv fn require_custom_spec(
+    adapter_name: str,
+    custom_spec: Option<CustomAdapterSpec>,
+) -> CustomAdapterSpec fails { gw.core.GatewayError } {
+    match custom_spec {
+        .Some(spec) => spec.clone()
+        .None => fail gw.core.GatewayError.InvalidRequest {
+            message: "missing CustomAdapterSpec for custom provider '$adapter_name'",
+            param: .Some("provider"),
+        }
+    }
+}
+
+/// Returns the capability matrix advertised for `kind` (and `custom_spec` when `kind` is `.Custom`).
+pub fn provider_capabilities(
+    kind: gw.core.ProviderKind,
+    custom_spec: Option<CustomAdapterSpec>,
+) -> gw.core.ProviderCapabilities fails { gw.core.GatewayError } {
+    match kind {
+        .OpenAi => openai_capabilities()
+        .Anthropic => anthropic_capabilities()
+        .Gemini => gemini_capabilities()
+        .Ollama => ollama_capabilities()
+        .OpenAiCompatible => local_openai_capabilities(.Vllm)
+        .Custom { adapter_name } => {
+            let spec = require_custom_spec(adapter_name, custom_spec)?
+            spec.effective_capabilities()
+        }
+    }
+}
+
+priv fn provider_slug_owned(kind: gw.core.ProviderKind) -> str {
+    match kind {
+        .OpenAi => "openai"
+        .Anthropic => "anthropic"
+        .Gemini => "gemini"
+        .Ollama => "ollama"
+        .OpenAiCompatible => "openai-compatible"
+        .Custom { adapter_name } => adapter_name.clone()
+    }
+}
+
+/// Validates and encodes a `CanonicalChatRequest` for any upstream `ProviderKind`.
+pub fn encode_upstream_request(
+    kind: gw.core.ProviderKind,
+    req: gw.core.CanonicalChatRequest,
+    custom_spec: Option<CustomAdapterSpec>,
+) -> EncodedUpstreamRequest fails { gw.core.GatewayError } {
+    let caps = provider_capabilities(kind, custom_spec)?
+    caps.validate_chat_request(provider_slug_owned(kind), req)?
+
+    match kind {
+        .OpenAi => EncodedUpstreamRequest {
+            path_and_query: "/v1/chat/completions",
+            body: encode_openai_chat_request(req)?,
+        }
+        .OpenAiCompatible => EncodedUpstreamRequest {
+            path_and_query: "/v1/chat/completions",
+            body: encode_openai_chat_for(
+                "openai-compatible",
+                req,
+                OpenAiChatEncodeOptions {
+                    include_stream_usage: true,
+                    use_max_completion_tokens: false,
+                },
+            )?,
+        }
+        .Anthropic => {
+            let headers: Map<str, str> = Map.new()
+            headers.insert("anthropic-version", ANTHROPIC_API_VERSION.clone())
+            EncodedUpstreamRequest {
+                path_and_query: "/v1/messages",
+                headers,
+                body: encode_anthropic_request(req)?,
+            }
+        }
+        .Gemini => EncodedUpstreamRequest {
+            path_and_query: gemini_generate_path(req.model, req.stream),
+            body: encode_gemini_request(req)?,
+        }
+        .Ollama => EncodedUpstreamRequest {
+            path_and_query: "/api/chat",
+            body: encode_ollama_chat_request(req)?,
+        }
+        .Custom { adapter_name } => {
+            let spec = require_custom_spec(adapter_name, custom_spec)?
+            let rendered = spec.render_endpoint(req.model, req.stream, .None)
+            let body = encode_custom_request(spec, req)?
+            EncodedUpstreamRequest {
+                path_and_query: rendered.path_and_query,
+                headers: rendered.headers,
+                body,
+            }
+        }
+    }
+}
+
+/// Validates and encodes a `CanonicalEmbeddingRequest` for any embedding-capable `ProviderKind`.
+pub fn encode_upstream_embedding_request(
+    kind: gw.core.ProviderKind,
+    req: gw.core.CanonicalEmbeddingRequest,
+) -> EncodedUpstreamRequest fails { gw.core.GatewayError } {
+    let caps = provider_capabilities(kind, .None)?
+    caps.validate_embedding_request(provider_slug_owned(kind), req)?
+
+    match kind {
+        .OpenAi | .OpenAiCompatible => EncodedUpstreamRequest {
+            path_and_query: "/v1/embeddings",
+            body: encode_openai_embedding_request(req, .Float),
+        }
+        .Gemini => EncodedUpstreamRequest {
+            path_and_query: gemini_embed_path(req.model, req.inputs.len() > 1u64),
+            body: encode_gemini_embedding_request(req),
+        }
+        .Ollama => EncodedUpstreamRequest {
+            path_and_query: "/api/embed",
+            body: encode_ollama_embed_request(req),
+        }
+        .Anthropic => fail gw.core.GatewayError.UnsupportedFeature {
+            provider: "anthropic",
+            feature: "embeddings",
+        }
+        .Custom { adapter_name } => fail gw.core.GatewayError.UnsupportedFeature {
+            provider: adapter_name.clone(),
+            feature: "embeddings",
+        }
+    }
+}
+
+/// Decodes a non-streaming upstream chat response for any `ProviderKind` into `CanonicalChatResponse`.
+pub fn decode_upstream_response(
+    kind: gw.core.ProviderKind,
+    default_model: str,
+    body: [u8],
+    custom_spec: Option<CustomAdapterSpec>,
+) -> gw.core.CanonicalChatResponse fails { gw.core.GatewayError } {
+    match kind {
+        .OpenAi => decode_openai_chat_response("openai", body)?
+        .OpenAiCompatible => decode_openai_chat_response("openai-compatible", body)?
+        .Anthropic => decode_anthropic_response(body)?
+        .Gemini => decode_gemini_response(default_model, body)?
+        .Ollama => decode_ollama_chat_response(body)?
+        .Custom { adapter_name } => {
+            let spec = require_custom_spec(adapter_name, custom_spec)?
+            decode_custom_response(spec, default_model, body)?
+        }
+    }
+}
+
+/// Encodes a non-streaming `CanonicalChatResponse` for any downstream client format.
+/// Fails explicitly with `GatewayError.UpstreamError` instead of fabricating `"stop"` / `"end_turn"`
+/// when `resp.finish_reason` is `.Error` or `.Cancelled` on formats without native failed/cancelled
+/// completion status; OpenAI Responses preserves `"status": "failed"` and `"status": "cancelled"`.
+pub fn encode_downstream_response(
+    format: DownstreamResponseFormat,
+    resp: gw.core.CanonicalChatResponse,
+    created_unix: u64,
+) -> str fails { gw.core.GatewayError } {
+    match format {
+        .OpenAiChat => encode_openai_chat_response(resp, created_unix)?
+        .OpenAiLegacyCompletion => encode_openai_completion_response(resp, created_unix)?
+        .OpenAiResponses => encode_openai_responses_response(resp, created_unix)
+        .AnthropicMessages => encode_anthropic_response(resp)?
+    }
+}
+
+/// Decodes an upstream embedding response into `CanonicalEmbeddingResponse`.
+pub fn decode_upstream_embedding_response(
+    kind: gw.core.ProviderKind,
+    default_model: str,
+    body: [u8],
+) -> gw.core.CanonicalEmbeddingResponse fails { gw.core.GatewayError } {
+    match kind {
+        .OpenAi => decode_openai_embedding_response("openai", body)?
+        .OpenAiCompatible => decode_openai_embedding_response("openai-compatible", body)?
+        .Gemini => decode_gemini_embedding_response(default_model, body)?
+        .Ollama => decode_ollama_embed_response(default_model, body)?
+        .Anthropic => fail gw.core.GatewayError.UnsupportedFeature {
+            provider: "anthropic",
+            feature: "embeddings",
+        }
+        .Custom { adapter_name } => fail gw.core.GatewayError.UnsupportedFeature {
+            provider: adapter_name.clone(),
+            feature: "embeddings",
+        }
+    }
+}
+
+/// Decodes an upstream HTTP error response into `GatewayError`, preserving status and retryability.
+pub fn decode_upstream_error(
+    kind: gw.core.ProviderKind,
+    status: u16,
+    body: [u8],
+    custom_spec: Option<CustomAdapterSpec>,
+) -> gw.core.GatewayError {
+    match kind {
+        .OpenAi => decode_openai_error("openai", status, body)
+        .OpenAiCompatible => decode_openai_error("openai-compatible", status, body)
+        .Anthropic => decode_anthropic_error(status, body)
+        .Gemini => decode_gemini_error(status, body)
+        .Ollama => decode_ollama_error(status, body)
+        .Custom { adapter_name } => match custom_spec {
+            .Some(spec) => decode_custom_error(spec, status, body)
+            .None => decode_openai_error(adapter_name, status, body)
+        }
+    }
+}
+
+priv enum InnerStreamDecoder {
+    OpenAi { dec: OpenAiStreamDecoder }
+    OpenAiResponses { dec: OpenAiResponsesStreamDecoder }
+    Anthropic { dec: AnthropicStreamDecoder }
+    Gemini { dec: GeminiStreamDecoder }
+    Ollama { dec: OllamaStreamDecoder }
+    Custom { dec: CustomStreamDecoder }
+}
+
+/// Unified stateful streaming decoder wrapping every built-in and declarative custom provider.
+/// Accepts arbitrary `[u8]` chunks and yields canonical `gw.core.StreamEvent`s.
+pub struct ProviderStreamDecoder {
+    priv inner: Option<InnerStreamDecoder>
+    priv terminated: bool
+}
+
+/// Constructs a `ProviderStreamDecoder` for `kind` (and `custom_spec` for `.Custom`).
+pub fn ProviderStreamDecoder.new(
+    kind: gw.core.ProviderKind,
+    default_model: str,
+    custom_spec: Option<CustomAdapterSpec>,
+) -> ProviderStreamDecoder fails { gw.core.GatewayError } {
+    let inner: InnerStreamDecoder = match kind {
+        .OpenAi => .OpenAi { dec: OpenAiStreamDecoder.new("openai") }
+        .OpenAiCompatible => .OpenAi { dec: OpenAiStreamDecoder.new("openai-compatible") }
+        .Anthropic => .Anthropic { dec: AnthropicStreamDecoder.new() }
+        .Gemini => .Gemini { dec: GeminiStreamDecoder.new(default_model) }
+        .Ollama => .Ollama { dec: OllamaStreamDecoder.new(default_model) }
+        .Custom { adapter_name } => {
+            let spec = require_custom_spec(adapter_name, custom_spec)?
+            .Custom { dec: CustomStreamDecoder.new(spec, default_model)? }
+        }
+    }
+    ProviderStreamDecoder { inner: .Some(inner), terminated: false }
+}
+
+/// Constructs a `ProviderStreamDecoder` for an OpenAI `/v1/responses` SSE upstream stream.
+pub fn ProviderStreamDecoder.openai_responses(provider: str) -> ProviderStreamDecoder {
+    ProviderStreamDecoder {
+        inner: .Some(.OpenAiResponses { dec: OpenAiResponsesStreamDecoder.new(provider) }),
+        terminated: false,
+    }
+}
+
+priv fn wrap_events_as_items(move events: Vec<gw.core.StreamEvent>) -> Vec<StreamOutputItem> {
+    let out: Vec<StreamOutputItem> = Vec.with_capacity(events.len())
+    for ev in move events {
+        out.push(.Event { event: ev })
+    }
+    out
+}
+
+/// Feeds an arbitrary chunk of upstream stream bytes and returns wire-ordered `StreamOutputItem`s
+/// (including both canonical `StreamEvent`s and provider thinking `signature_delta` updates).
+pub fn ProviderStreamDecoder.feed_items(
+    mut dec: ProviderStreamDecoder,
+    chunk: [u8],
+) -> Vec<StreamOutputItem> fails { gw.core.GatewayError } {
+    let .Some(inner) = std.mem.take(mut dec.inner) else {
+        fail gw.core.GatewayError.InternalError { message: "provider stream decoder state unavailable" }
+    }
+    let raw_items: Vec<StreamOutputItem> = match move inner {
+        .OpenAi { dec: d } => {
+            let res = d.feed(chunk)
+            dec.inner = .Some(.OpenAi { dec: d })
+            wrap_events_as_items(move res)
+        }
+        .OpenAiResponses { dec: d } => {
+            let res = d.feed(chunk)
+            dec.inner = .Some(.OpenAiResponses { dec: d })
+            wrap_events_as_items(move res)
+        }
+        .Anthropic { dec: d } => {
+            let res = d.feed_items(chunk)
+            dec.inner = .Some(.Anthropic { dec: d })
+            res
+        }
+        .Gemini { dec: d } => {
+            let res = d.feed(chunk)
+            dec.inner = .Some(.Gemini { dec: d })
+            wrap_events_as_items(move res)
+        }
+        .Ollama { dec: d } => {
+            let res = d.feed(chunk)
+            dec.inner = .Some(.Ollama { dec: d })
+            wrap_events_as_items(move res)
+        }
+        .Custom { dec: d } => {
+            let res = d.feed(chunk)
+            dec.inner = .Some(.Custom { dec: d })
+            wrap_events_as_items(move res)
+        }
+    }
+    if dec.terminated {
+        return []
+    }
+    let out: Vec<StreamOutputItem> = Vec.with_capacity(raw_items.len())
+    for item in move raw_items {
+        let is_terminal = item is .Event { event: .ResponseDone { .. } | .ErrorEvent { .. } }
+        out.push(move item)
+        if is_terminal {
+            dec.terminated = true
+            break
+        }
+    }
+    out
+}
+
+/// Feeds an arbitrary chunk of upstream stream bytes and returns decoded canonical `StreamEvent`s.
+pub fn ProviderStreamDecoder.feed(
+    mut dec: ProviderStreamDecoder,
+    chunk: [u8],
+) -> Vec<gw.core.StreamEvent> fails { gw.core.GatewayError } {
+    let items = dec.feed_items(chunk)?
+    let out: Vec<gw.core.StreamEvent> = []
+    for item in move items {
+        if item is .Event { event } {
+            out.push(move event)
+        }
+    }
+    out
+}
+
+/// Signals EOF on the upstream byte stream, returning any final `StreamEvent`s or failing
+/// explicitly on truncated frames or premature termination.
+pub fn ProviderStreamDecoder.finish(
+    mut dec: ProviderStreamDecoder,
+) -> Vec<gw.core.StreamEvent> fails { gw.core.GatewayError } {
+    let .Some(inner) = std.mem.take(mut dec.inner) else {
+        fail gw.core.GatewayError.InternalError { message: "provider stream decoder state unavailable" }
+    }
+    let raw_events: Vec<gw.core.StreamEvent> = match move inner {
+        .OpenAi { dec: d } => {
+            let res = try d.finish()
+            dec.inner = .Some(.OpenAi { dec: d })
+            res?
+        }
+        .OpenAiResponses { dec: d } => {
+            let res = try d.finish()
+            dec.inner = .Some(.OpenAiResponses { dec: d })
+            res?
+        }
+        .Anthropic { dec: d } => {
+            let res = try d.finish()
+            dec.inner = .Some(.Anthropic { dec: d })
+            res?
+        }
+        .Gemini { dec: d } => {
+            let res = try d.finish()
+            dec.inner = .Some(.Gemini { dec: d })
+            res?
+        }
+        .Ollama { dec: d } => {
+            let res = try d.finish()
+            dec.inner = .Some(.Ollama { dec: d })
+            res?
+        }
+        .Custom { dec: d } => {
+            let res = try d.finish()
+            dec.inner = .Some(.Custom { dec: d })
+            res?
+        }
+    }
+    if dec.terminated {
+        return []
+    }
+    let out: Vec<gw.core.StreamEvent> = Vec.with_capacity(raw_events.len())
+    for ev in move raw_events {
+        let is_terminal = ev is .ResponseDone { .. } | .ErrorEvent { .. }
+        out.push(move ev)
+        if is_terminal {
+            dec.terminated = true
+            break
+        }
+    }
+    out
+}
+
+/// Returns the latest accumulated token usage observed by the underlying stream decoder, if any.
+pub fn ProviderStreamDecoder.last_usage(dec: ProviderStreamDecoder) -> Option<gw.core.TokenUsage> {
+    match dec.inner {
+        .Some(.OpenAi { dec: d }) => d.last_usage()
+        .Some(.OpenAiResponses { dec: d }) => d.last_usage()
+        .Some(.Anthropic { dec: d }) => d.last_usage()
+        .Some(.Gemini { dec: d }) => d.last_usage()
+        .Some(.Ollama { dec: d }) => d.last_usage()
+        .Some(.Custom { dec: d }) => d.last_usage()
+        .None => .None
+    }
+}
+
+priv enum InnerDownstreamEncoder {
+    OpenAiChat { enc: OpenAiSseEncoder }
+    OpenAiResponses { enc: OpenAiResponsesSseEncoder }
+    Anthropic { enc: AnthropicSseEncoder }
+}
+
+/// Unified stateful SSE serializer for downstream clients (OpenAI Chat, OpenAI Responses, Anthropic).
+pub struct DownstreamSseEncoder {
+    priv inner: Option<InnerDownstreamEncoder>
+    priv terminated: bool
+}
+
+/// Creates a `DownstreamSseEncoder` for the requested downstream wire format.
+pub fn DownstreamSseEncoder.new(
+    format: DownstreamStreamFormat,
+    created_unix: u64,
+    include_usage: bool,
+) -> DownstreamSseEncoder {
+    let inner: InnerDownstreamEncoder = match format {
+        .OpenAiChatSse => .OpenAiChat { enc: OpenAiSseEncoder.new(created_unix, include_usage) }
+        .OpenAiResponsesSse => .OpenAiResponses { enc: OpenAiResponsesSseEncoder.new(created_unix) }
+        .AnthropicSse => .Anthropic { enc: AnthropicSseEncoder.new() }
+    }
+    DownstreamSseEncoder { inner: .Some(inner), terminated: false }
+}
+
+/// Encodes one canonical `StreamEvent` into downstream SSE wire text.
+pub fn DownstreamSseEncoder.encode_event(
+    mut enc: DownstreamSseEncoder,
+    event: gw.core.StreamEvent,
+) -> str {
+    if enc.terminated {
+        return ""
+    }
+    let is_terminal = event is .ResponseDone { .. } | .ErrorEvent { .. }
+    let .Some(inner) = std.mem.take(mut enc.inner) else { return "" }
+    let out = match move inner {
+        .OpenAiChat { enc: e } => {
+            let s = e.encode_event(event)
+            enc.inner = .Some(.OpenAiChat { enc: e })
+            s
+        }
+        .OpenAiResponses { enc: e } => {
+            let s = e.encode_event(event)
+            enc.inner = .Some(.OpenAiResponses { enc: e })
+            s
+        }
+        .Anthropic { enc: e } => {
+            let s = e.encode_event(event)
+            enc.inner = .Some(.Anthropic { enc: e })
+            s
+        }
+    }
+    if is_terminal {
+        enc.terminated = true
+    }
+    out
+}
+
+/// Encodes a provider thinking-block `signature_delta` scoped to `block_index` into downstream SSE text
+/// (emits Anthropic `signature_delta` for `.AnthropicSse`; no-op for OpenAI SSE formats).
+pub fn DownstreamSseEncoder.encode_signature_delta_for_block(
+    mut enc: DownstreamSseEncoder,
+    block_index: Option<u32>,
+    signature_delta: str,
+) -> str {
+    if enc.terminated {
+        return ""
+    }
+    let .Some(inner) = std.mem.take(mut enc.inner) else { return "" }
+    match move inner {
+        .OpenAiChat { enc: e } => {
+            enc.inner = .Some(.OpenAiChat { enc: e })
+            ""
+        }
+        .OpenAiResponses { enc: e } => {
+            enc.inner = .Some(.OpenAiResponses { enc: e })
+            ""
+        }
+        .Anthropic { enc: e } => {
+            let out = e.encode_signature_delta_for_block(block_index, signature_delta)
+            enc.inner = .Some(.Anthropic { enc: e })
+            out
+        }
+    }
+}
+
+/// Encodes a provider thinking-block `signature_delta` into downstream SSE wire text
+/// (emits Anthropic `signature_delta` for `.AnthropicSse`; no-op for OpenAI SSE formats).
+pub fn DownstreamSseEncoder.encode_signature_delta(
+    mut enc: DownstreamSseEncoder,
+    signature_delta: str,
+) -> str {
+    enc.encode_signature_delta_for_block(.None, signature_delta)
+}
+
+/// Closes an active downstream thinking block when `block_index` matches
+/// (emits Anthropic `content_block_stop` for `.AnthropicSse`; no-op for OpenAI SSE formats).
+pub fn DownstreamSseEncoder.close_thinking_block(
+    mut enc: DownstreamSseEncoder,
+    block_index: Option<u32>,
+) -> str {
+    if enc.terminated {
+        return ""
+    }
+    let .Some(inner) = std.mem.take(mut enc.inner) else { return "" }
+    match move inner {
+        .OpenAiChat { enc: e } => {
+            enc.inner = .Some(.OpenAiChat { enc: e })
+            ""
+        }
+        .OpenAiResponses { enc: e } => {
+            enc.inner = .Some(.OpenAiResponses { enc: e })
+            ""
+        }
+        .Anthropic { enc: e } => {
+            let out = e.close_thinking_block(block_index)
+            enc.inner = .Some(.Anthropic { enc: e })
+            out
+        }
+    }
+}
+
+/// Returns the latest token usage observed by the underlying downstream SSE encoder, if any.
+pub fn DownstreamSseEncoder.last_usage(enc: DownstreamSseEncoder) -> Option<gw.core.TokenUsage> {
+    match enc.inner {
+        .Some(.OpenAiChat { enc: e }) => e.last_usage()
+        .Some(.OpenAiResponses { enc: e }) => e.last_usage()
+        .Some(.Anthropic { enc: e }) => e.last_usage()
+        .None => .None
+    }
+}
+
+priv fn downstream_sse_sync_usage(mut enc: DownstreamSseEncoder, usage: gw.core.TokenUsage) {
+    let .Some(inner) = std.mem.take(mut enc.inner) else { return }
+    match move inner {
+        .OpenAiChat { enc: e } => {
+            openai_sse_sync_usage(mut e, usage)
+            enc.inner = .Some(.OpenAiChat { enc: e })
+        }
+        .OpenAiResponses { enc: e } => {
+            openai_responses_sse_sync_usage(mut e, usage)
+            enc.inner = .Some(.OpenAiResponses { enc: e })
+        }
+        .Anthropic { enc: e } => {
+            anthropic_sse_sync_usage(mut e, usage)
+            enc.inner = .Some(.Anthropic { enc: e })
+        }
+    }
+}
+
+/// Encodes one wire-ordered `StreamOutputItem` (event, signature delta, or thinking block stop)
+/// into downstream SSE text.
+pub fn DownstreamSseEncoder.encode_item(
+    mut enc: DownstreamSseEncoder,
+    item: StreamOutputItem,
+) -> str {
+    match item {
+        .Event { event } => enc.encode_event(event)
+        .SignatureDelta { delta } => enc.encode_signature_delta_for_block(.Some(delta.block_index), delta.signature_delta)
+        .ThinkingBlockStop { block_index } => enc.close_thinking_block(.Some(block_index))
+    }
+}
+
+/// End-to-end streaming translator helper that feeds `chunk` through `dec` and encodes every
+/// canonical `StreamEvent` AND thinking `signature_delta` in exact wire order into `enc`.
+pub fn translate_stream_chunk(
+    mut dec: ProviderStreamDecoder,
+    mut enc: DownstreamSseEncoder,
+    chunk: [u8],
+) -> str fails { gw.core.GatewayError } {
+    let items = dec.feed_items(chunk)?
+    let out = std.bytes.Bytes.new()
+    for item in items {
+        out.push_str(enc.encode_item(item))
+    }
+    if dec.last_usage() is .Some(u) {
+        downstream_sse_sync_usage(mut enc, u)
+    }
+    out.into_str_lossy()
+}
+
+/// Flushes EOF through `dec` and encodes all trailing canonical events into `enc`.
+pub fn finish_stream_translation(
+    mut dec: ProviderStreamDecoder,
+    mut enc: DownstreamSseEncoder,
+) -> str fails { gw.core.GatewayError } {
+    let events = dec.finish()?
+    let out = std.bytes.Bytes.new()
+    for ev in events {
+        out.push_str(enc.encode_event(ev))
+    }
+    if dec.last_usage() is .Some(u) {
+        downstream_sse_sync_usage(mut enc, u)
+    }
+    out.into_str_lossy()
+}
+
+/// Batch helper encoding a sequence of canonical `StreamEvent`s into downstream SSE wire text.
+pub fn encode_downstream_sse(
+    format: DownstreamStreamFormat,
+    events: Vec<gw.core.StreamEvent>,
+    created_unix: u64,
+    include_usage: bool,
+) -> str {
+    let enc = DownstreamSseEncoder.new(format, created_unix, include_usage)
+    let out = std.bytes.Bytes.new()
+    for ev in events {
+        out.push_str(enc.encode_event(ev))
+    }
+    out.into_str_lossy()
+}

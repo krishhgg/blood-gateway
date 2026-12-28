@@ -1,0 +1,2224 @@
+namespace gw.protocol
+
+/// Default Anthropic `max_tokens` applied when a canonical request omits `max_output_tokens`.
+pub const ANTHROPIC_DEFAULT_MAX_TOKENS: u64 = 4_096u64
+
+/// Anthropic Messages API version header value.
+pub const ANTHROPIC_API_VERSION: str = "2023-06-01"
+
+/// Synthetic tool name used when encoding structured JSON outputs via constrained tool calling.
+pub const ANTHROPIC_STRUCTURED_TOOL_NAME: str = "__structured_output"
+
+/// Capability matrix advertised by Anthropic Claude models.
+/// Native `output_config.format` supports strict JSON schemas (`json_schema`), not unconstrained `json_object`.
+pub fn anthropic_capabilities() -> gw.core.ProviderCapabilities {
+    gw.core.ProviderCapabilities {
+        streaming: true,
+        tools: true,
+        parallel_tools: true,
+        json_object: false,
+        json_schema: true,
+        vision: true,
+        audio: false,
+        documents: true,
+        embeddings: false,
+        prompt_caching: true,
+        reasoning: true,
+        responses_api: false,
+        max_context_tokens: 200_000,
+    }
+}
+
+/// Strategy used to enforce `ResponseFormat.JsonSchema` (or constrained tool mode) on Anthropic.
+@derive(Copy, Eq, Hash, Show)
+pub enum AnthropicStructuredOutputMode {
+    /// Emit Anthropic's GA `output_config.format` (`type: "json_schema"`) field.
+    OutputFormat
+    /// Inject a constrained synthetic tool and extract its JSON `input` on decode.
+    ConstrainedTool
+}
+
+/// Per-call options for encoding canonical chat requests to Anthropic `/v1/messages`.
+@derive(Copy, Eq, Show)
+pub struct AnthropicEncodeOptions {
+    pub default_max_tokens: u64 = ANTHROPIC_DEFAULT_MAX_TOKENS
+    pub structured_output_mode: AnthropicStructuredOutputMode = .OutputFormat
+}
+
+priv fn parse_anthropic_stop_reason(raw: str) -> gw.core.FinishReason {
+    if raw == "end_turn" || raw == "stop_sequence" {
+        .Stop
+    } else if raw == "max_tokens" || raw == "model_context_window_exceeded" {
+        .Length
+    } else if raw == "tool_use" {
+        .ToolCalls
+    } else if raw == "refusal" {
+        .ContentFilter
+    } else {
+        .Error
+    }
+}
+
+priv fn finish_reason_to_anthropic(reason: gw.core.FinishReason) -> str {
+    match reason {
+        .Stop => "end_turn"
+        .Length => "max_tokens"
+        .ToolCalls => "tool_use"
+        .ContentFilter => "refusal"
+        .Cancelled => "end_turn"
+        .Error => "end_turn"
+    }
+}
+
+priv fn anthropic_usage_fields(node: std.json.DocNode) -> WireUsage {
+    WireUsage {
+        input: usage_counter(node, "input_tokens"),
+        cache_creation: usage_counter(node, "cache_creation_input_tokens"),
+        cached: usage_counter(node, "cache_read_input_tokens"),
+        output: usage_counter(node, "output_tokens"),
+        reasoning: usage_counter(node, "thinking_tokens"),
+    }
+}
+
+/// Cache writes and reads are additional input, while thinking is part of output.
+priv fn normalize_anthropic_usage(raw: WireUsage) -> Option<gw.core.TokenUsage> {
+    if raw == (WireUsage {}) { return .None }
+    let cached = raw.cached ?? 0u64
+    let output = raw.output ?? (raw.reasoning ?? 0u64)
+    let thinking = bounded_tokens(raw.reasoning ?? 0u64, output)
+    .Some(gw.core.TokenUsage {
+        prompt_tokens: (raw.input ?? 0u64).saturating_add(raw.cache_creation ?? 0u64).saturating_add(cached),
+        cached_prompt_tokens: cached,
+        completion_tokens: output - thinking,
+        reasoning_tokens: thinking,
+    })
+}
+
+priv fn write_anthropic_usage_object(mut w: std.json.Writer, usage: gw.core.TokenUsage) {
+    let uncached = if usage.prompt_tokens >= usage.cached_prompt_tokens {
+        usage.prompt_tokens - usage.cached_prompt_tokens
+    } else {
+        0u64
+    }
+    // Anthropic `output_tokens` includes thinking/reasoning tokens alongside completion tokens.
+    let wire_output = usage.completion_tokens
+        .saturating_add(usage.reasoning_tokens)
+        .saturating_add(usage.audio_output_tokens)
+    w.begin_object()
+    w.field_u64("input_tokens", uncached.saturating_add(usage.audio_input_tokens))
+    if usage.cached_prompt_tokens > 0u64 {
+        w.field_u64("cache_read_input_tokens", usage.cached_prompt_tokens)
+    }
+    w.field_u64("output_tokens", wire_output)
+    w.end_object()
+}
+
+priv fn write_anthropic_content_block(
+    mut w: std.json.Writer,
+    part: gw.core.ContentPart,
+    is_response: bool,
+) fails { gw.core.GatewayError } {
+    match part {
+        .Text { text } => {
+            w.begin_object()
+            w.field_str("type", "text")
+            w.field_str("text", text)
+            w.end_object()
+        }
+        .ImageBase64 { media_type, data } => {
+            w.begin_object()
+            w.field_str("type", "image")
+            w.key("source")
+            w.begin_object()
+            w.field_str("type", "base64")
+            w.field_str("media_type", media_type)
+            w.field_str("data", data)
+            w.end_object()
+            w.end_object()
+        }
+        .ImageUrl { url, .. } => {
+            w.begin_object()
+            w.field_str("type", "image")
+            w.key("source")
+            w.begin_object()
+            match parse_data_uri(url) {
+                .Some((media_type, data)) => {
+                    w.field_str("type", "base64")
+                    w.field_str("media_type", media_type)
+                    w.field_str("data", data)
+                }
+                .None => {
+                    w.field_str("type", "url")
+                    w.field_str("url", url)
+                }
+            }
+            w.end_object()
+            w.end_object()
+        }
+        .DocumentBase64 { media_type, data, filename } => {
+            w.begin_object()
+            w.field_str("type", "document")
+            w.key("source")
+            w.begin_object()
+            w.field_str("type", "base64")
+            w.field_str("media_type", media_type)
+            w.field_str("data", data)
+            w.end_object()
+            if filename is .Some(title) {
+                w.field_str("title", title)
+            }
+            w.end_object()
+        }
+        .Reasoning { text, signature } => {
+            w.begin_object()
+            w.field_str("type", "thinking")
+            w.field_str("thinking", text)
+            if signature is .Some(sig) {
+                w.field_str("signature", sig)
+            }
+            w.end_object()
+        }
+        .ToolCall { id, name, arguments_json } => {
+            let input_json = if arguments_json.trim().is_empty() { "{}" } else { arguments_json.clone() }
+            w.begin_object()
+            w.field_str("type", "tool_use")
+            w.field_str("id", id)
+            w.field_str("name", name)
+            if is_response {
+                let valid_obj = match try std.json.Doc.parse(input_json) {
+                    .Ok(d) => d.root().is_object()
+                    .Err(_) => false
+                }
+                if !valid_obj {
+                    fail new_upstream_error(
+                        "upstream",
+                        502u16,
+                        .None,
+                        "upstream response contains invalid or truncated JSON object for 'messages.tool_use.input'",
+                        false,
+                    )
+                }
+                write_validated_response_raw_field(mut w, "input", input_json, "messages.tool_use.input")?
+            } else {
+                write_validated_raw_field(mut w, "input", input_json, "messages.tool_use.input")?
+            }
+            w.end_object()
+        }
+        .ToolResult { tool_call_id, content, is_error } => {
+            w.begin_object()
+            w.field_str("type", "tool_result")
+            w.field_str("tool_use_id", tool_call_id)
+            w.field_str("content", content)
+            if is_error {
+                w.field_bool("is_error", true)
+            }
+            w.end_object()
+        }
+        .AudioBase64 { .. } => {
+            fail gw.core.GatewayError.UnsupportedFeature {
+                provider: "anthropic",
+                feature: "audio",
+            }
+        }
+    }
+}
+
+priv struct AnthropicTurn {
+    role: str
+    parts: Vec<gw.core.ContentPart>
+}
+
+priv fn should_skip_anthropic_part(part: gw.core.ContentPart) -> bool {
+    // Skip unsigned empty thinking blocks and Gemini synthetic signature carriers,
+    // while preserving genuine signed empty Anthropic thinking blocks intact.
+    if part is .Reasoning { text, signature } && text.is_empty() {
+        return match signature {
+            .None => true
+            .Some(sig) => sig.starts_with(GEMINI_THOUGHT_SIGNATURE_PREFIX)
+        }
+    }
+    false
+}
+
+priv fn json_schema_node_is_object(node: std.json.DocNode) -> bool {
+    if node.get("properties") is .Some(_) || node.get("patternProperties") is .Some(_) {
+        return true
+    }
+    match node.get("type") {
+        .Some(t) => {
+            if t.as_str() == .Some("object") {
+                true
+            } else if t.is_array() {
+                let it = t.elems()
+                let found = false
+                while true {
+                    let .Some(elem) = it.next(t) else { break }
+                    if elem.as_str() == .Some("object") {
+                        found = true
+                        break
+                    }
+                }
+                found
+            } else {
+                false
+            }
+        }
+        .None => false
+    }
+}
+
+priv fn validate_anthropic_json_schema_node(node: std.json.DocNode) fails { gw.core.GatewayError } {
+    if !node.is_object() {
+        return
+    }
+    let is_object_schema = json_schema_node_is_object(node)
+    if node.get("additionalProperties") is .Some(ap) {
+        if ap.as_bool() != .Some(false) {
+            fail gw.core.GatewayError.InvalidRequest {
+                message: "Anthropic output_config.format json_schema requires 'additionalProperties: false' on object schemas",
+                param: .Some("response_format.schema"),
+            }
+        }
+    } else if is_object_schema {
+        fail gw.core.GatewayError.InvalidRequest {
+            message: "Anthropic output_config.format json_schema requires explicit 'additionalProperties: false' on object schemas",
+            param: .Some("response_format.schema"),
+        }
+    }
+
+    let it = node.fields()
+    while true {
+        let .Some(f) = it.next(node) else { break }
+        let k = f.key_str()
+        if k == "properties" || k == "$$defs" || k == "definitions" || k == "patternProperties" || k == "dependentSchemas" {
+            if f.value.is_object() {
+                let pit = f.value.fields()
+                while true {
+                    let .Some(pf) = pit.next(f.value) else { break }
+                    validate_anthropic_json_schema_node(pf.value)?
+                }
+            }
+        } else if k == "items" || k == "prefixItems" || k == "anyOf" || k == "oneOf" || k == "allOf" {
+            if f.value.is_object() {
+                validate_anthropic_json_schema_node(f.value)?
+            } else if f.value.is_array() {
+                let eit = f.value.elems()
+                while true {
+                    let .Some(elem) = eit.next(f.value) else { break }
+                    validate_anthropic_json_schema_node(elem)?
+                }
+            }
+        } else if k == "not" || k == "if" || k == "then" || k == "else" || k == "contains" || k == "propertyNames" {
+            validate_anthropic_json_schema_node(f.value)?
+        }
+    }
+}
+
+priv fn validate_anthropic_json_schema(schema_json: str) fails { gw.core.GatewayError } {
+    let doc = std.json.Doc.parse(schema_json) catch {
+        bad => fail gw.core.GatewayError.InvalidRequest {
+            message: "invalid JSON for 'output_config.format.schema': ${bad.format()}",
+            param: .Some("response_format.schema"),
+        }
+    }
+    validate_anthropic_json_schema_node(doc.root())?
+}
+
+/// Encodes a `CanonicalChatRequest` into Anthropic `/v1/messages` JSON with explicit options.
+/// Hoists `System` and `Developer` messages to top-level `system` blocks, defaults `max_tokens`
+/// safely when omitted, merges consecutive same-role turns (including `Tool` -> `user` `tool_result`),
+/// preserves `thinking` signatures, and handles `response_format` via GA `output_config.format`
+/// or constrained tool extraction.
+pub fn encode_anthropic_request_with(
+    req: gw.core.CanonicalChatRequest,
+    options: AnthropicEncodeOptions,
+) -> str fails { gw.core.GatewayError } {
+    let system_blocks: Vec<str> = []
+    let turns: Vec<AnthropicTurn> = []
+
+    for msg in req.messages {
+        if msg.role is .System | .Developer {
+            for part in msg.content {
+                match part {
+                    .Text { text } => {
+                        if !text.is_empty() {
+                            system_blocks.push(text.clone())
+                        }
+                    }
+                    .AudioBase64 { .. } => fail gw.core.GatewayError.UnsupportedFeature {
+                        provider: "anthropic",
+                        feature: "audio",
+                    }
+                    _ => ()
+                }
+            }
+            continue
+        }
+
+        let target_role = if msg.role is .Assistant { "assistant" } else { "user" }
+        let can_merge = if !turns.is_empty() {
+            turns[turns.len() - 1u64].role == target_role
+        } else {
+            false
+        }
+        if can_merge {
+            let last_idx = turns.len() - 1u64
+            for part in msg.content {
+                turns[last_idx].parts.push(part.clone())
+            }
+        } else {
+            turns.push(AnthropicTurn {
+                role: target_role,
+                parts: msg.content.clone(),
+            })
+        }
+    }
+
+    if turns.is_empty() {
+        fail gw.core.GatewayError.InvalidRequest {
+            message: "Anthropic request requires at least one non-system message",
+            param: .Some("messages"),
+        }
+    }
+
+    if req.max_reasoning_tokens is .Some(budget) && budget > 0u64 && budget < 1_024u64 {
+        fail gw.core.GatewayError.InvalidRequest {
+            message: "Anthropic manual thinking requires at least 1024 tokens",
+            param: .Some("thinking.budget_tokens"),
+        }
+    }
+    let max_tokens = match req.max_output_tokens {
+        .Some(limit) => {
+            if limit == 0u64 {
+                fail gw.core.GatewayError.InvalidRequest {
+                    message: "Anthropic 'max_tokens' must be greater than zero",
+                    param: .Some("max_tokens"),
+                }
+            }
+            if req.max_reasoning_tokens is .Some(budget) && budget > 0u64 && limit <= budget {
+                fail gw.core.GatewayError.InvalidRequest {
+                    message: "Anthropic 'max_tokens' ($limit) must exceed thinking 'budget_tokens' ($budget)",
+                    param: .Some("max_tokens"),
+                }
+            }
+            limit
+        }
+        .None => {
+            let base = if options.default_max_tokens == 0u64 {
+                ANTHROPIC_DEFAULT_MAX_TOKENS
+            } else {
+                options.default_max_tokens
+            }
+            if req.max_reasoning_tokens is .Some(budget) && budget > 0u64 && base <= budget {
+                std.u64.checked_add(budget, 1_024u64) catch {
+                    std.Overflow => fail gw.core.GatewayError.InvalidRequest {
+                        message: "Anthropic thinking budget leaves no room for the default output allowance",
+                        param: .Some("thinking.budget_tokens"),
+                    }
+                }
+            } else {
+                base
+            }
+        }
+    }
+
+    let w = std.json.Writer.with_capacity(512u64)
+    w.begin_object()
+    w.field_str("model", req.model)
+    w.field_u64("max_tokens", max_tokens)
+
+    if !system_blocks.is_empty() {
+        w.key("system")
+        w.begin_array()
+        for blk in system_blocks {
+            w.begin_object()
+            w.field_str("type", "text")
+            w.field_str("text", blk)
+            w.end_object()
+        }
+        w.end_array()
+    }
+
+    w.key("messages")
+    w.begin_array()
+    for turn in turns {
+        w.begin_object()
+        w.field_str("role", turn.role)
+        w.key("content")
+        w.begin_array()
+        let has_non_empty_other = false
+        for part in turn.parts {
+            if !(part is .Text { .. }) {
+                has_non_empty_other = true
+            }
+        }
+        for part in turn.parts {
+            if part is .Text { text } && text.is_empty() && has_non_empty_other {
+                continue
+            }
+            if should_skip_anthropic_part(part) {
+                continue
+            }
+            write_anthropic_content_block(mut w, part, false)?
+        }
+        w.end_array()
+        w.end_object()
+    }
+    w.end_array()
+
+    if req.stream {
+        w.field_bool("stream", true)
+    }
+
+    if req.max_reasoning_tokens is .Some(budget) {
+        w.key("thinking")
+        w.begin_object()
+        if budget == 0u64 {
+            w.field_str("type", "disabled")
+        } else {
+            w.field_str("type", "enabled")
+            w.field_u64("budget_tokens", budget)
+        }
+        w.end_object()
+    }
+
+    let use_constrained_tool = options.structured_output_mode is .ConstrainedTool
+        && (req.response_format is .JsonObject | .JsonSchema { .. })
+
+    if !req.tools.is_empty() || use_constrained_tool {
+        w.key("tools")
+        w.begin_array()
+        for tool in req.tools {
+            w.begin_object()
+            w.field_str("name", tool.name)
+            if tool.description is .Some(desc) {
+                w.field_str("description", desc)
+            }
+            write_validated_raw_field(mut w, "input_schema", tool.parameters_schema_json, "tools.input_schema")?
+            w.end_object()
+        }
+        if use_constrained_tool {
+            let schema_json = match req.response_format {
+                .JsonSchema { schema_json, .. } => schema_json.clone()
+                _ => r#"{"type":"object"}"#
+            }
+            w.begin_object()
+            w.field_str("name", ANTHROPIC_STRUCTURED_TOOL_NAME)
+            w.field_str("description", "Return the structured JSON response matching the required schema.")
+            write_validated_raw_field(mut w, "input_schema", schema_json, "response_format.schema")?
+            w.end_object()
+        }
+        w.end_array()
+    }
+
+    let disable_parallel = req.parallel_tool_calls is .Some(false)
+    if use_constrained_tool {
+        w.key("tool_choice")
+        w.begin_object()
+        w.field_str("type", "tool")
+        w.field_str("name", ANTHROPIC_STRUCTURED_TOOL_NAME)
+        if disable_parallel {
+            w.field_bool("disable_parallel_tool_use", true)
+        }
+        w.end_object()
+    } else {
+        match req.tool_choice {
+            .None => {
+                if disable_parallel && !req.tools.is_empty() {
+                    w.key("tool_choice")
+                    w.begin_object()
+                    w.field_str("type", "auto")
+                    w.field_bool("disable_parallel_tool_use", true)
+                    w.end_object()
+                }
+            }
+            .Some(.Auto) => {
+                w.key("tool_choice")
+                w.begin_object()
+                w.field_str("type", "auto")
+                if disable_parallel {
+                    w.field_bool("disable_parallel_tool_use", true)
+                }
+                w.end_object()
+            }
+            .Some(.Required) => {
+                w.key("tool_choice")
+                w.begin_object()
+                w.field_str("type", "any")
+                if disable_parallel {
+                    w.field_bool("disable_parallel_tool_use", true)
+                }
+                w.end_object()
+            }
+            .Some(.Function { name }) => {
+                w.key("tool_choice")
+                w.begin_object()
+                w.field_str("type", "tool")
+                w.field_str("name", name)
+                if disable_parallel {
+                    w.field_bool("disable_parallel_tool_use", true)
+                }
+                w.end_object()
+            }
+            .Some(.None) => {
+                w.key("tool_choice")
+                w.begin_object()
+                w.field_str("type", "none")
+                w.end_object()
+            }
+        }
+    }
+
+    if !use_constrained_tool {
+        match req.response_format {
+            .Text => ()
+            .JsonObject => {
+                fail gw.core.GatewayError.UnsupportedFeature {
+                    provider: "anthropic",
+                    feature: "json_object",
+                }
+            }
+            .JsonSchema { schema_json, .. } => {
+                validate_anthropic_json_schema(schema_json)?
+                w.key("output_config")
+                w.begin_object()
+                w.key("format")
+                w.begin_object()
+                w.field_str("type", "json_schema")
+                write_validated_raw_field(mut w, "schema", schema_json, "output_config.format.schema")?
+                w.end_object()
+                w.end_object()
+            }
+        }
+    }
+
+    if req.temperature is .Some(t) {
+        w.field_f64("temperature", t)
+    }
+    if req.top_p is .Some(tp) {
+        w.field_f64("top_p", tp)
+    }
+    if !req.stop.is_empty() {
+        w.key("stop_sequences")
+        w.begin_array()
+        for s in req.stop {
+            w.str(s)
+        }
+        w.end_array()
+    }
+    if req.user is .Some(u) {
+        w.key("metadata")
+        w.begin_object()
+        w.field_str("user_id", u)
+        w.end_object()
+    }
+
+    w.end_object()
+    w.finish()
+}
+
+/// Encodes a `CanonicalChatRequest` into Anthropic `/v1/messages` JSON using default options.
+pub fn encode_anthropic_request(
+    req: gw.core.CanonicalChatRequest,
+) -> str fails { gw.core.GatewayError } {
+    encode_anthropic_request_with(req, AnthropicEncodeOptions {})?
+}
+
+priv fn decode_anthropic_content_block(
+    block: std.json.DocNode,
+) -> gw.core.ContentPart fails { gw.core.GatewayError } {
+    if !block.is_object() {
+        fail gw.core.GatewayError.InvalidRequest {
+            message: "Anthropic content block must be a JSON object",
+            param: .Some("messages"),
+        }
+    }
+    let kind = match block.get("type") {
+        .Some(v) => v.as_str() ?? ""
+        .None => ""
+    }
+    if kind == "text" {
+        let text = match block.get("text") {
+            .Some(v) => v.as_str() ?? ""
+            .None => ""
+        }
+        return .Text { text }
+    }
+    if kind == "thinking" {
+        let text = match block.get("thinking") {
+            .Some(v) => v.as_str() ?? ""
+            .None => ""
+        }
+        let signature: Option<str> = match block.get("signature") {
+            .Some(v) => v.as_str()
+            .None => .None
+        }
+        return .Reasoning { text, signature }
+    }
+    if kind == "image" {
+        let .Some(src) = block.get("source") else {
+            fail gw.core.GatewayError.InvalidRequest {
+                message: "Anthropic image block missing 'source'",
+                param: .Some("messages"),
+            }
+        }
+        let stype = match src.get("type") {
+            .Some(v) => v.as_str() ?? ""
+            .None => ""
+        }
+        if stype == "base64" {
+            let media_type = match src.get("media_type") {
+                .Some(v) => v.as_str() ?? "image/png"
+                .None => "image/png"
+            }
+            let data = match src.get("data") {
+                .Some(v) => v.as_str() ?? ""
+                .None => ""
+            }
+            return .ImageBase64 { media_type, data }
+        }
+        if stype == "url" {
+            let url = match src.get("url") {
+                .Some(v) => v.as_str() ?? ""
+                .None => ""
+            }
+            return .ImageUrl { url, detail: .Auto }
+        }
+        if stype.is_empty() {
+            fail gw.core.GatewayError.InvalidRequest {
+                message: "Anthropic image source missing 'type'",
+                param: .Some("messages"),
+            }
+        }
+        fail gw.core.GatewayError.UnsupportedFeature {
+            provider: "anthropic",
+            feature: "image_source_$stype",
+        }
+    }
+    if kind == "document" {
+        let .Some(src) = block.get("source") else {
+            fail gw.core.GatewayError.InvalidRequest {
+                message: "Anthropic document block missing 'source'",
+                param: .Some("messages"),
+            }
+        }
+        if !src.is_object() {
+            fail gw.core.GatewayError.InvalidRequest {
+                message: "Anthropic document 'source' must be a JSON object",
+                param: .Some("messages"),
+            }
+        }
+        let stype = match src.get("type") {
+            .Some(v) => v.as_str() ?? ""
+            .None => ""
+        }
+        if stype.is_empty() {
+            fail gw.core.GatewayError.InvalidRequest {
+                message: "Anthropic document source missing 'type'",
+                param: .Some("messages"),
+            }
+        }
+        if stype != "base64" {
+            fail gw.core.GatewayError.UnsupportedFeature {
+                provider: "anthropic",
+                feature: "document_source_$stype",
+            }
+        }
+        let media_type = match src.get("media_type") {
+            .Some(v) => v.as_str() ?? "application/pdf"
+            .None => "application/pdf"
+        }
+        let data = match src.get("data") {
+            .Some(v) => match v.as_str() {
+                .Some(s) => s
+                .None => fail gw.core.GatewayError.InvalidRequest {
+                    message: "Anthropic base64 document source must include string 'data'",
+                    param: .Some("messages"),
+                }
+            }
+            .None => fail gw.core.GatewayError.InvalidRequest {
+                message: "Anthropic base64 document source missing 'data'",
+                param: .Some("messages"),
+            }
+        }
+        let filename: Option<str> = match block.get("title") {
+            .Some(v) => v.as_str()
+            .None => .None
+        }
+        return .DocumentBase64 { media_type, data, filename }
+    }
+    if kind == "tool_use" {
+        let id = match block.get("id") {
+            .Some(v) => v.as_str() ?? ""
+            .None => ""
+        }
+        let name = match block.get("name") {
+            .Some(v) => v.as_str() ?? ""
+            .None => ""
+        }
+        let args = match block.get("input") {
+            .Some(v) => doc_node_raw_str(v)
+            .None => "{}"
+        }
+        return .ToolCall { id, name, arguments_json: args }
+    }
+    if kind == "tool_result" {
+        let tool_call_id = match block.get("tool_use_id") {
+            .Some(v) => v.as_str() ?? ""
+            .None => ""
+        }
+        let is_error = match block.get("is_error") {
+            .Some(v) => v.as_bool() ?? false
+            .None => false
+        }
+        let content = match block.get("content") {
+            .Some(c) => {
+                if c.is_null() {
+                    ""
+                } else if c.is_str() {
+                    c.as_str() ?? ""
+                } else if c.is_array() {
+                    let buf = std.bytes.Bytes.new()
+                    let it = c.elems()
+                    while true {
+                        let .Some(item) = it.next(c) else { break }
+                        if !item.is_object() {
+                            fail gw.core.GatewayError.InvalidRequest {
+                                message: "Anthropic tool_result content item must be a JSON object",
+                                param: .Some("messages"),
+                            }
+                        }
+                        let item_type = match item.get("type") {
+                            .Some(v) => v.as_str() ?? ""
+                            .None => ""
+                        }
+                        if item_type == "text" {
+                            match item.get("text") {
+                                .Some(tv) => match tv.as_str() {
+                                    .Some(s) => buf.push_str(s)
+                                    .None => fail gw.core.GatewayError.InvalidRequest {
+                                        message: "Anthropic tool_result text block must include string 'text'",
+                                        param: .Some("messages"),
+                                    }
+                                }
+                                .None => fail gw.core.GatewayError.InvalidRequest {
+                                    message: "Anthropic tool_result text block missing 'text'",
+                                    param: .Some("messages"),
+                                }
+                            }
+                        } else if item_type.is_empty() {
+                            fail gw.core.GatewayError.InvalidRequest {
+                                message: "Anthropic tool_result content block missing 'type'",
+                                param: .Some("messages"),
+                            }
+                        } else {
+                            fail gw.core.GatewayError.UnsupportedFeature {
+                                provider: "anthropic",
+                                feature: "tool_result_$item_type",
+                            }
+                        }
+                    }
+                    buf.into_str_lossy()
+                } else {
+                    fail gw.core.GatewayError.InvalidRequest {
+                        message: "Anthropic tool_result 'content' must be a string, array, or null",
+                        param: .Some("messages"),
+                    }
+                }
+            }
+            .None => ""
+        }
+        return .ToolResult { tool_call_id, content, is_error }
+    }
+    if kind == "redacted_thinking"
+        || kind == "server_tool_use"
+        || kind == "web_search_tool_result"
+        || kind == "web_fetch_tool_result"
+        || kind == "code_execution_tool_result"
+        || kind == "bash_code_execution_tool_result"
+        || kind == "text_editor_code_execution_tool_result"
+        || kind == "mcp_tool_use"
+        || kind == "mcp_tool_result"
+        || kind == "container_upload"
+        || kind == "search_result"
+    {
+        fail gw.core.GatewayError.UnsupportedFeature {
+            provider: "anthropic",
+            feature: "content_block_$kind",
+        }
+    }
+    fail gw.core.GatewayError.InvalidRequest {
+        message: "unsupported Anthropic content block type '$kind'",
+        param: .Some("messages"),
+    }
+}
+
+/// Decodes a native Anthropic `/v1/messages` JSON request into `CanonicalChatRequest`.
+pub fn decode_anthropic_request(
+    body: [u8],
+) -> gw.core.CanonicalChatRequest fails { gw.core.GatewayError } {
+    let doc = parse_request_doc(body)?
+    let root = doc.root()
+    if !root.is_object() {
+        fail gw.core.GatewayError.InvalidRequest {
+            message: "Anthropic request body must be a JSON object",
+            param: .None,
+        }
+    }
+    let model = match root.get("model") {
+        .Some(v) => v.as_str() ?? ""
+        .None => ""
+    }
+    if model.is_empty() {
+        fail gw.core.GatewayError.InvalidRequest {
+            message: "missing required string field 'model'",
+            param: .Some("model"),
+        }
+    }
+
+    let messages: Vec<gw.core.CanonicalMessage> = []
+
+    if root.get("system") is .Some(sys_node) && !sys_node.is_null() {
+        if sys_node.is_str() {
+            let s = sys_node.as_str() ?? ""
+            if !s.is_empty() {
+                messages.push(gw.core.CanonicalMessage.text(.System, s))
+            }
+        } else if sys_node.is_array() {
+            let sit = sys_node.elems()
+            while true {
+                let .Some(blk) = sit.next(sys_node) else { break }
+                if blk.get("text") is .Some(tv) && tv.as_str() is .Some(s) && !s.is_empty() {
+                    messages.push(gw.core.CanonicalMessage.text(.System, s))
+                }
+            }
+        }
+    }
+
+    let .Some(msgs_node) = root.get("messages") else {
+        fail gw.core.GatewayError.InvalidRequest {
+            message: "missing required array field 'messages'",
+            param: .Some("messages"),
+        }
+    }
+    if !msgs_node.is_array() || msgs_node.len() == 0u64 {
+        fail gw.core.GatewayError.InvalidRequest {
+            message: "'messages' must be a non-empty array",
+            param: .Some("messages"),
+        }
+    }
+
+    let mit = msgs_node.elems()
+    while true {
+        let .Some(mnode) = mit.next(msgs_node) else { break }
+        let role_str = match mnode.get("role") {
+            .Some(v) => v.as_str() ?? ""
+            .None => ""
+        }
+        let base_role: gw.core.MessageRole = if role_str == "user" {
+            .User
+        } else if role_str == "assistant" {
+            .Assistant
+        } else {
+            fail gw.core.GatewayError.InvalidRequest {
+                message: "unsupported Anthropic message role '$role_str'",
+                param: .Some("messages"),
+            }
+        }
+
+        let parts: Vec<gw.core.ContentPart> = []
+        let all_tool_results = true
+        if mnode.get("content") is .Some(cnode) {
+            if cnode.is_str() {
+                all_tool_results = false
+                parts.push(.Text { text: cnode.as_str() ?? "" })
+            } else if cnode.is_array() {
+                let pit = cnode.elems()
+                while true {
+                    let .Some(blk) = pit.next(cnode) else { break }
+                    let p = decode_anthropic_content_block(blk)?
+                    if !(p is .ToolResult { .. }) {
+                        all_tool_results = false
+                    }
+                    parts.push(p)
+                }
+            }
+        }
+        let resolved_role = if base_role is .User && !parts.is_empty() && all_tool_results {
+            gw.core.MessageRole.Tool
+        } else {
+            base_role
+        }
+        messages.push(gw.core.CanonicalMessage { role: resolved_role, content: parts })
+    }
+
+    let tools: Vec<gw.core.ToolDefinition> = []
+    if root.get("tools") is .Some(tnode) && tnode.is_array() {
+        let tit = tnode.elems()
+        while true {
+            let .Some(item) = tit.next(tnode) else { break }
+            if !item.is_object() {
+                fail gw.core.GatewayError.InvalidRequest {
+                    message: "each Anthropic tool must be a JSON object",
+                    param: .Some("tools"),
+                }
+            }
+            if item.get("type") is .Some(tv) && !tv.is_null() {
+                match tv.as_str() {
+                    .Some("custom") => ()
+                    .Some(ttype) if !ttype.is_empty() => fail gw.core.GatewayError.UnsupportedFeature {
+                        provider: "anthropic",
+                        feature: "tool_type_$ttype",
+                    }
+                    _ => fail gw.core.GatewayError.InvalidRequest {
+                        message: "Anthropic tool 'type' must be a non-empty string",
+                        param: .Some("tools"),
+                    }
+                }
+            }
+            let name = match item.get("name") {
+                .Some(v) => v.as_str() ?? ""
+                .None => ""
+            }
+            if name.is_empty() {
+                fail gw.core.GatewayError.InvalidRequest {
+                    message: "Anthropic tool missing 'name'",
+                    param: .Some("tools"),
+                }
+            }
+            let description: Option<str> = match item.get("description") {
+                .Some(v) => v.as_str()
+                .None => .None
+            }
+            let .Some(schema_node) = item.get("input_schema") else {
+                fail gw.core.GatewayError.InvalidRequest {
+                    message: "Anthropic custom tool '$name' missing required 'input_schema'",
+                    param: .Some("tools"),
+                }
+            }
+            if !schema_node.is_object() {
+                fail gw.core.GatewayError.InvalidRequest {
+                    message: "Anthropic custom tool '$name' 'input_schema' must be a JSON object",
+                    param: .Some("tools"),
+                }
+            }
+            let schema_json = doc_node_raw_str(schema_node)
+            tools.push(gw.core.ToolDefinition {
+                name,
+                description,
+                parameters_schema_json: schema_json,
+                strict: false,
+            })
+        }
+    }
+
+    let tool_choice: Option<gw.core.ToolChoice> = .None
+    let parallel_tool_calls: Option<bool> = .None
+    if root.get("tool_choice") is .Some(tc) && tc.is_object() {
+        let ttype = match tc.get("type") {
+            .Some(v) => v.as_str() ?? ""
+            .None => ""
+        }
+        if ttype == "auto" {
+            tool_choice = .Some(.Auto)
+        } else if ttype == "any" {
+            tool_choice = .Some(.Required)
+        } else if ttype == "none" {
+            tool_choice = .Some(.None)
+        } else if ttype == "tool" {
+            let tname = match tc.get("name") {
+                .Some(v) => v.as_str() ?? ""
+                .None => ""
+            }
+            tool_choice = .Some(.Function { name: tname })
+        }
+        if tc.get("disable_parallel_tool_use") is .Some(dp) && dp.as_bool() is .Some(disabled) {
+            parallel_tool_calls = .Some(!disabled)
+        }
+    }
+
+    let response_format: gw.core.ResponseFormat = .Text
+    let format_node_opt: Option<std.json.DocNode> = match root.get("output_config") {
+        .Some(oc) => if oc.is_object() { oc.get("format") } else { .None }
+        .None => root.get("output_format")
+    }
+    if format_node_opt is .Some(of) && of.is_object() {
+        let otype = match of.get("type") {
+            .Some(v) => v.as_str() ?? ""
+            .None => ""
+        }
+        if otype == "json_object" {
+            response_format = .JsonObject
+        } else if otype == "json_schema" {
+            if of.get("schema") is .Some(s) {
+                response_format = .JsonSchema {
+                    name: "structured_output",
+                    schema_json: doc_node_raw_str(s),
+                    strict: true,
+                }
+            }
+        }
+    }
+
+    let max_output_tokens: Option<u64> = match root.get("max_tokens") {
+        .Some(v) => match doc_node_as_u64(v) {
+            .Some(n) => {
+                if n == 0u64 {
+                    fail gw.core.GatewayError.InvalidRequest {
+                        message: "Anthropic 'max_tokens' must be a positive integer",
+                        param: .Some("max_tokens"),
+                    }
+                }
+                .Some(n)
+            }
+            .None => fail gw.core.GatewayError.InvalidRequest {
+                message: "Anthropic 'max_tokens' must be a positive integer",
+                param: .Some("max_tokens"),
+            }
+        }
+        .None => .None
+    }
+    let max_reasoning_tokens: Option<u64> = match root.get("thinking") {
+        .None => .None
+        .Some(th) if th.is_null() => .None
+        .Some(th) => {
+            if !th.is_object() {
+                fail gw.core.GatewayError.InvalidRequest {
+                    message: "Anthropic 'thinking' must be a JSON object",
+                    param: .Some("thinking"),
+                }
+            }
+            let ttype = match th.get("type") {
+                .Some(t) => t.as_str() ?? ""
+                .None => ""
+            }
+            if ttype == "disabled" {
+                .Some(0u64)
+            } else {
+                parse_opt_u64_field(th, "budget_tokens", "thinking.budget_tokens")?
+            }
+        }
+    }
+    let temperature: Option<f64> = match root.get("temperature") {
+        .Some(v) => v.as_f64()
+        .None => .None
+    }
+    let top_p: Option<f64> = match root.get("top_p") {
+        .Some(v) => v.as_f64()
+        .None => .None
+    }
+    let stop: Vec<str> = []
+    if root.get("stop_sequences") is .Some(ss) && ss.is_array() {
+        let sit = ss.elems()
+        while true {
+            let .Some(item) = sit.next(ss) else { break }
+            if item.as_str() is .Some(s) {
+                stop.push(s)
+            }
+        }
+    }
+    let stream = match root.get("stream") {
+        .Some(v) => v.as_bool() ?? false
+        .None => false
+    }
+    let user: Option<str> = match root.get("metadata") {
+        .Some(m) => match m.get("user_id") {
+            .Some(u) => u.as_str()
+            .None => .None
+        }
+        .None => .None
+    }
+
+    gw.core.CanonicalChatRequest {
+        model,
+        messages,
+        stream,
+        tools,
+        tool_choice,
+        parallel_tool_calls,
+        response_format,
+        max_output_tokens,
+        max_reasoning_tokens,
+        temperature,
+        top_p,
+        stop,
+        user,
+    }
+}
+
+/// Decodes a non-streaming Anthropic `/v1/messages` response into `CanonicalChatResponse`.
+/// When `extract_constrained_tool` is true, synthetic `__structured_output` tool calls are
+/// unwrapped back into assistant text JSON and `finish_reason` is normalized to `.Stop`.
+pub fn decode_anthropic_response_with(
+    body: [u8],
+    extract_constrained_tool: bool,
+) -> gw.core.CanonicalChatResponse fails { gw.core.GatewayError } {
+    let doc = parse_upstream_doc("anthropic", body)?
+    let root = doc.root()
+    if !root.is_object() {
+        fail gw.core.GatewayError.UpstreamError {
+            provider: "anthropic",
+            status: 502u16,
+            message: "expected JSON object for Anthropic response",
+            retryable: false,
+        }
+    }
+    let is_err_type = match root.get("type") {
+        .Some(t) => t.as_str() == .Some("error")
+        .None => false
+    }
+    let has_err_field = match root.get("error") {
+        .Some(e) => !e.is_null()
+        .None => false
+    }
+    if is_err_type || has_err_field {
+        fail decode_anthropic_error(502u16, body)
+    }
+    let id = match root.get("id") {
+        .Some(v) => v.as_str() ?? "msg_unknown"
+        .None => "msg_unknown"
+    }
+    let model = match root.get("model") {
+        .Some(v) => v.as_str() ?? ""
+        .None => ""
+    }
+    let finish_reason = match root.get("stop_reason") {
+        .Some(v) => if v.is_null() {
+            gw.core.FinishReason.Stop
+        } else {
+            match v.as_str() {
+                .Some(s) => parse_anthropic_stop_reason(s)
+                .None => gw.core.FinishReason.Error
+            }
+        }
+        .None => gw.core.FinishReason.Stop
+    }
+
+    let usage = gw.core.TokenUsage {}
+    if root.get("usage") is .Some(unode) {
+        usage = normalize_anthropic_usage(anthropic_usage_fields(unode)) ?? gw.core.TokenUsage {}
+    }
+
+    let parts: Vec<gw.core.ContentPart> = []
+    let unwrapped_structured = false
+    if root.get("content") is .Some(carr) && carr.is_array() {
+        let it = carr.elems()
+        while true {
+            let .Some(blk) = it.next(carr) else { break }
+            let kind = match blk.get("type") {
+                .Some(v) => v.as_str() ?? ""
+                .None => ""
+            }
+            if kind == "text" {
+                let text = match blk.get("text") {
+                    .Some(v) => v.as_str() ?? ""
+                    .None => ""
+                }
+                parts.push(.Text { text })
+            } else if kind == "thinking" {
+                let text = match blk.get("thinking") {
+                    .Some(v) => v.as_str() ?? ""
+                    .None => ""
+                }
+                let signature: Option<str> = match blk.get("signature") {
+                    .Some(v) => v.as_str()
+                    .None => .None
+                }
+                parts.push(.Reasoning { text, signature })
+            } else if kind == "tool_use" {
+                let tc_id = match blk.get("id") {
+                    .Some(v) => v.as_str() ?? ""
+                    .None => ""
+                }
+                let name = match blk.get("name") {
+                    .Some(v) => v.as_str() ?? ""
+                    .None => ""
+                }
+                let args = match blk.get("input") {
+                    .Some(v) => doc_node_raw_str(v)
+                    .None => "{}"
+                }
+                if extract_constrained_tool && name == ANTHROPIC_STRUCTURED_TOOL_NAME {
+                    parts.push(.Text { text: args })
+                    unwrapped_structured = true
+                } else {
+                    parts.push(.ToolCall { id: tc_id, name, arguments_json: args })
+                }
+            }
+        }
+    }
+
+    if unwrapped_structured && finish_reason is .ToolCalls {
+        finish_reason = .Stop
+    }
+
+    gw.core.CanonicalChatResponse {
+        id,
+        model,
+        message: gw.core.CanonicalMessage { role: .Assistant, content: parts },
+        finish_reason,
+        usage,
+    }
+}
+
+/// Decodes a non-streaming Anthropic `/v1/messages` response into `CanonicalChatResponse`.
+pub fn decode_anthropic_response(
+    body: [u8],
+) -> gw.core.CanonicalChatResponse fails { gw.core.GatewayError } {
+    decode_anthropic_response_with(body, false)?
+}
+
+/// Encodes a `CanonicalChatResponse` into native Anthropic `/v1/messages` JSON.
+/// Fails explicitly instead of fabricating `stop_reason: "end_turn"` when `resp.finish_reason`
+/// is `.Error` or `.Cancelled`.
+pub fn encode_anthropic_response(
+    resp: gw.core.CanonicalChatResponse,
+) -> str fails { gw.core.GatewayError } {
+    reject_non_streaming_terminal_failure(resp.finish_reason)?
+    let w = std.json.Writer.with_capacity(512u64)
+    w.begin_object()
+    w.field_str("id", resp.id)
+    w.field_str("type", "message")
+    w.field_str("role", "assistant")
+    w.field_str("model", resp.model)
+
+    w.key("content")
+    w.begin_array()
+    for part in resp.message.content {
+        if should_skip_anthropic_part(part) {
+            continue
+        }
+        write_anthropic_content_block(mut w, part, true)?
+    }
+    w.end_array()
+
+    w.field_str("stop_reason", finish_reason_to_anthropic(resp.finish_reason))
+    w.field_null("stop_sequence")
+    w.key("usage")
+    write_anthropic_usage_object(mut w, resp.usage)
+    w.end_object()
+    w.finish()
+}
+
+// ============================================================================
+// Anthropic SSE Stream Decoder & Encoder
+// ============================================================================
+
+/// Incremental thinking-block signature delta captured from Anthropic `signature_delta` SSE events.
+@derive(Eq, Show)
+pub struct ReasoningSignatureDelta {
+    pub block_index: u32
+    pub signature_delta: str
+}
+
+/// Stateful incremental decoder translating Anthropic `/v1/messages` SSE streams into
+/// canonical `StreamEvent`s across arbitrary byte chunk splits, preserving thinking signatures.
+pub struct AnthropicStreamDecoder {
+    priv framer: SseFramer
+    priv started: bool
+    priv phase: StreamDecodePhase
+    priv finish_reason: gw.core.FinishReason
+    priv usage: WireUsage
+    priv next_tool_index: u32
+    priv block_to_tool_index: Map<u32, u32>
+    priv open_tool_blocks: Set<u32>
+    priv open_tool_order: Vec<u32>
+    priv tool_blocks_emitted_args: Set<u32>
+    priv extract_constrained_tool: bool
+    priv structured_tool_block: Option<u32>
+    priv thinking_blocks: Set<u32>
+    priv block_signatures: Map<u32, str>
+    priv last_signature_block: Option<u32>
+    priv signature_deltas: Vec<ReasoningSignatureDelta>
+}
+
+/// Creates a new `AnthropicStreamDecoder`.
+pub fn AnthropicStreamDecoder.new() -> AnthropicStreamDecoder {
+    AnthropicStreamDecoder.with_constrained_tool_extraction(false)
+}
+
+/// Creates a new `AnthropicStreamDecoder` with optional `__structured_output` tool unwrapping.
+pub fn AnthropicStreamDecoder.with_constrained_tool_extraction(
+    extract_constrained_tool: bool,
+) -> AnthropicStreamDecoder {
+    AnthropicStreamDecoder {
+        framer: SseFramer.new(),
+        started: false,
+        phase: .Active,
+        finish_reason: .Stop,
+        usage: WireUsage {},
+        next_tool_index: 0u32,
+        block_to_tool_index: Map.new(),
+        open_tool_blocks: Set.new(),
+        open_tool_order: [],
+        tool_blocks_emitted_args: Set.new(),
+        extract_constrained_tool,
+        structured_tool_block: .None,
+        thinking_blocks: Set.new(),
+        block_signatures: Map.new(),
+        last_signature_block: .None,
+        signature_deltas: [],
+    }
+}
+
+/// Returns the accumulated Anthropic thinking signature for `block_index`, if observed.
+pub fn AnthropicStreamDecoder.reasoning_signature(
+    dec: AnthropicStreamDecoder,
+    block_index: u32,
+) -> Option<str> {
+    dec.block_signatures.lookup(block_index)
+}
+
+/// Returns the most recently updated accumulated thinking signature, if any.
+pub fn AnthropicStreamDecoder.last_reasoning_signature(
+    dec: AnthropicStreamDecoder,
+) -> Option<str> {
+    let .Some(bidx) = dec.last_signature_block else { return .None }
+    dec.block_signatures.lookup(bidx)
+}
+
+/// Drains incremental `signature_delta` updates observed since the previous call.
+pub fn AnthropicStreamDecoder.take_signature_deltas(
+    mut dec: AnthropicStreamDecoder,
+) -> Vec<ReasoningSignatureDelta> {
+    std.mem.take(mut dec.signature_deltas)
+}
+
+/// Wire-ordered stream output item carrying either a canonical `gw.core.StreamEvent`,
+/// a provider-native thinking-block `ReasoningSignatureDelta`, or a thinking-block boundary
+/// (`ThinkingBlockStop`) for lossless Anthropic SSE replay across adjacent thinking blocks.
+@derive(Eq, Show)
+pub enum StreamOutputItem {
+    Event { event: gw.core.StreamEvent }
+    SignatureDelta { delta: ReasoningSignatureDelta }
+    ThinkingBlockStop { block_index: u32 }
+}
+
+/// Returns the latest accumulated token usage observed by this Anthropic stream decoder, if any.
+pub fn AnthropicStreamDecoder.last_usage(dec: AnthropicStreamDecoder) -> Option<gw.core.TokenUsage> {
+    normalize_anthropic_usage(dec.usage)
+}
+
+/// Feeds an arbitrary chunk of Anthropic SSE bytes and emits wire-ordered `StreamOutputItem`s
+/// (preserving both canonical `StreamEvent`s and exact `signature_delta` positions).
+pub fn AnthropicStreamDecoder.feed_items(
+    mut dec: AnthropicStreamDecoder,
+    chunk: [u8],
+) -> Vec<StreamOutputItem> {
+    if dec.phase is .Done {
+        return []
+    }
+    dec.framer.push_bytes(chunk)
+    let out: Vec<StreamOutputItem> = []
+    while !(dec.phase is .Done) {
+        let .Some(frame) = dec.framer.next_event() catch {
+            err => {
+                if dec.phase is .DrainingUsage {
+                    dec.phase = .Done
+                    break
+                }
+                dec.phase = .Done
+                out.push(.Event { event: .ErrorEvent { error: err.to_gateway_error("anthropic") } })
+                break
+            }
+        } else {
+            break
+        }
+        let trimmed = frame.data.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        let doc = parse_upstream_doc("anthropic", trimmed) catch {
+            err => {
+                if dec.phase is .DrainingUsage {
+                    dec.phase = .Done
+                    break
+                }
+                dec.phase = .Done
+                out.push(.Event { event: .ErrorEvent { error: err } })
+                break
+            }
+        }
+        let root = doc.root()
+        let ev_type = match frame.event {
+            .Some(ev) => ev
+            .None => match root.get("type") {
+                .Some(v) => v.as_str() ?? ""
+                .None => ""
+            }
+        }
+
+        if dec.phase is .DrainingUsage {
+            if ev_type == "message_stop" {
+                dec.phase = .Done
+                break
+            }
+            let is_content_ev = ev_type == "content_block_delta" || ev_type == "content_block_start"
+            if !is_content_ev && ev_type != "error" && !(root.get("error") is .Some(ev_err) && !ev_err.is_null()) {
+                if root.get("message") is .Some(msg) && msg.get("usage") is .Some(u) {
+                    let _ = merge_usage_fields(mut dec.usage, anthropic_usage_fields(u))
+                }
+                if root.get("usage") is .Some(u) {
+                    let _ = merge_usage_fields(mut dec.usage, anthropic_usage_fields(u))
+                }
+            }
+            continue
+        }
+
+        // Check top-level non-null "error" and "error" event BEFORE any event-type dispatch
+        // (including message_stop, message_delta, ping, and content_block_*), while merging
+        // any valid same-frame usage and flushing any previously accumulated usage before ErrorEvent.
+        if ev_type == "error" || (root.get("error") is .Some(ev_err) && !ev_err.is_null()) {
+            let updated = false
+            if root.get("message") is .Some(msg) && msg.get("usage") is .Some(u) {
+                updated = merge_usage_fields(mut dec.usage, anthropic_usage_fields(u))
+            }
+            if root.get("usage") is .Some(u) && merge_usage_fields(mut dec.usage, anthropic_usage_fields(u)) {
+                updated = true
+            }
+            if updated && normalize_anthropic_usage(dec.usage) is .Some(usage) {
+                out.push(.Event { event: .UsageUpdate { usage } })
+            }
+            let err_status = match root.get("error") {
+                .Some(ev) => anthropic_error_status_from_node(ev)
+                .None => anthropic_error_status_from_node(root)
+            }
+            dec.phase = .DrainingUsage
+            let err = decode_anthropic_error(err_status, trimmed)
+            out.push(.Event { event: .ErrorEvent { error: err } })
+            continue
+        }
+
+        if ev_type == "ping" {
+            continue
+        } else if ev_type == "message_start" {
+            let msg = match root.get("message") {
+                .Some(m) => m
+                .None => root
+            }
+            let id = match msg.get("id") {
+                .Some(v) => v.as_str() ?? "msg_stream"
+                .None => "msg_stream"
+            }
+            let model = match msg.get("model") {
+                .Some(v) => v.as_str() ?? ""
+                .None => ""
+            }
+            if !dec.started {
+                dec.started = true
+                out.push(.Event { event: .ResponseStart { id, model } })
+            }
+            if msg.get("usage") is .Some(unode) && merge_usage_fields(mut dec.usage, anthropic_usage_fields(unode))
+                && normalize_anthropic_usage(dec.usage) is .Some(usage) {
+                out.push(.Event { event: .UsageUpdate { usage } })
+            }
+        } else if ev_type == "content_block_start" {
+            let block_idx: u32 = match root.get("index") {
+                .Some(v) => (v.as_u64() ?? 0u64).to_u32()
+                .None => 0u32
+            }
+            if root.get("content_block") is .Some(blk) && blk.is_object() {
+                let btype = match blk.get("type") {
+                    .Some(v) => v.as_str() ?? ""
+                    .None => ""
+                }
+                if btype == "tool_use" {
+                    let id = match blk.get("id") {
+                        .Some(v) => v.as_str() ?? ""
+                        .None => ""
+                    }
+                    let name = match blk.get("name") {
+                        .Some(v) => v.as_str() ?? ""
+                        .None => ""
+                    }
+                    if dec.extract_constrained_tool && name == ANTHROPIC_STRUCTURED_TOOL_NAME {
+                        dec.structured_tool_block = .Some(block_idx)
+                        if blk.get("input") is .Some(inp) && inp.is_object() && inp.len() > 0u64 {
+                            dec.tool_blocks_emitted_args.insert(block_idx)
+                            out.push(.Event { event: .TextDelta { index: 0u32, text: doc_node_raw_str(inp) } })
+                        }
+                    } else {
+                        let tool_idx = dec.next_tool_index
+                        dec.next_tool_index += 1u32
+                        dec.block_to_tool_index.insert(block_idx, tool_idx)
+                        dec.open_tool_blocks.insert(block_idx)
+                        dec.open_tool_order.push(block_idx)
+                        out.push(.Event { event: .ToolCallStart { index: tool_idx, id, name } })
+                        if blk.get("input") is .Some(inp) && inp.is_object() && inp.len() > 0u64 {
+                            dec.tool_blocks_emitted_args.insert(block_idx)
+                            out.push(.Event {
+                                event: .ToolCallArgsDelta {
+                                    index: tool_idx,
+                                    arguments_delta: doc_node_raw_str(inp),
+                                },
+                            })
+                        }
+                    }
+                } else if btype == "text" {
+                    if blk.get("text") is .Some(v) && v.as_str() is .Some(t) && !t.is_empty() {
+                        out.push(.Event { event: .TextDelta { index: 0u32, text: t } })
+                    }
+                } else if btype == "thinking" {
+                    dec.thinking_blocks.insert(block_idx)
+                    if blk.get("thinking") is .Some(v) && v.as_str() is .Some(t) && !t.is_empty() {
+                        out.push(.Event { event: .ReasoningDelta { index: block_idx, text: t } })
+                    }
+                    if blk.get("signature") is .Some(sv) && sv.as_str() is .Some(sig) && !sig.is_empty() {
+                        let prev = dec.block_signatures.lookup(block_idx) ?? ""
+                        dec.block_signatures.insert(block_idx, "$prev$sig")
+                        dec.last_signature_block = .Some(block_idx)
+                        let sdelta = ReasoningSignatureDelta {
+                            block_index: block_idx,
+                            signature_delta: sig,
+                        }
+                        dec.signature_deltas.push(sdelta.clone())
+                        out.push(.SignatureDelta { delta: sdelta })
+                    }
+                }
+            }
+        } else if ev_type == "content_block_delta" {
+            let block_idx: u32 = match root.get("index") {
+                .Some(v) => (v.as_u64() ?? 0u64).to_u32()
+                .None => 0u32
+            }
+            if root.get("delta") is .Some(delta) && delta.is_object() {
+                let dtype = match delta.get("type") {
+                    .Some(v) => v.as_str() ?? ""
+                    .None => ""
+                }
+                if dtype == "text_delta" {
+                    if delta.get("text") is .Some(v) && v.as_str() is .Some(text) && !text.is_empty() {
+                        out.push(.Event { event: .TextDelta { index: 0u32, text } })
+                    }
+                } else if dtype == "thinking_delta" {
+                    if delta.get("thinking") is .Some(v) && v.as_str() is .Some(text) && !text.is_empty() {
+                        out.push(.Event { event: .ReasoningDelta { index: block_idx, text } })
+                    }
+                } else if dtype == "input_json_delta" {
+                    if delta.get("partial_json") is .Some(v) && v.as_str() is .Some(pj) && !pj.is_empty() {
+                        dec.tool_blocks_emitted_args.insert(block_idx)
+                        if dec.structured_tool_block == .Some(block_idx) {
+                            out.push(.Event { event: .TextDelta { index: 0u32, text: pj } })
+                        } else {
+                            let tool_idx = dec.block_to_tool_index.lookup(block_idx) ?? 0u32
+                            out.push(.Event { event: .ToolCallArgsDelta { index: tool_idx, arguments_delta: pj } })
+                        }
+                    }
+                } else if dtype == "signature_delta" {
+                    if delta.get("signature") is .Some(v) && v.as_str() is .Some(sig) && !sig.is_empty() {
+                        let prev = dec.block_signatures.lookup(block_idx) ?? ""
+                        dec.block_signatures.insert(block_idx, "$prev$sig")
+                        dec.last_signature_block = .Some(block_idx)
+                        let sdelta = ReasoningSignatureDelta {
+                            block_index: block_idx,
+                            signature_delta: sig,
+                        }
+                        dec.signature_deltas.push(sdelta.clone())
+                        out.push(.SignatureDelta { delta: sdelta })
+                    }
+                }
+            }
+        } else if ev_type == "content_block_stop" {
+            let block_idx: u32 = match root.get("index") {
+                .Some(v) => (v.as_u64() ?? 0u64).to_u32()
+                .None => 0u32
+            }
+            if dec.structured_tool_block == .Some(block_idx) {
+                if !dec.tool_blocks_emitted_args.contains(block_idx) {
+                    dec.tool_blocks_emitted_args.insert(block_idx)
+                    out.push(.Event { event: .TextDelta { index: 0u32, text: "{}" } })
+                }
+                dec.structured_tool_block = .None
+            }
+            if dec.open_tool_blocks.remove(block_idx) {
+                if !dec.tool_blocks_emitted_args.contains(block_idx) {
+                    dec.tool_blocks_emitted_args.insert(block_idx)
+                    let tool_idx = dec.block_to_tool_index.lookup(block_idx) ?? 0u32
+                    out.push(.Event { event: .ToolCallArgsDelta { index: tool_idx, arguments_delta: "{}" } })
+                }
+            }
+            if dec.thinking_blocks.remove(block_idx) {
+                out.push(.ThinkingBlockStop { block_index: block_idx })
+            }
+        } else if ev_type == "message_delta" {
+            if root.get("delta") is .Some(delta) && delta.get("stop_reason") is .Some(sr) && sr.as_str() is .Some(s) && !s.is_empty() {
+                let parsed = parse_anthropic_stop_reason(s)
+                if dec.extract_constrained_tool && parsed is .ToolCalls && dec.next_tool_index == 0u32 {
+                    dec.finish_reason = .Stop
+                } else {
+                    dec.finish_reason = parsed
+                }
+            }
+            if root.get("usage") is .Some(unode) && merge_usage_fields(mut dec.usage, anthropic_usage_fields(unode))
+                && normalize_anthropic_usage(dec.usage) is .Some(usage) {
+                out.push(.Event { event: .UsageUpdate { usage } })
+            }
+        } else if ev_type == "message_stop" {
+            if dec.phase is .Active {
+                if dec.structured_tool_block is .Some(sb_idx) {
+                    if !dec.tool_blocks_emitted_args.contains(sb_idx) {
+                        dec.tool_blocks_emitted_args.insert(sb_idx)
+                        out.push(.Event { event: .TextDelta { index: 0u32, text: "{}" } })
+                    }
+                    dec.structured_tool_block = .None
+                }
+                let remaining_tools = std.mem.take(mut dec.open_tool_order)
+                for bidx in remaining_tools {
+                    if dec.open_tool_blocks.remove(bidx) && !dec.tool_blocks_emitted_args.contains(bidx) {
+                        dec.tool_blocks_emitted_args.insert(bidx)
+                        let tool_idx = dec.block_to_tool_index.lookup(bidx) ?? 0u32
+                        out.push(.Event { event: .ToolCallArgsDelta { index: tool_idx, arguments_delta: "{}" } })
+                    }
+                }
+                dec.phase = .Done
+                let final_usage = normalize_anthropic_usage(dec.usage)
+                out.push(.Event { event: .ResponseDone { finish_reason: dec.finish_reason, usage: final_usage } })
+                break
+            }
+        }
+    }
+    if dec.phase is .Done {
+        dec.framer.clear_buffer()
+    }
+    out
+}
+
+/// Feeds an arbitrary chunk of Anthropic SSE bytes and emits canonical `StreamEvent`s.
+pub fn AnthropicStreamDecoder.feed(
+    mut dec: AnthropicStreamDecoder,
+    chunk: [u8],
+) -> Vec<gw.core.StreamEvent> {
+    let items = dec.feed_items(chunk)
+    let out: Vec<gw.core.StreamEvent> = []
+    for item in move items {
+        if item is .Event { event } {
+            out.push(move event)
+        }
+    }
+    out
+}
+
+/// Signals EOF on the Anthropic SSE stream and reports truncated streams explicitly.
+pub fn AnthropicStreamDecoder.finish(
+    mut dec: AnthropicStreamDecoder,
+) -> Vec<gw.core.StreamEvent> fails { gw.core.GatewayError } {
+    if dec.phase is .Done {
+        return []
+    }
+    if dec.phase is .DrainingUsage {
+        dec.phase = .Done
+        dec.framer.clear_buffer()
+        return []
+    }
+    dec.framer.finish() catch {
+        err => fail err.to_gateway_error("anthropic")
+    }
+    if !(dec.phase is .Done) {
+        fail gw.core.GatewayError.UpstreamError {
+            provider: "anthropic",
+            status: 502u16,
+            message: "Anthropic SSE stream ended prematurely without message_stop",
+            retryable: false,
+        }
+    }
+    []
+}
+
+@derive(Copy, Eq, Show)
+priv enum ActiveAnthropicBlock {
+    None
+    Text { block_index: u32 }
+    Thinking { block_index: u32, source_block: Option<u32> }
+}
+
+priv struct BufferedAnthropicTool {
+    tool_index: u32
+    id: str
+    name: str
+    arg_chunks: Vec<str>
+}
+
+/// Stateful serializer converting canonical `StreamEvent`s into native Anthropic `/v1/messages` SSE
+/// frames so Anthropic SDK clients can stream seamlessly from any upstream provider.
+/// Buffers open tool calls until `ResponseDone` so interleaved parallel tool calls and intervening
+/// text/thinking blocks never lose argument deltas or emit deltas after `content_block_stop`.
+pub struct AnthropicSseEncoder {
+    priv response_id: str
+    priv model: str
+    priv started: bool
+    priv terminated: bool
+    priv next_block_index: u32
+    priv active: ActiveAnthropicBlock
+    priv buffered_tools: Vec<BufferedAnthropicTool>
+    priv last_usage: Option<gw.core.TokenUsage>
+}
+
+/// Creates a new `AnthropicSseEncoder`.
+pub fn AnthropicSseEncoder.new() -> AnthropicSseEncoder {
+    AnthropicSseEncoder {
+        response_id: "msg_gateway",
+        model: "",
+        started: false,
+        terminated: false,
+        next_block_index: 0u32,
+        active: .None,
+        buffered_tools: [],
+        last_usage: .None,
+    }
+}
+
+priv fn anthropic_emit_sse(mut out: std.bytes.Bytes, event_name: str, payload_json: str) {
+    out.push_str("event: ")
+    out.push_str(event_name)
+    out.push_str("\ndata: ")
+    out.push_str(payload_json)
+    out.push_str("\n\n")
+}
+
+priv fn anthropic_close_active_block(mut enc: AnthropicSseEncoder, mut out: std.bytes.Bytes) {
+    let idx_opt: Option<u32> = match enc.active {
+        .None => .None
+        .Text { block_index } => .Some(block_index)
+        .Thinking { block_index, .. } => .Some(block_index)
+    }
+    if idx_opt is .Some(idx) {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("type", "content_block_stop")
+        w.field_u64("index", idx.to_u64())
+        w.end_object()
+        anthropic_emit_sse(mut out, "content_block_stop", w.finish())
+        enc.active = .None
+    }
+}
+
+priv fn anthropic_open_or_reuse_thinking_block(
+    mut enc: AnthropicSseEncoder,
+    source_block: Option<u32>,
+    mut out: std.bytes.Bytes,
+) -> u32 {
+    if enc.active is .Thinking { block_index, source_block: cur } {
+        let matches = match (cur, source_block) {
+            (.Some(a), .Some(b)) => a == b
+            _ => true
+        }
+        if matches {
+            if cur is .None && source_block is .Some(_) {
+                enc.active = .Thinking { block_index, source_block }
+            }
+            return block_index
+        }
+    }
+    anthropic_close_active_block(mut enc, mut out)
+    let idx = enc.next_block_index
+    enc.next_block_index += 1u32
+    enc.active = .Thinking { block_index: idx, source_block }
+    let sw = std.json.Writer.new()
+    sw.begin_object()
+    sw.field_str("type", "content_block_start")
+    sw.field_u64("index", idx.to_u64())
+    sw.key("content_block")
+    sw.begin_object()
+    sw.field_str("type", "thinking")
+    sw.field_str("thinking", "")
+    sw.end_object()
+    sw.end_object()
+    anthropic_emit_sse(mut out, "content_block_start", sw.finish())
+    idx
+}
+
+priv fn anthropic_flush_buffered_tools(mut enc: AnthropicSseEncoder, mut out: std.bytes.Bytes) {
+    if enc.buffered_tools.is_empty() {
+        return
+    }
+    anthropic_close_active_block(mut enc, mut out)
+    let queued = std.mem.take(mut enc.buffered_tools)
+    for bt in move queued {
+        let bidx = enc.next_block_index
+        enc.next_block_index += 1u32
+
+        let sw = std.json.Writer.new()
+        sw.begin_object()
+        sw.field_str("type", "content_block_start")
+        sw.field_u64("index", bidx.to_u64())
+        sw.key("content_block")
+        sw.begin_object()
+        sw.field_str("type", "tool_use")
+        sw.field_str("id", bt.id)
+        sw.field_str("name", bt.name)
+        sw.key("input")
+        sw.begin_object()
+        sw.end_object()
+        sw.end_object()
+        sw.end_object()
+        anthropic_emit_sse(mut out, "content_block_start", sw.finish())
+
+        for chunk in bt.arg_chunks {
+            let dw = std.json.Writer.new()
+            dw.begin_object()
+            dw.field_str("type", "content_block_delta")
+            dw.field_u64("index", bidx.to_u64())
+            dw.key("delta")
+            dw.begin_object()
+            dw.field_str("type", "input_json_delta")
+            dw.field_str("partial_json", chunk)
+            dw.end_object()
+            dw.end_object()
+            anthropic_emit_sse(mut out, "content_block_delta", dw.finish())
+        }
+
+        let stop_w = std.json.Writer.new()
+        stop_w.begin_object()
+        stop_w.field_str("type", "content_block_stop")
+        stop_w.field_u64("index", bidx.to_u64())
+        stop_w.end_object()
+        anthropic_emit_sse(mut out, "content_block_stop", stop_w.finish())
+    }
+}
+
+/// Encodes an Anthropic thinking-block `signature_delta` event scoped to `source_block`
+/// (starting a new thinking block if the active block belongs to a different source block).
+pub fn AnthropicSseEncoder.encode_signature_delta_for_block(
+    mut enc: AnthropicSseEncoder,
+    source_block: Option<u32>,
+    signature_delta: str,
+) -> str {
+    if enc.terminated || signature_delta.is_empty() || signature_delta.starts_with(GEMINI_THOUGHT_SIGNATURE_PREFIX) {
+        return ""
+    }
+    let out = std.bytes.Bytes.new()
+    anthropic_ensure_started(mut enc, mut out)
+    let block_idx = anthropic_open_or_reuse_thinking_block(mut enc, source_block, mut out)
+    let dw = std.json.Writer.new()
+    dw.begin_object()
+    dw.field_str("type", "content_block_delta")
+    dw.field_u64("index", block_idx.to_u64())
+    dw.key("delta")
+    dw.begin_object()
+    dw.field_str("type", "signature_delta")
+    dw.field_str("signature", signature_delta)
+    dw.end_object()
+    dw.end_object()
+    anthropic_emit_sse(mut out, "content_block_delta", dw.finish())
+    out.into_str_lossy()
+}
+
+/// Encodes an Anthropic thinking-block `signature_delta` event on the active thinking block.
+pub fn AnthropicSseEncoder.encode_signature_delta(
+    mut enc: AnthropicSseEncoder,
+    signature_delta: str,
+) -> str {
+    enc.encode_signature_delta_for_block(.None, signature_delta)
+}
+
+/// Explicitly closes the active Anthropic thinking block when its source block matches
+/// (preserving adjacent thinking block boundaries during unified SSE translation).
+pub fn AnthropicSseEncoder.close_thinking_block(
+    mut enc: AnthropicSseEncoder,
+    source_block: Option<u32>,
+) -> str {
+    if enc.terminated {
+        return ""
+    }
+    if enc.active is .Thinking { source_block: cur, .. } {
+        let matches = match (cur, source_block) {
+            (.Some(a), .Some(b)) => a == b
+            _ => true
+        }
+        if matches {
+            let out = std.bytes.Bytes.new()
+            anthropic_close_active_block(mut enc, mut out)
+            return out.into_str_lossy()
+        }
+    }
+    ""
+}
+
+priv fn anthropic_ensure_started(mut enc: AnthropicSseEncoder, mut out: std.bytes.Bytes) {
+    if enc.started {
+        return
+    }
+    enc.started = true
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("type", "message_start")
+    w.key("message")
+    w.begin_object()
+    w.field_str("id", enc.response_id)
+    w.field_str("type", "message")
+    w.field_str("role", "assistant")
+    w.key("content")
+    w.begin_array()
+    w.end_array()
+    w.field_str("model", enc.model)
+    w.field_null("stop_reason")
+    w.field_null("stop_sequence")
+    w.key("usage")
+    write_anthropic_usage_object(mut w, enc.last_usage ?? gw.core.TokenUsage {})
+    w.end_object()
+    w.end_object()
+    anthropic_emit_sse(mut out, "message_start", w.finish())
+}
+
+/// Encodes one canonical `StreamEvent` into Anthropic `/v1/messages` SSE frames.
+pub fn AnthropicSseEncoder.encode_event(
+    mut enc: AnthropicSseEncoder,
+    event: gw.core.StreamEvent,
+) -> str {
+    if enc.terminated {
+        return ""
+    }
+    let out = std.bytes.Bytes.new()
+    match event {
+        .ResponseStart { id, model } => {
+            enc.response_id = id.clone()
+            enc.model = model.clone()
+            anthropic_ensure_started(mut enc, mut out)
+        }
+        .ReasoningDelta { index, text } => {
+            anthropic_ensure_started(mut enc, mut out)
+            let block_idx = anthropic_open_or_reuse_thinking_block(mut enc, .Some(index), mut out)
+            let dw = std.json.Writer.new()
+            dw.begin_object()
+            dw.field_str("type", "content_block_delta")
+            dw.field_u64("index", block_idx.to_u64())
+            dw.key("delta")
+            dw.begin_object()
+            dw.field_str("type", "thinking_delta")
+            dw.field_str("thinking", text)
+            dw.end_object()
+            dw.end_object()
+            anthropic_emit_sse(mut out, "content_block_delta", dw.finish())
+        }
+        .TextDelta { text, .. } => {
+            anthropic_ensure_started(mut enc, mut out)
+            let block_idx = match enc.active {
+                .Text { block_index } => block_index
+                _ => {
+                    anthropic_close_active_block(mut enc, mut out)
+                    let idx = enc.next_block_index
+                    enc.next_block_index += 1u32
+                    enc.active = .Text { block_index: idx }
+                    let sw = std.json.Writer.new()
+                    sw.begin_object()
+                    sw.field_str("type", "content_block_start")
+                    sw.field_u64("index", idx.to_u64())
+                    sw.key("content_block")
+                    sw.begin_object()
+                    sw.field_str("type", "text")
+                    sw.field_str("text", "")
+                    sw.end_object()
+                    sw.end_object()
+                    anthropic_emit_sse(mut out, "content_block_start", sw.finish())
+                    idx
+                }
+            }
+            let dw = std.json.Writer.new()
+            dw.begin_object()
+            dw.field_str("type", "content_block_delta")
+            dw.field_u64("index", block_idx.to_u64())
+            dw.key("delta")
+            dw.begin_object()
+            dw.field_str("type", "text_delta")
+            dw.field_str("text", text)
+            dw.end_object()
+            dw.end_object()
+            anthropic_emit_sse(mut out, "content_block_delta", dw.finish())
+        }
+        .ToolCallStart { index, id, name } => {
+            anthropic_ensure_started(mut enc, mut out)
+            // Keep all tool calls buffered until ResponseDone so interleaved tool calls and
+            // intervening text/thinking blocks never lose trailing argument deltas.
+            let exists = for i in 0..enc.buffered_tools.len() {
+                if enc.buffered_tools[i].tool_index == index {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !exists {
+                enc.buffered_tools.push(BufferedAnthropicTool {
+                    tool_index: index,
+                    id: id.clone(),
+                    name: name.clone(),
+                    arg_chunks: [],
+                })
+            }
+        }
+        .ToolCallArgsDelta { index, arguments_delta } => {
+            anthropic_ensure_started(mut enc, mut out)
+            for i in 0..enc.buffered_tools.len() {
+                if enc.buffered_tools[i].tool_index == index {
+                    enc.buffered_tools[i].arg_chunks.push(arguments_delta.clone())
+                    break
+                }
+            }
+        }
+        .UsageUpdate { usage } => {
+            enc.last_usage = .Some(usage.clone())
+        }
+        .ResponseDone { finish_reason, usage } => {
+            // Failed upstream generations must emit an Anthropic SSE `error` event rather than
+            // emitting a clean `stop_reason: "end_turn"` + `message_stop` termination.
+            if finish_reason is .Error {
+                enc.terminated = true
+                let ew = std.json.Writer.with_capacity(160u64)
+                ew.begin_object()
+                ew.field_str("type", "error")
+                ew.key("error")
+                ew.begin_object()
+                ew.field_str("type", "api_error")
+                ew.field_str("message", "upstream generation failed")
+                ew.end_object()
+                ew.end_object()
+                anthropic_emit_sse(mut out, "error", ew.finish())
+                return out.into_str_lossy()
+            }
+
+            anthropic_ensure_started(mut enc, mut out)
+            anthropic_close_active_block(mut enc, mut out)
+            anthropic_flush_buffered_tools(mut enc, mut out)
+            enc.terminated = true
+            let final_usage = match usage {
+                .Some(u) => u.clone()
+                .None => enc.last_usage.clone() ?? gw.core.TokenUsage {}
+            }
+            // Note: Anthropic SSE has no distinct `stop_reason` for client cancellation
+            // (`FinishReason.Cancelled` closes cleanly via `end_turn` + `message_stop`).
+            let md = std.json.Writer.new()
+            md.begin_object()
+            md.field_str("type", "message_delta")
+            md.key("delta")
+            md.begin_object()
+            md.field_str("stop_reason", finish_reason_to_anthropic(finish_reason))
+            md.field_null("stop_sequence")
+            md.end_object()
+            md.key("usage")
+            write_anthropic_usage_object(mut md, final_usage)
+            md.end_object()
+            anthropic_emit_sse(mut out, "message_delta", md.finish())
+
+            let ms = std.json.Writer.new()
+            ms.begin_object()
+            ms.field_str("type", "message_stop")
+            ms.end_object()
+            anthropic_emit_sse(mut out, "message_stop", ms.finish())
+        }
+        .ErrorEvent { error } => {
+            enc.terminated = true
+            anthropic_emit_sse(mut out, "error", encode_anthropic_error(error))
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// Returns the latest token usage observed by this Anthropic SSE encoder, if any.
+pub fn AnthropicSseEncoder.last_usage(enc: AnthropicSseEncoder) -> Option<gw.core.TokenUsage> {
+    enc.last_usage.clone()
+}
+
+priv fn anthropic_sse_sync_usage(mut enc: AnthropicSseEncoder, usage: gw.core.TokenUsage) {
+    enc.last_usage = .Some(usage.clone())
+}
+
+// ============================================================================
+// Anthropic Error Normalization
+// ============================================================================
+
+priv fn anthropic_error_status_from_node(err_v: std.json.DocNode) -> u16 {
+    if err_v.is_object() {
+        let raw_opt: Option<u64> = match err_v.get("status") {
+            .Some(sv) => sv.as_u64()
+            .None => match err_v.get("code") {
+                .Some(cv) => cv.as_u64()
+                .None => .None
+            }
+        }
+        validated_http_error_status(raw_opt, 502u16)
+    } else {
+        502u16
+    }
+}
+
+/// Maps an Anthropic error JSON body and HTTP status to `GatewayError`, preserving status,
+/// error type/code, message, and retryability.
+pub fn decode_anthropic_error(status: u16, body: [u8]) -> gw.core.GatewayError {
+    let err_type = ""
+    let err_code = ""
+    let raw_msg: Option<str> = .None
+    if (try std.json.Doc.parse_bytes(body)) is .Ok(doc) {
+        let root = doc.root()
+        if root.get("error") is .Some(e) {
+            if e.is_object() {
+                if e.get("type") is .Some(t) && t.as_str() is .Some(ts) {
+                    err_type = ts
+                }
+                if e.get("code") is .Some(c) && c.as_str() is .Some(cs) {
+                    err_code = cs
+                }
+                if e.get("message") is .Some(m) && m.as_str() is .Some(ms) {
+                    raw_msg = .Some(ms)
+                }
+            } else if e.as_str() is .Some(es) {
+                raw_msg = .Some(es)
+            }
+        }
+    }
+    let (code_opt, raw_message): (Option<str>, str) = match raw_msg {
+        .Some(ms) => {
+            if !err_code.is_empty() {
+                (.Some(err_code), ms)
+            } else {
+                (.None, ms)
+            }
+        }
+        .None => {
+            if !err_code.is_empty() && !err_type.is_empty() && err_code != err_type {
+                (.Some(err_code), err_type.clone())
+            } else if !err_code.is_empty() {
+                (.Some(err_code.clone()), err_code)
+            } else if !err_type.is_empty() {
+                (.None, err_type.clone())
+            } else {
+                (.None, std.text.from_utf8_lossy(body))
+            }
+        }
+    }
+    let validated_status = if status >= 400u16 && status <= 599u16 { status } else { 502u16 }
+    let retryable = is_http_status_retryable(validated_status)
+        || err_type == "rate_limit_error"
+        || err_type == "overloaded_error"
+        || err_type == "api_error"
+    new_upstream_error("anthropic", validated_status, code_opt, raw_message, retryable)
+}
+
+/// Encodes a `GatewayError` into Anthropic's `{"type":"error","error":{"type":...,"code"?:...,"message":...}}` envelope,
+/// emitting `"code"` only when an upstream structured code is present and keeping `"message"` verbatim.
+pub fn encode_anthropic_error(err: gw.core.GatewayError) -> str {
+    let mapped = err.to_openai_mapping()
+    let (upstream_code, clean_msg) = resolve_gateway_error_code_and_message(err)
+    let anthropic_type = if mapped.http_status == 401u16 {
+        "authentication_error"
+    } else if mapped.http_status == 403u16 {
+        "permission_error"
+    } else if mapped.http_status == 429u16 {
+        "rate_limit_error"
+    } else if mapped.http_status >= 500u16 {
+        "api_error"
+    } else {
+        "invalid_request_error"
+    }
+    let w = std.json.Writer.with_capacity(192u64)
+    w.begin_object()
+    w.field_str("type", "error")
+    w.key("error")
+    w.begin_object()
+    w.field_str("type", anthropic_type)
+    if upstream_code is .Some(c) {
+        w.field_str("code", c)
+    }
+    w.field_str("message", clean_msg)
+    w.end_object()
+    w.end_object()
+    w.finish()
+}

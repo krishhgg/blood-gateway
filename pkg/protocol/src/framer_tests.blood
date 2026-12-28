@@ -1,0 +1,573 @@
+namespace gw.protocol
+
+priv fn feed_sse_1byte(raw: [u8]) -> Vec<SseEvent> fails { FrameError } {
+    let framer = SseFramer.new()
+    let out: Vec<SseEvent> = []
+    for i in 0..raw.len {
+        let evs = framer.feed(raw[i..i + 1u64])?
+        for ev in move evs {
+            out.push(move ev)
+        }
+    }
+    framer.finish()?
+    out
+}
+
+priv fn feed_sse_pseudo_random(raw: [u8], seed: u64) -> Vec<SseEvent> fails { FrameError } {
+    let framer = SseFramer.new()
+    let out: Vec<SseEvent> = []
+    let pos: u64 = 0u64
+    let state: u64 = seed
+    while pos < raw.len {
+        state = state.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+        let step = ((state >> 32u64) % 7u64) + 1u64
+        let end = if pos + step > raw.len { raw.len } else { pos + step }
+        let evs = framer.feed(raw[pos..end])?
+        for ev in move evs {
+            out.push(move ev)
+        }
+        pos = end
+    }
+    framer.finish()?
+    out
+}
+
+priv fn feed_ndjson_1byte(raw: [u8]) -> Vec<str> fails { FrameError } {
+    let framer = NdjsonFramer.new()
+    let out: Vec<str> = []
+    for i in 0..raw.len {
+        let lines = framer.feed(raw[i..i + 1u64])?
+        for line in move lines {
+            out.push(move line)
+        }
+    }
+    let tail = framer.finish()?
+    for line in move tail {
+        out.push(move line)
+    }
+    out
+}
+
+test "SseFramer handles CRLF, LF, bare CR, multiline data, comments, metadata, and 1-byte UTF-8 splits" {
+    // Include UTF-8 BOM, keepalive comments, CRLF, LF, bare CR, multi-line data,
+    // plus multi-byte UTF-8: emoji (4 bytes), CJK (3 bytes), accented Latin (2 bytes).
+    let wire = std.bytes.Bytes.new()
+    wire.push_byte(0xEFu8)
+    wire.push_byte(0xBBu8)
+    wire.push_byte(0xBFu8)
+    wire.push_str(":keepalive ping\r\n")
+    wire.push_str("event: content_block_delta\r\n")
+    wire.push_str("id: evt-1\r\n")
+    wire.push_str("retry: 2500\r\n")
+    wire.push_str("data: line1 🚀\r\n")
+    wire.push_str("data: line2 日本語 café\r\n")
+    wire.push_str("\r\n")
+    wire.push_str(":another comment\n")
+    wire.push_str("data:no-leading-space naïve\n\n")
+    wire.push_str("event: cr_only\rdata: bare-cr résumé 🎉\r\r")
+
+    let bytes = wire.view_of()
+    let evs_1b = feed_sse_1byte(bytes)?
+    let evs_rnd = feed_sse_pseudo_random(bytes, 42u64)?
+    assert evs_1b == evs_rnd
+    assert evs_1b.len() == 3u64
+
+    assert evs_1b[0].event == .Some("content_block_delta")
+    assert evs_1b[0].id == .Some("evt-1")
+    assert evs_1b[0].retry_ms == .Some(2_500u64)
+    assert evs_1b[0].data == "line1 🚀\nline2 日本語 café"
+
+    assert evs_1b[1].event == .None
+    assert evs_1b[1].data == "no-leading-space naïve"
+
+    assert evs_1b[2].event == .Some("cr_only")
+    assert evs_1b[2].data == "bare-cr résumé 🎉"
+}
+
+test "SseFramer reports truncated EOF, invalid UTF-8, and max frame size without panicking" {
+    // Truncated mid-line without newline
+    let f1 = SseFramer.new()
+    let evs1 = f1.feed("data: {\"partial\": \"🚀")?
+    assert evs1.is_empty()
+    assert f1.has_pending()
+    let fin1 = try f1.finish()
+    assert fin1.err() is .Some(.TruncatedFrame { .. })
+
+    // Data line followed by newline but missing blank-line terminator
+    let f2 = SseFramer.new()
+    let evs2 = f2.feed("data: {\"incomplete\": true}\n")?
+    assert evs2.is_empty()
+    assert f2.has_pending()
+    let fin2 = try f2.finish()
+    assert fin2.err() is .Some(.TruncatedFrame { partial_data: .Some("{\"incomplete\": true}"), .. })
+
+    // Invalid UTF-8 bytes mid-stream reports exact stream byte offset (offset 6 = 0xFF after "data: ")
+    let f3 = SseFramer.new()
+    let bad_utf8: Vec<u8> = [0x64u8, 0x61u8, 0x74u8, 0x61u8, 0x3Au8, 0x20u8, 0xFFu8, 0xFEu8, 0x0Au8]
+    let res3 = try f3.feed(bad_utf8)
+    assert res3.err() == .Some(.InvalidUtf8 { offset: 6u64 })
+
+    // EOF invalid UTF-8 after earlier valid event captures true accumulated byte offset before reset!
+    // "data: ok\n\n" = 10 bytes, then "data: " = 6 bytes, then 0xFF at byte offset 16.
+    let f_eof_utf8 = SseFramer.new()
+    let ok_prefix = f_eof_utf8.feed("data: ok\n\n")?
+    assert ok_prefix.len() == 1u64
+    let trailing_bad: Vec<u8> = [0x64u8, 0x61u8, 0x74u8, 0x61u8, 0x3Au8, 0x20u8, 0xFFu8]
+    let none_yet = f_eof_utf8.feed(trailing_bad)?
+    assert none_yet.is_empty()
+    let eof_res = try f_eof_utf8.finish()
+    assert eof_res.err() == .Some(.InvalidUtf8 { offset: 16u64 })
+
+    // Max frame size limit
+    let f4 = SseFramer.with_max_frame_bytes(16u64)
+    let res4 = try f4.feed("data: 01234567890123456789\n\n")
+    assert res4.err() is .Some(.MaxFrameBytesExceeded { limit: 16u64, .. })
+}
+
+test "NdjsonFramer handles 1-byte UTF-8 splits, blank lines, final line without LF, and truncated JSON" {
+    let payload = "\n\r\n{\"delta\":\"hello 🚀\"}\r\n  \n{\"delta\":\"日本語 café\",\"done\":true}"
+    let lines = feed_ndjson_1byte(payload)?
+    assert lines.len() == 2u64
+    assert lines[0] == r#"{"delta":"hello 🚀"}"#
+    assert lines[1] == r#"{"delta":"日本語 café","done":true}"#
+
+    // Truncated trailing JSON at EOF must fail explicitly with TruncatedFrame
+    let f = NdjsonFramer.new()
+    let ok_lines = f.feed("{\"ok\":1}\n{\"truncated\":\"val")?
+    assert ok_lines.len() == 1u64
+    assert f.has_pending()
+    let fin = try f.finish()
+    assert fin.err() is .Some(.TruncatedFrame { .. })
+
+    // Malformed complete line must fail with InvalidJson
+    let f2 = NdjsonFramer.new()
+    let bad = try f2.feed("{not-json}\n")
+    assert bad.err() is .Some(.InvalidJson { .. })
+}
+
+test "OpenAI zero-AST passthrough scanner extracts request, response, and 1-byte split SSE telemetry" {
+    let req_json = r#"{
+        "model": "gpt-4o-mini",
+        "stream": true,
+        "max_completion_tokens": 512,
+        "stream_options": {"include_usage": true},
+        "messages": [
+            {"role": "system", "content": "You are a large prompt skipped without AST allocation."},
+            {"role": "user", "content": "Hello 🚀 日本語 café"}
+        ],
+        "tools": [{"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}]
+    }"#
+    let req_scan = scan_openai_request(req_json)?
+    assert req_scan.model == .Some("gpt-4o-mini")
+    assert req_scan.stream
+    assert req_scan.max_completion_tokens == .Some(512u64)
+    assert req_scan.include_usage
+    assert req_scan.has_tools
+
+    let resp_json = r#"{
+        "id": "chatcmpl-fast1",
+        "model": "gpt-4o-mini",
+        "choices": [{
+            "index": 0,
+            "message": {
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [
+                    {"id": "call_a", "type": "function", "function": {"name": "weather", "arguments": "{\"city\":\"Tokyo\"}"}},
+                    {"id": "call_b", "type": "function", "function": {"name": "time", "arguments": "{\"tz\":\"JST\"}"}}
+                ]
+            },
+            "finish_reason": "tool_calls"
+        }],
+        "usage": {
+            "prompt_tokens": 200,
+            "completion_tokens": 45,
+            "prompt_tokens_details": {"cached_tokens": 120},
+            "completion_tokens_details": {"reasoning_tokens": 10}
+        }
+    }"#
+    let resp_scan = scan_openai_response(resp_json)?
+    assert resp_scan.id == .Some("chatcmpl-fast1")
+    assert resp_scan.model == .Some("gpt-4o-mini")
+    assert resp_scan.finish_reason == .Some(.ToolCalls)
+    assert resp_scan.tool_calls.len() == 2u64
+    assert resp_scan.tool_calls[0].name == .Some("weather")
+    assert resp_scan.tool_calls[1].name == .Some("time")
+    // Normalized gw.core.TokenUsage subtracts reasoning_tokens (10) from inclusive completion_tokens (45) -> 35
+    assert resp_scan.usage == .Some(gw.core.TokenUsage {
+        prompt_tokens: 200u64,
+        completion_tokens: 35u64,
+        cached_prompt_tokens: 120u64,
+        reasoning_tokens: 10u64,
+    })
+    assert resp_scan.usage is .Some(ru) && ru.total_tokens()? == 245u64
+
+    // Stream passthrough scanner fed 1 byte at a time across fragmented tool args + late usage chunk
+    let sse = std.bytes.Bytes.new()
+    sse.push_str("data: {\"id\":\"chatcmpl-s1\",\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"calc\",\"arguments\":\"{\\\"x\\\":\"}}]}}]}\n\n")
+    sse.push_str("data: {\"id\":\"chatcmpl-s1\",\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"42}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n")
+    sse.push_str("data: {\"id\":\"chatcmpl-s1\",\"model\":\"gpt-4o\",\"choices\":[],\"usage\":{\"prompt_tokens\":88,\"completion_tokens\":19}}\n\n")
+    sse.push_str("data: [DONE]\n\n")
+
+    let scanner = OpenAiSsePassthroughScanner.new()
+    let raw = sse.view_of()
+    for i in 0..raw.len {
+        let _ = scanner.feed(raw[i..i + 1u64])?
+    }
+    assert scanner.is_done()
+    assert scanner.chunks_scanned() == 3u64
+    let final_scan = scanner.finish()?
+    assert final_scan.id == .Some("chatcmpl-s1")
+    assert final_scan.model == .Some("gpt-4o")
+    assert final_scan.finish_reason == .Some(.ToolCalls)
+    assert final_scan.tool_calls.len() == 1u64
+    assert final_scan.tool_calls[0].id == .Some("call_1")
+    assert final_scan.tool_calls[0].name == .Some("calc")
+    assert final_scan.tool_calls[0].arguments_bytes > 0u64
+    assert final_scan.usage == .Some(gw.core.TokenUsage { prompt_tokens: 88u64, completion_tokens: 19u64 })
+
+    // Premature EOF without [DONE] or finish_reason fails explicitly
+    let bad_scanner = OpenAiSsePassthroughScanner.new()
+    let _ = bad_scanner.feed("data: {\"id\":\"c1\",\"model\":\"gpt-4o\",\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n")?
+    assert (try bad_scanner.finish()).is_err()
+}
+
+test "OpenAI passthrough scanner isolates multi-choice finish_reason/tool_calls and normalizes published reasoning usage" {
+    let multi_resp = r#"{
+        "id": "chatcmpl-multi",
+        "model": "o3-mini",
+        "choices": [
+            {
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{"id": "call_c0", "type": "function", "function": {"name": "weather", "arguments": "{\"c\":\"NYC\"}"}}]
+                },
+                "finish_reason": "tool_calls"
+            },
+            {
+                "index": 1,
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{"id": "call_c1", "type": "function", "function": {"name": "other_fn", "arguments": "{}"}}]
+                },
+                "finish_reason": "length"
+            }
+        ],
+        "usage": {
+            "prompt_tokens": 75,
+            "completion_tokens": 1186,
+            "total_tokens": 1261,
+            "completion_tokens_details": {"reasoning_tokens": 1024}
+        }
+    }"#
+    let scan = scan_openai_response(multi_resp)?
+    // Choice 1 must NOT overwrite choice 0 top-level finish_reason or tool_calls!
+    assert scan.finish_reason == .Some(.ToolCalls)
+    assert scan.tool_calls.len() == 1u64
+    assert scan.tool_calls[0].id == .Some("call_c0")
+    assert scan.tool_calls[0].name == .Some("weather")
+    // Both choices are tracked independently in scan.choices
+    assert scan.choices.len() == 2u64
+    assert scan.choices[0].index == 0u32
+    assert scan.choices[0].finish_reason == .Some(.ToolCalls)
+    assert scan.choices[1].index == 1u32
+    assert scan.choices[1].finish_reason == .Some(.Length)
+    assert scan.choices[1].tool_calls.len() == 1u64
+    assert scan.choices[1].tool_calls[0].name == .Some("other_fn")
+
+    // Published OpenAI reasoning usage: 75 input + 1186 output (1024 reasoning) -> 162 completion, 1261 total
+    let .Some(u) = scan.usage else { assert false; return }
+    assert u.prompt_tokens == 75u64
+    assert u.completion_tokens == 162u64
+    assert u.reasoning_tokens == 1_024u64
+    assert u.total_tokens()? == 1_261u64
+}
+
+test "OpenAiSsePassthroughScanner detects non-null error envelopes standalone and when followed by [DONE]" {
+    // 1. Standalone error SSE payload without [DONE] is explicitly classified as an upstream error (not premature EOF)
+    let s1 = OpenAiSsePassthroughScanner.new()
+    let n1 = s1.feed("data: {\"error\":{\"message\":\"engine overloaded\",\"type\":\"server_error\",\"code\":\"overloaded\"}}\n\n")?
+    assert n1 == 1u64
+    assert s1.has_error()
+    assert s1.error() == .Some(OpenAiScanError {
+        message: "engine overloaded",
+        error_type: .Some("server_error"),
+        code: .Some("overloaded"),
+    })
+    assert s1.snapshot().finish_reason == .Some(.Error)
+    let res1 = try s1.finish()
+    if res1.err() is .Some(gw.core.GatewayError.UpstreamError { status, message, .. }) {
+        assert status == 502u16
+        assert message.contains("overloaded")
+        assert !message.contains("prematurely")
+    } else {
+        assert false
+    }
+
+    // 2. Error SSE payload followed by [DONE] STILL fails explicitly (never returns clean success)
+    let s2 = OpenAiSsePassthroughScanner.new()
+    let _ = s2.feed("data: {\"id\":\"chatcmpl-e\",\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}]}\n\ndata: {\"error\":{\"message\":\"upstream generation failed\",\"type\":\"server_error\",\"code\":\"upstream_error\"}}\n\ndata: [DONE]\n\n")?
+    assert s2.is_done()
+    assert s2.has_error()
+    let res2 = try s2.finish()
+    if res2.err() is .Some(gw.core.GatewayError.UpstreamError { status, message, .. }) {
+        assert status == 502u16
+        assert message.contains("upstream_error")
+        assert message.contains("upstream generation failed")
+    } else {
+        assert false
+    }
+
+    // 3. Explicit "error": null on a normal chunk does NOT trigger error state
+    let s3 = OpenAiSsePassthroughScanner.new()
+    let _ = s3.feed("data: {\"id\":\"chatcmpl-ok\",\"model\":\"gpt-4o\",\"error\":null,\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")?
+    assert !s3.has_error()
+    let ok_scan = s3.finish()?
+    assert ok_scan.finish_reason == .Some(.Stop)
+    assert ok_scan.error is .None
+}
+
+test "OpenAiSsePassthroughScanner keeps error finish_reason sticky and prioritizes explicit error over trailing truncation" {
+    // 1. Error frame followed by choice-zero "stop" must NOT overwrite finish_reason back to .Stop
+    let s1 = OpenAiSsePassthroughScanner.new()
+    let _ = s1.feed("data: {\"error\":{\"message\":\"upstream busy\",\"type\":\"server_error\",\"code\":\"overloaded\"}}\n\ndata: {\"id\":\"chatcmpl-after\",\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")?
+    assert s1.has_error()
+    assert s1.snapshot().finish_reason == .Some(.Error)
+    let r1 = try s1.finish()
+    if r1.err() is .Some(gw.core.GatewayError.UpstreamError { message, .. }) {
+        assert message.contains("overloaded")
+        assert message.contains("upstream busy")
+    } else {
+        assert false
+    }
+
+    // 2. Complete error frame followed by a truncated trailing [DONE] frame must preserve the explicit upstream error
+    let s2 = OpenAiSsePassthroughScanner.new()
+    let _ = s2.feed("data: {\"error\":{\"message\":\"quota exhausted\",\"type\":\"rate_limit_error\",\"code\":\"rate_limit\"}}\n\ndata: [DO")?
+    assert s2.has_error()
+    let r2 = try s2.finish()
+    if r2.err() is .Some(gw.core.GatewayError.UpstreamError { message, .. }) {
+        assert message.contains("rate_limit")
+        assert message.contains("quota exhausted")
+        assert !message.contains("truncated")
+    } else {
+        assert false
+    }
+}
+
+test "OpenAiSsePassthroughScanner ignores empty and total-only usage objects while keeping explicit zero component counters" {
+    // 1. 100+50=150 followed by error carrying usage:{} preserves snapshot usage == 150
+    let s1 = OpenAiSsePassthroughScanner.new()
+    let _ = s1.feed("data: {\"id\":\"p1\",\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":50,\"total_tokens\":150}}\n\ndata: {\"error\":{\"message\":\"err\"},\"usage\":{}}\n\n")?
+    assert s1.has_error()
+    assert s1.snapshot().usage is .Some(u1) && u1.prompt_tokens == 100u64 && u1.completion_tokens == 50u64 && u1.total_tokens()? == 150u64
+
+    // 2. 100+50=150 followed by error carrying total-only {"total_tokens": 150} preserves snapshot usage == 150
+    let s2 = OpenAiSsePassthroughScanner.new()
+    let _ = s2.feed("data: {\"id\":\"p2\",\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":50,\"total_tokens\":150}}\n\ndata: {\"error\":{\"message\":\"err\"},\"usage\":{\"total_tokens\":150}}\n\n")?
+    assert s2.has_error()
+    assert s2.snapshot().usage is .Some(u2) && u2.prompt_tokens == 100u64 && u2.completion_tokens == 50u64 && u2.total_tokens()? == 150u64
+
+    // 3. Explicit 0/0 component counters still record TokenUsage(0, 0)
+    let s3 = OpenAiSsePassthroughScanner.new()
+    let _ = s3.feed("data: {\"id\":\"p3\",\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":0,\"completion_tokens\":0}}\n\ndata: [DONE]\n\n")?
+    let fin3 = s3.finish()?
+    assert fin3.usage == .Some(gw.core.TokenUsage { prompt_tokens: 0u64, completion_tokens: 0u64 })
+}
+
+test "Passthrough retains the terminal error and its usage before invalid UTF-8 at every split" {
+    let wire = std.bytes.Bytes.new()
+    wire.push_str("data: {\"error\":{\"message\":\"busy\"},\"usage\":{\"prompt_tokens\":149,\"completion_tokens\":1}}\n\ndata: ")
+    wire.push_byte(0xFFu8)
+    wire.push_str("\n\ndata: {\"usage\":{\"prompt_tokens\":0}}\n\ndata: [DONE]\n\n")
+    let raw = wire.view_of()
+    for split in 0..(raw.len + 1u64) {
+        let scanner = OpenAiSsePassthroughScanner.new()
+        let count = scanner.feed(raw[0..split])?
+        assert count + scanner.feed(raw[split..raw.len])? == 1u64
+        assert !scanner.is_done()
+        assert scanner.chunks_scanned() == 1u64 && scanner.has_error()
+        assert scanner.snapshot().usage is .Some(u) && u.total_tokens()? == 150u64
+        assert (try scanner.finish()).err() is .Some(gw.core.GatewayError.UpstreamError { message, .. }) && message == "busy"
+    }
+}
+
+test "Passthrough freezes all telemetry at DONE across every split" {
+    let wire = std.bytes.of_str("data: {\"model\":\"first\",\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":50}}\n\ndata: [DONE]\n\ndata: {\"model\":\"late\",\"usage\":{\"prompt_tokens\":0,\"completion_tokens\":0},\"error\":\"late\"}\n\n")
+    let raw = wire.view_of()
+    for split in 0..(raw.len + 1u64) {
+        let scanner = OpenAiSsePassthroughScanner.new()
+        let count = scanner.feed(raw[0..split])?
+        assert count + scanner.feed(raw[split..raw.len])? == 1u64
+        assert scanner.is_done() && !scanner.has_error()
+        assert scanner.feed("data: {bad}\n\n")? == 0u64
+        let final_scan = scanner.finish()?
+        assert final_scan.model == .Some("first")
+        assert final_scan.usage is .Some(u) && u.total_tokens()? == 150u64
+    }
+}
+
+test "Passthrough merges late cached tokens on a failed stream at every split" {
+    let wire = std.bytes.of_str("data: {\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":50}}\n\ndata: {\"error\":{\"message\":\"\",\"code\":\"busy\"},\"usage\":{\"total_tokens\":150,\"prompt_tokens_details\":{\"cached_tokens\":20}}}\n\n")
+    let raw = wire.view_of()
+    for split in 0..(raw.len + 1u64) {
+        let scanner = OpenAiSsePassthroughScanner.new()
+        let _ = scanner.feed(raw[0..split])?
+        let _ = scanner.feed(raw[split..raw.len])?
+        assert scanner.snapshot().usage == .Some(gw.core.TokenUsage {
+            prompt_tokens: 100u64, completion_tokens: 50u64, cached_prompt_tokens: 20u64,
+        })
+        assert scanner.error() is .Some(e) && e.message == "" && e.code == .Some("busy")
+    }
+}
+
+test "Passthrough accumulates trailing usage-only chunks before DONE across failure, cancellation, and normal stops while freezing finish_reason" {
+    let cases: Vec<(str, gw.core.FinishReason)> = [
+        ("error", .Error),
+        ("model_error", .Error),
+        ("cancelled", .Cancelled),
+        ("stop", .Stop),
+    ]
+    for (reason, expected_fr) in cases {
+        let wire = std.bytes.of_str("data: {\"choices\":[{\"index\":0,\"finish_reason\":\"$reason\"}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":50}}\n\ndata: {\"choices\":[{\"index\":0,\"finish_reason\":\"stop\"}]}\n\ndata: {\"choices\":[],\"usage\":{\"completion_tokens\":51}}\n\ndata: [DONE]\n\n")
+        let raw = wire.view_of()
+        for split in 0..(raw.len + 1u64) {
+            let scanner = OpenAiSsePassthroughScanner.new()
+            let _ = scanner.feed(raw[0..split])?
+            let _ = scanner.feed(raw[split..raw.len])?
+            assert scanner.is_done()
+            let fin = scanner.finish()?
+            assert fin.finish_reason == .Some(expected_fr)
+            assert fin.usage is .Some(u) && u.total_tokens()? == 151u64
+        }
+    }
+}
+
+test "Passthrough and Chat agree on retry status and diagnostics at every split around invalid suffixes" {
+    let cases: Vec<(str, u16, bool)> = [
+        (r#"{"status":429,"code":"quota","message":""}"#, 429u16, true),
+        (r#"{"code":503,"status":403,"message":"denied"}"#, 403u16, false),
+        (r#"{"code":429,"message":"quota"}"#, 429u16, true),
+        (r#"{"code":"quota","status":400}"#, 400u16, false),
+        (r#"{"code":65937,"message":"overflow"}"#, 502u16, true),
+        (r#"{"status":-1,"code":400,"message":"invalid"}"#, 502u16, true),
+        (r#"{"status":401.5,"message":"fraction"}"#, 502u16, true),
+        (r#"{"status":null,"code":400,"message":"null"}"#, 502u16, true),
+    ]
+    for (error, status, retryable) in cases {
+        let frame = "data: {\"error\":$error,\"usage\":{\"prompt_tokens\":149,\"completion_tokens\":1}}\n\n"
+        let dec = ProviderStreamDecoder.new(.OpenAi, "m", .None)?
+        let events = dec.feed(frame)?
+        assert events.len() == 2u64
+        if events[1] is .ErrorEvent { error: expected } {
+            assert expected.http_status() == status && expected.is_retryable() == retryable
+            for done_first in [false, true] {
+                let wire = std.bytes.Bytes.new()
+                wire.push_str(frame)
+                if done_first { wire.push_str("data: [DONE]\n\n") }
+                wire.push_str("data: ")
+                wire.push_byte(0xFFu8)
+                wire.push_str("\n\n")
+                if !done_first { wire.push_str("data: [DONE]\n\n") }
+                let raw = wire.view_of()
+                for split in 0..(raw.len + 1u64) {
+                    let scanner = OpenAiSsePassthroughScanner.new()
+                    let _ = scanner.feed(raw[0..split])?
+                    let _ = scanner.feed(raw[split..raw.len])?
+                    assert scanner.snapshot().usage is .Some(u) && u.total_tokens()? == 150u64
+                    assert (try scanner.finish()).err() == .Some(expected.clone())
+                }
+            }
+        } else {
+            assert false
+        }
+    }
+}
+
+test "Passthrough scanner aligns with Chat decoder on whole-valued float JSON numbers and non-integer counters" {
+    // 1. Response usage and indices with whole-valued float numbers (10.0, 5.0, 1e2) match Chat decoder
+    let float_resp = r#"{
+        "id": "chatcmpl-flt",
+        "model": "gpt-4o",
+        "choices": [{
+            "index": 0.0,
+            "message": {
+                "role": "assistant",
+                "content": "ok",
+                "tool_calls": [{"index": 0.0, "id": "call_f", "type": "function", "function": {"name": "fn", "arguments": "{}"}}]
+            },
+            "finish_reason": "tool_calls"
+        }],
+        "usage": {
+            "prompt_tokens": 100.0,
+            "completion_tokens": 50.0,
+            "prompt_tokens_details": {"cached_tokens": 20.0, "audio_tokens": 5.0},
+            "completion_tokens_details": {"reasoning_tokens": 15.0, "audio_tokens": 1.0e1}
+        }
+    }"#
+    let chat_dec = decode_openai_chat_response("openai", float_resp)?
+    let pt_scan = scan_openai_response(float_resp)?
+    let expected_flt = gw.core.TokenUsage {
+        prompt_tokens: 95u64,
+        completion_tokens: 25u64,
+        cached_prompt_tokens: 20u64,
+        reasoning_tokens: 15u64,
+        audio_input_tokens: 5u64,
+        audio_output_tokens: 10u64,
+    }
+    assert chat_dec.usage == expected_flt
+    assert pt_scan.usage == .Some(expected_flt)
+    assert pt_scan.finish_reason == .Some(.ToolCalls)
+
+    // Whole-valued float error status 429.0 matches across Chat and Passthrough
+    let err_flt = r#"{"error":{"status":429.0,"code":"quota","message":"busy"}}"#
+    assert (try decode_openai_chat_response("openai", err_flt)).err() is .Some(
+        gw.core.GatewayError.UpstreamError { status: 429u16, retryable: true, .. },
+    )
+    let pt_err = scan_openai_response(err_flt)?
+    assert pt_err.error is .Some(e) && e.status == 429u16
+
+    // Streaming passthrough also accepts whole-valued float counters identically to OpenAiStreamDecoder
+    let sse_float = "data: {\"id\":\"s_flt\",\"model\":\"gpt-4o\",\"choices\":[{\"index\":0.0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10.0,\"completion_tokens\":5.0}}\n\ndata: [DONE]\n\n"
+    let sscan = OpenAiSsePassthroughScanner.new()
+    let _ = sscan.feed(sse_float)?
+    let sfin = sscan.finish()?
+    assert sfin.usage == .Some(gw.core.TokenUsage { prompt_tokens: 10u64, completion_tokens: 5u64 })
+
+    // 2. Request scanner accepts whole-valued floats for max_tokens and max_completion_tokens
+    let req_flt = r#"{"model":"gpt-4o","max_tokens":100.0,"max_completion_tokens":200.0,"messages":[{"role":"user","content":"hi"}]}"#
+    let rscan = scan_openai_request(req_flt)?
+    assert rscan.max_tokens == .Some(100u64)
+    assert rscan.max_completion_tokens == .Some(200u64)
+
+    // 3. Fractional counter (10.5), negative (-1), and u64 overflow match identically between Chat and Passthrough
+    let frac_resp = r#"{"id":"c_frac","model":"gpt-4o","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10.5,"completion_tokens":5}}"#
+    let chat_frac = decode_openai_chat_response("openai", frac_resp)?
+    let pt_frac = scan_openai_response(frac_resp)?
+    assert pt_frac.usage == .Some(chat_frac.usage)
+
+    let edge_nums: Vec<(str, Option<u64>)> = [
+        ("0.0", .Some(0u64)),
+        ("10.0", .Some(10u64)),
+        ("1.5e2", .Some(150u64)),
+        ("100e-2", .Some(1u64)),
+        ("18446744073709551615.0", .Some(std.u64.MAX)),
+        ("18446744073709551616.0", .None),
+        ("10.5", .None),
+        ("-1", .None),
+        ("-0.1", .None),
+        ("-0", .Some(0u64)),
+        ("-0.0", .Some(0u64)),
+        ("-0e5", .Some(0u64)),
+    ]
+    for (num_str, want) in edge_nums {
+        let body = "{\"id\":\"e\",\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"ok\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":$num_str,\"completion_tokens\":1}}"
+        let cd = decode_openai_chat_response("openai", body)?
+        let ps = scan_openai_response(body)?
+        assert ps.usage == .Some(cd.usage.clone())
+        assert cd.usage.prompt_tokens == (want ?? 0u64)
+    }
+}

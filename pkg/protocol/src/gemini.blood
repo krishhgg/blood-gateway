@@ -1,0 +1,2126 @@
+namespace gw.protocol
+
+/// Marker prefix tagging synthetic `ContentPart.Reasoning { text: "", signature }` carriers
+/// used to round-trip Gemini `thoughtSignature` values attached to non-thought parts (`functionCall`,
+/// ordinary text, or empty final parts) without conflicting with native Anthropic thinking blocks.
+pub const GEMINI_THOUGHT_SIGNATURE_PREFIX: str = "gemini_sig:"
+priv const GEMINI_FC_SIG_PREFIX: str = "gemini_sig:fc:"
+priv const GEMINI_TEXT_SIG_PREFIX: str = "gemini_sig:text:"
+priv const GEMINI_EMPTY_SIG_PREFIX: str = "gemini_sig:empty:"
+
+/// Capability matrix advertised by Google Gemini Generative Language models.
+pub fn gemini_capabilities() -> gw.core.ProviderCapabilities {
+    gw.core.ProviderCapabilities {
+        streaming: true,
+        tools: true,
+        parallel_tools: true,
+        json_object: true,
+        json_schema: true,
+        vision: true,
+        audio: true,
+        documents: true,
+        embeddings: true,
+        prompt_caching: true,
+        reasoning: true,
+        responses_api: false,
+        max_context_tokens: 1_000_000,
+    }
+}
+
+/// Returns the Gemini REST endpoint path for `generateContent` or `streamGenerateContent?alt=sse`.
+pub fn gemini_generate_path(model: str, stream: bool) -> str {
+    if stream {
+        "/v1beta/models/$model:streamGenerateContent?alt=sse"
+    } else {
+        "/v1beta/models/$model:generateContent"
+    }
+}
+
+/// Returns the Gemini REST endpoint path for `embedContent` or `batchEmbedContents`.
+pub fn gemini_embed_path(model: str, batch: bool) -> str {
+    if batch {
+        "/v1beta/models/$model:batchEmbedContents"
+    } else {
+        "/v1beta/models/$model:embedContent"
+    }
+}
+
+priv fn gemini_audio_mime(format: str) -> str {
+    let low = ascii_lower(format)
+    if low == "mp3" || low == "mpeg" {
+        "audio/mpeg"
+    } else if low == "wav" {
+        "audio/wav"
+    } else if low == "ogg" {
+        "audio/ogg"
+    } else if low == "flac" {
+        "audio/flac"
+    } else if low == "aac" {
+        "audio/aac"
+    } else if low.starts_with("audio/") {
+        low
+    } else {
+        "audio/$low"
+    }
+}
+
+priv fn parse_gemini_finish_reason(raw: str, has_tool_calls: bool) -> gw.core.FinishReason {
+    if raw == "STOP" {
+        if has_tool_calls { .ToolCalls } else { .Stop }
+    } else if raw == "MAX_TOKENS" {
+        .Length
+    } else if raw == "SAFETY"
+        || raw == "RECITATION"
+        || raw == "LANGUAGE"
+        || raw == "BLOCKLIST"
+        || raw == "PROHIBITED_CONTENT"
+        || raw == "SPII"
+        || raw == "IMAGE_SAFETY"
+        || raw == "IMAGE_PROHIBITED_CONTENT"
+        || raw == "IMAGE_RECITATION"
+    {
+        .ContentFilter
+    } else {
+        .Error
+    }
+}
+
+priv fn finish_reason_to_gemini(reason: gw.core.FinishReason) -> str fails { gw.core.GatewayError } {
+    reject_non_streaming_terminal_failure(reason)?
+    match reason {
+        .Length => "MAX_TOKENS"
+        .ContentFilter => "SAFETY"
+        _ => "STOP"
+    }
+}
+
+priv fn gemini_usage_fields(node: std.json.DocNode) -> WireUsage {
+    WireUsage {
+        input: usage_counter(node, "promptTokenCount"),
+        tool_prompt: usage_counter(node, "toolUsePromptTokenCount"),
+        output: usage_counter(node, "candidatesTokenCount"),
+        cached: usage_counter(node, "cachedContentTokenCount"),
+        reasoning: usage_counter(node, "thoughtsTokenCount"),
+    }
+}
+
+priv fn write_gemini_tool_call_part(
+    mut w: std.json.Writer,
+    id: str,
+    name: str,
+    arguments_json: str,
+    thought_signature: Option<str>,
+    is_response: bool,
+) fails { gw.core.GatewayError } {
+    let args = if arguments_json.trim().is_empty() { "{}" } else { arguments_json.clone() }
+    w.begin_object()
+    w.key("functionCall")
+    w.begin_object()
+    if !id.is_empty() {
+        w.field_str("id", id)
+    }
+    w.field_str("name", name)
+    if is_response {
+        let valid_obj = match try std.json.Doc.parse(args) {
+            .Ok(d) => d.root().is_object()
+            .Err(_) => false
+        }
+        if !valid_obj {
+            fail new_upstream_error(
+                "upstream",
+                502u16,
+                .None,
+                "upstream response contains invalid or truncated JSON object for 'contents.functionCall.args'",
+                false,
+            )
+        }
+        write_validated_response_raw_field(mut w, "args", args, "contents.functionCall.args")?
+    } else {
+        write_validated_raw_field(mut w, "args", args, "contents.functionCall.args")?
+    }
+    w.end_object()
+    if thought_signature is .Some(sig) && !sig.is_empty() {
+        w.field_str("thoughtSignature", sig)
+    }
+    w.end_object()
+}
+
+priv fn write_gemini_part(
+    mut w: std.json.Writer,
+    part: gw.core.ContentPart,
+    tool_id_to_name: Map<str, str>,
+    is_response: bool,
+) fails { gw.core.GatewayError } {
+    match part {
+        .Text { text } => {
+            w.begin_object()
+            w.field_str("text", text)
+            w.end_object()
+        }
+        .ImageBase64 { media_type, data } => {
+            w.begin_object()
+            w.key("inlineData")
+            w.begin_object()
+            w.field_str("mimeType", media_type)
+            w.field_str("data", data)
+            w.end_object()
+            w.end_object()
+        }
+        .AudioBase64 { format, data } => {
+            w.begin_object()
+            w.key("inlineData")
+            w.begin_object()
+            w.field_str("mimeType", gemini_audio_mime(format))
+            w.field_str("data", data)
+            w.end_object()
+            w.end_object()
+        }
+        .DocumentBase64 { media_type, data, .. } => {
+            w.begin_object()
+            w.key("inlineData")
+            w.begin_object()
+            w.field_str("mimeType", media_type)
+            w.field_str("data", data)
+            w.end_object()
+            w.end_object()
+        }
+        .ImageUrl { url, .. } => {
+            w.begin_object()
+            match parse_data_uri(url) {
+                .Some((media_type, data)) => {
+                    w.key("inlineData")
+                    w.begin_object()
+                    w.field_str("mimeType", media_type)
+                    w.field_str("data", data)
+                    w.end_object()
+                }
+                .None => {
+                    w.key("fileData")
+                    w.begin_object()
+                    w.field_str("mimeType", infer_media_type_from_url(url, "image/jpeg"))
+                    w.field_str("fileUri", url)
+                    w.end_object()
+                }
+            }
+            w.end_object()
+        }
+        .Reasoning { text, signature } => {
+            w.begin_object()
+            w.field_str("text", text)
+            w.field_bool("thought", true)
+            if signature is .Some(sig) {
+                w.field_str("thoughtSignature", sig)
+            }
+            w.end_object()
+        }
+        .ToolCall { id, name, arguments_json } => {
+            write_gemini_tool_call_part(mut w, id, name, arguments_json, .None, is_response)?
+        }
+        .ToolResult { tool_call_id, content, is_error } => {
+            let fn_name: view str = match tool_id_to_name.get_view(tool_call_id) {
+                .Some(n) => n
+                .None => tool_call_id
+            }
+            w.begin_object()
+            w.key("functionResponse")
+            w.begin_object()
+            if !tool_call_id.is_empty() {
+                w.field_str("id", tool_call_id)
+            }
+            w.field_str("name", fn_name)
+            // If tool content is already a valid JSON object, embed its top-level fields directly
+            // (preserving structured error objects like `{"result":"failed","is_error":true,"temperature":23}`
+            // and injecting `"is_error": true` only when missing); wrap plain non-object text in `{"result": ...}`.
+            let trimmed = content.trim()
+            let parsed_obj: Option<std.json.Doc> = if trimmed.starts_with("{") {
+                (try std.json.Doc.parse(trimmed)).ok()
+            } else {
+                .None
+            }
+            let wrote_structured = false
+            if parsed_obj is .Some(doc) && doc.root().is_object() {
+                let root = doc.root()
+                if !is_error {
+                    write_validated_raw_field(mut w, "response", trimmed, "contents.functionResponse.response")?
+                    wrote_structured = true
+                } else {
+                    w.key("response")
+                    w.begin_object()
+                    let has_is_error = false
+                    let it = root.fields()
+                    while true {
+                        let .Some(f) = it.next(root) else { break }
+                        let k = f.key_str()
+                        if k == "is_error" {
+                            has_is_error = true
+                            w.field_bool("is_error", true)
+                        } else {
+                            write_validated_raw_field(
+                                mut w,
+                                k,
+                                doc_node_raw_str(f.value),
+                                "contents.functionResponse.response",
+                            )?
+                        }
+                    }
+                    if !has_is_error {
+                        w.field_bool("is_error", true)
+                    }
+                    w.end_object()
+                    wrote_structured = true
+                }
+            }
+            if !wrote_structured {
+                w.key("response")
+                w.begin_object()
+                w.field_str("result", content)
+                if is_error {
+                    w.field_bool("is_error", true)
+                }
+                w.end_object()
+            }
+            w.end_object()
+            w.end_object()
+        }
+    }
+}
+
+priv fn strip_gemini_sig_prefix(sig: str) -> str {
+    if sig.starts_with(GEMINI_FC_SIG_PREFIX) {
+        std.text.from_utf8_lossy(sig[GEMINI_FC_SIG_PREFIX.len()..sig.len()])
+    } else if sig.starts_with(GEMINI_TEXT_SIG_PREFIX) {
+        std.text.from_utf8_lossy(sig[GEMINI_TEXT_SIG_PREFIX.len()..sig.len()])
+    } else if sig.starts_with(GEMINI_EMPTY_SIG_PREFIX) {
+        std.text.from_utf8_lossy(sig[GEMINI_EMPTY_SIG_PREFIX.len()..sig.len()])
+    } else if sig.starts_with(GEMINI_THOUGHT_SIGNATURE_PREFIX) {
+        std.text.from_utf8_lossy(sig[GEMINI_THOUGHT_SIGNATURE_PREFIX.len()..sig.len()])
+    } else {
+        sig.clone()
+    }
+}
+
+priv fn write_gemini_parts(
+    mut w: std.json.Writer,
+    parts: Vec<gw.core.ContentPart>,
+    tool_id_to_name: Map<str, str>,
+    is_response: bool,
+) fails { gw.core.GatewayError } {
+    let i: u64 = 0u64
+    while i < parts.len() {
+        // Re-attach functionCall thoughtSignature carriers onto the immediately following ToolCall.
+        if i + 1u64 < parts.len() {
+            if parts[i] is .Reasoning { text, signature: .Some(sig) }
+                && text.is_empty()
+                && sig.starts_with(GEMINI_FC_SIG_PREFIX)
+            {
+                if parts[i + 1u64] is .ToolCall { id, name, arguments_json } {
+                    let raw_sig = strip_gemini_sig_prefix(sig)
+                    write_gemini_tool_call_part(mut w, id, name, arguments_json, .Some(raw_sig), is_response)?
+                    i += 2u64
+                    continue
+                }
+            }
+            // Re-attach text thoughtSignature carriers onto the immediately preceding ordinary Text part.
+            if parts[i] is .Text { text } {
+                if parts[i + 1u64] is .Reasoning { text: rtext, signature: .Some(sig) }
+                    && rtext.is_empty()
+                    && sig.starts_with(GEMINI_TEXT_SIG_PREFIX)
+                {
+                    w.begin_object()
+                    w.field_str("text", text)
+                    w.field_str("thoughtSignature", strip_gemini_sig_prefix(sig))
+                    w.end_object()
+                    i += 2u64
+                    continue
+                }
+            }
+        }
+        // Standalone empty Gemini thoughtSignature carrier (e.g. final empty part with thoughtSignature)
+        if parts[i] is .Reasoning { text, signature: .Some(sig) }
+            && text.is_empty()
+            && sig.starts_with(GEMINI_THOUGHT_SIGNATURE_PREFIX)
+        {
+            w.begin_object()
+            w.field_str("text", "")
+            w.field_str("thoughtSignature", strip_gemini_sig_prefix(sig))
+            w.end_object()
+            i += 1u64
+            continue
+        }
+        write_gemini_part(mut w, parts[i], tool_id_to_name, is_response)?
+        i += 1u64
+    }
+}
+
+priv struct GeminiTurn {
+    role: str
+    parts: Vec<gw.core.ContentPart>
+}
+
+/// Encodes a `CanonicalChatRequest` into a Google Generative Language `generateContent` JSON body.
+pub fn encode_gemini_request(
+    req: gw.core.CanonicalChatRequest,
+) -> str fails { gw.core.GatewayError } {
+    if req.parallel_tool_calls is .Some(false) {
+        fail gw.core.GatewayError.UnsupportedFeature {
+            provider: "gemini",
+            feature: "disable_parallel_tool_calls",
+        }
+    }
+
+    let tool_id_to_name: Map<str, str> = Map.new()
+    for msg in req.messages {
+        for part in msg.content {
+            if part is .ToolCall { id, name, .. } && !id.is_empty() {
+                tool_id_to_name.insert(id.clone(), name.clone())
+            }
+        }
+    }
+
+    let system_parts: Vec<str> = []
+    let turns: Vec<GeminiTurn> = []
+    for msg in req.messages {
+        if msg.role is .System | .Developer {
+            for part in msg.content {
+                if part is .Text { text } && !text.is_empty() {
+                    system_parts.push(text.clone())
+                }
+            }
+            continue
+        }
+        let target_role = if msg.role is .Assistant { "model" } else { "user" }
+        let can_merge = if !turns.is_empty() {
+            turns[turns.len() - 1u64].role == target_role
+        } else {
+            false
+        }
+        if can_merge {
+            let last_idx = turns.len() - 1u64
+            for part in msg.content {
+                turns[last_idx].parts.push(part.clone())
+            }
+        } else {
+            turns.push(GeminiTurn {
+                role: target_role,
+                parts: msg.content.clone(),
+            })
+        }
+    }
+
+    if turns.is_empty() {
+        fail gw.core.GatewayError.InvalidRequest {
+            message: "Gemini request requires at least one non-system content turn",
+            param: .Some("contents"),
+        }
+    }
+
+    let w = std.json.Writer.with_capacity(512u64)
+    w.begin_object()
+
+    if !system_parts.is_empty() {
+        w.key("systemInstruction")
+        w.begin_object()
+        w.key("parts")
+        w.begin_array()
+        for sp in system_parts {
+            w.begin_object()
+            w.field_str("text", sp)
+            w.end_object()
+        }
+        w.end_array()
+        w.end_object()
+    }
+
+    w.key("contents")
+    w.begin_array()
+    for turn in turns {
+        w.begin_object()
+        w.field_str("role", turn.role)
+        w.key("parts")
+        w.begin_array()
+        write_gemini_parts(mut w, turn.parts, tool_id_to_name, false)?
+        w.end_array()
+        w.end_object()
+    }
+    w.end_array()
+
+    let has_gen_cfg = req.temperature is .Some(_)
+        || req.top_p is .Some(_)
+        || req.max_output_tokens is .Some(_)
+        || !req.stop.is_empty()
+        || req.seed is .Some(_)
+        || req.max_reasoning_tokens is .Some(_)
+        || !(req.response_format is .Text)
+
+    if has_gen_cfg {
+        w.key("generationConfig")
+        w.begin_object()
+        if req.temperature is .Some(t) {
+            w.field_f64("temperature", t)
+        }
+        if req.top_p is .Some(tp) {
+            w.field_f64("topP", tp)
+        }
+        if req.max_output_tokens is .Some(n) {
+            w.field_u64("maxOutputTokens", n)
+        }
+        if !req.stop.is_empty() {
+            w.key("stopSequences")
+            w.begin_array()
+            for s in req.stop {
+                w.str(s)
+            }
+            w.end_array()
+        }
+        if req.seed is .Some(sd) {
+            w.field_i64("seed", sd)
+        }
+        if req.max_reasoning_tokens is .Some(budget) {
+            w.key("thinkingConfig")
+            w.begin_object()
+            w.field_u64("thinkingBudget", budget)
+            if budget > 0u64 {
+                w.field_bool("includeThoughts", true)
+            }
+            w.end_object()
+        }
+        match req.response_format {
+            .Text => ()
+            .JsonObject => {
+                w.field_str("responseMimeType", "application/json")
+            }
+            .JsonSchema { schema_json, .. } => {
+                w.field_str("responseMimeType", "application/json")
+                write_validated_raw_field(mut w, "responseJsonSchema", schema_json, "generationConfig.responseJsonSchema")?
+            }
+        }
+        w.end_object()
+    }
+
+    if !req.tools.is_empty() {
+        w.key("tools")
+        w.begin_array()
+        w.begin_object()
+        w.key("functionDeclarations")
+        w.begin_array()
+        for tool in req.tools {
+            w.begin_object()
+            w.field_str("name", tool.name)
+            if tool.description is .Some(desc) {
+                w.field_str("description", desc)
+            }
+            write_validated_raw_field(mut w, "parametersJsonSchema", tool.parameters_schema_json, "tools.parametersJsonSchema")?
+            w.end_object()
+        }
+        w.end_array()
+        w.end_object()
+        w.end_array()
+    }
+
+    if req.tool_choice is .Some(tc) {
+        w.key("toolConfig")
+        w.begin_object()
+        w.key("functionCallingConfig")
+        w.begin_object()
+        match tc {
+            .Auto => w.field_str("mode", "AUTO")
+            .Required => w.field_str("mode", "ANY")
+            .None => w.field_str("mode", "NONE")
+            .Function { name } => {
+                w.field_str("mode", "ANY")
+                w.key("allowedFunctionNames")
+                w.begin_array()
+                w.str(name)
+                w.end_array()
+            }
+        }
+        w.end_object()
+        w.end_object()
+    }
+
+    w.end_object()
+    w.finish()
+}
+
+priv fn gemini_queue_call_id(mut pending: Map<str, Vec<str>>, name: str, id: str) {
+    let queue: Vec<str> = pending.remove(name) ?? []
+    queue.push(id.clone())
+    pending.insert(name.clone(), move queue)
+}
+
+priv fn gemini_consume_explicit_call_id(mut pending: Map<str, Vec<str>>, name: str, id: str) {
+    let .Some(queue) = pending.remove(name) else { return }
+    let kept: Vec<str> = []
+    let consumed = false
+    for item in move queue {
+        if !consumed && item == id {
+            consumed = true
+        } else {
+            kept.push(move item)
+        }
+    }
+    if !kept.is_empty() {
+        pending.insert(name.clone(), move kept)
+    }
+}
+
+priv fn gemini_pop_fifo_call_id(mut pending: Map<str, Vec<str>>, name: str) -> Option<str> {
+    let .Some(queue) = pending.remove(name) else { return .None }
+    let first: Option<str> = (try queue.remove(0u64)).ok()
+    if !queue.is_empty() {
+        pending.insert(name.clone(), move queue)
+    }
+    first
+}
+
+priv fn gemini_collect_explicit_ids(parts_arr: std.json.DocNode, mut used_ids: Set<str>) {
+    if !parts_arr.is_array() {
+        return
+    }
+    let it = parts_arr.elems()
+    while true {
+        let .Some(part) = it.next(parts_arr) else { break }
+        if part.get("functionCall") is .Some(fc) && fc.get("id") is .Some(v) && v.as_str() is .Some(s) && !s.is_empty() {
+            used_ids.insert(s)
+        }
+        if part.get("functionResponse") is .Some(fr) && fr.get("id") is .Some(v) && v.as_str() is .Some(s) && !s.is_empty() {
+            used_ids.insert(s)
+        }
+    }
+}
+
+priv fn gemini_next_unique_call_id(name: str, mut tool_seq: u32, mut used_ids: Set<str>) -> str {
+    while true {
+        let candidate = "call_${name}_$tool_seq"
+        tool_seq += 1u32
+        if !used_ids.contains(candidate) {
+            used_ids.insert(candidate.clone())
+            return candidate
+        }
+    }
+    "call_${name}_$tool_seq"
+}
+
+priv fn gemini_disambiguate_explicit_id(
+    eid: str,
+    mut disambig_seq: u32,
+    mut reserved_ids: Set<str>,
+) -> str {
+    while true {
+        disambig_seq += 1u32
+        let candidate = "${eid}_dup_$disambig_seq"
+        if !reserved_ids.contains(candidate) {
+            reserved_ids.insert(candidate.clone())
+            return candidate
+        }
+    }
+    "${eid}_dup_$disambig_seq"
+}
+
+priv fn decode_gemini_part_into(
+    part: std.json.DocNode,
+    mut tool_seq: u32,
+    mut used_ids: Set<str>,
+    mut pending_ids: Map<str, Vec<str>>,
+    mut out: Vec<gw.core.ContentPart>,
+) {
+    if !part.is_object() {
+        return
+    }
+    if part.get("functionCall") is .Some(fc) && fc.is_object() {
+        let name = match fc.get("name") {
+            .Some(v) => v.as_str() ?? ""
+            .None => ""
+        }
+        let explicit_id: Option<str> = match fc.get("id") {
+            .Some(v) => match v.as_str() {
+                .Some(s) => if !s.is_empty() { .Some(s) } else { .None }
+                .None => .None
+            }
+            .None => .None
+        }
+        let id = match explicit_id {
+            .Some(eid) => {
+                used_ids.insert(eid.clone())
+                eid
+            }
+            .None => gemini_next_unique_call_id(name, mut tool_seq, mut used_ids)
+        }
+        let args = match fc.get("args") {
+            .Some(v) => doc_node_raw_str(v)
+            .None => "{}"
+        }
+        gemini_queue_call_id(mut pending_ids, name, id)
+        // Preserve thoughtSignature attached to a Gemini functionCall part via prefixed carrier.
+        if part.get("thoughtSignature") is .Some(sv) && sv.as_str() is .Some(sig) && !sig.is_empty() {
+            out.push(.Reasoning { text: "", signature: .Some("${GEMINI_FC_SIG_PREFIX}$sig") })
+        }
+        out.push(.ToolCall { id, name, arguments_json: args })
+        return
+    }
+    if part.get("functionResponse") is .Some(fr) && fr.is_object() {
+        let name = match fr.get("name") {
+            .Some(v) => v.as_str() ?? ""
+            .None => ""
+        }
+        let explicit_id: Option<str> = match fr.get("id") {
+            .Some(v) => match v.as_str() {
+                .Some(s) => if !s.is_empty() { .Some(s) } else { .None }
+                .None => .None
+            }
+            .None => .None
+        }
+        let tool_call_id = match explicit_id {
+            .Some(eid) => {
+                used_ids.insert(eid.clone())
+                gemini_consume_explicit_call_id(mut pending_ids, name, eid)
+                eid
+            }
+            .None => gemini_pop_fifo_call_id(mut pending_ids, name) ?? name
+        }
+        let content = match fr.get("response") {
+            .Some(r) => {
+                // Only unwrap synthetic `{"result": <plain_str>}` or `{"result": <plain_str>, "is_error": true}`
+                // when `<plain_str>` does NOT parse as a JSON object; keep explicit `"is_error": false` and
+                // JSON-object string payloads intact so round-trip re-encoding loses zero fields.
+                let unwrapped: Option<str> = if r.is_object()
+                    && (r.len() == 1u64
+                        || (r.len() == 2u64
+                            && r.get("is_error") is .Some(eb)
+                            && eb.as_bool() == .Some(true)))
+                {
+                    match r.get("result") {
+                        .Some(res) => match res.as_str() {
+                            .Some(s) => {
+                                let trimmed = s.trim()
+                                let is_json_obj = trimmed.starts_with("{")
+                                    && match (try std.json.Doc.parse(trimmed)).ok() {
+                                        .Some(d) => d.root().is_object()
+                                        .None => false
+                                    }
+                                if is_json_obj { .None } else { .Some(s) }
+                            }
+                            .None => .None
+                        }
+                        .None => .None
+                    }
+                } else {
+                    .None
+                }
+                match unwrapped {
+                    .Some(plain) => plain
+                    .None => doc_node_raw_str(r)
+                }
+            }
+            .None => ""
+        }
+        let is_error = match fr.get("response") {
+            .Some(r) => match r.get("is_error") {
+                .Some(b) => b.as_bool() ?? false
+                .None => false
+            }
+            .None => false
+        }
+        out.push(.ToolResult { tool_call_id, content, is_error })
+        return
+    }
+    if part.get("inlineData") is .Some(inl) && inl.is_object() {
+        let mime = match inl.get("mimeType") {
+            .Some(v) => v.as_str() ?? "application/octet-stream"
+            .None => "application/octet-stream"
+        }
+        let data = match inl.get("data") {
+            .Some(v) => v.as_str() ?? ""
+            .None => ""
+        }
+        if mime.starts_with("image/") {
+            out.push(.ImageBase64 { media_type: mime, data })
+            return
+        } else if mime.starts_with("audio/") {
+            let fmt = if mime == "audio/mpeg" {
+                "mp3"
+            } else if mime.len() > 6u64 {
+                std.text.from_utf8_lossy(mime[6u64..mime.len()])
+            } else {
+                "wav"
+            }
+            out.push(.AudioBase64 { format: fmt, data })
+            return
+        }
+        out.push(.DocumentBase64 { media_type: mime, data, filename: .None })
+        return
+    }
+    if part.get("fileData") is .Some(fd) && fd.is_object() {
+        let url = match fd.get("fileUri") {
+            .Some(v) => v.as_str() ?? ""
+            .None => ""
+        }
+        out.push(.ImageUrl { url, detail: .Auto })
+        return
+    }
+    if part.get("text") is .Some(tv) && tv.as_str() is .Some(text) {
+        let is_thought = match part.get("thought") {
+            .Some(th) => th.as_bool() ?? false
+            .None => false
+        }
+        let sig_opt: Option<str> = match part.get("thoughtSignature") {
+            .Some(s) => match s.as_str() {
+                .Some(ss) => if !ss.is_empty() { .Some(ss) } else { .None }
+                .None => .None
+            }
+            .None => .None
+        }
+        if is_thought {
+            out.push(.Reasoning { text, signature: sig_opt })
+            return
+        }
+        let text_empty = text.is_empty()
+        if !text_empty || sig_opt is .None {
+            out.push(.Text { text })
+        }
+        if sig_opt is .Some(sig) {
+            let carrier = if text_empty {
+                "${GEMINI_EMPTY_SIG_PREFIX}$sig"
+            } else {
+                "${GEMINI_TEXT_SIG_PREFIX}$sig"
+            }
+            out.push(.Reasoning { text: "", signature: .Some(carrier) })
+        }
+        return
+    }
+    if part.get("thoughtSignature") is .Some(sv) && sv.as_str() is .Some(sig) && !sig.is_empty() {
+        out.push(.Reasoning { text: "", signature: .Some("${GEMINI_EMPTY_SIG_PREFIX}$sig") })
+    }
+}
+
+priv fn normalize_gemini_schema_type(raw: str) -> str {
+    if raw == "OBJECT" {
+        "object"
+    } else if raw == "STRING" {
+        "string"
+    } else if raw == "NUMBER" {
+        "number"
+    } else if raw == "INTEGER" {
+        "integer"
+    } else if raw == "BOOLEAN" {
+        "boolean"
+    } else if raw == "ARRAY" {
+        "array"
+    } else if raw == "NULL" {
+        "null"
+    } else {
+        raw.clone()
+    }
+}
+
+priv fn gemini_schema_elem_allows_null(elem: std.json.DocNode) -> bool {
+    if !elem.is_object() {
+        return false
+    }
+    if elem.get("nullable") is .Some(nv) && nv.as_bool() == .Some(true) {
+        return true
+    }
+    if elem.get("type") is .Some(t) {
+        if t.as_str() is .Some(ts) {
+            return normalize_gemini_schema_type(ts) == "null"
+        }
+        if t.is_array() {
+            let it = t.elems()
+            while true {
+                let .Some(el) = it.next(t) else { break }
+                if el.as_str() is .Some(ts) && normalize_gemini_schema_type(ts) == "null" {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn is_gemini_schema_int64_size_key(k: str) -> bool {
+    k == "minItems"
+        || k == "maxItems"
+        || k == "minLength"
+        || k == "maxLength"
+        || k == "minProperties"
+        || k == "maxProperties"
+}
+
+priv fn parse_canonical_u64_str(s: str) -> Option<u64> {
+    if s.is_empty() {
+        return .None
+    }
+    if s.len() > 1u64 && s.byte(0u64) == '0' {
+        return .None
+    }
+    parse_ascii_u64(s)
+}
+
+priv fn is_gemini_schema_hoisted_meta_key(k: str) -> bool {
+    k == "$$defs" || k == "definitions" || k == "$$schema" || k == "$$id"
+}
+
+priv fn gemini_schema_elem_rejects_null(elem: std.json.DocNode) -> bool {
+    if !elem.is_object() {
+        return false
+    }
+    if elem.get("nullable") is .Some(nv) && nv.as_bool() == .Some(true) {
+        return false
+    }
+    if elem.get("type") is .Some(t) {
+        if t.as_str() is .Some(ts) {
+            return ts != "TYPE_UNSPECIFIED" && normalize_gemini_schema_type(ts) != "null"
+        }
+        if t.is_array() {
+            let any_type = false
+            let it = t.elems()
+            while true {
+                let .Some(el) = it.next(t) else { break }
+                let .Some(ts) = el.as_str() else { return false }
+                if ts == "TYPE_UNSPECIFIED" || normalize_gemini_schema_type(ts) == "null" {
+                    return false
+                }
+                any_type = true
+            }
+            return any_type
+        }
+    }
+    false
+}
+
+priv fn gemini_one_of_safe_to_append_null(one_of: std.json.DocNode) -> bool {
+    if !one_of.is_array() {
+        return false
+    }
+    let it = one_of.elems()
+    while true {
+        let .Some(el) = it.next(one_of) else { break }
+        if !gemini_schema_elem_rejects_null(el) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn write_normalized_gemini_schema_object(
+    mut w: std.json.Writer,
+    node: std.json.DocNode,
+    apply_nullable: bool,
+    skip_hoisted_meta: bool,
+    param: str,
+) fails { gw.core.GatewayError } {
+    let has_type = match node.get("type") {
+        .Some(tv) => {
+            if tv.as_str() is .Some(ts) {
+                ts != "TYPE_UNSPECIFIED"
+            } else {
+                tv.is_array()
+            }
+        }
+        .None => false
+    }
+    let has_any_of = node.get("anyOf") is .Some(av) && av.is_array()
+    let has_one_of = node.get("oneOf") is .Some(ov) && ov.is_array()
+    let has_enum = node.get("enum") is .Some(ev) && ev.is_array()
+    let has_always_wrap_keyword = node.get("allOf") is .Some(_)
+        || node.get("$$ref") is .Some(_)
+        || node.get("$$dynamicRef") is .Some(_)
+        || node.get("const") is .Some(_)
+        || node.get("not") is .Some(_)
+        || node.get("if") is .Some(_)
+    let one_of_needs_wrap = match node.get("oneOf") {
+        .Some(ov) if ov.is_array() => !gemini_one_of_safe_to_append_null(ov)
+        _ => false
+    }
+
+    let wrap_nullable = apply_nullable
+        && (has_always_wrap_keyword
+            || one_of_needs_wrap
+            || ((has_any_of || has_one_of) && (has_type || has_enum || (has_any_of && has_one_of))))
+
+    if wrap_nullable {
+        w.begin_object()
+        let hit = node.fields()
+        while true {
+            let .Some(hf) = hit.next(node) else { break }
+            let hk = hf.key_str()
+            if hk == "$$defs" || hk == "definitions" {
+                if hf.value.is_object() {
+                    w.key(hk)
+                    w.begin_object()
+                    let pit = hf.value.fields()
+                    while true {
+                        let .Some(pf) = pit.next(hf.value) else { break }
+                        w.key(pf.key_str())
+                        write_normalized_gemini_schema(mut w, pf.value, param)?
+                    }
+                    w.end_object()
+                } else {
+                    write_validated_raw_field(mut w, hk, doc_node_raw_str(hf.value), param)?
+                }
+            } else if hk == "$$schema" || hk == "$$id" {
+                write_validated_raw_field(mut w, hk, doc_node_raw_str(hf.value), param)?
+            }
+        }
+        w.key("anyOf")
+        w.begin_array()
+        write_normalized_gemini_schema_object(mut w, node, false, true, param)?
+        w.begin_object()
+        w.field_str("type", "null")
+        w.end_object()
+        w.end_array()
+        w.end_object()
+        return
+    }
+
+    w.begin_object()
+    let it = node.fields()
+    while true {
+        let .Some(f) = it.next(node) else { break }
+        let k = f.key_str()
+        if k == "nullable" {
+            continue
+        } else if skip_hoisted_meta && is_gemini_schema_hoisted_meta_key(k) {
+            continue
+        } else if k == "type" {
+            if f.value.as_str() is .Some(ts) {
+                if ts == "TYPE_UNSPECIFIED" {
+                    continue
+                }
+                let norm = normalize_gemini_schema_type(ts)
+                if apply_nullable && norm != "null" {
+                    w.key("type")
+                    w.begin_array()
+                    w.str(norm)
+                    w.str("null")
+                    w.end_array()
+                } else {
+                    w.field_str("type", norm)
+                }
+            } else if f.value.is_array() {
+                w.key("type")
+                w.begin_array()
+                let has_null = false
+                let eit = f.value.elems()
+                while true {
+                    let .Some(el) = eit.next(f.value) else { break }
+                    if el.as_str() is .Some(ts) {
+                        let norm = normalize_gemini_schema_type(ts)
+                        if norm == "null" {
+                            has_null = true
+                        }
+                        w.str(norm)
+                    } else {
+                        write_validated_raw_value(mut w, doc_node_raw_str(el), param)?
+                    }
+                }
+                if apply_nullable && !has_null {
+                    w.str("null")
+                }
+                w.end_array()
+            } else {
+                write_validated_raw_field(mut w, k, doc_node_raw_str(f.value), param)?
+            }
+        } else if k == "enum" && f.value.is_array() {
+            w.key("enum")
+            w.begin_array()
+            let has_null = false
+            let eit = f.value.elems()
+            while true {
+                let .Some(el) = eit.next(f.value) else { break }
+                if el.is_null() {
+                    has_null = true
+                }
+                write_validated_raw_value(mut w, doc_node_raw_str(el), param)?
+            }
+            if apply_nullable && !has_null {
+                w.null()
+            }
+            w.end_array()
+        } else if k == "properties"
+            || k == "patternProperties"
+            || k == "$$defs"
+            || k == "definitions"
+            || k == "dependentSchemas"
+        {
+            if f.value.is_object() {
+                w.key(k)
+                w.begin_object()
+                let pit = f.value.fields()
+                while true {
+                    let .Some(pf) = pit.next(f.value) else { break }
+                    w.key(pf.key_str())
+                    write_normalized_gemini_schema(mut w, pf.value, param)?
+                }
+                w.end_object()
+            } else {
+                write_validated_raw_field(mut w, k, doc_node_raw_str(f.value), param)?
+            }
+        } else if k == "anyOf" || k == "oneOf" {
+            if f.value.is_array() {
+                let append_null = apply_nullable && !has_type
+                w.key(k)
+                w.begin_array()
+                let has_null_branch = false
+                let eit = f.value.elems()
+                while true {
+                    let .Some(el) = eit.next(f.value) else { break }
+                    if gemini_schema_elem_allows_null(el) {
+                        has_null_branch = true
+                    }
+                    write_normalized_gemini_schema(mut w, el, param)?
+                }
+                if append_null && !has_null_branch {
+                    w.begin_object()
+                    w.field_str("type", "null")
+                    w.end_object()
+                }
+                w.end_array()
+            } else {
+                write_validated_raw_field(mut w, k, doc_node_raw_str(f.value), param)?
+            }
+        } else if k == "allOf" || k == "prefixItems" {
+            if f.value.is_array() {
+                w.key(k)
+                w.begin_array()
+                let eit = f.value.elems()
+                while true {
+                    let .Some(el) = eit.next(f.value) else { break }
+                    write_normalized_gemini_schema(mut w, el, param)?
+                }
+                w.end_array()
+            } else {
+                write_validated_raw_field(mut w, k, doc_node_raw_str(f.value), param)?
+            }
+        } else if k == "items" {
+            if f.value.is_object() {
+                w.key(k)
+                write_normalized_gemini_schema(mut w, f.value, param)?
+            } else if f.value.is_array() {
+                w.key(k)
+                w.begin_array()
+                let eit = f.value.elems()
+                while true {
+                    let .Some(el) = eit.next(f.value) else { break }
+                    write_normalized_gemini_schema(mut w, el, param)?
+                }
+                w.end_array()
+            } else {
+                write_validated_raw_field(mut w, k, doc_node_raw_str(f.value), param)?
+            }
+        } else if k == "additionalProperties"
+            || k == "additionalItems"
+            || k == "contains"
+            || k == "not"
+            || k == "if"
+            || k == "then"
+            || k == "else"
+            || k == "propertyNames"
+            || k == "unevaluatedProperties"
+            || k == "unevaluatedItems"
+        {
+            if f.value.is_object() {
+                w.key(k)
+                write_normalized_gemini_schema(mut w, f.value, param)?
+            } else {
+                write_validated_raw_field(mut w, k, doc_node_raw_str(f.value), param)?
+            }
+        } else if is_gemini_schema_int64_size_key(k) {
+            if f.value.as_str() is .Some(s) && parse_canonical_u64_str(s) is .Some(n) {
+                w.field_u64(k, n)
+            } else {
+                write_validated_raw_field(mut w, k, doc_node_raw_str(f.value), param)?
+            }
+        } else {
+            write_validated_raw_field(mut w, k, doc_node_raw_str(f.value), param)?
+        }
+    }
+    w.end_object()
+}
+
+priv fn write_normalized_gemini_schema(
+    mut w: std.json.Writer,
+    node: std.json.DocNode,
+    param: str,
+) fails { gw.core.GatewayError } {
+    if !node.is_object() {
+        write_validated_raw_value(mut w, doc_node_raw_str(node), param)?
+        return
+    }
+    let is_nullable = match node.get("nullable") {
+        .Some(nv) => nv.as_bool() == .Some(true)
+        .None => false
+    }
+    write_normalized_gemini_schema_object(mut w, node, is_nullable, false, param)?
+}
+
+priv fn normalize_gemini_legacy_schema(
+    node: std.json.DocNode,
+    param: str,
+) -> str fails { gw.core.GatewayError } {
+    let w = std.json.Writer.with_capacity(256u64)
+    write_normalized_gemini_schema(mut w, node, param)?
+    w.finish()
+}
+
+/// Decodes a Google Generative Language `generateContent` request JSON into `CanonicalChatRequest`.
+pub fn decode_gemini_request(
+    model: str,
+    body: [u8],
+) -> gw.core.CanonicalChatRequest fails { gw.core.GatewayError } {
+    let doc = parse_request_doc(body)?
+    let root = doc.root()
+    if !root.is_object() {
+        fail gw.core.GatewayError.InvalidRequest {
+            message: "Gemini request body must be a JSON object",
+            param: .None,
+        }
+    }
+
+    let messages: Vec<gw.core.CanonicalMessage> = []
+    if root.get("systemInstruction") is .Some(si) && si.get("parts") is .Some(sparts) && sparts.is_array() {
+        let it = sparts.elems()
+        while true {
+            let .Some(p) = it.next(sparts) else { break }
+            if p.get("text") is .Some(tv) && tv.as_str() is .Some(s) && !s.is_empty() {
+                messages.push(gw.core.CanonicalMessage.text(.System, s))
+            }
+        }
+    }
+
+    let .Some(contents) = root.get("contents") else {
+        fail gw.core.GatewayError.InvalidRequest {
+            message: "Gemini request missing 'contents'",
+            param: .Some("contents"),
+        }
+    }
+    if !contents.is_array() || contents.len() == 0u64 {
+        fail gw.core.GatewayError.InvalidRequest {
+            message: "Gemini 'contents' must be a non-empty array",
+            param: .Some("contents"),
+        }
+    }
+
+    let tool_seq: u32 = 0u32
+    let used_ids: Set<str> = Set.new()
+    let pre_it = contents.elems()
+    while true {
+        let .Some(citem) = pre_it.next(contents) else { break }
+        if citem.get("parts") is .Some(parr) {
+            gemini_collect_explicit_ids(parr, mut used_ids)
+        }
+    }
+    let pending_ids: Map<str, Vec<str>> = Map.new()
+    let cit = contents.elems()
+    while true {
+        let .Some(citem) = cit.next(contents) else { break }
+        let role_str = match citem.get("role") {
+            .Some(v) => v.as_str() ?? "user"
+            .None => "user"
+        }
+        let base_role: gw.core.MessageRole = if role_str == "model" { .Assistant } else { .User }
+        let parts: Vec<gw.core.ContentPart> = []
+        if citem.get("parts") is .Some(parr) && parr.is_array() {
+            let pit = parr.elems()
+            while true {
+                let .Some(pnode) = pit.next(parr) else { break }
+                decode_gemini_part_into(pnode, mut tool_seq, mut used_ids, mut pending_ids, mut parts)
+            }
+        }
+        let all_tool_results = !parts.is_empty()
+        for part in parts {
+            if !(part is .ToolResult { .. }) {
+                all_tool_results = false
+            }
+        }
+        let role = if base_role is .User && all_tool_results {
+            gw.core.MessageRole.Tool
+        } else {
+            base_role
+        }
+        messages.push(gw.core.CanonicalMessage { role, content: parts })
+    }
+
+    let tools: Vec<gw.core.ToolDefinition> = []
+    if root.get("tools") is .Some(tarr) && tarr.is_array() {
+        let tit = tarr.elems()
+        while true {
+            let .Some(tgrp) = tit.next(tarr) else { break }
+            if tgrp.get("functionDeclarations") is .Some(decls) && decls.is_array() {
+                let dit = decls.elems()
+                while true {
+                    let .Some(d) = dit.next(decls) else { break }
+                    let name = match d.get("name") {
+                        .Some(v) => v.as_str() ?? ""
+                        .None => ""
+                    }
+                    if !name.is_empty() {
+                        let description: Option<str> = match d.get("description") {
+                            .Some(v) => v.as_str()
+                            .None => .None
+                        }
+                        let params = match d.get("parametersJsonSchema") {
+                            .Some(v) if !v.is_null() => doc_node_raw_str(v)
+                            _ => match d.get("parameters") {
+                                .Some(v) if !v.is_null() => normalize_gemini_legacy_schema(v, "tools.parameters")?
+                                _ => r#"{"type":"object","properties":{}}"#
+                            }
+                        }
+                        tools.push(gw.core.ToolDefinition {
+                            name,
+                            description,
+                            parameters_schema_json: params,
+                            strict: false,
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    let tool_choice: Option<gw.core.ToolChoice> = .None
+    if root.get("toolConfig") is .Some(tcfg) && tcfg.get("functionCallingConfig") is .Some(fcc) {
+        let mode = match fcc.get("mode") {
+            .Some(v) => v.as_str() ?? ""
+            .None => ""
+        }
+        if mode == "AUTO" {
+            tool_choice = .Some(.Auto)
+        } else if mode == "NONE" {
+            tool_choice = .Some(.None)
+        } else if mode == "ANY" {
+            let allowed_name: Option<str> = match fcc.get("allowedFunctionNames") {
+                .Some(arr) => match arr.at(0u64) {
+                    .Some(first) => first.as_str()
+                    .None => .None
+                }
+                .None => .None
+            }
+            match allowed_name {
+                .Some(n) => tool_choice = .Some(.Function { name: n })
+                .None => tool_choice = .Some(.Required)
+            }
+        }
+    }
+
+    let response_format: gw.core.ResponseFormat = .Text
+    let max_output_tokens: Option<u64> = .None
+    let max_reasoning_tokens: Option<u64> = .None
+    let temperature: Option<f64> = .None
+    let top_p: Option<f64> = .None
+    let stop: Vec<str> = []
+    let seed: Option<i64> = .None
+
+    if root.get("generationConfig") is .Some(gc) && gc.is_object() {
+        temperature = match gc.get("temperature") {
+            .Some(v) => v.as_f64()
+            .None => .None
+        }
+        top_p = match gc.get("topP") {
+            .Some(v) => v.as_f64()
+            .None => .None
+        }
+        max_output_tokens = parse_opt_u64_field(gc, "maxOutputTokens", "generationConfig.maxOutputTokens")?
+        seed = match gc.get("seed") {
+            .Some(v) => v.as_i64()
+            .None => .None
+        }
+        if gc.get("stopSequences") is .Some(ss) && ss.is_array() {
+            let sit = ss.elems()
+            while true {
+                let .Some(s) = sit.next(ss) else { break }
+                if s.as_str() is .Some(st) {
+                    stop.push(st)
+                }
+            }
+        }
+        if gc.get("thinkingConfig") is .Some(tc) && !tc.is_null() {
+            if !tc.is_object() {
+                fail gw.core.GatewayError.InvalidRequest {
+                    message: "Gemini 'generationConfig.thinkingConfig' must be a JSON object",
+                    param: .Some("generationConfig.thinkingConfig"),
+                }
+            }
+            if tc.get("thinkingBudget") is .Some(tb) && !tb.is_null() {
+                if doc_node_as_u64(tb) is .Some(n) {
+                    max_reasoning_tokens = .Some(n)
+                } else if is_json_number_neg_one(tb) {
+                    // Google Gemini documents thinkingBudget: -1 to enable dynamic budgeting.
+                    max_reasoning_tokens = .None
+                } else {
+                    fail gw.core.GatewayError.InvalidRequest {
+                        message: "'generationConfig.thinkingConfig.thinkingBudget' must be a non-negative integer or -1",
+                        param: .Some("generationConfig.thinkingConfig.thinkingBudget"),
+                    }
+                }
+            }
+        }
+        let mime = match gc.get("responseMimeType") {
+            .Some(v) => v.as_str() ?? ""
+            .None => ""
+        }
+        let schema_json_opt: Option<str> = match gc.get("responseJsonSchema") {
+            .Some(v) if !v.is_null() => .Some(doc_node_raw_str(v))
+            _ => match gc.get("responseSchema") {
+                .Some(v) if !v.is_null() => .Some(normalize_gemini_legacy_schema(v, "generationConfig.responseSchema")?)
+                _ => .None
+            }
+        }
+        if mime == "application/json" {
+            match schema_json_opt {
+                .Some(schema_json) => {
+                    response_format = .JsonSchema {
+                        name: "gemini_schema",
+                        schema_json,
+                        strict: true,
+                    }
+                }
+                .None => response_format = .JsonObject
+            }
+        } else if schema_json_opt is .Some(schema_json) {
+            response_format = .JsonSchema {
+                name: "gemini_schema",
+                schema_json,
+                strict: true,
+            }
+        }
+    }
+
+    gw.core.CanonicalChatRequest {
+        model: model.clone(),
+        messages,
+        tools,
+        tool_choice,
+        response_format,
+        max_output_tokens,
+        max_reasoning_tokens,
+        temperature,
+        top_p,
+        stop,
+        seed,
+    }
+}
+
+/// Decodes a Google Generative Language `generateContent` JSON response into `CanonicalChatResponse`.
+pub fn decode_gemini_response(
+    default_model: str,
+    body: [u8],
+) -> gw.core.CanonicalChatResponse fails { gw.core.GatewayError } {
+    let doc = parse_upstream_doc("gemini", body)?
+    let root = doc.root()
+    if !root.is_object() {
+        fail gw.core.GatewayError.UpstreamError {
+            provider: "gemini",
+            status: 502u16,
+            message: "expected JSON object for Gemini response",
+            retryable: false,
+        }
+    }
+    if root.get("error") is .Some(err_v) && !err_v.is_null() {
+        let err_status = validated_http_error_status(
+            match err_v.get("code") {
+                .Some(c) => c.as_u64()
+                .None => .None
+            },
+            502u16,
+        )
+        fail decode_gemini_error(err_status, body)
+    }
+
+    let id = match root.get("responseId") {
+        .Some(v) => v.as_str() ?? "gemini-resp"
+        .None => "gemini-resp"
+    }
+    let model = match root.get("modelVersion") {
+        .Some(v) => v.as_str() ?? default_model.clone()
+        .None => default_model.clone()
+    }
+    let usage = match root.get("usageMetadata") {
+        .Some(u) => normalize_additive_usage(gemini_usage_fields(u)) ?? gw.core.TokenUsage {}
+        .None => gw.core.TokenUsage {}
+    }
+
+    let parts: Vec<gw.core.ContentPart> = []
+    let has_tool_calls = false
+    let finish_reason: gw.core.FinishReason = .Stop
+
+    let cand_opt: Option<std.json.DocNode> = match root.get("candidates") {
+        .Some(cands) => if cands.is_array() { cands.at(0u64) } else { .None }
+        .None => .None
+    }
+
+    match cand_opt {
+        .Some(cand) => {
+            let tool_seq: u32 = 0u32
+            let used_ids: Set<str> = Set.new()
+            let pending_ids: Map<str, Vec<str>> = Map.new()
+            if cand.get("content") is .Some(content) && content.get("parts") is .Some(parr) && parr.is_array() {
+                gemini_collect_explicit_ids(parr, mut used_ids)
+                let pit = parr.elems()
+                while true {
+                    let .Some(pnode) = pit.next(parr) else { break }
+                    decode_gemini_part_into(pnode, mut tool_seq, mut used_ids, mut pending_ids, mut parts)
+                }
+            }
+            for part in parts {
+                if part is .ToolCall { .. } {
+                    has_tool_calls = true
+                }
+            }
+            finish_reason = match cand.get("finishReason") {
+                .Some(v) => if v.is_null() {
+                    if has_tool_calls { gw.core.FinishReason.ToolCalls } else { gw.core.FinishReason.Stop }
+                } else {
+                    match v.as_str() {
+                        .Some(s) => parse_gemini_finish_reason(s, has_tool_calls)
+                        .None => gw.core.FinishReason.Error
+                    }
+                }
+                .None => if has_tool_calls { gw.core.FinishReason.ToolCalls } else { gw.core.FinishReason.Stop }
+            }
+        }
+        .None => {
+            if root.get("promptFeedback") is .Some(pf) && pf.get("blockReason") is .Some(_) {
+                finish_reason = .ContentFilter
+            } else {
+                fail gw.core.GatewayError.UpstreamError {
+                    provider: "gemini",
+                    status: 502u16,
+                    message: "Gemini response missing 'candidates' and 'promptFeedback.blockReason'",
+                    retryable: false,
+                }
+            }
+        }
+    }
+
+    gw.core.CanonicalChatResponse {
+        id,
+        model,
+        message: gw.core.CanonicalMessage { role: .Assistant, content: parts },
+        finish_reason,
+        usage,
+    }
+}
+
+/// Encodes a `CanonicalChatResponse` into Google Generative Language `generateContent` JSON.
+pub fn encode_gemini_response(
+    resp: gw.core.CanonicalChatResponse,
+) -> str fails { gw.core.GatewayError } {
+    let finish = finish_reason_to_gemini(resp.finish_reason)?
+    let empty_map: Map<str, str> = Map.new()
+    let w = std.json.Writer.with_capacity(512u64)
+    w.begin_object()
+    w.field_str("responseId", resp.id)
+    w.field_str("modelVersion", resp.model)
+    w.key("candidates")
+    w.begin_array()
+    w.begin_object()
+    w.key("content")
+    w.begin_object()
+    w.field_str("role", "model")
+    w.key("parts")
+    w.begin_array()
+    write_gemini_parts(mut w, resp.message.content, empty_map, true)?
+    w.end_array()
+    w.end_object()
+    w.field_str("finishReason", finish)
+    w.end_object()
+    w.end_array()
+
+    w.key("usageMetadata")
+    w.begin_object()
+    let prompt = resp.usage.prompt_tokens.saturating_add(resp.usage.audio_input_tokens)
+    let candidates = resp.usage.completion_tokens.saturating_add(resp.usage.audio_output_tokens)
+    w.field_u64("promptTokenCount", prompt)
+    w.field_u64("candidatesTokenCount", candidates)
+    if resp.usage.cached_prompt_tokens > 0u64 {
+        w.field_u64("cachedContentTokenCount", resp.usage.cached_prompt_tokens)
+    }
+    if resp.usage.reasoning_tokens > 0u64 {
+        w.field_u64("thoughtsTokenCount", resp.usage.reasoning_tokens)
+    }
+    w.field_u64(
+        "totalTokenCount",
+        prompt.saturating_add(candidates).saturating_add(resp.usage.reasoning_tokens),
+    )
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+// ============================================================================
+// Gemini Embeddings (`embedContent` / `batchEmbedContents`)
+// ============================================================================
+
+priv fn gemini_model_resource(model: str) -> str {
+    if model.starts_with("models/") { model.clone() } else { "models/$model" }
+}
+
+/// Encodes a `CanonicalEmbeddingRequest` into Gemini `embedContent` (1 input) or
+/// `batchEmbedContents` (multiple inputs) JSON.
+pub fn encode_gemini_embedding_request(req: gw.core.CanonicalEmbeddingRequest) -> str {
+    let resource = gemini_model_resource(req.model)
+    let w = std.json.Writer.with_capacity(256u64)
+    if req.inputs.len() == 1u64 {
+        w.begin_object()
+        w.field_str("model", resource)
+        w.key("content")
+        w.begin_object()
+        w.key("parts")
+        w.begin_array()
+        w.begin_object()
+        w.field_str("text", req.inputs[0])
+        w.end_object()
+        w.end_array()
+        w.end_object()
+        if req.dimensions is .Some(d) {
+            w.field_u64("outputDimensionality", d.to_u64())
+        }
+        w.end_object()
+    } else {
+        w.begin_object()
+        w.key("requests")
+        w.begin_array()
+        for inp in req.inputs {
+            w.begin_object()
+            w.field_str("model", resource)
+            w.key("content")
+            w.begin_object()
+            w.key("parts")
+            w.begin_array()
+            w.begin_object()
+            w.field_str("text", inp)
+            w.end_object()
+            w.end_array()
+            w.end_object()
+            if req.dimensions is .Some(d) {
+                w.field_u64("outputDimensionality", d.to_u64())
+            }
+            w.end_object()
+        }
+        w.end_array()
+        w.end_object()
+    }
+    w.finish()
+}
+
+priv fn decode_gemini_vector_node(
+    emb_node: std.json.DocNode,
+) -> Vec<f64> fails { gw.core.GatewayError } {
+    let .Some(vals) = emb_node.get("values") else {
+        fail gw.core.GatewayError.UpstreamError {
+            provider: "gemini",
+            status: 502u16,
+            message: "Gemini embedding object missing 'values'",
+            retryable: false,
+        }
+    }
+    if !vals.is_array() {
+        fail gw.core.GatewayError.UpstreamError {
+            provider: "gemini",
+            status: 502u16,
+            message: "Gemini embedding 'values' must be an array",
+            retryable: false,
+        }
+    }
+    let out: Vec<f64> = Vec.with_capacity(vals.len())
+    let it = vals.elems()
+    while true {
+        let .Some(item) = it.next(vals) else { break }
+        match item.as_f64() {
+            .Some(f) => out.push(f)
+            .None => fail gw.core.GatewayError.UpstreamError {
+                provider: "gemini",
+                status: 502u16,
+                message: "Gemini embedding vector contains non-numeric entry",
+                retryable: false,
+            }
+        }
+    }
+    out
+}
+
+/// Decodes a Gemini `embedContent` or `batchEmbedContents` JSON response into `CanonicalEmbeddingResponse`.
+pub fn decode_gemini_embedding_response(
+    model: str,
+    body: [u8],
+) -> gw.core.CanonicalEmbeddingResponse fails { gw.core.GatewayError } {
+    let doc = parse_upstream_doc("gemini", body)?
+    let root = doc.root()
+    if !root.is_object() {
+        fail gw.core.GatewayError.UpstreamError {
+            provider: "gemini",
+            status: 502u16,
+            message: "expected JSON object for Gemini embedding response",
+            retryable: false,
+        }
+    }
+    if root.get("error") is .Some(err_v) && !err_v.is_null() {
+        let err_status = validated_http_error_status(
+            match err_v.get("code") {
+                .Some(c) => c.as_u64()
+                .None => .None
+            },
+            502u16,
+        )
+        fail decode_gemini_error(err_status, body)
+    }
+    let embeddings: Vec<gw.core.EmbeddingVector> = []
+
+    if root.get("embeddings") is .Some(arr) && arr.is_array() {
+        let idx: u64 = 0u64
+        let it = arr.elems()
+        while true {
+            let .Some(item) = it.next(arr) else { break }
+            let vals = decode_gemini_vector_node(item)?
+            embeddings.push(gw.core.EmbeddingVector { index: idx, values: vals })
+            idx += 1u64
+        }
+    } else if root.get("embedding") is .Some(single) && single.is_object() {
+        let vals = decode_gemini_vector_node(single)?
+        embeddings.push(gw.core.EmbeddingVector { index: 0u64, values: vals })
+    } else {
+        fail gw.core.GatewayError.UpstreamError {
+            provider: "gemini",
+            status: 502u16,
+            message: "Gemini embedding response missing 'embedding' or 'embeddings'",
+            retryable: false,
+        }
+    }
+
+    let usage = gw.core.TokenUsage {}
+    if root.get("usageMetadata") is .Some(u) && u.get("promptTokenCount") is .Some(v) && v.as_u64() is .Some(n) {
+        usage.embedding_tokens = n
+    }
+
+    gw.core.CanonicalEmbeddingResponse {
+        id: "gemini-emb-$model",
+        model: model.clone(),
+        embeddings,
+        usage,
+    }
+}
+
+// ============================================================================
+// Gemini SSE Stream Decoder & Error Normalization
+// ============================================================================
+
+/// Per-part Gemini `thoughtSignature` record associating each signature with the exact streamed
+/// part kind, event index, and optional `functionCall` identifier that carried it.
+@derive(Eq, Show)
+pub struct GeminiThoughtSignature {
+    pub event_index: u64
+    pub part_kind: str
+    pub tool_call_id: Option<str> = .None
+    pub signature: str
+}
+
+/// Stateful incremental decoder for Gemini `streamGenerateContent?alt=sse` streams.
+/// Supports both standard incremental delta text chunks and cumulative-prefix text chunks
+/// (via `with_cumulative_text`), collision-free function call IDs, per-part `thoughtSignature`
+/// preservation, thoughts, late usage metadata, safety blocks, and explicit truncated-EOF reporting.
+pub struct GeminiStreamDecoder {
+    priv framer: SseFramer
+    priv default_model: str
+    priv cumulative_text_mode: bool
+    priv emitted_text: str
+    priv emitted_thought: str
+    priv started: bool
+    priv phase: StreamDecodePhase
+    priv has_tool_calls: bool
+    priv next_tool_index: u32
+    priv tool_seq: u32
+    priv disambig_seq: u32
+    priv emitted_ids: Set<str>
+    priv event_seq: u64
+    priv pending_finish: Option<gw.core.FinishReason>
+    priv usage: WireUsage
+    priv thought_signatures: Vec<GeminiThoughtSignature>
+}
+
+priv fn gemini_emit_frame_usage(
+    mut dec: GeminiStreamDecoder,
+    root: std.json.DocNode,
+    mut out: Vec<gw.core.StreamEvent>,
+) {
+    if root.get("usageMetadata") is .Some(u) && merge_usage_fields(mut dec.usage, gemini_usage_fields(u))
+        && normalize_additive_usage(dec.usage) is .Some(usage) {
+        out.push(.UsageUpdate { usage })
+    }
+}
+
+/// Creates a new `GeminiStreamDecoder` in standard incremental delta mode.
+pub fn GeminiStreamDecoder.new(default_model: str) -> GeminiStreamDecoder {
+    GeminiStreamDecoder {
+        framer: SseFramer.new(),
+        default_model: default_model.clone(),
+        cumulative_text_mode: false,
+        emitted_text: "",
+        emitted_thought: "",
+        started: false,
+        phase: .Active,
+        has_tool_calls: false,
+        next_tool_index: 0u32,
+        tool_seq: 0u32,
+        disambig_seq: 0u32,
+        emitted_ids: Set.new(),
+        event_seq: 0u64,
+        pending_finish: .None,
+        usage: WireUsage {},
+        thought_signatures: [],
+    }
+}
+
+/// Returns all per-part Gemini `thoughtSignature` records observed so far in stream order.
+pub fn GeminiStreamDecoder.thought_signatures(
+    dec: GeminiStreamDecoder,
+) -> Vec<GeminiThoughtSignature> {
+    dec.thought_signatures.clone()
+}
+
+/// Drains per-part Gemini `thoughtSignature` records observed since the previous call.
+pub fn GeminiStreamDecoder.take_thought_signatures(
+    mut dec: GeminiStreamDecoder,
+) -> Vec<GeminiThoughtSignature> {
+    std.mem.take(mut dec.thought_signatures)
+}
+
+/// Returns the most recent Gemini `thoughtSignature` observed on any streamed part.
+pub fn GeminiStreamDecoder.last_thought_signature(dec: GeminiStreamDecoder) -> Option<str> {
+    if dec.thought_signatures.is_empty() {
+        .None
+    } else {
+        .Some(dec.thought_signatures[dec.thought_signatures.len() - 1u64].signature.clone())
+    }
+}
+
+/// Creates a new `GeminiStreamDecoder` that strips previously emitted cumulative text prefixes.
+pub fn GeminiStreamDecoder.with_cumulative_text(default_model: str) -> GeminiStreamDecoder {
+    let dec = GeminiStreamDecoder.new(default_model)
+    dec.cumulative_text_mode = true
+    dec
+}
+
+priv fn compute_delta_text(cumulative: bool, mut prev: str, incoming: str) -> str {
+    if !cumulative {
+        return incoming.clone()
+    }
+    if incoming.starts_with(prev) {
+        let delta = std.text.from_utf8_lossy(incoming[prev.len()..incoming.len()])
+        prev = incoming.clone()
+        delta
+    } else {
+        prev = incoming.clone()
+        incoming.clone()
+    }
+}
+
+/// Returns the latest accumulated token usage observed by this Gemini stream decoder, if any.
+pub fn GeminiStreamDecoder.last_usage(dec: GeminiStreamDecoder) -> Option<gw.core.TokenUsage> {
+    normalize_additive_usage(dec.usage)
+}
+
+/// Feeds an arbitrary chunk of Gemini SSE bytes and emits canonical `StreamEvent`s.
+pub fn GeminiStreamDecoder.feed(
+    mut dec: GeminiStreamDecoder,
+    chunk: [u8],
+) -> Vec<gw.core.StreamEvent> {
+    if dec.phase is .Done {
+        return []
+    }
+    dec.framer.push_bytes(chunk)
+    let out: Vec<gw.core.StreamEvent> = []
+    while !(dec.phase is .Done) {
+        let .Some(frame) = dec.framer.next_event() catch {
+            err => {
+                if dec.phase is .DrainingUsage {
+                    dec.phase = .Done
+                    break
+                }
+                dec.phase = .Done
+                out.push(.ErrorEvent { error: err.to_gateway_error("gemini") })
+                break
+            }
+        } else {
+            break
+        }
+        let trimmed = frame.data.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        if trimmed == "[DONE]" {
+            if dec.phase is .DrainingUsage {
+                dec.phase = .Done
+                break
+            }
+            continue
+        }
+        let doc = parse_upstream_doc("gemini", trimmed) catch {
+            err => {
+                if dec.phase is .DrainingUsage {
+                    dec.phase = .Done
+                    break
+                }
+                dec.phase = .Done
+                out.push(.ErrorEvent { error: err })
+                break
+            }
+        }
+        let root = doc.root()
+
+        if dec.phase is .DrainingUsage {
+            let has_non_empty_cands = root.get("candidates") is .Some(c) && c.is_array() && c.len() > 0u64
+            if !(root.get("error") is .Some(en) && !en.is_null()) && !has_non_empty_cands {
+                if root.get("usageMetadata") is .Some(u) {
+                    let _ = merge_usage_fields(mut dec.usage, gemini_usage_fields(u))
+                }
+            }
+            continue
+        }
+
+        if root.get("error") is .Some(err_node) && !err_node.is_null() {
+            gemini_emit_frame_usage(mut dec, root, mut out)
+            let status_code = validated_http_error_status(
+                match err_node.get("code") {
+                    .Some(c) => c.as_u64()
+                    .None => .None
+                },
+                502u16,
+            )
+            dec.phase = .DrainingUsage
+            out.push(.ErrorEvent { error: decode_gemini_error(status_code, trimmed) })
+            continue
+        }
+
+        if root.get("candidates") is .Some(cands)
+            && cands.is_array()
+            && cands.at(0u64) is .Some(cand)
+            && cand.get("finishReason") is .Some(fr_early)
+            && fr_early.as_str() is .Some(fr_s)
+            && !fr_s.is_empty()
+            && fr_s != "FINISH_REASON_UNSPECIFIED"
+            && parse_gemini_finish_reason(fr_s, false) is .Error
+        {
+            gemini_emit_frame_usage(mut dec, root, mut out)
+            dec.pending_finish = .Some(.Error)
+            dec.phase = .DrainingUsage
+            out.push(.ResponseDone { finish_reason: .Error, usage: normalize_additive_usage(dec.usage) })
+            continue
+        }
+
+        if !dec.started {
+            let id = match root.get("responseId") {
+                .Some(v) => v.as_str() ?? "gemini-stream"
+                .None => "gemini-stream"
+            }
+            let model = match root.get("modelVersion") {
+                .Some(v) => v.as_str() ?? dec.default_model.clone()
+                .None => dec.default_model.clone()
+            }
+            dec.started = true
+            out.push(.ResponseStart { id, model })
+        }
+
+        if root.get("candidates") is .Some(cands) && cands.is_array() && cands.at(0u64) is .Some(cand) {
+            if cand.get("content") is .Some(content) && content.get("parts") is .Some(parr) && parr.is_array() {
+                let reserved_ids = dec.emitted_ids.clone()
+                gemini_collect_explicit_ids(parr, mut reserved_ids)
+                let pit = parr.elems()
+                while true {
+                    let .Some(pnode) = pit.next(parr) else { break }
+                    let sig_opt: Option<str> = match pnode.get("thoughtSignature") {
+                        .Some(sv) => match sv.as_str() {
+                            .Some(s) => if !s.is_empty() { .Some(s) } else { .None }
+                            .None => .None
+                        }
+                        .None => .None
+                    }
+                    if pnode.get("functionCall") is .Some(fc) && fc.is_object() {
+                        let name = match fc.get("name") {
+                            .Some(v) => v.as_str() ?? ""
+                            .None => ""
+                        }
+                        let idx = dec.next_tool_index
+                        dec.next_tool_index += 1u32
+                        dec.has_tool_calls = true
+                        let explicit_id: Option<str> = match fc.get("id") {
+                            .Some(v) => match v.as_str() {
+                                .Some(s) => if !s.is_empty() { .Some(s) } else { .None }
+                                .None => .None
+                            }
+                            .None => .None
+                        }
+                        let id = match explicit_id {
+                            .Some(eid) => {
+                                if dec.emitted_ids.contains(eid) {
+                                    let resolved = gemini_disambiguate_explicit_id(
+                                        eid,
+                                        mut dec.disambig_seq,
+                                        mut reserved_ids,
+                                    )
+                                    dec.emitted_ids.insert(resolved.clone())
+                                    resolved
+                                } else {
+                                    dec.emitted_ids.insert(eid.clone())
+                                    reserved_ids.insert(eid.clone())
+                                    eid
+                                }
+                            }
+                            .None => {
+                                let generated = gemini_next_unique_call_id(name, mut dec.tool_seq, mut reserved_ids)
+                                dec.emitted_ids.insert(generated.clone())
+                                generated
+                            }
+                        }
+                        if sig_opt is .Some(sig) {
+                            dec.thought_signatures.push(GeminiThoughtSignature {
+                                event_index: dec.event_seq,
+                                part_kind: "function_call",
+                                tool_call_id: .Some(id.clone()),
+                                signature: sig,
+                            })
+                        }
+                        let args = match fc.get("args") {
+                            .Some(v) => doc_node_raw_str(v)
+                            .None => "{}"
+                        }
+                        out.push(.ToolCallStart { index: idx, id, name })
+                        dec.event_seq += 1u64
+                        out.push(.ToolCallArgsDelta { index: idx, arguments_delta: args })
+                        dec.event_seq += 1u64
+                    } else if pnode.get("text") is .Some(tv) && tv.as_str() is .Some(raw_text) {
+                        let is_thought = match pnode.get("thought") {
+                            .Some(th) => th.as_bool() ?? false
+                            .None => false
+                        }
+                        if is_thought {
+                            let delta = compute_delta_text(
+                                dec.cumulative_text_mode,
+                                mut dec.emitted_thought,
+                                raw_text,
+                            )
+                            if sig_opt is .Some(sig) {
+                                dec.thought_signatures.push(GeminiThoughtSignature {
+                                    event_index: dec.event_seq,
+                                    part_kind: "thought",
+                                    tool_call_id: .None,
+                                    signature: sig,
+                                })
+                            }
+                            if !delta.is_empty() {
+                                out.push(.ReasoningDelta { index: 0u32, text: delta })
+                                dec.event_seq += 1u64
+                            }
+                        } else {
+                            let delta = compute_delta_text(
+                                dec.cumulative_text_mode,
+                                mut dec.emitted_text,
+                                raw_text,
+                            )
+                            if sig_opt is .Some(sig) {
+                                let kind = if raw_text.is_empty() { "empty" } else { "text" }
+                                dec.thought_signatures.push(GeminiThoughtSignature {
+                                    event_index: dec.event_seq,
+                                    part_kind: kind,
+                                    tool_call_id: .None,
+                                    signature: sig,
+                                })
+                            }
+                            if !delta.is_empty() {
+                                out.push(.TextDelta { index: 0u32, text: delta })
+                                dec.event_seq += 1u64
+                            }
+                        }
+                    } else if sig_opt is .Some(sig) {
+                        dec.thought_signatures.push(GeminiThoughtSignature {
+                            event_index: dec.event_seq,
+                            part_kind: "empty",
+                            tool_call_id: .None,
+                            signature: sig,
+                        })
+                    }
+                }
+            }
+            if cand.get("finishReason") is .Some(fr) && fr.as_str() is .Some(s) && !s.is_empty() && s != "FINISH_REASON_UNSPECIFIED" {
+                dec.pending_finish = .Some(parse_gemini_finish_reason(s, dec.has_tool_calls))
+            }
+        } else if root.get("promptFeedback") is .Some(pf) && pf.get("blockReason") is .Some(_) {
+            dec.pending_finish = .Some(.ContentFilter)
+        }
+
+        gemini_emit_frame_usage(mut dec, root, mut out)
+
+        if dec.pending_finish is .Some(.Error) {
+            dec.phase = .DrainingUsage
+            out.push(.ResponseDone { finish_reason: .Error, usage: normalize_additive_usage(dec.usage) })
+            continue
+        }
+    }
+    if dec.phase is .Done {
+        dec.framer.clear_buffer()
+    }
+    out
+}
+
+/// Signals EOF on the Gemini SSE stream, emitting `ResponseDone` with the final `finishReason`
+/// and late `usageMetadata`, or failing explicitly on truncated/premature streams.
+pub fn GeminiStreamDecoder.finish(
+    mut dec: GeminiStreamDecoder,
+) -> Vec<gw.core.StreamEvent> fails { gw.core.GatewayError } {
+    if dec.phase is .Done {
+        return []
+    }
+    if dec.phase is .DrainingUsage {
+        dec.phase = .Done
+        dec.framer.clear_buffer()
+        return []
+    }
+    dec.framer.finish() catch {
+        err => fail err.to_gateway_error("gemini")
+    }
+    if dec.pending_finish is .Some(fr) {
+        dec.phase = .Done
+        return [.ResponseDone { finish_reason: fr, usage: normalize_additive_usage(dec.usage) }]
+    }
+    fail gw.core.GatewayError.UpstreamError {
+        provider: "gemini",
+        status: 502u16,
+        message: "Gemini SSE stream ended prematurely without finishReason",
+        retryable: false,
+    }
+}
+
+/// Normalizes a Gemini HTTP error payload into `GatewayError` preserving status and retryability.
+pub fn decode_gemini_error(status: u16, body: [u8]) -> gw.core.GatewayError {
+    let grpc_status = ""
+    let message = std.text.from_utf8_lossy(body)
+    let resolved_status = if status >= 400u16 && status <= 599u16 { status } else { 0u16 }
+    if (try std.json.Doc.parse_bytes(body)) is .Ok(doc) {
+        let root = doc.root()
+        if root.get("error") is .Some(e) && e.is_object() {
+            if resolved_status == 0u16 {
+                let raw_code: Option<u64> = match e.get("code") {
+                    .Some(c) => c.as_u64()
+                    .None => .None
+                }
+                resolved_status = validated_http_error_status(raw_code, 502u16)
+            }
+            if e.get("status") is .Some(s) && s.as_str() is .Some(ss) {
+                grpc_status = ss
+            }
+            if e.get("message") is .Some(m) && m.as_str() is .Some(ms) {
+                message = ms
+            }
+        }
+    }
+    if resolved_status == 0u16 {
+        resolved_status = 502u16
+    }
+    let retryable = is_http_status_retryable(resolved_status)
+        || grpc_status == "RESOURCE_EXHAUSTED"
+        || grpc_status == "UNAVAILABLE"
+        || grpc_status == "DEADLINE_EXCEEDED"
+        || grpc_status == "INTERNAL"
+        || grpc_status == "ABORTED"
+    new_upstream_error("gemini", resolved_status, .None, message, retryable)
+}

@@ -1,0 +1,775 @@
+namespace gw.protocol
+
+/// Default maximum byte budget for a single SSE or NDJSON frame (16 MiB).
+pub const DEFAULT_MAX_FRAME_BYTES: u64 = 16_777_216
+
+/// Failure surfaced by incremental wire framers (`SseFramer`, `NdjsonFramer`).
+@derive(Eq, Show)
+pub enum FrameError {
+    InvalidUtf8 { offset: u64 }
+    TruncatedFrame { buffered_bytes: u64, partial_data: Option<str> = .None }
+    InvalidJson { message: str, offset: u64 }
+    MaxFrameBytesExceeded { limit: u64, seen: u64 }
+}
+
+/// Converts a `FrameError` into a canonical `GatewayError` for upstream stream failures.
+pub fn FrameError.to_gateway_error(err: FrameError, provider: str) -> gw.core.GatewayError {
+    match err {
+        .InvalidUtf8 { offset } => new_upstream_error(
+            provider,
+            502u16,
+            .None,
+            "invalid UTF-8 in upstream stream at byte offset $offset",
+            false,
+        )
+        .TruncatedFrame { buffered_bytes, .. } => new_upstream_error(
+            provider,
+            502u16,
+            .None,
+            "upstream stream ended with truncated frame ($buffered_bytes trailing bytes)",
+            false,
+        )
+        .InvalidJson { message, offset } => new_upstream_error(
+            provider,
+            502u16,
+            .None,
+            "invalid JSON in upstream stream at offset $offset: $message",
+            false,
+        )
+        .MaxFrameBytesExceeded { limit, seen } => new_upstream_error(
+            provider,
+            502u16,
+            .None,
+            "upstream stream frame exceeded max size limit ($seen > $limit bytes)",
+            false,
+        )
+    }
+}
+
+/// Single dispatched Server-Sent Events (SSE) frame.
+@derive(Eq, Show)
+pub struct SseEvent {
+    pub event: Option<str> = .None
+    pub data: str
+    pub id: Option<str> = .None
+    pub retry_ms: Option<u64> = .None
+}
+
+/// Zero-panic incremental Server-Sent Events (WHATWG EventSource) byte framer.
+/// Handles `\r\n`, `\n`, and `\r` line endings across arbitrary chunk boundaries,
+/// multi-line `data:` concatenation, `event:`, `id:`, `retry:`, comment lines (`:keepalive`),
+/// UTF-8 sequences split mid-codepoint across chunks, optional leading UTF-8 BOM, and explicit
+/// EOF / truncated-frame reporting.
+pub struct SseFramer {
+    priv pending_bytes: std.bytes.Bytes
+    priv pending_pos: u64
+    priv line_buf: std.bytes.Bytes
+    priv data_buf: std.bytes.Bytes
+    priv has_data: bool
+    priv has_fields: bool
+    priv pending_event: Option<str>
+    priv pending_id: Option<str>
+    priv pending_retry: Option<u64>
+    priv pending_lf: bool
+    priv bom_checked: bool
+    priv bom_buf: Vec<u8>
+    priv max_frame_bytes: u64
+    priv stream_offset: u64
+    priv current_frame_bytes: u64
+}
+
+/// Creates a new `SseFramer` with `DEFAULT_MAX_FRAME_BYTES`.
+pub fn SseFramer.new() -> SseFramer {
+    SseFramer.with_max_frame_bytes(DEFAULT_MAX_FRAME_BYTES)
+}
+
+/// Creates a new `SseFramer` with an explicit maximum frame byte budget.
+pub fn SseFramer.with_max_frame_bytes(max_frame_bytes: u64) -> SseFramer {
+    let limit = if max_frame_bytes == 0 { 1u64 } else { max_frame_bytes }
+    SseFramer {
+        pending_bytes: std.bytes.Bytes.new(),
+        pending_pos: 0u64,
+        line_buf: std.bytes.Bytes.new(),
+        data_buf: std.bytes.Bytes.new(),
+        has_data: false,
+        has_fields: false,
+        pending_event: .None,
+        pending_id: .None,
+        pending_retry: .None,
+        pending_lf: false,
+        bom_checked: false,
+        bom_buf: [],
+        max_frame_bytes: limit,
+        stream_offset: 0u64,
+        current_frame_bytes: 0u64,
+    }
+}
+
+/// Returns true when the framer holds uncommitted line bytes or pending event fields.
+pub fn SseFramer.has_pending(f: SseFramer) -> bool {
+    let unread = if f.pending_bytes.len() > f.pending_pos {
+        f.pending_bytes.len() - f.pending_pos
+    } else {
+        0u64
+    }
+    unread > 0u64 || !f.line_buf.is_empty() || f.has_data || f.has_fields || !f.bom_buf.is_empty()
+}
+
+/// Returns total bytes currently buffered for the active line and event payload.
+pub fn SseFramer.buffered_len(f: SseFramer) -> u64 {
+    let unread = if f.pending_bytes.len() > f.pending_pos {
+        f.pending_bytes.len() - f.pending_pos
+    } else {
+        0u64
+    }
+    unread + f.line_buf.len() + f.data_buf.len() + f.bom_buf.len()
+}
+
+/// Discards any remaining unread buffered bytes and partial frame state (e.g. after stream termination).
+pub fn SseFramer.clear_buffer(mut f: SseFramer) {
+    f.pending_bytes.clear()
+    f.pending_pos = 0u64
+    f.line_buf.clear()
+    f.data_buf.clear()
+    f.has_data = false
+    f.has_fields = false
+    f.pending_event = .None
+    f.pending_id = .None
+    f.pending_retry = .None
+    f.pending_lf = false
+    f.bom_buf.clear()
+    f.current_frame_bytes = 0u64
+}
+
+/// Clears all buffered state so the framer can be reused on a fresh stream.
+pub fn SseFramer.reset(mut f: SseFramer) {
+    f.clear_buffer()
+    f.bom_checked = false
+    f.stream_offset = 0u64
+}
+
+/// Appends raw wire bytes to the incremental SSE buffer without parsing or validating trailing frames.
+pub fn SseFramer.push_bytes(mut f: SseFramer, chunk: [u8]) {
+    if chunk.len == 0u64 {
+        return
+    }
+    if f.pending_pos >= f.pending_bytes.len() {
+        f.pending_bytes.clear()
+        f.pending_pos = 0u64
+    }
+    f.pending_bytes.push_bytes(chunk)
+}
+
+priv fn parse_ascii_u64(bytes: [u8]) -> Option<u64> {
+    if bytes.len == 0 {
+        return .None
+    }
+    let acc: u64 = 0u64
+    for i in 0..bytes.len {
+        let b = bytes[i]
+        if b < '0' || b > '9' {
+            return .None
+        }
+        let digit = (b - '0').to_u64()
+        let mul = std.u64.checked_mul(acc, 10u64) catch {
+            std.Overflow => return .None
+        }
+        acc = std.u64.checked_add(mul, digit) catch {
+            std.Overflow => return .None
+        }
+    }
+    .Some(acc)
+}
+
+priv fn contains_nul(bytes: [u8]) -> bool {
+    std.bytes.find_byte(bytes, 0u64, bytes.len, 0u8) < bytes.len
+}
+
+priv fn sse_process_line(mut f: SseFramer, mut out: Vec<SseEvent>) fails { FrameError } {
+    let line = f.line_buf.view_of()
+    let line_start = if f.stream_offset >= line.len { f.stream_offset - line.len } else { 0u64 }
+    if line.len == 0 {
+        if f.has_data {
+            let data = f.data_buf.to_str() catch {
+                std.Malformed { at } => fail FrameError.InvalidUtf8 { offset: line_start + at }
+            }
+            out.push(SseEvent {
+                event: std.mem.take(mut f.pending_event),
+                data,
+                id: std.mem.take(mut f.pending_id),
+                retry_ms: std.mem.take(mut f.pending_retry),
+            })
+        } else {
+            f.pending_event = .None
+            f.pending_id = .None
+            f.pending_retry = .None
+        }
+        f.data_buf.clear()
+        f.has_data = false
+        f.has_fields = false
+        f.current_frame_bytes = 0u64
+        return
+    }
+
+    std.bytes.validate_utf8(line) catch {
+        std.Malformed { at } => {
+            f.line_buf.clear()
+            fail FrameError.InvalidUtf8 { offset: line_start + at }
+        }
+    }
+
+    if line[0] == ':' {
+        f.line_buf.clear()
+        return
+    }
+
+    let colon = std.bytes.find_byte(line, 0u64, line.len, ':')
+    let field = line[0..colon]
+    let val_start = if colon < line.len {
+        let after = colon + 1u64
+        if after < line.len && line[after] == ' ' { after + 1u64 } else { after }
+    } else {
+        line.len
+    }
+    let val = line[val_start..line.len]
+
+    if bytes_eq_str(field, "data") {
+        let add_len = val.len + (if f.has_data { 1u64 } else { 0u64 })
+        let next_size = f.current_frame_bytes + add_len
+        if next_size > f.max_frame_bytes {
+            f.line_buf.clear()
+            fail FrameError.MaxFrameBytesExceeded { limit: f.max_frame_bytes, seen: next_size }
+        }
+        if f.has_data {
+            f.data_buf.push_byte('\n')
+        }
+        f.data_buf.push_bytes(val)
+        f.current_frame_bytes = next_size
+        f.has_data = true
+        f.has_fields = true
+    } else if bytes_eq_str(field, "event") {
+        let ev = std.text.from_utf8_slice(val) catch {
+            std.Malformed { at } => {
+                f.line_buf.clear()
+                fail FrameError.InvalidUtf8 { offset: f.stream_offset + at }
+            }
+        }
+        f.pending_event = .Some(ev)
+        f.has_fields = true
+    } else if bytes_eq_str(field, "id") {
+        if !contains_nul(val) {
+            let id_val = std.text.from_utf8_slice(val) catch {
+                std.Malformed { at } => {
+                    f.line_buf.clear()
+                    fail FrameError.InvalidUtf8 { offset: f.stream_offset + at }
+                }
+            }
+            f.pending_id = .Some(id_val)
+            f.has_fields = true
+        }
+    } else if bytes_eq_str(field, "retry") {
+        if parse_ascii_u64(val) is .Some(ms) {
+            f.pending_retry = .Some(ms)
+            f.has_fields = true
+        }
+    }
+
+    f.line_buf.clear()
+}
+
+priv fn sse_push_byte(mut f: SseFramer, b: u8, mut out: Vec<SseEvent>) fails { FrameError } {
+    if f.pending_lf {
+        f.pending_lf = false
+        if b == '\n' {
+            f.stream_offset += 1u64
+            return
+        }
+    }
+    if b == '\n' {
+        sse_process_line(mut f, mut out)?
+        f.stream_offset += 1u64
+        return
+    }
+    if b == '\r' {
+        sse_process_line(mut f, mut out)?
+        f.pending_lf = true
+        f.stream_offset += 1u64
+        return
+    }
+    let next_len = f.line_buf.len() + 1u64
+    if next_len > f.max_frame_bytes {
+        fail FrameError.MaxFrameBytesExceeded { limit: f.max_frame_bytes, seen: next_len }
+    }
+    f.line_buf.push_byte(b)
+    f.stream_offset += 1u64
+}
+
+priv fn restore_pending_bytes(
+    mut target: std.bytes.Bytes,
+    mut pos_slot: u64,
+    move buf_owned: std.bytes.Bytes,
+    next_pos: u64,
+) {
+    let total = buf_owned.len()
+    if next_pos >= total {
+        target.clear()
+        pos_slot = 0u64
+        return
+    }
+    if next_pos >= 4096u64 && next_pos * 2u64 >= total {
+        let compacted = std.bytes.Bytes.with_capacity(total - next_pos)
+        compacted.push_bytes(buf_owned.view_of()[next_pos..total])
+        target = compacted
+        pos_slot = 0u64
+    } else {
+        target = buf_owned
+        pos_slot = next_pos
+    }
+}
+
+/// Extracts and validates ONLY the next single complete SSE event from the front of the buffer,
+/// leaving any trailing bytes untouched in the buffer.
+pub fn SseFramer.next_event(mut f: SseFramer) -> Option<SseEvent> fails { FrameError } {
+    if f.pending_pos >= f.pending_bytes.len() {
+        f.pending_bytes.clear()
+        f.pending_pos = 0u64
+        return .None
+    }
+    let owned = std.mem.take(mut f.pending_bytes)
+    let i = f.pending_pos
+    f.pending_pos = 0u64
+    let out: Vec<SseEvent> = []
+    let err_opt: Option<FrameError> = .None
+
+    {
+        let chunk = owned.view_of()
+        // Handle optional UTF-8 BOM (EF BB BF) at byte offset 0, even across 1-byte chunks.
+        while !f.bom_checked && i < chunk.len && out.is_empty() {
+            let b = chunk[i]
+            let blen = f.bom_buf.len()
+            if (blen == 0u64 && b == 0xEFu8) || (blen == 1u64 && b == 0xBBu8) {
+                f.bom_buf.push(b)
+                i += 1u64
+            } else if blen == 2u64 && b == 0xBFu8 {
+                f.bom_buf.clear()
+                f.bom_checked = true
+                f.stream_offset += 3u64
+                i += 1u64
+            } else {
+                f.bom_checked = true
+                let saved = std.mem.take(mut f.bom_buf)
+                let failed = for j in 0..saved.len() {
+                    sse_push_byte(mut f, saved[j], mut out) catch {
+                        e => {
+                            err_opt = .Some(e)
+                            break true
+                        }
+                    }
+                } else {
+                    false
+                }
+                if failed {
+                    break
+                }
+                sse_push_byte(mut f, b, mut out) catch {
+                    e => {
+                        err_opt = .Some(e)
+                        break
+                    }
+                }
+                i += 1u64
+            }
+        }
+
+        // Fast path: scan chunk in spans delimited by '\r' or '\n', stopping on the first event.
+        while err_opt is .None && i < chunk.len && out.is_empty() {
+            if f.pending_lf {
+                sse_push_byte(mut f, chunk[i], mut out) catch {
+                    e => {
+                        err_opt = .Some(e)
+                        break
+                    }
+                }
+                i += 1u64
+                continue
+            }
+            let next_lf = std.bytes.find_byte(chunk, i, chunk.len, '\n')
+            let next_cr = std.bytes.find_byte(chunk, i, next_lf, '\r')
+            let stop = if next_cr < next_lf { next_cr } else { next_lf }
+            if stop > i {
+                let span_len = stop - i
+                let next_len = f.line_buf.len() + span_len
+                if next_len > f.max_frame_bytes {
+                    err_opt = .Some(.MaxFrameBytesExceeded { limit: f.max_frame_bytes, seen: next_len })
+                    break
+                }
+                f.line_buf.push_bytes(chunk[i..stop])
+                f.stream_offset += span_len
+                i = stop
+            }
+            if i < chunk.len {
+                sse_push_byte(mut f, chunk[i], mut out) catch {
+                    e => {
+                        err_opt = .Some(e)
+                        break
+                    }
+                }
+                i += 1u64
+            }
+        }
+    }
+
+    restore_pending_bytes(mut f.pending_bytes, mut f.pending_pos, move owned, i)
+    if err_opt is .Some(e) {
+        fail e
+    }
+    if !out.is_empty() {
+        return .Some(out[0].clone())
+    }
+    .None
+}
+
+/// Feeds an arbitrary chunk of raw wire bytes (down to 1 byte at a time) and returns
+/// all complete SSE events dispatched within this chunk.
+pub fn SseFramer.feed(mut f: SseFramer, chunk: [u8]) -> Vec<SseEvent> fails { FrameError } {
+    f.push_bytes(chunk)
+    let out: Vec<SseEvent> = []
+    while f.next_event()? is .Some(ev) {
+        out.push(ev)
+    }
+    out
+}
+
+/// Signals EOF on the SSE byte stream.
+/// Succeeds cleanly when no unterminated line or event remains buffered; otherwise clears
+/// pending buffers and fails explicitly with `FrameError.InvalidUtf8` or `FrameError.TruncatedFrame`.
+pub fn SseFramer.finish(mut f: SseFramer) fails { FrameError } {
+    while f.next_event()? is .Some(_) {
+        // Drain any unconsumed complete events before EOF truncation checks.
+    }
+    let bom_flushed: u64 = 0u64
+    if !f.bom_checked && !f.bom_buf.is_empty() {
+        f.bom_checked = true
+        let saved = std.mem.take(mut f.bom_buf)
+        bom_flushed = saved.len()
+        for j in 0..saved.len() {
+            f.line_buf.push_byte(saved[j])
+        }
+    }
+
+    let line_len = f.line_buf.len()
+    let data_len = f.data_buf.len()
+    let cur_offset = f.stream_offset
+    let non_bom_line_len = if line_len >= bom_flushed { line_len - bom_flushed } else { 0u64 }
+    let line_start = if cur_offset >= non_bom_line_len { cur_offset - non_bom_line_len } else { 0u64 }
+    let data_start = if line_start >= data_len { line_start - data_len } else { 0u64 }
+
+    if line_len > 0u64 {
+        let partial_line = f.line_buf.to_str() catch {
+            std.Malformed { at } => {
+                f.reset()
+                fail FrameError.InvalidUtf8 { offset: line_start + at }
+            }
+        }
+        let partial_data: Option<str> = if f.has_data {
+            let prior = f.data_buf.to_str() catch {
+                std.Malformed { at } => {
+                    f.reset()
+                    fail FrameError.InvalidUtf8 { offset: data_start + at }
+                }
+            }
+            .Some("$prior\n$partial_line")
+        } else {
+            .Some(partial_line)
+        }
+        let total_buffered = line_len + data_len
+        f.reset()
+        fail FrameError.TruncatedFrame {
+            buffered_bytes: total_buffered,
+            partial_data,
+        }
+    }
+
+    if f.has_data || f.has_fields {
+        let partial_data: Option<str> = if f.has_data {
+            let d = f.data_buf.to_str() catch {
+                std.Malformed { at } => {
+                    f.reset()
+                    fail FrameError.InvalidUtf8 { offset: data_start + at }
+                }
+            }
+            .Some(d)
+        } else {
+            .None
+        }
+        let total_buffered = data_len
+        f.reset()
+        fail FrameError.TruncatedFrame {
+            buffered_bytes: total_buffered,
+            partial_data,
+        }
+    }
+}
+
+/// Zero-panic incremental NDJSON (JSON Lines) byte framer for Ollama and custom JSON-lines upstreams.
+/// Handles arbitrary chunk boundaries, multi-byte UTF-8 splits, blank lines, optional UTF-8 BOM,
+/// and truncated trailing JSON detection on EOF.
+pub struct NdjsonFramer {
+    priv pending_bytes: std.bytes.Bytes
+    priv pending_pos: u64
+    priv line_buf: std.bytes.Bytes
+    priv max_frame_bytes: u64
+    priv stream_offset: u64
+    priv bom_checked: bool
+    priv bom_buf: Vec<u8>
+}
+
+/// Creates a new `NdjsonFramer` with `DEFAULT_MAX_FRAME_BYTES`.
+pub fn NdjsonFramer.new() -> NdjsonFramer {
+    NdjsonFramer.with_max_frame_bytes(DEFAULT_MAX_FRAME_BYTES)
+}
+
+/// Creates a new `NdjsonFramer` with an explicit maximum line byte budget.
+pub fn NdjsonFramer.with_max_frame_bytes(max_frame_bytes: u64) -> NdjsonFramer {
+    let limit = if max_frame_bytes == 0 { 1u64 } else { max_frame_bytes }
+    NdjsonFramer {
+        pending_bytes: std.bytes.Bytes.new(),
+        pending_pos: 0u64,
+        line_buf: std.bytes.Bytes.new(),
+        max_frame_bytes: limit,
+        stream_offset: 0u64,
+        bom_checked: false,
+        bom_buf: [],
+    }
+}
+
+/// Returns true when non-empty uncommitted bytes are buffered.
+pub fn NdjsonFramer.has_pending(f: NdjsonFramer) -> bool {
+    let unread = if f.pending_bytes.len() > f.pending_pos {
+        f.pending_bytes.len() - f.pending_pos
+    } else {
+        0u64
+    }
+    unread > 0u64 || !f.line_buf.is_empty() || !f.bom_buf.is_empty()
+}
+
+/// Returns total bytes currently buffered for the active line.
+pub fn NdjsonFramer.buffered_len(f: NdjsonFramer) -> u64 {
+    let unread = if f.pending_bytes.len() > f.pending_pos {
+        f.pending_bytes.len() - f.pending_pos
+    } else {
+        0u64
+    }
+    unread + f.line_buf.len() + f.bom_buf.len()
+}
+
+/// Discards any unread trailing bytes and partial line buffer (e.g. after terminal stream record).
+pub fn NdjsonFramer.clear_buffer(mut f: NdjsonFramer) {
+    f.pending_bytes.clear()
+    f.pending_pos = 0u64
+    f.line_buf.clear()
+    f.bom_buf.clear()
+}
+
+/// Resets buffered state for reuse on a new stream.
+pub fn NdjsonFramer.reset(mut f: NdjsonFramer) {
+    f.clear_buffer()
+    f.stream_offset = 0u64
+    f.bom_checked = false
+}
+
+/// Appends raw wire bytes to the incremental NDJSON buffer without parsing or validating records yet.
+pub fn NdjsonFramer.push_bytes(mut f: NdjsonFramer, chunk: [u8]) {
+    if chunk.len == 0u64 {
+        return
+    }
+    if f.pending_pos >= f.pending_bytes.len() {
+        f.pending_bytes.clear()
+        f.pending_pos = 0u64
+    }
+    f.pending_bytes.push_bytes(chunk)
+}
+
+priv fn ndjson_emit_line(mut f: NdjsonFramer, mut out: Vec<str>, at_eof: bool) fails { FrameError } {
+    let raw = f.line_buf.view_of()
+    let line_start = if f.stream_offset >= raw.len { f.stream_offset - raw.len } else { 0u64 }
+    let leading_ws: u64 = 0u64
+    while leading_ws < raw.len && is_ascii_ws(raw[leading_ws]) {
+        leading_ws += 1u64
+    }
+    let trimmed = trim_ascii_bytes(raw)
+    if trimmed.len == 0u64 {
+        f.line_buf.clear()
+        return
+    }
+
+    std.bytes.validate_utf8(trimmed) catch {
+        std.Malformed { at } => {
+            f.line_buf.clear()
+            fail FrameError.InvalidUtf8 { offset: line_start + leading_ws + at }
+        }
+    }
+
+    let valid_json = try validate_complete_json_bytes(trimmed)
+    match valid_json {
+        .Ok(_) => {
+            let line_str = std.text.from_utf8_slice(trimmed) catch {
+                std.Malformed { at } => {
+                    f.line_buf.clear()
+                    fail FrameError.InvalidUtf8 { offset: line_start + leading_ws + at }
+                }
+            }
+            out.push(line_str)
+            f.line_buf.clear()
+        }
+        .Err(bad) => {
+            let partial = std.text.from_utf8_lossy(trimmed)
+            let buffered = trimmed.len
+            f.line_buf.clear()
+            if at_eof {
+                fail FrameError.TruncatedFrame {
+                    buffered_bytes: buffered,
+                    partial_data: .Some(partial),
+                }
+            }
+            fail FrameError.InvalidJson {
+                message: bad.format(),
+                offset: line_start + leading_ws + bad.offset(),
+            }
+        }
+    }
+}
+
+priv fn ndjson_push_byte(mut f: NdjsonFramer, b: u8, mut out: Vec<str>) fails { FrameError } {
+    if b == '\n' {
+        ndjson_emit_line(mut f, mut out, false)?
+        f.stream_offset += 1u64
+        return
+    }
+    let next_len = f.line_buf.len() + 1u64
+    if next_len > f.max_frame_bytes {
+        fail FrameError.MaxFrameBytesExceeded { limit: f.max_frame_bytes, seen: next_len }
+    }
+    f.line_buf.push_byte(b)
+    f.stream_offset += 1u64
+}
+
+/// Extracts and validates ONLY the next single complete `\n`-delimited JSON record from the front
+/// of the buffer, leaving any trailing bytes (even malformed ones) untouched in the buffer.
+pub fn NdjsonFramer.next_record(mut f: NdjsonFramer) -> Option<str> fails { FrameError } {
+    if f.pending_pos >= f.pending_bytes.len() {
+        f.pending_bytes.clear()
+        f.pending_pos = 0u64
+        return .None
+    }
+    let owned = std.mem.take(mut f.pending_bytes)
+    let i = f.pending_pos
+    f.pending_pos = 0u64
+    let out: Vec<str> = []
+    let err_opt: Option<FrameError> = .None
+
+    {
+        let chunk = owned.view_of()
+        while !f.bom_checked && i < chunk.len && out.is_empty() {
+            let b = chunk[i]
+            let blen = f.bom_buf.len()
+            if (blen == 0u64 && b == 0xEFu8) || (blen == 1u64 && b == 0xBBu8) {
+                f.bom_buf.push(b)
+                i += 1u64
+            } else if blen == 2u64 && b == 0xBFu8 {
+                f.bom_buf.clear()
+                f.bom_checked = true
+                f.stream_offset += 3u64
+                i += 1u64
+            } else {
+                f.bom_checked = true
+                let saved = std.mem.take(mut f.bom_buf)
+                let failed = for j in 0..saved.len() {
+                    ndjson_push_byte(mut f, saved[j], mut out) catch {
+                        e => {
+                            err_opt = .Some(e)
+                            break true
+                        }
+                    }
+                } else {
+                    false
+                }
+                if failed {
+                    break
+                }
+                ndjson_push_byte(mut f, b, mut out) catch {
+                    e => {
+                        err_opt = .Some(e)
+                        break
+                    }
+                }
+                i += 1u64
+            }
+        }
+
+        while err_opt is .None && i < chunk.len && out.is_empty() {
+            let nl = std.bytes.find_byte(chunk, i, chunk.len, '\n')
+            if nl > i {
+                let span_len = nl - i
+                let next_len = f.line_buf.len() + span_len
+                if next_len > f.max_frame_bytes {
+                    err_opt = .Some(.MaxFrameBytesExceeded { limit: f.max_frame_bytes, seen: next_len })
+                    break
+                }
+                f.line_buf.push_bytes(chunk[i..nl])
+                f.stream_offset += span_len
+                i = nl
+            }
+            if i < chunk.len {
+                ndjson_emit_line(mut f, mut out, false) catch {
+                    e => {
+                        err_opt = .Some(e)
+                        break
+                    }
+                }
+                f.stream_offset += 1u64
+                i += 1u64
+            }
+        }
+    }
+
+    restore_pending_bytes(mut f.pending_bytes, mut f.pending_pos, move owned, i)
+    if err_opt is .Some(e) {
+        fail e
+    }
+    if !out.is_empty() {
+        return .Some(out[0].clone())
+    }
+    .None
+}
+
+/// Feeds an arbitrary chunk of NDJSON bytes and returns all complete JSON lines parsed from it.
+pub fn NdjsonFramer.feed(mut f: NdjsonFramer, chunk: [u8]) -> Vec<str> fails { FrameError } {
+    f.push_bytes(chunk)
+    let out: Vec<str> = []
+    while f.next_record()? is .Some(rec) {
+        out.push(rec)
+    }
+    out
+}
+
+/// Flushes EOF on the NDJSON stream.
+/// If a complete valid JSON object remains without a trailing newline, returns it;
+/// if trailing bytes contain truncated JSON or invalid UTF-8, fails explicitly without panicking.
+pub fn NdjsonFramer.finish(mut f: NdjsonFramer) -> Vec<str> fails { FrameError } {
+    let out: Vec<str> = []
+    while f.next_record()? is .Some(rec) {
+        out.push(rec)
+    }
+    if !f.bom_checked && !f.bom_buf.is_empty() {
+        f.bom_checked = true
+        let saved = std.mem.take(mut f.bom_buf)
+        for j in 0..saved.len() {
+            f.line_buf.push_byte(saved[j])
+        }
+    }
+    if !f.line_buf.is_empty() {
+        ndjson_emit_line(mut f, mut out, true)?
+    }
+    out
+}
