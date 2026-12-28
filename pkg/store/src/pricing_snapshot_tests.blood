@@ -1,0 +1,1810 @@
+/// Dual-backend integration and upgrade test suite for forward migration v3
+/// (`pricing_snapshots`) on both two-file `bsqlite` (with `TrackSqliteFile` + `SqliteFileFs`)
+/// and live PostgreSQL 16 (inside an isolated ephemeral schema preserving `public` + canary rows).
+namespace gw.store
+
+// --- Helpers for pricing snapshot test suites ---
+
+@derive(Copy, sql.Row)
+priv struct AppliedVersionRow {
+    priv version: i64
+}
+
+priv fn list_applied_migration_versions() -> Vec<i64> needs { sql.Db } fails { Error } {
+    let rows = sql"""
+        SELECT version
+        FROM schema_migrations
+        ORDER BY version ASC
+        """.query_as<AppliedVersionRow>() catch {
+        err => fail map_sql_error(err, "list_applied_migration_versions")
+    }
+    let out: Vec<i64> = Vec.with_capacity<i64>(rows.len())
+    for r in rows {
+        out.push(r.version)
+    }
+    out
+}
+
+priv fn ps_make_snapshot(
+    rev: gw.core.PricingRevision,
+    tier: gw.core.PricingTier,
+) -> gw.core.PricingSnapshot fails { Error } {
+    gw.core.PricingSnapshot.new(rev, tier) catch {
+        gw.core.InvalidPricingError { field } => {
+            fail Error.InvalidData { field, message: "invalid pricing revision in test" }
+        }
+        gw.core.NegativeAmount { amount } => {
+            fail Error.InvalidData { field: "rate", message: "negative test rate (${amount})" }
+        }
+    }
+}
+
+priv fn ps_default_snapshots() -> Vec<gw.core.PricingSnapshot> fails { Error } {
+    gw.config.default_pricing_snapshots() catch {
+        gw.core.InvalidPricingError { field } => {
+            fail Error.InvalidData { field, message: "invalid default pricing snapshot" }
+        }
+        gw.core.NegativeAmount { amount } => {
+            fail Error.InvalidData { field: "rate", message: "negative default rate (${amount})" }
+        }
+    }
+}
+
+priv fn ps_resolved_snapshot(
+    resolved: gw.config.ResolvedPricing,
+) -> gw.core.PricingSnapshot fails { Error } {
+    resolved.snapshot() catch {
+        gw.core.InvalidPricingError { field } => {
+            fail Error.InvalidData { field, message: "invalid resolved pricing snapshot" }
+        }
+        gw.core.NegativeAmount { amount } => {
+            fail Error.InvalidData { field: "rate", message: "negative resolved rate (${amount})" }
+        }
+    }
+}
+
+priv fn ps_calculate_cost(
+    usage: gw.core.TokenUsage,
+    rev: gw.core.PricingRevision,
+) -> gw.core.CostBreakdown fails { Error } {
+    gw.core.calculate_cost(usage, rev) catch {
+        gw.core.MoneyOverflow => {
+            fail Error.ArithmeticOverflow { operation: "calculate_cost", scope_key: rev.model.clone() }
+        }
+        gw.core.NegativeAmount { amount } => {
+            fail Error.InvalidAmount { amount, message: "negative pricing rate in replay" }
+        }
+        gw.core.InvalidUsageError { message } => {
+            fail Error.InvalidData { field: "usage", message }
+        }
+    }
+}
+
+priv fn ps_tier_str(tier: gw.core.PricingTier) -> str {
+    match tier {
+        .Standard => "standard"
+        .HighContext => "high_context"
+    }
+}
+
+priv fn ps_snapshot_order_le(
+    a: gw.core.PricingSnapshot,
+    b: gw.core.PricingSnapshot,
+) -> bool {
+    let ra = a.revision()
+    let rb = b.revision()
+    if ra.provider != rb.provider {
+        return ra.provider < rb.provider
+    }
+    if ra.model != rb.model {
+        return ra.model < rb.model
+    }
+    let ta = ps_tier_str(a.tier())
+    let tb = ps_tier_str(b.tier())
+    if ta != tb {
+        return ta < tb
+    }
+    if ra.effective_from_ms != rb.effective_from_ms {
+        return ra.effective_from_ms > rb.effective_from_ms
+    }
+    a.snapshot_id() <= b.snapshot_id()
+}
+
+priv fn ps_contains_snapshot(
+    items: Vec<gw.core.PricingSnapshot>,
+    expected: gw.core.PricingSnapshot,
+) -> bool {
+    for i in 0u64..items.len() {
+        if items[i] == expected && items[i].snapshot_id() == expected.snapshot_id() {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ps_assert_tamper_fails_closed(
+    original: gw.core.PricingSnapshot,
+    filter_provider: str,
+    mutate_sql: str,
+    restore_sql: str,
+) needs { sql.Db } fails { Error } {
+    let sid = original.snapshot_id().to_owned()
+    let changed = sql.Db.run(
+        .Auto,
+        .Exec,
+        mutate_sql,
+        [sql.Val.Text(sid.clone())],
+        0u64,
+    ) catch {
+        err => fail map_sql_error(err, "ps_assert_tamper mutate")
+    }
+    match changed {
+        .Exec { changes } => assert changes == 1i64
+        .Rows { .. } => assert false
+    }
+
+    let put_res = try put_pricing_snapshot(original, 999_000i64)
+    assert put_res is .Err(Error.InvalidData { .. })
+
+    let get_res = try get_pricing_snapshot(sid)
+    assert get_res is .Err(Error.InvalidData { .. })
+
+    let list_filtered_res = try list_pricing_snapshots(.Some(filter_provider.clone()), .None, .None)
+    assert list_filtered_res is .Err(Error.InvalidData { .. })
+
+    let list_all_res = try list_pricing_snapshots()
+    assert list_all_res is .Err(Error.InvalidData { .. })
+
+    let restored = sql.Db.run(
+        .Auto,
+        .Exec,
+        restore_sql,
+        [sql.Val.Text(sid.clone())],
+        0u64,
+    ) catch {
+        err => fail map_sql_error(err, "ps_assert_tamper restore")
+    }
+    match restored {
+        .Exec { changes } => assert changes == 1i64
+        .Rows { .. } => assert false
+    }
+
+    let .Some(clean) = get_pricing_snapshot(sid)? else { assert false }
+    assert clean == original
+}
+
+/// Shared dual-dialect `pricing_snapshots` behavioral suite executed identically against both
+/// two-file `bsqlite` and live PostgreSQL 16.
+priv fn run_shared_pricing_snapshots_suite(tag: str) needs { sql.Db } fails { Error } {
+    // 1. Full default catalog + high tiers round-trip (14 standard + Gemini 2.5 Pro high-context = 15).
+    // All 15 share `gw.config.DEFAULT_PRICING_REVISION_ID` yet have distinct content-addressed IDs.
+    let defaults = ps_default_snapshots()?
+    assert defaults.len() == 15u64
+    let seen_default_ids: Set<str> = Set.new()
+    for i in 0u64..defaults.len() {
+        let snap = defaults[i].clone()
+        assert snap.revision().revision_id == gw.config.DEFAULT_PRICING_REVISION_ID
+        assert seen_default_ids.insert(snap.snapshot_id().to_owned())
+
+        let created_ts = 10_000i64 + i.to_i64()
+        assert put_pricing_snapshot(snap, created_ts)?
+        // Idempotent re-insert returns false and preserves original `created_at_ms`.
+        assert !put_pricing_snapshot(snap, created_ts + 50_000i64)?
+
+        let sid = snap.snapshot_id().to_owned()
+        let stored_created = sql"""
+            SELECT created_at_ms
+            FROM pricing_snapshots
+            WHERE snapshot_id = $sid
+            """.scalar<i64>() catch {
+            err => fail map_sql_error(err, "verify preserved created_at_ms")
+        }
+        assert stored_created == created_ts
+
+        let .Some(loaded) = get_pricing_snapshot(sid)? else { assert false }
+        assert loaded == snap
+        assert loaded.snapshot_id() == snap.snapshot_id()
+        assert loaded.revision() == snap.revision()
+        assert loaded.tier() == snap.tier()
+    }
+    assert seen_default_ids.len() == 15u64
+    assert get_pricing_snapshot("ps1_0000000000000000000000000000000000000000000000000000000000000000")? is .None
+
+    // Verify `list_pricing_snapshots` returns all 15 in deterministic order and supports read-only reads.
+    let all_defaults_listed = provide { sql.ReadOnly } {
+        let ro_get = get_pricing_snapshot(defaults[0u64].snapshot_id().to_owned())?
+        assert ro_get == .Some(defaults[0u64].clone())
+        list_pricing_snapshots()?
+    }
+    assert all_defaults_listed.len() == 15u64
+    for i in 0u64..defaults.len() {
+        assert ps_contains_snapshot(all_defaults_listed, defaults[i].clone())
+    }
+    for i in 1u64..all_defaults_listed.len() {
+        assert ps_snapshot_order_le(all_defaults_listed[i - 1u64].clone(), all_defaults_listed[i].clone())
+    }
+
+    // Filtered listing across provider, model, and tier combinations.
+    let gemini_pro_all = list_pricing_snapshots(
+        .Some("gemini"),
+        .Some("gemini-2.5-pro"),
+        .None,
+    )?
+    assert gemini_pro_all.len() == 2u64
+    assert gemini_pro_all[0u64].tier() == .HighContext
+    assert gemini_pro_all[1u64].tier() == .Standard
+
+    let gemini_pro_high = list_pricing_snapshots(
+        .Some("gemini"),
+        .Some("gemini-2.5-pro"),
+        .Some(.HighContext),
+    )?
+    assert gemini_pro_high.len() == 1u64
+    assert gemini_pro_high[0u64].tier() == .HighContext
+
+    let gemini_pro_std = list_pricing_snapshots(
+        .Some("gemini"),
+        .Some("gemini-2.5-pro"),
+        .Some(.Standard),
+    )?
+    assert gemini_pro_std.len() == 1u64
+    assert gemini_pro_std[0u64].tier() == .Standard
+
+    let openai_std = list_pricing_snapshots(.Some("openai"), .None, .Some(.Standard))?
+    assert openai_std.len() == 6u64
+    let openai_high = list_pricing_snapshots(.Some("openai"), .None, .Some(.HighContext))?
+    assert openai_high.len() == 0u64
+    let all_high = list_pricing_snapshots(.None, .None, .Some(.HighContext))?
+    assert all_high.len() == 1u64
+    let sql_probe = list_pricing_snapshots(.Some("openai' OR '1'='1"), .None, .None)?
+    assert sql_probe.len() == 0u64
+
+    // 2. Partially inherited overrides sharing the exact same `revision_id` label across base,
+    // high tiers, and distinct models.
+    let shared_label = "Enterprise-Offer-${tag}"
+    let catalog = gw.config.PricingCatalog.with_overrides([
+        gw.config.PricingOverride {
+            revision_id: shared_label.clone(),
+            provider: "Gemini",
+            model: "Gemini-2.5-Pro",
+            effective_from_ms: 10_000i64,
+            output_per_million: .Some(gw.core.NanoUsd.from_nanos(8_000_000_000i64)),
+            prompt_tier_threshold: .Some(100_000u64),
+            high_tier_input_per_million: .Some(gw.core.NanoUsd.from_nanos(2_000_000_000i64)),
+        },
+        gw.config.PricingOverride {
+            revision_id: shared_label.clone(),
+            provider: "OpenAI",
+            model: "GPT-4o",
+            effective_from_ms: 10_000i64,
+            output_per_million: .Some(gw.core.NanoUsd.from_nanos(7_500_000_000i64)),
+            image_per_unit: .Some(gw.core.NanoUsd.from_nanos(40_000_000i64)),
+        },
+        gw.config.PricingOverride {
+            revision_id: shared_label.clone(),
+            provider: "OpenAI",
+            model: "o3-mini",
+            effective_from_ms: 20_000i64,
+            reasoning_per_million: .Some(gw.core.NanoUsd.from_nanos(3_300_000_000i64)),
+        },
+    ])
+
+    let .Some(res_gem_std) = catalog.resolve_for_prompt("gemini", "gemini-2.5-pro", 10_000i64, 50_000u64) else {
+        assert false
+        return
+    }
+    let .Some(res_gem_mid) = catalog.resolve_for_prompt("gemini", "gemini-2.5-pro", 10_000i64, 150_000u64) else {
+        assert false
+        return
+    }
+    let .Some(res_gem_hi) = catalog.resolve_for_prompt("gemini", "gemini-2.5-pro", 10_000i64, 250_000u64) else {
+        assert false
+        return
+    }
+    let .Some(res_gpt4o_ov) = catalog.resolve_for_prompt("openai", "gpt-4o", 10_000i64, 1_000u64) else {
+        assert false
+        return
+    }
+    let .Some(res_o3_ov) = catalog.resolve_for_prompt("openai", "o3-mini", 20_000i64, 1_000u64) else {
+        assert false
+        return
+    }
+
+    let snap_gem_std = ps_resolved_snapshot(res_gem_std)?
+    let snap_gem_mid = ps_resolved_snapshot(res_gem_mid)?
+    let snap_gem_hi = ps_resolved_snapshot(res_gem_hi)?
+    let snap_gpt4o_ov = ps_resolved_snapshot(res_gpt4o_ov)?
+    let snap_o3_ov = ps_resolved_snapshot(res_o3_ov)?
+
+    // Verify inherited rates + shared label + 5 distinct snapshot IDs.
+    assert snap_gem_std.tier() == .Standard
+    assert snap_gem_std.revision().input_per_million.amount == 1_250_000_000i64
+    assert snap_gem_std.revision().output_per_million.amount == 8_000_000_000i64
+    assert snap_gem_mid.tier() == .HighContext
+    assert snap_gem_mid.revision().input_per_million.amount == 2_000_000_000i64
+    assert snap_gem_mid.revision().output_per_million.amount == 8_000_000_000i64
+    assert snap_gem_mid.revision().cached_input_per_million.amount == 125_000_000i64
+    assert snap_gem_mid.revision().reasoning_per_million.amount == 10_000_000_000i64
+    assert snap_gem_hi.tier() == .HighContext
+    assert snap_gem_hi.revision().input_per_million.amount == 2_000_000_000i64
+    assert snap_gem_hi.revision().output_per_million.amount == 8_000_000_000i64
+    assert snap_gem_hi.revision().cached_input_per_million.amount == 250_000_000i64
+    assert snap_gem_hi.revision().reasoning_per_million.amount == 15_000_000_000i64
+    assert snap_gpt4o_ov.revision().input_per_million.amount == 2_500_000_000i64
+    assert snap_gpt4o_ov.revision().output_per_million.amount == 7_500_000_000i64
+    assert snap_gpt4o_ov.revision().image_per_unit.amount == 40_000_000i64
+    assert snap_gpt4o_ov.revision().audio_in_per_million.amount == 40_000_000_000i64
+    assert snap_o3_ov.revision().input_per_million.amount == 1_100_000_000i64
+    assert snap_o3_ov.revision().reasoning_per_million.amount == 3_300_000_000i64
+
+    let override_snaps: Vec<gw.core.PricingSnapshot> = [
+        snap_gem_std.clone(),
+        snap_gem_mid.clone(),
+        snap_gem_hi.clone(),
+        snap_gpt4o_ov.clone(),
+        snap_o3_ov.clone(),
+    ]
+    let override_ids: Set<str> = Set.new()
+    for i in 0u64..override_snaps.len() {
+        let s = override_snaps[i].clone()
+        assert s.revision().revision_id == shared_label
+        assert override_ids.insert(s.snapshot_id().to_owned())
+        assert put_pricing_snapshot(s, 20_000i64 + i.to_i64())?
+        let .Some(loaded) = get_pricing_snapshot(s.snapshot_id().to_owned())? else { assert false }
+        assert loaded == s
+        assert loaded.snapshot_id() == s.snapshot_id()
+    }
+    assert override_ids.len() == 5u64
+
+    // Deterministic ordering for gemini-2.5-pro: HighContext effective 10_000 (sorted by snapshot_id ASC),
+    // then HighContext effective 0, then Standard effective 10_000, then Standard effective 0.
+    let gem_listed = list_pricing_snapshots(.Some("gemini"), .Some("gemini-2.5-pro"), .None)?
+    assert gem_listed.len() == 5u64
+    assert gem_listed[0u64].tier() == .HighContext && gem_listed[0u64].revision().effective_from_ms == 10_000i64
+    assert gem_listed[1u64].tier() == .HighContext && gem_listed[1u64].revision().effective_from_ms == 10_000i64
+    assert gem_listed[0u64].snapshot_id() < gem_listed[1u64].snapshot_id()
+    assert gem_listed[2u64].tier() == .HighContext && gem_listed[2u64].revision().effective_from_ms == 0i64
+    assert gem_listed[3u64].tier() == .Standard && gem_listed[3u64].revision().effective_from_ms == 10_000i64
+    assert gem_listed[4u64].tier() == .Standard && gem_listed[4u64].revision().effective_from_ms == 0i64
+
+    // 3. Bit-exact cost replay parity across standard, high-context, reasoning, cached, image,
+    // audio, and embedding usages, plus Unicode + i64::MAX / prime rates.
+    let .Some(reloaded_gpt4o) = get_pricing_snapshot(snap_gpt4o_ov.snapshot_id().to_owned())? else { assert false }
+    let usage_multimodal = gw.core.TokenUsage {
+        prompt_tokens: 12_345u64,
+        completion_tokens: 4_321u64,
+        cached_prompt_tokens: 2_345u64,
+        audio_input_tokens: 1_500u64,
+        audio_output_tokens: 750u64,
+        image_units: 3u64,
+    }
+    let cost_mm_orig = ps_calculate_cost(usage_multimodal.clone(), snap_gpt4o_ov.revision().clone())?
+    let cost_mm_reloaded = ps_calculate_cost(usage_multimodal, reloaded_gpt4o.revision().clone())?
+    assert cost_mm_reloaded == cost_mm_orig
+    assert cost_mm_reloaded.input_cost.amount > 0i64
+    assert cost_mm_reloaded.cached_input_cost.amount > 0i64
+    assert cost_mm_reloaded.output_cost.amount > 0i64
+    assert cost_mm_reloaded.image_cost.amount > 0i64
+    assert cost_mm_reloaded.audio_in_cost.amount > 0i64
+    assert cost_mm_reloaded.audio_out_cost.amount > 0i64
+
+    let .Some(reloaded_o3) = get_pricing_snapshot(snap_o3_ov.snapshot_id().to_owned())? else { assert false }
+    let usage_reasoning = gw.core.TokenUsage {
+        prompt_tokens: 8_000u64,
+        completion_tokens: 2_000u64,
+        cached_prompt_tokens: 3_000u64,
+        reasoning_tokens: 6_500u64,
+    }
+    let cost_r_orig = ps_calculate_cost(usage_reasoning.clone(), snap_o3_ov.revision().clone())?
+    let cost_r_reloaded = ps_calculate_cost(usage_reasoning, reloaded_o3.revision().clone())?
+    assert cost_r_reloaded == cost_r_orig
+    assert cost_r_reloaded.reasoning_cost.amount > 0i64
+
+    let .Some(reloaded_gem_std) = get_pricing_snapshot(gemini_pro_std[0u64].snapshot_id().to_owned())? else { assert false }
+    let .Some(reloaded_gem_hi_def) = get_pricing_snapshot(gemini_pro_high[0u64].snapshot_id().to_owned())? else { assert false }
+    let .Some(reloaded_gem_hi_ov) = get_pricing_snapshot(snap_gem_hi.snapshot_id().to_owned())? else { assert false }
+    let usage_long_ctx = gw.core.TokenUsage {
+        prompt_tokens: 250_000u64,
+        completion_tokens: 8_192u64,
+        cached_prompt_tokens: 100_000u64,
+        reasoning_tokens: 4_096u64,
+        audio_input_tokens: 5_000u64,
+        audio_output_tokens: 1_000u64,
+    }
+    let cost_std_def = ps_calculate_cost(usage_long_ctx.clone(), reloaded_gem_std.revision().clone())?
+    let cost_hi_def_orig = ps_calculate_cost(usage_long_ctx.clone(), gemini_pro_high[0u64].revision().clone())?
+    let cost_hi_def_reloaded = ps_calculate_cost(usage_long_ctx.clone(), reloaded_gem_hi_def.revision().clone())?
+    assert cost_hi_def_reloaded == cost_hi_def_orig
+    assert cost_hi_def_reloaded.total_cost.amount > cost_std_def.total_cost.amount
+    let cost_hi_ov_orig = ps_calculate_cost(usage_long_ctx.clone(), snap_gem_hi.revision().clone())?
+    let cost_hi_ov_reloaded = ps_calculate_cost(usage_long_ctx, reloaded_gem_hi_ov.revision().clone())?
+    assert cost_hi_ov_reloaded == cost_hi_ov_orig
+    assert cost_hi_ov_reloaded.total_cost.amount != cost_hi_def_reloaded.total_cost.amount
+
+    let emb_list = list_pricing_snapshots(.Some("openai"), .Some("text-embedding-3-large"), .None)?
+    assert emb_list.len() == 1u64
+    let .Some(emb_resolved) = gw.config.resolve_pricing("openai", "text-embedding-3-large", 0i64) else {
+        assert false
+        return
+    }
+    let usage_emb = gw.core.TokenUsage { embedding_tokens: 123_456u64 }
+    let cost_emb_orig = ps_calculate_cost(usage_emb.clone(), emb_resolved.revision)?
+    let cost_emb_reloaded = ps_calculate_cost(usage_emb, emb_list[0u64].revision().clone())?
+    assert cost_emb_reloaded == cost_emb_orig
+    assert cost_emb_reloaded.embedding_cost.amount > 0i64
+
+    // Unicode identifiers + i64::MAX rate round-trip and exact all-8-dimensions replay.
+    let unicode_rev = gw.core.PricingRevision {
+        revision_id: "Offer|V:π-${tag}",
+        provider: "a|β-${tag}",
+        model: "模型:λ/*",
+        effective_from_ms: 1_700_000_000_001i64,
+        input_per_million: gw.core.NanoUsd.from_nanos(1_234_567i64),
+        output_per_million: gw.core.NanoUsd.from_nanos(2_345_678i64),
+        cached_input_per_million: gw.core.NanoUsd.from_nanos(345_679i64),
+        reasoning_per_million: gw.core.NanoUsd.from_nanos(4_567_891i64),
+        image_per_unit: gw.core.NanoUsd.from_nanos(5_678_901i64),
+        audio_in_per_million: gw.core.NanoUsd.from_nanos(6_789_013i64),
+        audio_out_per_million: gw.core.NanoUsd.from_nanos(7_890_127i64),
+        embedding_per_million: gw.core.NanoUsd.from_nanos(std.i64.MAX),
+    }
+    let unicode_snap = ps_make_snapshot(unicode_rev, .HighContext)?
+    assert put_pricing_snapshot(unicode_snap, 30_000i64)?
+    let .Some(unicode_reloaded) = get_pricing_snapshot(unicode_snap.snapshot_id().to_owned())? else { assert false }
+    assert unicode_reloaded == unicode_snap
+    assert unicode_reloaded.revision().embedding_per_million.amount == std.i64.MAX
+    let unicode_usage = gw.core.TokenUsage {
+        prompt_tokens: 7_777u64,
+        completion_tokens: 3_333u64,
+        cached_prompt_tokens: 1_111u64,
+        reasoning_tokens: 2_222u64,
+        audio_input_tokens: 999u64,
+        audio_output_tokens: 888u64,
+        image_units: 4u64,
+        embedding_tokens: 1u64,
+    }
+    let cost_u_orig = ps_calculate_cost(unicode_usage.clone(), unicode_snap.revision().clone())?
+    let cost_u_reloaded = ps_calculate_cost(unicode_usage, unicode_reloaded.revision().clone())?
+    assert cost_u_reloaded == cost_u_orig
+
+    // 4. Two distinct snapshots differing ONLY by tier (identical revision & rates) persist distinctly.
+    let same_rate_rev = gw.core.PricingRevision {
+        revision_id: "TierParity-V1-${tag}",
+        provider: "tier-prov-${tag}",
+        model: "tier-model",
+        effective_from_ms: 5_000i64,
+        input_per_million: gw.core.NanoUsd.from_nanos(1_000_000_000i64),
+        output_per_million: gw.core.NanoUsd.from_nanos(2_000_000_000i64),
+        cached_input_per_million: gw.core.NanoUsd.from_nanos(100_000_000i64),
+        reasoning_per_million: gw.core.NanoUsd.from_nanos(3_000_000_000i64),
+        image_per_unit: gw.core.NanoUsd.from_nanos(10_000_000i64),
+        audio_in_per_million: gw.core.NanoUsd.from_nanos(4_000_000_000i64),
+        audio_out_per_million: gw.core.NanoUsd.from_nanos(5_000_000_000i64),
+        embedding_per_million: gw.core.NanoUsd.from_nanos(50_000_000i64),
+    }
+    let tier_std = ps_make_snapshot(same_rate_rev, .Standard)?
+    let tier_hi = ps_make_snapshot(same_rate_rev, .HighContext)?
+    assert tier_std.snapshot_id() != tier_hi.snapshot_id()
+    assert put_pricing_snapshot(tier_std, 40_000i64)?
+    assert put_pricing_snapshot(tier_hi, 40_001i64)?
+    let .Some(tier_std_loaded) = get_pricing_snapshot(tier_std.snapshot_id().to_owned())? else { assert false }
+    let .Some(tier_hi_loaded) = get_pricing_snapshot(tier_hi.snapshot_id().to_owned())? else { assert false }
+    assert tier_std_loaded == tier_std && tier_std_loaded.tier() == .Standard
+    assert tier_hi_loaded == tier_hi && tier_hi_loaded.tier() == .HighContext
+    let tier_pair = list_pricing_snapshots(.Some("tier-prov-${tag}"), .Some("tier-model"), .None)?
+    assert tier_pair.len() == 2u64
+    assert tier_pair[0u64] == tier_hi
+    assert tier_pair[1u64] == tier_std
+    assert list_pricing_snapshots(.Some("tier-prov-${tag}"), .None, .Some(.Standard))? == [tier_std]
+    assert list_pricing_snapshots(.Some("tier-prov-${tag}"), .None, .Some(.HighContext))? == [tier_hi]
+
+    // 5. Conflict idempotency & tamper detection across EVERY canonical column.
+    let tamper_prov = "tamper-prov-${tag}"
+    let tamper_rev = gw.core.PricingRevision {
+        revision_id: "Tamper-V1",
+        provider: tamper_prov.clone(),
+        model: "tamper-model",
+        effective_from_ms: 1_000i64,
+        input_per_million: gw.core.NanoUsd.from_nanos(101i64),
+        output_per_million: gw.core.NanoUsd.from_nanos(202i64),
+        cached_input_per_million: gw.core.NanoUsd.from_nanos(303i64),
+        reasoning_per_million: gw.core.NanoUsd.from_nanos(404i64),
+        image_per_unit: gw.core.NanoUsd.from_nanos(505i64),
+        audio_in_per_million: gw.core.NanoUsd.from_nanos(606i64),
+        audio_out_per_million: gw.core.NanoUsd.from_nanos(707i64),
+        embedding_per_million: gw.core.NanoUsd.from_nanos(808i64),
+    }
+    let tamper_snap = ps_make_snapshot(tamper_rev, .Standard)?
+    let tamper_sid = tamper_snap.snapshot_id().to_owned()
+    assert put_pricing_snapshot(tamper_snap, 50_000i64)?
+    assert !put_pricing_snapshot(tamper_snap, 60_000i64)?
+    let tamper_created = sql"""
+        SELECT created_at_ms FROM pricing_snapshots WHERE snapshot_id = $tamper_sid
+        """.scalar<i64>() catch {
+        err => fail map_sql_error(err, "verify tamper created_at_ms preserved")
+    }
+    assert tamper_created == 50_000i64
+
+    // Corrupt each of the 13 non-PK canonical columns plus uppercase non-canonical provider.
+    let p_placeholder = if sql.Db.dialect() is .Postgres { "$1" } else { "?" }
+    ps_assert_tamper_fails_closed(
+        tamper_snap,
+        tamper_prov,
+        "UPDATE pricing_snapshots SET revision_id = 'tamper-V1' WHERE snapshot_id = ${p_placeholder}",
+        "UPDATE pricing_snapshots SET revision_id = 'Tamper-V1' WHERE snapshot_id = ${p_placeholder}",
+    )?
+    ps_assert_tamper_fails_closed(
+        tamper_snap,
+        "other-prov",
+        "UPDATE pricing_snapshots SET provider = 'other-prov' WHERE snapshot_id = ${p_placeholder}",
+        "UPDATE pricing_snapshots SET provider = '${tamper_prov}' WHERE snapshot_id = ${p_placeholder}",
+    )?
+    ps_assert_tamper_fails_closed(
+        tamper_snap,
+        "TAMPER-PROV",
+        "UPDATE pricing_snapshots SET provider = 'TAMPER-PROV' WHERE snapshot_id = ${p_placeholder}",
+        "UPDATE pricing_snapshots SET provider = '${tamper_prov}' WHERE snapshot_id = ${p_placeholder}",
+    )?
+    ps_assert_tamper_fails_closed(
+        tamper_snap,
+        tamper_prov,
+        "UPDATE pricing_snapshots SET model = 'other-model' WHERE snapshot_id = ${p_placeholder}",
+        "UPDATE pricing_snapshots SET model = 'tamper-model' WHERE snapshot_id = ${p_placeholder}",
+    )?
+    ps_assert_tamper_fails_closed(
+        tamper_snap,
+        tamper_prov,
+        "UPDATE pricing_snapshots SET effective_from_ms = 1001 WHERE snapshot_id = ${p_placeholder}",
+        "UPDATE pricing_snapshots SET effective_from_ms = 1000 WHERE snapshot_id = ${p_placeholder}",
+    )?
+    ps_assert_tamper_fails_closed(
+        tamper_snap,
+        tamper_prov,
+        "UPDATE pricing_snapshots SET pricing_tier = 'high_context' WHERE snapshot_id = ${p_placeholder}",
+        "UPDATE pricing_snapshots SET pricing_tier = 'standard' WHERE snapshot_id = ${p_placeholder}",
+    )?
+    ps_assert_tamper_fails_closed(
+        tamper_snap,
+        tamper_prov,
+        "UPDATE pricing_snapshots SET input_per_million_nano = 102 WHERE snapshot_id = ${p_placeholder}",
+        "UPDATE pricing_snapshots SET input_per_million_nano = 101 WHERE snapshot_id = ${p_placeholder}",
+    )?
+    ps_assert_tamper_fails_closed(
+        tamper_snap,
+        tamper_prov,
+        "UPDATE pricing_snapshots SET output_per_million_nano = 203 WHERE snapshot_id = ${p_placeholder}",
+        "UPDATE pricing_snapshots SET output_per_million_nano = 202 WHERE snapshot_id = ${p_placeholder}",
+    )?
+    ps_assert_tamper_fails_closed(
+        tamper_snap,
+        tamper_prov,
+        "UPDATE pricing_snapshots SET cached_input_per_million_nano = 304 WHERE snapshot_id = ${p_placeholder}",
+        "UPDATE pricing_snapshots SET cached_input_per_million_nano = 303 WHERE snapshot_id = ${p_placeholder}",
+    )?
+    ps_assert_tamper_fails_closed(
+        tamper_snap,
+        tamper_prov,
+        "UPDATE pricing_snapshots SET reasoning_per_million_nano = 405 WHERE snapshot_id = ${p_placeholder}",
+        "UPDATE pricing_snapshots SET reasoning_per_million_nano = 404 WHERE snapshot_id = ${p_placeholder}",
+    )?
+    ps_assert_tamper_fails_closed(
+        tamper_snap,
+        tamper_prov,
+        "UPDATE pricing_snapshots SET image_per_unit_nano = 506 WHERE snapshot_id = ${p_placeholder}",
+        "UPDATE pricing_snapshots SET image_per_unit_nano = 505 WHERE snapshot_id = ${p_placeholder}",
+    )?
+    ps_assert_tamper_fails_closed(
+        tamper_snap,
+        tamper_prov,
+        "UPDATE pricing_snapshots SET audio_in_per_million_nano = 607 WHERE snapshot_id = ${p_placeholder}",
+        "UPDATE pricing_snapshots SET audio_in_per_million_nano = 606 WHERE snapshot_id = ${p_placeholder}",
+    )?
+    ps_assert_tamper_fails_closed(
+        tamper_snap,
+        tamper_prov,
+        "UPDATE pricing_snapshots SET audio_out_per_million_nano = 708 WHERE snapshot_id = ${p_placeholder}",
+        "UPDATE pricing_snapshots SET audio_out_per_million_nano = 707 WHERE snapshot_id = ${p_placeholder}",
+    )?
+    ps_assert_tamper_fails_closed(
+        tamper_snap,
+        tamper_prov,
+        "UPDATE pricing_snapshots SET embedding_per_million_nano = 809 WHERE snapshot_id = ${p_placeholder}",
+        "UPDATE pricing_snapshots SET embedding_per_million_nano = 808 WHERE snapshot_id = ${p_placeholder}",
+    )?
+
+    // 6. Database-level CHECK constraints enforce non-negative rates/effective_from_ms and valid tier.
+    let bad_tier = try sql"""
+        INSERT INTO pricing_snapshots (
+            snapshot_id, revision_id, provider, model, effective_from_ms, pricing_tier,
+            input_per_million_nano, output_per_million_nano, cached_input_per_million_nano,
+            reasoning_per_million_nano, image_per_unit_nano, audio_in_per_million_nano,
+            audio_out_per_million_nano, embedding_per_million_nano, created_at_ms
+        ) VALUES (
+            'ps1_bad_tier', 'r1', 'p1', 'm1', 0, 'ultra_context',
+            0, 0, 0, 0, 0, 0, 0, 0, 1
+        )
+        """.exec()
+    assert bad_tier is .Err(sql.Error.Constraint)
+
+    let bad_eff = try sql"""
+        INSERT INTO pricing_snapshots (
+            snapshot_id, revision_id, provider, model, effective_from_ms, pricing_tier,
+            input_per_million_nano, output_per_million_nano, cached_input_per_million_nano,
+            reasoning_per_million_nano, image_per_unit_nano, audio_in_per_million_nano,
+            audio_out_per_million_nano, embedding_per_million_nano, created_at_ms
+        ) VALUES (
+            'ps1_bad_eff', 'r1', 'p1', 'm1', -1, 'standard',
+            0, 0, 0, 0, 0, 0, 0, 0, 1
+        )
+        """.exec()
+    assert bad_eff is .Err(sql.Error.Constraint)
+
+    let bad_rate = try sql"""
+        INSERT INTO pricing_snapshots (
+            snapshot_id, revision_id, provider, model, effective_from_ms, pricing_tier,
+            input_per_million_nano, output_per_million_nano, cached_input_per_million_nano,
+            reasoning_per_million_nano, image_per_unit_nano, audio_in_per_million_nano,
+            audio_out_per_million_nano, embedding_per_million_nano, created_at_ms
+        ) VALUES (
+            'ps1_bad_rate', 'r1', 'p1', 'm1', 0, 'standard',
+            -1, 0, 0, 0, 0, 0, 0, 0, 1
+        )
+        """.exec()
+    assert bad_rate is .Err(sql.Error.Constraint)
+}
+
+// --- Stub DBs for conflict full-field equality and lookup mismatch defense-in-depth ---
+
+priv layer StubSnapshotConflictDifferentRowDb(other: gw.core.PricingSnapshot): sql.Db {
+    fn dialect() -> sql.Dialect { .Postgres }
+    fn run(_tx: sql.TxScope, kind: sql.BatchKind, _s: str, _params: [sql.Val], _stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        match kind {
+            .Exec => .Exec { changes: 0i64 }
+            .Query => {
+                let r = other.revision()
+                .Rows {
+                    rows: sql.Rows {
+                        columns: [
+                            "snapshot_id",
+                            "revision_id",
+                            "provider",
+                            "model",
+                            "effective_from_ms",
+                            "pricing_tier",
+                            "input_per_million_nano",
+                            "output_per_million_nano",
+                            "cached_input_per_million_nano",
+                            "reasoning_per_million_nano",
+                            "image_per_unit_nano",
+                            "audio_in_per_million_nano",
+                            "audio_out_per_million_nano",
+                            "embedding_per_million_nano",
+                        ],
+                        items: [
+                            sql.Record {
+                                vals: [
+                                    sql.Val.Text(other.snapshot_id().to_owned()),
+                                    sql.Val.Text(r.revision_id.clone()),
+                                    sql.Val.Text(r.provider.clone()),
+                                    sql.Val.Text(r.model.clone()),
+                                    sql.Val.Int(r.effective_from_ms),
+                                    sql.Val.Text(ps_tier_str(other.tier())),
+                                    sql.Val.Int(r.input_per_million.amount),
+                                    sql.Val.Int(r.output_per_million.amount),
+                                    sql.Val.Int(r.cached_input_per_million.amount),
+                                    sql.Val.Int(r.reasoning_per_million.amount),
+                                    sql.Val.Int(r.image_per_unit.amount),
+                                    sql.Val.Int(r.audio_in_per_million.amount),
+                                    sql.Val.Int(r.audio_out_per_million.amount),
+                                    sql.Val.Int(r.embedding_per_million.amount),
+                                ],
+                            },
+                        ],
+                    },
+                }
+            }
+            .Returning => fail sql.Error.Internal
+        }
+    }
+    fn run_batch(_tx: sql.TxScope, _ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } {
+        fail sql.Error.Internal
+    }
+    fn exec_script(_s: str) fails { sql.Error } { fail sql.Error.Internal }
+    fn begin(_mode: sql.TxMode) -> u64 fails { sql.Error } { 1u64 }
+    fn commit(_tx_id: u64) fails { sql.Error } {}
+    fn rollback(_tx_id: u64) fails { sql.Error } {}
+    fn run_savepoint(_tx_id: u64, _op: sql.SavepointOp, _seq: u64) fails { sql.Error } {}
+}
+
+priv layer StubSnapshotConflictMissingRowDb: sql.Db {
+    fn dialect() -> sql.Dialect { .Postgres }
+    fn run(_tx: sql.TxScope, kind: sql.BatchKind, _s: str, _params: [sql.Val], _stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        match kind {
+            .Exec => .Exec { changes: 0i64 }
+            .Query => .Rows { rows: sql.Rows { columns: [], items: [] } }
+            .Returning => fail sql.Error.Internal
+        }
+    }
+    fn run_batch(_tx: sql.TxScope, _ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } {
+        fail sql.Error.Internal
+    }
+    fn exec_script(_s: str) fails { sql.Error } { fail sql.Error.Internal }
+    fn begin(_mode: sql.TxMode) -> u64 fails { sql.Error } { 1u64 }
+    fn commit(_tx_id: u64) fails { sql.Error } {}
+    fn rollback(_tx_id: u64) fails { sql.Error } {}
+    fn run_savepoint(_tx_id: u64, _op: sql.SavepointOp, _seq: u64) fails { sql.Error } {}
+}
+
+// --- Tests ---
+
+test "migration ordering yields strictly ascending numeric versions [1, 2, 3] on both dialects" {
+    let sq_state = state_migrations(.Sqlite)?
+    assert sq_state.len() == 2u64
+    assert sq_state[0u64].version == 1i64 && sq_state[0u64].name == "gw_state_v1_sqlite"
+    assert sq_state[1u64].version == 3i64 && sq_state[1u64].name == "gw_state_v3_sqlite"
+
+    let sq_tel = telemetry_migrations(.Sqlite)?
+    assert sq_tel.len() == 1u64
+    assert sq_tel[0u64].version == 2i64 && sq_tel[0u64].name == "gw_telemetry_v2_sqlite"
+
+    let sq_all = all_migrations(.Sqlite)?
+    assert sq_all.len() == 3u64
+    assert sq_all[0u64].version == 1i64 && sq_all[0u64].name == "gw_state_v1_sqlite"
+    assert sq_all[1u64].version == 2i64 && sq_all[1u64].name == "gw_telemetry_v2_sqlite"
+    assert sq_all[2u64].version == 3i64 && sq_all[2u64].name == "gw_state_v3_sqlite"
+
+    let pg_state = state_migrations(.Postgres)?
+    assert pg_state.len() == 2u64
+    assert pg_state[0u64].version == 1i64 && pg_state[0u64].name == "gw_state_v1_postgres"
+    assert pg_state[1u64].version == 3i64 && pg_state[1u64].name == "gw_state_v3_postgres"
+
+    let pg_tel = telemetry_migrations(.Postgres)?
+    assert pg_tel.len() == 1u64
+    assert pg_tel[0u64].version == 2i64 && pg_tel[0u64].name == "gw_telemetry_v2_postgres"
+
+    let pg_all = all_migrations(.Postgres)?
+    assert pg_all.len() == 3u64
+    assert pg_all[0u64].version == 1i64 && pg_all[0u64].name == "gw_state_v1_postgres"
+    assert pg_all[1u64].version == 2i64 && pg_all[1u64].name == "gw_telemetry_v2_postgres"
+    assert pg_all[2u64].version == 3i64 && pg_all[2u64].name == "gw_state_v3_postgres"
+
+    let sq_steps = split_migration_steps(.Sqlite)?
+    assert sq_steps.len() == 3u64
+    assert sq_steps[0u64].role == .State && sq_steps[0u64].migrations.len() == 1u64 && sq_steps[0u64].migrations[0u64].version == 1i64
+    assert sq_steps[1u64].role == .Telemetry && sq_steps[1u64].migrations.len() == 1u64 && sq_steps[1u64].migrations[0u64].version == 2i64
+    assert sq_steps[2u64].role == .State && sq_steps[2u64].migrations.len() == 1u64 && sq_steps[2u64].migrations[0u64].version == 3i64
+
+    let pg_steps = split_migration_steps(.Postgres)?
+    assert pg_steps.len() == 3u64
+    assert pg_steps[0u64].role == .State && pg_steps[0u64].migrations.len() == 1u64 && pg_steps[0u64].migrations[0u64].version == 1i64
+    assert pg_steps[1u64].role == .Telemetry && pg_steps[1u64].migrations.len() == 1u64 && pg_steps[1u64].migrations[0u64].version == 2i64
+    assert pg_steps[2u64].role == .State && pg_steps[2u64].migrations.len() == 1u64 && pg_steps[2u64].migrations[0u64].version == 3i64
+
+    assert (try all_migrations(.Mysql)) is .Err(Error.UnsupportedDialect { .. })
+    assert (try split_migration_steps(.Mysql)) is .Err(Error.UnsupportedDialect { .. })
+}
+
+test "pricing snapshot conflict readback and lookup mismatch fail closed against stub db" {
+    let rev_a = gw.core.PricingRevision {
+        revision_id: "Stub-A",
+        provider: "openai",
+        model: "gpt-4o",
+        effective_from_ms: 0i64,
+        input_per_million: gw.core.NanoUsd.from_nanos(100i64),
+    }
+    let rev_b = gw.core.PricingRevision {
+        revision_id: "Stub-B",
+        provider: "openai",
+        model: "gpt-4o",
+        effective_from_ms: 0i64,
+        input_per_million: gw.core.NanoUsd.from_nanos(200i64),
+    }
+    let snap_a = ps_make_snapshot(rev_a, .Standard)?
+    let snap_b = ps_make_snapshot(rev_b, .Standard)?
+
+    provide { StubSnapshotConflictDifferentRowDb(snap_b.clone()) } {
+        let put_conflict = try put_pricing_snapshot(snap_a, 1_000i64)
+        assert put_conflict is .Err(Error.AlreadyExists { entity: "pricing_snapshot", .. })
+
+        let get_mismatch = try get_pricing_snapshot(snap_a.snapshot_id().to_owned())
+        assert get_mismatch is .Err(Error.InvalidData { field: "snapshot_id", .. })
+    }
+
+    provide { StubSnapshotConflictMissingRowDb } {
+        let put_missing = try put_pricing_snapshot(snap_a, 1_000i64)
+        assert put_missing is .Err(Error.AlreadyExists { entity: "pricing_snapshot", .. })
+    }
+}
+
+test "two-file bsqlite forward-upgrades v1 state to v3 and passes full pricing snapshot suite" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("gw-store-ps-v3")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.r#test.TempDir.path(tmp)
+
+        let cfg = SqliteStoreConfig {
+            state_path: std.path.join(root, "gateway-state.db"),
+            telemetry_path: std.path.join(root, "gateway-telemetry.db"),
+            state_readers: 0u64,
+            telemetry_readers: 2u64,
+        }
+
+        let legacy_org = gw.core.OrgId.from_str("org-v1-legacy")?
+        let legacy_scope = gw.core.BudgetScope.Org { org_id: legacy_org.clone() }
+        let legacy_trace_id = gw.core.TraceId.from_str("tr-v2-legacy")?
+        let legacy_req_id = gw.core.RequestId.from_str("req-v2-legacy")?
+
+        // Phase A: Pre-existing v1 state DB + v2 telemetry DB populated with legacy rows.
+        provide { TrackSqliteFile(cfg.state_path), SqliteFileFs, sql.sqlite.Open(cfg.state_path, cfg.state_open_options()) } {
+            provide { StateSqliteGuard(cfg.clone(), SqliteOpenPolicy { run_migrations: false }) } {
+                let migs = state_migrations(.Sqlite)?
+                let v1_only: Vec<sql.Migration> = [
+                    sql.Migration {
+                        version: migs[0u64].version,
+                        name: migs[0u64].name.clone(),
+                        up: migs[0u64].up.clone(),
+                    },
+                ]
+                assert sql.migrate(v1_only.view_of())? == 1u64
+                assert list_applied_migration_versions()? == [1i64]
+                assert sql"SELECT COUNT(*) FROM sqlite_master WHERE name = 'pricing_snapshots'".scalar<i64>()? == 0i64
+
+                upsert_org(OrgRecord {
+                    org_id: legacy_org.clone(),
+                    name: "Legacy V1 Org",
+                    created_at_ms: 1_000i64,
+                    updated_at_ms: 1_000i64,
+                })?
+                let _ = upsert_budget_account(
+                    gw.core.BudgetAccount {
+                        scope: legacy_scope.clone(),
+                        window: .Daily,
+                        mode: .StrictTx,
+                        period_key: "2026-12-28",
+                        hard_limit: gw.core.NanoUsd.from_dollars(75)?,
+                    },
+                    1_000i64,
+                )?
+                insert_pricing_revision(
+                    gw.core.PricingRevision {
+                        revision_id: "legacy-sqlite-v1",
+                        provider: "openai-legacy",
+                        model: "gpt-4o-mini",
+                        effective_from_ms: 1_000i64,
+                        input_per_million: gw.core.NanoUsd.from_cents(15)?,
+                        output_per_million: gw.core.NanoUsd.from_cents(60)?,
+                    },
+                    1_000i64,
+                )?
+                insert_pricing_revision(
+                    gw.core.PricingRevision {
+                        revision_id: "legacy-sqlite-v2",
+                        provider: "openai-legacy",
+                        model: "gpt-4o-mini",
+                        effective_from_ms: 5_000i64,
+                        input_per_million: gw.core.NanoUsd.from_cents(10)?,
+                        output_per_million: gw.core.NanoUsd.from_cents(40)?,
+                    },
+                    5_000i64,
+                )?
+            }
+        }
+
+        provide { TrackSqliteFile(cfg.telemetry_path), SqliteFileFs, sql.sqlite.Open(cfg.telemetry_path, cfg.telemetry_open_options()) } {
+            provide { TelemetrySqliteGuard(cfg.clone(), SqliteOpenPolicy {}) } {
+                assert list_applied_migration_versions()? == [2i64]
+                assert sql"SELECT COUNT(*) FROM sqlite_master WHERE name = 'pricing_snapshots'".scalar<i64>()? == 0i64
+                insert_trace(TraceInsert {
+                    trace: gw.core.TraceRecord {
+                        trace_id: legacy_trace_id.clone(),
+                        request_id: legacy_req_id.clone(),
+                        tenant: gw.core.TenantContext {
+                            org_id: .Some(legacy_org.clone()),
+                            auth_mode: .VirtualKey,
+                        },
+                        model: "gpt-4o-mini",
+                        started_at_ms: 2_000i64,
+                        outcome: .Succeeded,
+                        http_status: 200u16,
+                        usage: gw.core.TokenUsage {},
+                        cost: gw.core.NanoUsd.zero(),
+                        retention_class: .HotTelemetry,
+                    },
+                    created_at_ms: 2_000i64,
+                })?
+            }
+        }
+
+        // Phase B: Reopen state DB with run_migrations=true -> upgrades v1 -> v3, preserves all legacy rows,
+        // and runs the full pricing_snapshots suite.
+        provide { TrackSqliteFile(cfg.state_path), SqliteFileFs, sql.sqlite.Open(cfg.state_path, cfg.state_open_options()) } {
+            provide { StateSqliteGuard(cfg.clone(), SqliteOpenPolicy { run_migrations: true }) } {
+                let report = SqliteDurability.report()
+                assert report.synchronous == SQLITE_SYNC_FULL
+                assert report.foreign_keys == 1i64
+                assert std.text.eq_ignore_ascii_case(report.journal_mode, "wal")
+
+                assert list_applied_migration_versions()? == [1i64, 3i64]
+                assert migrate_state()? == 0u64
+                assert sql"SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'pricing_snapshots'".scalar<i64>()? == 1i64
+                assert sql"SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_pricing_snapshots_lookup'".scalar<i64>()? == 1i64
+
+                // Pre-existing legacy rows survived upgrade intact.
+                let .Some(org_loaded) = get_org(legacy_org)? else { assert false }
+                assert org_loaded.name == "Legacy V1 Org"
+                let .Some(acct_loaded) = get_budget_account(legacy_scope, "2026-12-28")? else { assert false }
+                assert acct_loaded.account.hard_limit == gw.core.NanoUsd.from_dollars(75)?
+                let .Some(rev1) = get_pricing_revision("legacy-sqlite-v1")? else { assert false }
+                assert rev1.input_per_million == gw.core.NanoUsd.from_cents(15)?
+                let .Some(eff_early) = get_effective_pricing("openai-legacy", "gpt-4o-mini", 3_000i64)? else { assert false }
+                assert eff_early.revision_id == "legacy-sqlite-v1"
+                let .Some(eff_late) = get_effective_pricing("openai-legacy", "gpt-4o-mini", 6_000i64)? else { assert false }
+                assert eff_late.revision_id == "legacy-sqlite-v2"
+                assert list_pricing_revisions(.Some("openai-legacy"))?.len() == 2u64
+
+                // Run full pricing snapshots suite.
+                run_shared_pricing_snapshots_suite("sqlite")?
+
+                // Legacy pricing_revisions table remains completely independent.
+                let snap_count_before = list_pricing_snapshots()?.len()
+                insert_pricing_revision(
+                    gw.core.PricingRevision {
+                        revision_id: "legacy-sqlite-v3",
+                        provider: "openai-legacy",
+                        model: "gpt-4o-mini",
+                        effective_from_ms: 9_000i64,
+                        input_per_million: gw.core.NanoUsd.from_cents(8)?,
+                        output_per_million: gw.core.NanoUsd.from_cents(32)?,
+                    },
+                    9_000i64,
+                )?
+                assert list_pricing_revisions(.Some("openai-legacy"))?.len() == 3u64
+                assert list_pricing_snapshots()?.len() == snap_count_before
+            }
+        }
+
+        // Phase C: Telemetry DB stays independent at v2 with legacy trace preserved and no pricing_snapshots table.
+        provide { TrackSqliteFile(cfg.telemetry_path), SqliteFileFs, sql.sqlite.Open(cfg.telemetry_path, cfg.telemetry_open_options()) } {
+            provide { TelemetrySqliteGuard(cfg.clone(), SqliteOpenPolicy {}) } {
+                assert list_applied_migration_versions()? == [2i64]
+                assert migrate_telemetry()? == 0u64
+                assert sql"SELECT COUNT(*) FROM sqlite_master WHERE name = 'pricing_snapshots'".scalar<i64>()? == 0i64
+                let .Some(tr) = get_trace(legacy_trace_id)? else { assert false }
+                assert tr.trace.model == "gpt-4o-mini"
+            }
+        }
+    }
+}
+
+// --- Isolated PostgreSQL 16 v1+v2 -> v3 upgrade & full pricing_snapshots suite ---
+
+priv fn ps_make_pg_schema_name() -> str needs { std.sys.Clock, std.sys.Random } fails { Error } {
+    let now_ns = std.sys.Clock.now()
+    let raw = std.sys.Random.bytes(8u64) catch {
+        err => fail Error.InvalidData { field: "random", message: "$err" }
+    }
+    let hex_chars = "0123456789abcdef"
+    let hex = ""
+    for i in 0u64..raw.len() {
+        let b = raw[i].to_u64()
+        let hi = (b >> 4u64) & 15u64
+        let lo = b & 15u64
+        hex.push(hex_chars[hi..(hi + 1u64)])
+        hex.push(hex_chars[lo..(lo + 1u64)])
+    }
+    "bgw_psv3_${now_ns}_${hex}"
+}
+
+priv fn ps_append_pg_search_path(url: str, schema: str) -> str {
+    let hash_pos = std.text.find_byte_in(url, 0u64, url.len(), '#')
+    let base = url[0u64..hash_pos]
+    let suffix = url[hash_pos..]
+    let sep = if std.text.find_byte_in(base, 0u64, base.len(), '?') < base.len() { "&" } else { "?" }
+    "${base}${sep}options=-c%20search_path%3D${schema}${suffix}"
+}
+
+@derive(sql.Row)
+priv struct PsPgNameRow {
+    priv table_name: str
+}
+
+@derive(sql.Row)
+priv struct PsCanaryRow {
+    priv row_json: str
+}
+
+priv fn ps_list_public_pg_tables() -> Vec<str> needs { sql.Db } fails { Error } {
+    let rows = sql"""
+        SELECT table_name
+        FROM information_schema.tables
+        WHERE table_schema = 'public'
+        ORDER BY table_name ASC
+        """.query_as<PsPgNameRow>() catch {
+        err => fail map_sql_error(err, "ps_list_public_pg_tables")
+    }
+    let out: Vec<str> = Vec.with_capacity<str>(rows.len())
+    for r in rows {
+        out.push(r.table_name.clone())
+    }
+    out
+}
+
+priv fn ps_read_canary_rows() -> Vec<str> needs { sql.Db } fails { Error } {
+    let rows = sql"""
+        SELECT row_to_json(t)::text AS row_json
+        FROM public.canary_untouched t
+        ORDER BY 1 ASC
+        """.query_as<PsCanaryRow>() catch {
+        err => fail map_sql_error(err, "ps_read_canary_rows")
+    }
+    let out: Vec<str> = Vec.with_capacity<str>(rows.len())
+    for r in rows {
+        out.push(r.row_json.clone())
+    }
+    out
+}
+
+priv fn ps_has_canary(tables: Vec<str>) -> bool {
+    for i in 0u64..tables.len() {
+        if tables[i] == "canary_untouched" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ps_drop_pg_schema_quiet(
+    store: PostgresStore,
+    schema: str,
+) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    provide { PostgresStateDb(store) } {
+        let _ = (try sql.exec_script("DROP SCHEMA IF EXISTS \"${schema}\" CASCADE;")).ok()
+    }
+}
+
+priv fn ps_pg_table_exists(table_name: str) -> bool needs { sql.Db } fails { Error } {
+    let count = sql"""
+        SELECT COUNT(*)
+        FROM information_schema.tables
+        WHERE table_schema = current_schema()
+          AND table_name = $table_name
+        """.scalar<i64>() catch {
+        err => fail map_sql_error(err, "ps_pg_table_exists")
+    }
+    count == 1i64
+}
+
+priv fn ps_sample_snapshot(tag: str) -> gw.core.PricingSnapshot fails { Error } {
+    let rev = gw.core.PricingRevision {
+        revision_id: "SplitPool-V1-${tag}",
+        provider: "openai",
+        model: "gpt-4o",
+        effective_from_ms: 10_000i64,
+        input_per_million: gw.core.NanoUsd.from_nanos(2_500_000_000i64),
+        output_per_million: gw.core.NanoUsd.from_nanos(10_000_000_000i64),
+    }
+    ps_make_snapshot(rev, .Standard)?
+}
+
+priv fn ps_verify_pg_cleanup(
+    admin_store: PostgresStore,
+    schemas: Vec<str>,
+    public_before: Vec<str>,
+    canary_rows_before: Option<Vec<str>>,
+) -> str needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    provide { PostgresStateDb(admin_store) } {
+        for i in 0u64..schemas.len() {
+            let s = schemas[i].clone()
+            sql.exec_script("DROP SCHEMA \"${s}\" CASCADE;") catch {
+                err => fail map_sql_error(err, "drop isolated pg test schema")
+            }
+            let remaining = sql"""
+                SELECT COUNT(*)
+                FROM information_schema.schemata
+                WHERE schema_name = $s
+                """.scalar<i64>() catch {
+                err => fail map_sql_error(err, "verify dropped pg schema absent")
+            }
+            assert remaining == 0i64
+        }
+
+        let public_after = ps_list_public_pg_tables()?
+        assert public_after == public_before
+
+        match canary_rows_before {
+            .Some(expected_rows) => {
+                let after_rows = ps_read_canary_rows()?
+                assert after_rows == expected_rows
+                if after_rows.len() > 0u64 {
+                    "verified(rows=${after_rows.len()},first=${after_rows[0u64]})"
+                } else {
+                    "verified(rows=0)"
+                }
+            }
+            .None => "none_present(public_tables=${public_after.len()})"
+        }
+    }
+}
+
+test "postgres 16 forward-upgrades v1+v2 to v3 and passes full pricing snapshot suite" {
+    provide { std.sys.Host } {
+        let require_pg = (std.sys.Env.var("BLOOD_GATEWAY_REQUIRE_PG") ?? "") == "1"
+        let maybe_url = std.sys.Env.var("BLOOD_GATEWAY_TEST_PG_URL")
+        match maybe_url {
+            .Some(url) if !url.is_empty() => {
+                let schema = ps_make_pg_schema_name()?
+                let admin_store = PostgresStore.open(PostgresStoreConfig { state_url: url.clone() })?
+                defer PostgresStore.close(move admin_store)
+
+                let (public_before, canary_rows_before) = provide { PostgresStateDb(admin_store) } {
+                    let pub_tables = ps_list_public_pg_tables()?
+                    let canary_opt: Option<Vec<str>> = if ps_has_canary(pub_tables) {
+                        .Some(ps_read_canary_rows()?)
+                    } else {
+                        .None
+                    }
+                    sql.exec_script("CREATE SCHEMA \"${schema}\";") catch {
+                        err => fail map_sql_error(err, "create isolated pg v3 test schema")
+                    }
+                    (pub_tables, canary_opt)
+                }
+
+                let schema_dropped: bool = false
+                defer {
+                    if !schema_dropped {
+                        ps_drop_pg_schema_quiet(admin_store, schema)
+                    }
+                }
+
+                {
+                    let scoped_url = ps_append_pg_search_path(url, schema)
+                    let store = PostgresStore.open(PostgresStoreConfig { state_url: scoped_url })?
+                    defer PostgresStore.close(move store)
+
+                    let legacy_org = gw.core.OrgId.from_str("org-pg-v1v2-legacy")?
+                    let legacy_scope = gw.core.BudgetScope.Org { org_id: legacy_org.clone() }
+                    let legacy_trace_id = gw.core.TraceId.from_str("tr-pg-v2-legacy")?
+                    let legacy_req_id = gw.core.RequestId.from_str("req-pg-v2-legacy")?
+
+                    // Phase A: Pre-existing v1 + v2 single-DB schema populated with legacy rows.
+                    provide { PostgresStateDb(store) } {
+                        assert sql.Db.dialect() == .Postgres
+                        let pre_schema = sql"SELECT current_schema()".scalar<str>() catch {
+                            err => fail map_sql_error(err, "verify isolated pg v3 schema before migrate")
+                        }
+                        assert pre_schema == schema
+
+                        let pg_state = state_migrations(.Postgres)?
+                        let pg_tel = telemetry_migrations(.Postgres)?
+                        let v1_v2: Vec<sql.Migration> = [
+                            sql.Migration {
+                                version: pg_state[0u64].version,
+                                name: pg_state[0u64].name.clone(),
+                                up: pg_state[0u64].up.clone(),
+                            },
+                            sql.Migration {
+                                version: pg_tel[0u64].version,
+                                name: pg_tel[0u64].name.clone(),
+                                up: pg_tel[0u64].up.clone(),
+                            },
+                        ]
+                        assert sql.migrate(v1_v2.view_of())? == 2u64
+                        assert list_applied_migration_versions()? == [1i64, 2i64]
+                        let ps_exists_before = sql"""
+                            SELECT COUNT(*)
+                            FROM information_schema.tables
+                            WHERE table_schema = current_schema()
+                              AND table_name = 'pricing_snapshots'
+                            """.scalar<i64>()?
+                        assert ps_exists_before == 0i64
+
+                        upsert_org(OrgRecord {
+                            org_id: legacy_org.clone(),
+                            name: "Legacy PG V1V2 Org",
+                            created_at_ms: 1_000i64,
+                            updated_at_ms: 1_000i64,
+                        })?
+                        let _ = upsert_budget_account(
+                            gw.core.BudgetAccount {
+                                scope: legacy_scope.clone(),
+                                window: .Daily,
+                                mode: .StrictTx,
+                                period_key: "2026-12-28",
+                                hard_limit: gw.core.NanoUsd.from_dollars(90)?,
+                            },
+                            1_000i64,
+                        )?
+                        insert_pricing_revision(
+                            gw.core.PricingRevision {
+                                revision_id: "legacy-pg-v1",
+                                provider: "openai-pg-legacy",
+                                model: "gpt-4o-mini",
+                                effective_from_ms: 1_000i64,
+                                input_per_million: gw.core.NanoUsd.from_cents(15)?,
+                                output_per_million: gw.core.NanoUsd.from_cents(60)?,
+                            },
+                            1_000i64,
+                        )?
+                        insert_pricing_revision(
+                            gw.core.PricingRevision {
+                                revision_id: "legacy-pg-v2",
+                                provider: "openai-pg-legacy",
+                                model: "gpt-4o-mini",
+                                effective_from_ms: 5_000i64,
+                                input_per_million: gw.core.NanoUsd.from_cents(10)?,
+                                output_per_million: gw.core.NanoUsd.from_cents(40)?,
+                            },
+                            5_000i64,
+                        )?
+                    }
+
+                    provide { PostgresTelemetryDb(store) } {
+                        insert_trace(TraceInsert {
+                            trace: gw.core.TraceRecord {
+                                trace_id: legacy_trace_id.clone(),
+                                request_id: legacy_req_id.clone(),
+                                tenant: gw.core.TenantContext {
+                                    org_id: .Some(legacy_org.clone()),
+                                    auth_mode: .VirtualKey,
+                                },
+                                model: "gpt-4o-mini",
+                                started_at_ms: 2_000i64,
+                                outcome: .Succeeded,
+                                http_status: 200u16,
+                                usage: gw.core.TokenUsage {},
+                                cost: gw.core.NanoUsd.zero(),
+                                retention_class: .HotTelemetry,
+                            },
+                            created_at_ms: 2_000i64,
+                        })?
+                    }
+
+                    // Phase B: Forward upgrade v1+v2 -> v3 via `store.migrate()` (`migrate_all()`).
+                    assert store.migrate()? == 1u64
+                    assert store.migrate()? == 0u64
+
+                    provide { PostgresStateDb(store) } {
+                        assert list_applied_migration_versions()? == [1i64, 2i64, 3i64]
+                        let ps_exists_after = sql"""
+                            SELECT COUNT(*)
+                            FROM information_schema.tables
+                            WHERE table_schema = current_schema()
+                              AND table_name = 'pricing_snapshots'
+                            """.scalar<i64>()?
+                        assert ps_exists_after == 1i64
+                        let idx_exists = sql"""
+                            SELECT COUNT(*)
+                            FROM pg_indexes
+                            WHERE schemaname = current_schema()
+                              AND tablename = 'pricing_snapshots'
+                              AND indexname = 'idx_pricing_snapshots_lookup'
+                            """.scalar<i64>()?
+                        assert idx_exists == 1i64
+
+                        // Pre-existing legacy rows survived upgrade intact.
+                        let .Some(org_loaded) = get_org(legacy_org)? else { assert false }
+                        assert org_loaded.name == "Legacy PG V1V2 Org"
+                        let .Some(acct_loaded) = get_budget_account(legacy_scope, "2026-12-28")? else { assert false }
+                        assert acct_loaded.account.hard_limit == gw.core.NanoUsd.from_dollars(90)?
+                        let .Some(rev1) = get_pricing_revision("legacy-pg-v1")? else { assert false }
+                        assert rev1.input_per_million == gw.core.NanoUsd.from_cents(15)?
+                        let .Some(eff_early) = get_effective_pricing("openai-pg-legacy", "gpt-4o-mini", 3_000i64)? else { assert false }
+                        assert eff_early.revision_id == "legacy-pg-v1"
+                        let .Some(eff_late) = get_effective_pricing("openai-pg-legacy", "gpt-4o-mini", 6_000i64)? else { assert false }
+                        assert eff_late.revision_id == "legacy-pg-v2"
+                        assert list_pricing_revisions(.Some("openai-pg-legacy"))?.len() == 2u64
+
+                        // Run full pricing snapshots suite on PostgreSQL 16.
+                        run_shared_pricing_snapshots_suite("pg")?
+
+                        // Legacy pricing_revisions stays completely independent.
+                        let snap_count_before = list_pricing_snapshots()?.len()
+                        insert_pricing_revision(
+                            gw.core.PricingRevision {
+                                revision_id: "legacy-pg-v3",
+                                provider: "openai-pg-legacy",
+                                model: "gpt-4o-mini",
+                                effective_from_ms: 9_000i64,
+                                input_per_million: gw.core.NanoUsd.from_cents(8)?,
+                                output_per_million: gw.core.NanoUsd.from_cents(32)?,
+                            },
+                            9_000i64,
+                        )?
+                        assert list_pricing_revisions(.Some("openai-pg-legacy"))?.len() == 3u64
+                        assert list_pricing_snapshots()?.len() == snap_count_before
+                    }
+
+                    provide { PostgresTelemetryDb(store) } {
+                        let .Some(tr) = get_trace(legacy_trace_id)? else { assert false }
+                        assert tr.trace.model == "gpt-4o-mini"
+                    }
+                }
+
+                // Strict cleanup + public canary verification.
+                let canary_status = provide { PostgresStateDb(admin_store) } {
+                    sql.exec_script("DROP SCHEMA \"${schema}\" CASCADE;") catch {
+                        err => fail map_sql_error(err, "drop isolated pg v3 test schema")
+                    }
+                    schema_dropped = true
+
+                    let remaining = sql"""
+                        SELECT COUNT(*)
+                        FROM information_schema.schemata
+                        WHERE schema_name = $schema
+                        """.scalar<i64>() catch {
+                        err => fail map_sql_error(err, "verify dropped pg v3 schema absent")
+                    }
+                    assert remaining == 0i64
+
+                    let public_after = ps_list_public_pg_tables()?
+                    assert public_after == public_before
+
+                    match canary_rows_before {
+                        .Some(expected_rows) => {
+                            let after_rows = ps_read_canary_rows()?
+                            assert after_rows == expected_rows
+                            if after_rows.len() > 0u64 {
+                                "verified(rows=${after_rows.len()},first=${after_rows[0u64]})"
+                            } else {
+                                "verified(rows=0)"
+                            }
+                        }
+                        .None => "none_present(public_tables=${public_after.len()})"
+                    }
+                }
+
+                std.sys.Stdio.write_out(
+                    "gw.store: verified live PostgreSQL 16 v1+v2->v3 upgrade and pricing_snapshots suite (schema=${schema}, dropped=true, public_untouched=true, canary=${canary_status})\n",
+                )?
+            }
+            _ => {
+                assert !require_pg
+            }
+        }
+    }
+}
+
+test "postgres 16 split pools on one fresh schema migrate cleanly in ascending version order" {
+    provide { std.sys.Host } {
+        let require_pg = (std.sys.Env.var("BLOOD_GATEWAY_REQUIRE_PG") ?? "") == "1"
+        let maybe_url = std.sys.Env.var("BLOOD_GATEWAY_TEST_PG_URL")
+        match maybe_url {
+            .Some(url) if !url.is_empty() => {
+                let schema = "${ps_make_pg_schema_name()?}_same"
+                let admin_store = PostgresStore.open(PostgresStoreConfig { state_url: url.clone() })?
+                defer PostgresStore.close(move admin_store)
+
+                let (public_before, canary_rows_before) = provide { PostgresStateDb(admin_store) } {
+                    let pub_tables = ps_list_public_pg_tables()?
+                    let canary_opt: Option<Vec<str>> = if ps_has_canary(pub_tables) {
+                        .Some(ps_read_canary_rows()?)
+                    } else {
+                        .None
+                    }
+                    sql.exec_script("CREATE SCHEMA \"${schema}\";") catch {
+                        err => fail map_sql_error(err, "create isolated pg split-same test schema")
+                    }
+                    (pub_tables, canary_opt)
+                }
+
+                let schema_dropped: bool = false
+                defer {
+                    if !schema_dropped {
+                        ps_drop_pg_schema_quiet(admin_store, schema)
+                    }
+                }
+
+                {
+                    let scoped_url = ps_append_pg_search_path(url, schema)
+                    let store = PostgresStore.open(PostgresStoreConfig {
+                        state_url: scoped_url.clone(),
+                        telemetry_url: .Some(scoped_url.clone()),
+                    })?
+                    defer PostgresStore.close(move store)
+                    assert !store.shares_pool()
+
+                    provide { PostgresStateDb(store) } {
+                        assert sql"SELECT current_schema()".scalar<str>()? == schema
+                    }
+                    provide { PostgresTelemetryDb(store) } {
+                        assert sql"SELECT current_schema()".scalar<str>()? == schema
+                    }
+
+                    // Fresh single DB opened with split pools must apply [1, 2, 3] cleanly.
+                    assert store.migrate()? == 3u64
+                    assert store.migrate()? == 0u64
+
+                    provide { PostgresStateDb(store) } {
+                        assert list_applied_migration_versions()? == [1i64, 2i64, 3i64]
+                        assert migrate_all()? == 0u64
+                        assert ps_pg_table_exists("budget_accounts")?
+                        assert ps_pg_table_exists("pricing_snapshots")?
+                        assert ps_pg_table_exists("traces")?
+
+                        let snap = ps_sample_snapshot("same")?
+                        assert put_pricing_snapshot(snap, 10_000i64)?
+                        assert get_pricing_snapshot(snap.snapshot_id().to_owned())? == .Some(snap)
+                    }
+
+                    provide { PostgresTelemetryDb(store) } {
+                        assert list_applied_migration_versions()? == [1i64, 2i64, 3i64]
+                        let trace_id = gw.core.TraceId.from_str("tr-pg-split-same")?
+                        let req_id = gw.core.RequestId.from_str("req-pg-split-same")?
+                        insert_trace(TraceInsert {
+                            trace: gw.core.TraceRecord {
+                                trace_id: trace_id.clone(),
+                                request_id: req_id,
+                                tenant: gw.core.TenantContext { auth_mode: .VirtualKey },
+                                model: "gpt-4o",
+                                started_at_ms: 10_000i64,
+                                outcome: .Succeeded,
+                                http_status: 200u16,
+                                usage: gw.core.TokenUsage {},
+                                cost: gw.core.NanoUsd.zero(),
+                                retention_class: .HotTelemetry,
+                            },
+                            created_at_ms: 10_000i64,
+                        })?
+                        let .Some(loaded) = get_trace(trace_id)? else { assert false }
+                        assert loaded.trace.model == "gpt-4o"
+                    }
+
+                    // Subsequent shared-pool open + migrate_all() must also be a clean no-op.
+                    let shared_store = PostgresStore.open(PostgresStoreConfig {
+                        state_url: scoped_url,
+                    })?
+                    defer PostgresStore.close(move shared_store)
+                    assert shared_store.shares_pool()
+                    assert shared_store.migrate()? == 0u64
+                }
+
+                let canary_status = ps_verify_pg_cleanup(
+                    admin_store,
+                    [schema.clone()],
+                    public_before,
+                    canary_rows_before,
+                )?
+                schema_dropped = true
+
+                std.sys.Stdio.write_out(
+                    "gw.store: verified live PostgreSQL 16 split-pool same-schema migration (schema=${schema}, dropped=true, public_untouched=true, canary=${canary_status})\n",
+                )?
+            }
+            _ => {
+                assert !require_pg
+            }
+        }
+    }
+}
+
+test "postgres 16 split pools on two separate fresh schemas isolate state and telemetry migrations" {
+    provide { std.sys.Host } {
+        let require_pg = (std.sys.Env.var("BLOOD_GATEWAY_REQUIRE_PG") ?? "") == "1"
+        let maybe_url = std.sys.Env.var("BLOOD_GATEWAY_TEST_PG_URL")
+        match maybe_url {
+            .Some(url) if !url.is_empty() => {
+                let base = ps_make_pg_schema_name()?
+                let state_schema = "${base}_st"
+                let tel_schema = "${base}_tl"
+                let admin_store = PostgresStore.open(PostgresStoreConfig { state_url: url.clone() })?
+                defer PostgresStore.close(move admin_store)
+
+                let (public_before, canary_rows_before) = provide { PostgresStateDb(admin_store) } {
+                    let pub_tables = ps_list_public_pg_tables()?
+                    let canary_opt: Option<Vec<str>> = if ps_has_canary(pub_tables) {
+                        .Some(ps_read_canary_rows()?)
+                    } else {
+                        .None
+                    }
+                    sql.exec_script("CREATE SCHEMA \"${state_schema}\"; CREATE SCHEMA \"${tel_schema}\";") catch {
+                        err => fail map_sql_error(err, "create isolated pg split-two test schemas")
+                    }
+                    (pub_tables, canary_opt)
+                }
+
+                let schemas_dropped: bool = false
+                defer {
+                    if !schemas_dropped {
+                        ps_drop_pg_schema_quiet(admin_store, state_schema)
+                        ps_drop_pg_schema_quiet(admin_store, tel_schema)
+                    }
+                }
+
+                {
+                    let state_url = ps_append_pg_search_path(url, state_schema)
+                    let tel_url = ps_append_pg_search_path(url, tel_schema)
+                    let store = PostgresStore.open(PostgresStoreConfig {
+                        state_url,
+                        telemetry_url: .Some(tel_url),
+                    })?
+                    defer PostgresStore.close(move store)
+                    assert !store.shares_pool()
+
+                    provide { PostgresStateDb(store) } {
+                        assert sql"SELECT current_schema()".scalar<str>()? == state_schema
+                    }
+                    provide { PostgresTelemetryDb(store) } {
+                        assert sql"SELECT current_schema()".scalar<str>()? == tel_schema
+                    }
+
+                    assert store.migrate()? == 3u64
+                    assert store.migrate()? == 0u64
+
+                    provide { PostgresStateDb(store) } {
+                        assert list_applied_migration_versions()? == [1i64, 3i64]
+                        assert migrate_state()? == 0u64
+                        assert ps_pg_table_exists("budget_accounts")?
+                        assert ps_pg_table_exists("pricing_snapshots")?
+                        assert !ps_pg_table_exists("traces")?
+
+                        let snap = ps_sample_snapshot("sep")?
+                        assert put_pricing_snapshot(snap, 20_000i64)?
+                        assert get_pricing_snapshot(snap.snapshot_id().to_owned())? == .Some(snap)
+                    }
+
+                    provide { PostgresTelemetryDb(store) } {
+                        assert list_applied_migration_versions()? == [2i64]
+                        assert migrate_telemetry()? == 0u64
+                        assert ps_pg_table_exists("traces")?
+                        assert !ps_pg_table_exists("budget_accounts")?
+                        assert !ps_pg_table_exists("pricing_snapshots")?
+
+                        let trace_id = gw.core.TraceId.from_str("tr-pg-split-sep")?
+                        let req_id = gw.core.RequestId.from_str("req-pg-split-sep")?
+                        insert_trace(TraceInsert {
+                            trace: gw.core.TraceRecord {
+                                trace_id: trace_id.clone(),
+                                request_id: req_id,
+                                tenant: gw.core.TenantContext { auth_mode: .VirtualKey },
+                                model: "gpt-4o",
+                                started_at_ms: 20_000i64,
+                                outcome: .Succeeded,
+                                http_status: 200u16,
+                                usage: gw.core.TokenUsage {},
+                                cost: gw.core.NanoUsd.zero(),
+                                retention_class: .HotTelemetry,
+                            },
+                            created_at_ms: 20_000i64,
+                        })?
+                        let .Some(loaded) = get_trace(trace_id)? else { assert false }
+                        assert loaded.trace.model == "gpt-4o"
+                    }
+                }
+
+                let canary_status = ps_verify_pg_cleanup(
+                    admin_store,
+                    [state_schema.clone(), tel_schema.clone()],
+                    public_before,
+                    canary_rows_before,
+                )?
+                schemas_dropped = true
+
+                std.sys.Stdio.write_out(
+                    "gw.store: verified live PostgreSQL 16 split-pool separate-schemas migration (state=${state_schema}, telemetry=${tel_schema}, dropped=true, public_untouched=true, canary=${canary_status})\n",
+                )?
+            }
+            _ => {
+                assert !require_pg
+            }
+        }
+    }
+}
+
+test "postgres 16 split pools forward-upgrade existing v1+v2 schemas to v3" {
+    provide { std.sys.Host } {
+        let require_pg = (std.sys.Env.var("BLOOD_GATEWAY_REQUIRE_PG") ?? "") == "1"
+        let maybe_url = std.sys.Env.var("BLOOD_GATEWAY_TEST_PG_URL")
+        match maybe_url {
+            .Some(url) if !url.is_empty() => {
+                let base = ps_make_pg_schema_name()?
+                let same_schema = "${base}_u1"
+                let sep_state_schema = "${base}_u2s"
+                let sep_tel_schema = "${base}_u2t"
+                let admin_store = PostgresStore.open(PostgresStoreConfig { state_url: url.clone() })?
+                defer PostgresStore.close(move admin_store)
+
+                let (public_before, canary_rows_before) = provide { PostgresStateDb(admin_store) } {
+                    let pub_tables = ps_list_public_pg_tables()?
+                    let canary_opt: Option<Vec<str>> = if ps_has_canary(pub_tables) {
+                        .Some(ps_read_canary_rows()?)
+                    } else {
+                        .None
+                    }
+                    sql.exec_script(
+                        "CREATE SCHEMA \"${same_schema}\"; CREATE SCHEMA \"${sep_state_schema}\"; CREATE SCHEMA \"${sep_tel_schema}\";",
+                    ) catch {
+                        err => fail map_sql_error(err, "create isolated pg split-upgrade test schemas")
+                    }
+                    (pub_tables, canary_opt)
+                }
+
+                let schemas_dropped: bool = false
+                defer {
+                    if !schemas_dropped {
+                        ps_drop_pg_schema_quiet(admin_store, same_schema)
+                        ps_drop_pg_schema_quiet(admin_store, sep_state_schema)
+                        ps_drop_pg_schema_quiet(admin_store, sep_tel_schema)
+                    }
+                }
+
+                let pg_state = state_migrations(.Postgres)?
+                let pg_tel = telemetry_migrations(.Postgres)?
+                let v1_only: Vec<sql.Migration> = [
+                    sql.Migration {
+                        version: pg_state[0u64].version,
+                        name: pg_state[0u64].name.clone(),
+                        up: pg_state[0u64].up.clone(),
+                    },
+                ]
+                let v2_only: Vec<sql.Migration> = [
+                    sql.Migration {
+                        version: pg_tel[0u64].version,
+                        name: pg_tel[0u64].name.clone(),
+                        up: pg_tel[0u64].up.clone(),
+                    },
+                ]
+                let v1_v2: Vec<sql.Migration> = [
+                    sql.Migration {
+                        version: pg_state[0u64].version,
+                        name: pg_state[0u64].name.clone(),
+                        up: pg_state[0u64].up.clone(),
+                    },
+                    sql.Migration {
+                        version: pg_tel[0u64].version,
+                        name: pg_tel[0u64].name.clone(),
+                        up: pg_tel[0u64].up.clone(),
+                    },
+                ]
+
+                // Case A: Existing v1+v2 single schema opened via split pools upgrades cleanly to v3.
+                {
+                    let same_url = ps_append_pg_search_path(url, same_schema)
+                    let store = PostgresStore.open(PostgresStoreConfig {
+                        state_url: same_url.clone(),
+                        telemetry_url: .Some(same_url),
+                    })?
+                    defer PostgresStore.close(move store)
+
+                    let legacy_org = gw.core.OrgId.from_str("org-split-same-v1v2")?
+                    let legacy_trace = gw.core.TraceId.from_str("tr-split-same-v1v2")?
+                    let legacy_req = gw.core.RequestId.from_str("req-split-same-v1v2")?
+
+                    provide { PostgresStateDb(store) } {
+                        assert sql.migrate(v1_v2.view_of())? == 2u64
+                        assert list_applied_migration_versions()? == [1i64, 2i64]
+                        assert !ps_pg_table_exists("pricing_snapshots")?
+                        upsert_org(OrgRecord {
+                            org_id: legacy_org.clone(),
+                            name: "Split Same Legacy Org",
+                            created_at_ms: 1_000i64,
+                            updated_at_ms: 1_000i64,
+                        })?
+                    }
+                    provide { PostgresTelemetryDb(store) } {
+                        insert_trace(TraceInsert {
+                            trace: gw.core.TraceRecord {
+                                trace_id: legacy_trace.clone(),
+                                request_id: legacy_req,
+                                tenant: gw.core.TenantContext {
+                                    org_id: .Some(legacy_org.clone()),
+                                    auth_mode: .VirtualKey,
+                                },
+                                model: "gpt-4o-mini",
+                                started_at_ms: 2_000i64,
+                                outcome: .Succeeded,
+                                http_status: 200u16,
+                                usage: gw.core.TokenUsage {},
+                                cost: gw.core.NanoUsd.zero(),
+                                retention_class: .HotTelemetry,
+                            },
+                            created_at_ms: 2_000i64,
+                        })?
+                    }
+
+                    assert store.migrate()? == 1u64
+                    assert store.migrate()? == 0u64
+
+                    provide { PostgresStateDb(store) } {
+                        assert list_applied_migration_versions()? == [1i64, 2i64, 3i64]
+                        assert migrate_all()? == 0u64
+                        assert ps_pg_table_exists("pricing_snapshots")?
+                        let .Some(org) = get_org(legacy_org)? else { assert false }
+                        assert org.name == "Split Same Legacy Org"
+                        let snap = ps_sample_snapshot("upg-same")?
+                        assert put_pricing_snapshot(snap, 30_000i64)?
+                        assert get_pricing_snapshot(snap.snapshot_id().to_owned())? == .Some(snap)
+                    }
+                    provide { PostgresTelemetryDb(store) } {
+                        let .Some(tr) = get_trace(legacy_trace)? else { assert false }
+                        assert tr.trace.model == "gpt-4o-mini"
+                    }
+                }
+
+                // Case B: Existing separate v1 state + v2 telemetry schemas opened via split pools upgrade to [1, 3] + [2].
+                {
+                    let sep_state_url = ps_append_pg_search_path(url, sep_state_schema)
+                    let sep_tel_url = ps_append_pg_search_path(url, sep_tel_schema)
+                    let store = PostgresStore.open(PostgresStoreConfig {
+                        state_url: sep_state_url,
+                        telemetry_url: .Some(sep_tel_url),
+                    })?
+                    defer PostgresStore.close(move store)
+
+                    let legacy_org = gw.core.OrgId.from_str("org-split-sep-v1")?
+                    let legacy_trace = gw.core.TraceId.from_str("tr-split-sep-v2")?
+                    let legacy_req = gw.core.RequestId.from_str("req-split-sep-v2")?
+
+                    provide { PostgresStateDb(store) } {
+                        assert sql.migrate(v1_only.view_of())? == 1u64
+                        assert list_applied_migration_versions()? == [1i64]
+                        assert !ps_pg_table_exists("pricing_snapshots")?
+                        upsert_org(OrgRecord {
+                            org_id: legacy_org.clone(),
+                            name: "Split Sep Legacy Org",
+                            created_at_ms: 1_000i64,
+                            updated_at_ms: 1_000i64,
+                        })?
+                    }
+                    provide { PostgresTelemetryDb(store) } {
+                        assert sql.migrate(v2_only.view_of())? == 1u64
+                        assert list_applied_migration_versions()? == [2i64]
+                        insert_trace(TraceInsert {
+                            trace: gw.core.TraceRecord {
+                                trace_id: legacy_trace.clone(),
+                                request_id: legacy_req,
+                                tenant: gw.core.TenantContext {
+                                    org_id: .Some(legacy_org.clone()),
+                                    auth_mode: .VirtualKey,
+                                },
+                                model: "gpt-4o-mini",
+                                started_at_ms: 2_000i64,
+                                outcome: .Succeeded,
+                                http_status: 200u16,
+                                usage: gw.core.TokenUsage {},
+                                cost: gw.core.NanoUsd.zero(),
+                                retention_class: .HotTelemetry,
+                            },
+                            created_at_ms: 2_000i64,
+                        })?
+                    }
+
+                    assert store.migrate()? == 1u64
+                    assert store.migrate()? == 0u64
+
+                    provide { PostgresStateDb(store) } {
+                        assert list_applied_migration_versions()? == [1i64, 3i64]
+                        assert ps_pg_table_exists("pricing_snapshots")?
+                        assert !ps_pg_table_exists("traces")?
+                        let .Some(org) = get_org(legacy_org)? else { assert false }
+                        assert org.name == "Split Sep Legacy Org"
+                        let snap = ps_sample_snapshot("upg-sep")?
+                        assert put_pricing_snapshot(snap, 31_000i64)?
+                        assert get_pricing_snapshot(snap.snapshot_id().to_owned())? == .Some(snap)
+                    }
+                    provide { PostgresTelemetryDb(store) } {
+                        assert list_applied_migration_versions()? == [2i64]
+                        assert ps_pg_table_exists("traces")?
+                        assert !ps_pg_table_exists("pricing_snapshots")?
+                        let .Some(tr) = get_trace(legacy_trace)? else { assert false }
+                        assert tr.trace.model == "gpt-4o-mini"
+                    }
+                }
+
+                let canary_status = ps_verify_pg_cleanup(
+                    admin_store,
+                    [same_schema.clone(), sep_state_schema.clone(), sep_tel_schema.clone()],
+                    public_before,
+                    canary_rows_before,
+                )?
+                schemas_dropped = true
+
+                std.sys.Stdio.write_out(
+                    "gw.store: verified live PostgreSQL 16 split-pool v1+v2->v3 upgrade (same=${same_schema}, sep_state=${sep_state_schema}, sep_tel=${sep_tel_schema}, dropped=true, public_untouched=true, canary=${canary_status})\n",
+                )?
+            }
+            _ => {
+                assert !require_pg
+            }
+        }
+    }
+}

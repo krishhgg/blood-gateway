@@ -1,6 +1,6 @@
 /// Repositories for authoritative State DB entities (`orgs`, `projects`, `users`,
-/// `virtual_keys`, `providers`, `routes`, `pricing_revisions`, `cache_entries`,
-/// `datasets`, `dataset_items`, `prompts`, `prompt_versions`, `eval_runs`,
+/// `virtual_keys`, `providers`, `routes`, `pricing_revisions`, `pricing_snapshots`,
+/// `cache_entries`, `datasets`, `dataset_items`, `prompts`, `prompt_versions`, `eval_runs`,
 /// `eval_results`, and `fixtures`).
 ///
 /// Every function requires only `sql.Db` so it composes seamlessly with:
@@ -1197,6 +1197,243 @@ pub fn list_pricing_revisions(
     let out: Vec<gw.core.PricingRevision> = Vec.with_capacity<gw.core.PricingRevision>(rows.len())
     for row in rows {
         out.push(decode_pricing_row(row))
+    }
+    out
+}
+
+// --- Immutable Content-Addressed Pricing Snapshots (`gw.core.PricingSnapshot`) ---
+
+priv fn pricing_tier_to_str(tier: gw.core.PricingTier) -> str {
+    match tier {
+        .Standard => "standard"
+        .HighContext => "high_context"
+    }
+}
+
+priv fn pricing_tier_from_str(s: str) -> gw.core.PricingTier fails { Error } {
+    match s {
+        "standard" => .Standard
+        "high_context" => .HighContext
+        _ => fail Error.InvalidData {
+            field: "pricing_tier",
+            message: "unknown pricing tier '$s'",
+        }
+    }
+}
+
+@derive(sql.Row)
+priv struct PricingSnapshotRow {
+    priv snapshot_id: str
+    priv revision_id: str
+    priv provider: str
+    priv model: str
+    priv effective_from_ms: i64
+    priv pricing_tier: str
+    priv input_per_million_nano: i64
+    priv output_per_million_nano: i64
+    priv cached_input_per_million_nano: i64
+    priv reasoning_per_million_nano: i64
+    priv image_per_unit_nano: i64
+    priv audio_in_per_million_nano: i64
+    priv audio_out_per_million_nano: i64
+    priv embedding_per_million_nano: i64
+}
+
+priv fn validate_pricing_snapshot(
+    snapshot: gw.core.PricingSnapshot,
+) -> gw.core.PricingSnapshot fails { Error } {
+    let rev = snapshot.revision().clone()
+    let tier = snapshot.tier()
+    let reconstructed = gw.core.PricingSnapshot.new(rev, tier) catch {
+        gw.core.InvalidPricingError { field } => {
+            fail Error.InvalidData {
+                field,
+                message: "invalid pricing snapshot field",
+            }
+        }
+        gw.core.NegativeAmount { amount } => {
+            fail Error.InvalidData {
+                field: "rate",
+                message: "pricing snapshot rate must be non-negative (${amount})",
+            }
+        }
+    }
+    if reconstructed.snapshot_id() != snapshot.snapshot_id() {
+        fail Error.InvalidData {
+            field: "snapshot_id",
+            message: "pricing snapshot id '${snapshot.snapshot_id()}' does not match canonical reconstruction '${reconstructed.snapshot_id()}'",
+        }
+    }
+    reconstructed
+}
+
+priv fn decode_pricing_snapshot_row(row: PricingSnapshotRow) -> gw.core.PricingSnapshot fails { Error } {
+    let tier = pricing_tier_from_str(row.pricing_tier)?
+    let rev = gw.core.PricingRevision {
+        revision_id: row.revision_id.clone(),
+        provider: row.provider.clone(),
+        model: row.model.clone(),
+        effective_from_ms: row.effective_from_ms,
+        input_per_million: gw.core.NanoUsd.from_nanos(row.input_per_million_nano),
+        output_per_million: gw.core.NanoUsd.from_nanos(row.output_per_million_nano),
+        cached_input_per_million: gw.core.NanoUsd.from_nanos(row.cached_input_per_million_nano),
+        reasoning_per_million: gw.core.NanoUsd.from_nanos(row.reasoning_per_million_nano),
+        image_per_unit: gw.core.NanoUsd.from_nanos(row.image_per_unit_nano),
+        audio_in_per_million: gw.core.NanoUsd.from_nanos(row.audio_in_per_million_nano),
+        audio_out_per_million: gw.core.NanoUsd.from_nanos(row.audio_out_per_million_nano),
+        embedding_per_million: gw.core.NanoUsd.from_nanos(row.embedding_per_million_nano),
+    }
+    let reconstructed = gw.core.PricingSnapshot.new(rev, tier) catch {
+        gw.core.InvalidPricingError { field } => {
+            fail Error.InvalidData {
+                field,
+                message: "corrupted pricing snapshot '${row.snapshot_id}': invalid $field",
+            }
+        }
+        gw.core.NegativeAmount { amount } => {
+            fail Error.InvalidData {
+                field: "rate",
+                message: "corrupted pricing snapshot '${row.snapshot_id}': negative rate (${amount})",
+            }
+        }
+    }
+    if reconstructed.snapshot_id() != row.snapshot_id {
+        fail Error.InvalidData {
+            field: "snapshot_id",
+            message: "corrupted pricing snapshot '${row.snapshot_id}': canonical id mismatch ('${reconstructed.snapshot_id()}')",
+        }
+    }
+    reconstructed
+}
+
+/// Persists an immutable content-addressed `gw.core.PricingSnapshot`.
+///
+/// Validates and reconstructs `snapshot` canonically before opening a write transaction.
+/// Returns `true` when newly inserted, or `false` when an identical row already exists
+/// (preserving the original `created_at_ms`). Fails closed with `Error.InvalidData` if the
+/// input or stored row fails canonical reconstruction/ID verification, or `Error.AlreadyExists`
+/// if a conflicting row exists with any differing canonical field.
+pub fn put_pricing_snapshot(
+    snapshot: gw.core.PricingSnapshot,
+    created_at_ms: i64,
+) -> bool needs { sql.Db } fails { Error } {
+    let canonical = validate_pricing_snapshot(snapshot)?
+    let sid = canonical.snapshot_id().to_owned()
+    let rev = canonical.revision()
+    let tier_str = pricing_tier_to_str(canonical.tier())
+
+    let tx = begin_state_write_tx("put_pricing_snapshot")?
+    defer WriteTx.finish(move tx)
+    let inserted = provide { sql.InTx(tx.id()) } {
+        let affected = sql"""
+            INSERT INTO pricing_snapshots (
+                snapshot_id, revision_id, provider, model, effective_from_ms, pricing_tier,
+                input_per_million_nano, output_per_million_nano, cached_input_per_million_nano,
+                reasoning_per_million_nano, image_per_unit_nano, audio_in_per_million_nano,
+                audio_out_per_million_nano, embedding_per_million_nano, created_at_ms
+            ) VALUES (
+                $sid, ${rev.revision_id}, ${rev.provider}, ${rev.model}, ${rev.effective_from_ms}, $tier_str,
+                ${rev.input_per_million.amount}, ${rev.output_per_million.amount}, ${rev.cached_input_per_million.amount},
+                ${rev.reasoning_per_million.amount}, ${rev.image_per_unit.amount}, ${rev.audio_in_per_million.amount},
+                ${rev.audio_out_per_million.amount}, ${rev.embedding_per_million.amount}, $created_at_ms
+            )
+            ON CONFLICT (snapshot_id) DO NOTHING
+            """.exec() catch {
+            err => fail map_sql_error(err, "put_pricing_snapshot")
+        }
+        if affected > 0i64 {
+            true
+        } else {
+            let existing_opt = sql"""
+                SELECT
+                    snapshot_id, revision_id, provider, model, effective_from_ms, pricing_tier,
+                    input_per_million_nano, output_per_million_nano, cached_input_per_million_nano,
+                    reasoning_per_million_nano, image_per_unit_nano, audio_in_per_million_nano,
+                    audio_out_per_million_nano, embedding_per_million_nano
+                FROM pricing_snapshots
+                WHERE snapshot_id = $sid
+                """.query_opt<PricingSnapshotRow>() catch {
+                err => fail map_sql_error(err, "put_pricing_snapshot conflict readback")
+            }
+            let .Some(existing_row) = existing_opt else {
+                fail Error.AlreadyExists { entity: "pricing_snapshot", id: sid.clone() }
+            }
+            let decoded = decode_pricing_snapshot_row(existing_row)?
+            if decoded != canonical {
+                fail Error.AlreadyExists { entity: "pricing_snapshot", id: sid.clone() }
+            }
+            false
+        }
+    }
+    tx.commit()?
+    inserted
+}
+
+/// Fetches a verified immutable `gw.core.PricingSnapshot` by `snapshot_id`.
+/// Fails closed with `Error.InvalidData` if the stored row fails canonical reconstruction or
+/// `snapshot_id` verification.
+pub fn get_pricing_snapshot(
+    snapshot_id: str,
+) -> Option<gw.core.PricingSnapshot> needs { sql.Db } fails { Error } {
+    let maybe = sql"""
+        SELECT
+            snapshot_id, revision_id, provider, model, effective_from_ms, pricing_tier,
+            input_per_million_nano, output_per_million_nano, cached_input_per_million_nano,
+            reasoning_per_million_nano, image_per_unit_nano, audio_in_per_million_nano,
+            audio_out_per_million_nano, embedding_per_million_nano
+        FROM pricing_snapshots
+        WHERE snapshot_id = $snapshot_id
+        """.query_opt<PricingSnapshotRow>() catch {
+        err => fail map_sql_error(err, "get_pricing_snapshot")
+    }
+    match maybe {
+        .Some(row) => {
+            let decoded = decode_pricing_snapshot_row(row)?
+            if decoded.snapshot_id() != snapshot_id {
+                fail Error.InvalidData {
+                    field: "snapshot_id",
+                    message: "pricing snapshot lookup '$snapshot_id' returned mismatched id '${decoded.snapshot_id()}'",
+                }
+            }
+            .Some(decoded)
+        }
+        .None => .None
+    }
+}
+
+/// Lists verified immutable `gw.core.PricingSnapshot` records optionally filtered by `provider`,
+/// `model`, and/or `tier` in deterministic `(provider ASC, model ASC, pricing_tier ASC,
+/// effective_from_ms DESC, snapshot_id ASC)` order. Fails closed with `Error.InvalidData` if any
+/// returned row fails canonical reconstruction or `snapshot_id` verification.
+pub fn list_pricing_snapshots(
+    provider: Option<str> = .None,
+    model: Option<str> = .None,
+    tier: Option<gw.core.PricingTier> = .None,
+) -> Vec<gw.core.PricingSnapshot> needs { sql.Db } fails { Error } {
+    let tier_opt: Option<str> = match tier {
+        .Some(t) => .Some(pricing_tier_to_str(t))
+        .None => .None
+    }
+    let filter = sql.where_all([
+        sql.opt(provider, |p| sql.eq(sql.ident("provider"), p)),
+        sql.opt(model, |m| sql.eq(sql.ident("model"), m)),
+        sql.opt(tier_opt, |t| sql.eq(sql.ident("pricing_tier"), t)),
+    ])
+    let rows = sql"""
+        SELECT
+            snapshot_id, revision_id, provider, model, effective_from_ms, pricing_tier,
+            input_per_million_nano, output_per_million_nano, cached_input_per_million_nano,
+            reasoning_per_million_nano, image_per_unit_nano, audio_in_per_million_nano,
+            audio_out_per_million_nano, embedding_per_million_nano
+        FROM pricing_snapshots
+        $filter
+        ORDER BY provider ASC, model ASC, pricing_tier ASC, effective_from_ms DESC, snapshot_id ASC
+        """.query_as<PricingSnapshotRow>() catch {
+        err => fail map_sql_error(err, "list_pricing_snapshots")
+    }
+    let out: Vec<gw.core.PricingSnapshot> = Vec.with_capacity<gw.core.PricingSnapshot>(rows.len())
+    for row in rows {
+        out.push(decode_pricing_snapshot_row(row)?)
     }
     out
 }
