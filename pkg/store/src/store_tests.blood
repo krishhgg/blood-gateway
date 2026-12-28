@@ -3539,6 +3539,955 @@ priv fn run_shared_telemetry_writer_and_retention_suite(tag: str) needs { sql.Db
 
 // --- SQLite-specific & Two-File durability tests ---
 
+test "sqlite file isolation rejects aliases before either guard migrates" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("gw-store-alias")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.r#test.TempDir.path(tmp)
+        let cfg = SqliteStoreConfig {
+            state_path: "$root/shared.db",
+            telemetry_path: "$root/./shared.db",
+        }
+        cfg.validate()?
+        provide { TrackSqliteFile(cfg.state_path), SqliteFileFs, sql.sqlite.Open(cfg.state_path, cfg.state_open_options()) } {
+            let state = try { provide { StateSqliteGuard(cfg.clone(), SqliteOpenPolicy {}) } {} }
+            assert state is .Err(Error.InvalidConfig { .. })
+        }
+        provide { TrackSqliteFile(cfg.telemetry_path), SqliteFileFs, sql.sqlite.Open(cfg.telemetry_path, cfg.telemetry_open_options()) } {
+            let telemetry = try { provide { TelemetrySqliteGuard(cfg.clone(), SqliteOpenPolicy {}) } {} }
+            assert telemetry is .Err(Error.InvalidConfig { .. })
+            assert sql"SELECT COUNT(*) FROM sqlite_master".scalar<i64>()? == 0i64
+        }
+    }
+}
+
+test "sqlite file isolation resolves missing paths, symlinks and hard links" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("gw-store-paths")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.sys.Fs.resolve(std.r#test.TempDir.path(tmp))?
+        let state = "$root/state.db"
+        let relative = std.path.relative(std.sys.Fs.resolve(".")?, state)
+        std.sys.Fs.symlink(root, "$root/parent")?
+        std.sys.Fs.symlink("state.db", "$root/link.db")?
+        for alias in [relative, "$root/parent/state.db", "$root/link.db"] {
+            let cfg = SqliteStoreConfig { state_path: state.clone(), telemetry_path: alias.clone() }
+            assert (try cfg.validate_files()) is .Err(Error.InvalidConfig { .. })
+        }
+        assert !std.sys.Fs.exists(state)?
+        let cfg = SqliteStoreConfig { state_path: state.clone(), telemetry_path: "$root/other.db" }
+        cfg.validate_files()?
+        assert !std.sys.Fs.exists(cfg.telemetry_path)?
+        provide { TrackSqliteFile(state), SqliteFileFs, sql.sqlite.Open(state, cfg.state_open_options()) } {
+            let link = SqliteStoreConfig { state_path: state.clone(), telemetry_path: "$root/link.db" }
+            assert (try open_state_sqlite(link)) is .Err(Error.InvalidConfig { .. })
+            std.sys.Fs.link_os(std.path.OsPath.from_str(state), std.path.OsPath.from_str(cfg.telemetry_path))?
+            assert (try open_state_sqlite(cfg)) is .Err(Error.InvalidConfig { .. })
+            assert sql"SELECT COUNT(*) FROM sqlite_master".scalar<i64>()? == 0i64
+        }
+        std.sys.Fs.symlink("cycle", "$root/cycle")?
+        let cycle = SqliteStoreConfig { state_path: state.clone(), telemetry_path: "$root/cycle" }
+        assert (try cycle.validate_files()) is .Err(Error.InvalidConfig { .. })
+    }
+}
+
+test "sqlite file isolation rechecks the open handle and changed parent on reopen" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("gw-store-reopen")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.r#test.TempDir.path(tmp)
+        std.sys.Fs.make_dir_all("$root/logs")?
+        std.sys.Fs.symlink("logs", "$root/current")?
+        let cfg = SqliteStoreConfig {
+            state_path: "$root/data.db",
+            telemetry_path: "$root/current/data.db",
+        }
+        provide { TrackSqliteFile(cfg.state_path), SqliteFileFs, sql.sqlite.Open(cfg.state_path, cfg.state_open_options()) } {
+            let report = open_state_sqlite(cfg)?
+            assert report.synchronous == SQLITE_SYNC_FULL
+            assert std.text.eq_ignore_ascii_case(report.journal_mode, "wal")
+            assert (try open_telemetry_sqlite(cfg)) is .Err(Error.InvalidConfig { .. })
+            assert sql.sqlite.Sqlite.pragma_i64("synchronous")? == SQLITE_SYNC_FULL
+        }
+        provide { TrackSqliteFile(cfg.telemetry_path), SqliteFileFs, sql.sqlite.Open(cfg.telemetry_path, cfg.telemetry_open_options()) } {
+            let report = open_telemetry_sqlite(cfg)?
+            assert report.synchronous == SQLITE_SYNC_NORMAL
+            assert std.text.eq_ignore_ascii_case(report.journal_mode, "wal")
+            assert sql"SELECT COUNT(*) FROM sqlite_master WHERE name IN ('pricing_revisions', 'budget_accounts')".scalar<i64>()? == 0i64
+        }
+        std.sys.Fs.remove("$root/current")?
+        std.sys.Fs.symlink(".", "$root/current")?
+        provide { TrackSqliteFile(cfg.telemetry_path), SqliteFileFs, sql.sqlite.Open(cfg.telemetry_path, cfg.telemetry_open_options()) } {
+            assert (try open_telemetry_sqlite(cfg)) is .Err(Error.InvalidConfig { .. })
+            assert sql"SELECT COUNT(*) FROM sqlite_master WHERE name = 'traces'".scalar<i64>()? == 0i64
+        }
+        provide { TrackSqliteFile(cfg.state_path), SqliteFileFs, sql.sqlite.Open(cfg.state_path, cfg.state_open_options()) } {
+            assert (try open_state_sqlite(cfg, SqliteOpenPolicy { run_migrations: false })) is .Err(Error.InvalidConfig { .. })
+            assert sql"SELECT COUNT(*) FROM sqlite_master WHERE name IN ('pricing_revisions', 'budget_accounts')".scalar<i64>()? == 2i64
+        }
+    }
+}
+
+test "sqlite file isolation rejects stale handles after parent retargeting during startup" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("gw-store-stale")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.r#test.TempDir.path(tmp)
+        std.sys.Fs.make_dir_all("$root/logs")?
+        let good = SqliteStoreConfig {
+            state_path: "$root/data.db",
+            telemetry_path: "$root/logs/data.db",
+            telemetry_readers: 2u64,
+        }
+        provide { TrackSqliteFile(good.state_path), SqliteFileFs, sql.sqlite.Open(good.state_path, good.state_open_options()) } {
+            provide { StateSqliteGuard(good.clone(), SqliteOpenPolicy {}) } {
+                upsert_org(OrgRecord {
+                    org_id: must_org("org-stale-seed")?,
+                    name: "Seed State Org",
+                    created_at_ms: 1_000i64,
+                    updated_at_ms: 1_000i64,
+                })?
+            }
+        }
+        provide { TrackSqliteFile(good.telemetry_path), SqliteFileFs, sql.sqlite.Open(good.telemetry_path, good.telemetry_open_options()) } {
+            provide { TelemetrySqliteGuard(good.clone(), SqliteOpenPolicy {}) } {
+                let seed_trace = make_sample_trace(
+                    "tr-stale-seed",
+                    "req-stale-seed",
+                    "org-stale-seed",
+                    "sess-stale-seed",
+                    "gpt-4o-mini",
+                    200u16,
+                    1_000i64,
+                    "seed",
+                )?
+                insert_trace(seed_trace)?
+            }
+        }
+
+        let current = "$root/current"
+        let no_migrations = SqliteOpenPolicy { run_migrations: false }
+        let with_migrations = SqliteOpenPolicy { run_migrations: true }
+
+        // Direction 1: live peer WAL open on state DB while a telemetry pool opens state via `current -> .`,
+        // then `current` is retargeted to `logs` before TelemetrySqliteGuard / open_telemetry_sqlite.
+        provide { TrackSqliteFile(good.state_path), SqliteFileFs, sql.sqlite.Open(good.state_path, good.state_open_options()) } {
+            provide { StateSqliteGuard(good.clone(), SqliteOpenPolicy {}) } {
+                upsert_org(OrgRecord {
+                    org_id: must_org("org-stale-live-wal")?,
+                    name: "Live Peer WAL Org",
+                    created_at_ms: 2_000i64,
+                    updated_at_ms: 2_000i64,
+                })?
+                assert sql.sqlite.Sqlite.pragma_i64("synchronous")? == SQLITE_SYNC_FULL
+
+                std.sys.Fs.symlink(".", current)?
+                let tel = SqliteStoreConfig {
+                    state_path: good.state_path.clone(),
+                    telemetry_path: "$current/data.db",
+                    telemetry_readers: 2u64,
+                }
+                provide { TrackSqliteFile(tel.telemetry_path), SqliteFileFs, sql.sqlite.Open(tel.telemetry_path, tel.telemetry_open_options()) } {
+                    // Set FULL on the stale handle before retargeting so we prove TelemetrySqliteGuard /
+                    // open_telemetry_sqlite never modify PRAGMAs on rejected handles.
+                    sql.sqlite.Sqlite.pragma_exec("synchronous = FULL")?
+                    assert sql.sqlite.Sqlite.pragma_i64("synchronous")? == SQLITE_SYNC_FULL
+
+                    std.sys.Fs.remove(current)?
+                    std.sys.Fs.symlink("logs", current)?
+                    tel.validate_files()?
+
+                    assert (try { provide { TelemetrySqliteGuard(tel.clone(), no_migrations) } {} }) is .Err(Error.InvalidConfig { .. })
+                    assert (try { provide { TelemetrySqliteGuard(tel.clone(), with_migrations) } {} }) is .Err(Error.InvalidConfig { .. })
+                    assert (try open_telemetry_sqlite(tel, no_migrations)) is .Err(Error.InvalidConfig { .. })
+                    assert (try open_telemetry_sqlite(tel, with_migrations)) is .Err(Error.InvalidConfig { .. })
+
+                    assert sql.sqlite.Sqlite.pragma_i64("synchronous")? == SQLITE_SYNC_FULL
+                    assert sql"SELECT COUNT(*) FROM sqlite_master WHERE name = 'traces'".scalar<i64>()? == 0i64
+                }
+
+                // Live peer state handle still holds FULL + WAL with zero telemetry contamination.
+                assert sql.sqlite.Sqlite.pragma_i64("synchronous")? == SQLITE_SYNC_FULL
+                assert std.text.eq_ignore_ascii_case(sql.sqlite.Sqlite.pragma_str("journal_mode")?, "wal")
+                assert sql"SELECT COUNT(*) FROM sqlite_master WHERE name = 'traces'".scalar<i64>()? == 0i64
+                assert get_org(must_org("org-stale-live-wal")?)? is .Some(_)
+            }
+        }
+
+        // Direction 2: live peer WAL open on telemetry DB while a state pool opens telemetry via `current -> logs`,
+        // then `current` is retargeted to `.` before StateSqliteGuard / open_state_sqlite.
+        provide { TrackSqliteFile(good.telemetry_path), SqliteFileFs, sql.sqlite.Open(good.telemetry_path, good.telemetry_open_options()) } {
+            provide { TelemetrySqliteGuard(good.clone(), SqliteOpenPolicy {}) } {
+                let live_trace = make_sample_trace(
+                    "tr-stale-live-wal",
+                    "req-stale-live-wal",
+                    "org-stale-seed",
+                    "sess-stale-live",
+                    "gpt-4o-mini",
+                    200u16,
+                    2_000i64,
+                    "live-wal",
+                )?
+                insert_trace(live_trace)?
+                assert sql.sqlite.Sqlite.pragma_i64("synchronous")? == SQLITE_SYNC_NORMAL
+
+                let state = SqliteStoreConfig {
+                    state_path: "$current/data.db",
+                    telemetry_path: good.telemetry_path.clone(),
+                    telemetry_readers: 2u64,
+                }
+                provide { TrackSqliteFile(state.state_path), SqliteFileFs, sql.sqlite.Open(state.state_path, state.state_open_options()) } {
+                    assert sql.sqlite.Sqlite.pragma_i64("synchronous")? == SQLITE_SYNC_NORMAL
+
+                    std.sys.Fs.remove(current)?
+                    std.sys.Fs.symlink(".", current)?
+                    state.validate_files()?
+
+                    assert (try { provide { StateSqliteGuard(state.clone(), no_migrations) } {} }) is .Err(Error.InvalidConfig { .. })
+                    assert (try { provide { StateSqliteGuard(state.clone(), with_migrations) } {} }) is .Err(Error.InvalidConfig { .. })
+                    assert (try open_state_sqlite(state, no_migrations)) is .Err(Error.InvalidConfig { .. })
+                    assert (try open_state_sqlite(state, with_migrations)) is .Err(Error.InvalidConfig { .. })
+
+                    assert sql.sqlite.Sqlite.pragma_i64("synchronous")? == SQLITE_SYNC_NORMAL
+                    assert sql"SELECT COUNT(*) FROM sqlite_master WHERE name IN ('pricing_revisions', 'budget_accounts')".scalar<i64>()? == 0i64
+                }
+
+                // Live peer telemetry handle still holds NORMAL + WAL with zero state contamination.
+                assert sql.sqlite.Sqlite.pragma_i64("synchronous")? == SQLITE_SYNC_NORMAL
+                assert std.text.eq_ignore_ascii_case(sql.sqlite.Sqlite.pragma_str("journal_mode")?, "wal")
+                assert sql"SELECT COUNT(*) FROM sqlite_master WHERE name IN ('pricing_revisions', 'budget_accounts')".scalar<i64>()? == 0i64
+                assert get_trace(must_trace("tr-stale-live-wal")?)? is .Some(_)
+            }
+        }
+
+        // Valid reopen afterward confirms both roles retain their durability settings, schemas, and data.
+        provide { TrackSqliteFile(good.state_path), SqliteFileFs, sql.sqlite.Open(good.state_path, good.state_open_options()) } {
+            provide { StateSqliteGuard(good.clone(), SqliteOpenPolicy {}) } {
+                let report = SqliteDurability.report()
+                assert report.synchronous == SQLITE_SYNC_FULL
+                assert std.text.eq_ignore_ascii_case(report.journal_mode, "wal")
+                assert sql"SELECT COUNT(*) FROM sqlite_master WHERE name = 'traces'".scalar<i64>()? == 0i64
+                assert sql"SELECT COUNT(*) FROM sqlite_master WHERE name = 'budget_accounts'".scalar<i64>()? == 1i64
+                assert get_org(must_org("org-stale-live-wal")?)? is .Some(_)
+            }
+        }
+        provide { TrackSqliteFile(good.telemetry_path), SqliteFileFs, sql.sqlite.Open(good.telemetry_path, good.telemetry_open_options()) } {
+            provide { TelemetrySqliteGuard(good.clone(), SqliteOpenPolicy {}) } {
+                let report = SqliteDurability.report()
+                assert report.synchronous == SQLITE_SYNC_NORMAL
+                assert std.text.eq_ignore_ascii_case(report.journal_mode, "wal")
+                assert sql"SELECT COUNT(*) FROM sqlite_master WHERE name = 'budget_accounts'".scalar<i64>()? == 0i64
+                assert sql"SELECT COUNT(*) FROM sqlite_master WHERE name = 'traces'".scalar<i64>()? == 1i64
+                assert get_trace(must_trace("tr-stale-live-wal")?)? is .Some(_)
+            }
+        }
+    }
+}
+
+test "sqlite file isolation rejects same-inode path retargeting, distinct replacement, and missing target" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("gw-store-retarget")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.r#test.TempDir.path(tmp)
+        std.sys.Fs.make_dir_all("$root/dir_a")?
+        std.sys.Fs.make_dir_all("$root/dir_b")?
+        std.sys.Fs.make_dir_all("$root/empty_dir")?
+        let no_migrations = SqliteOpenPolicy { run_migrations: false }
+        let with_migrations = SqliteOpenPolicy { run_migrations: true }
+
+        // 1. Same-inode retargeting to a different resolved path (hard link in another directory
+        //    so file_id matches while the resolved WAL/SHM sidecar directory changed).
+        let seed_cfg = SqliteStoreConfig {
+            state_path: "$root/dir_a/state.db",
+            telemetry_path: "$root/dir_a/telemetry.db",
+            telemetry_readers: 2u64,
+        }
+        provide { TrackSqliteFile(seed_cfg.state_path), SqliteFileFs, sql.sqlite.Open(seed_cfg.state_path, seed_cfg.state_open_options()) } {
+            let _ = open_state_sqlite(seed_cfg)?
+        }
+        provide { TrackSqliteFile(seed_cfg.telemetry_path), SqliteFileFs, sql.sqlite.Open(seed_cfg.telemetry_path, seed_cfg.telemetry_open_options()) } {
+            let _ = open_telemetry_sqlite(seed_cfg)?
+        }
+        std.sys.Fs.link_os(std.path.OsPath.from_str("$root/dir_a/state.db"), std.path.OsPath.from_str("$root/dir_b/state.db"))?
+        std.sys.Fs.link_os(std.path.OsPath.from_str("$root/dir_a/telemetry.db"), std.path.OsPath.from_str("$root/dir_b/telemetry.db"))?
+        assert std.sys.Fs.stat("$root/dir_a/state.db")?.file_id() == std.sys.Fs.stat("$root/dir_b/state.db")?.file_id()
+        assert std.sys.Fs.stat("$root/dir_a/telemetry.db")?.file_id() == std.sys.Fs.stat("$root/dir_b/telemetry.db")?.file_id()
+
+        let active = "$root/active"
+        std.sys.Fs.symlink("dir_a", active)?
+        let same_inode_state_cfg = SqliteStoreConfig {
+            state_path: "$active/state.db",
+            telemetry_path: "$root/other_telemetry.db",
+            telemetry_readers: 2u64,
+        }
+        provide { TrackSqliteFile(same_inode_state_cfg.state_path), SqliteFileFs, sql.sqlite.Open(same_inode_state_cfg.state_path, same_inode_state_cfg.state_open_options()) } {
+            std.sys.Fs.remove(active)?
+            std.sys.Fs.symlink("dir_b", active)?
+            same_inode_state_cfg.validate_files()?
+            assert (try { provide { StateSqliteGuard(same_inode_state_cfg.clone(), no_migrations) } {} }) is .Err(Error.InvalidConfig { .. })
+            assert (try { provide { StateSqliteGuard(same_inode_state_cfg.clone(), with_migrations) } {} }) is .Err(Error.InvalidConfig { .. })
+            assert (try open_state_sqlite(same_inode_state_cfg, no_migrations)) is .Err(Error.InvalidConfig { .. })
+            assert (try open_state_sqlite(same_inode_state_cfg, with_migrations)) is .Err(Error.InvalidConfig { .. })
+        }
+
+        std.sys.Fs.remove(active)?
+        std.sys.Fs.symlink("dir_a", active)?
+        let same_inode_tel_cfg = SqliteStoreConfig {
+            state_path: "$root/other_state.db",
+            telemetry_path: "$active/telemetry.db",
+            telemetry_readers: 2u64,
+        }
+        provide { TrackSqliteFile(same_inode_tel_cfg.telemetry_path), SqliteFileFs, sql.sqlite.Open(same_inode_tel_cfg.telemetry_path, same_inode_tel_cfg.telemetry_open_options()) } {
+            std.sys.Fs.remove(active)?
+            std.sys.Fs.symlink("dir_b", active)?
+            same_inode_tel_cfg.validate_files()?
+            assert (try { provide { TelemetrySqliteGuard(same_inode_tel_cfg.clone(), no_migrations) } {} }) is .Err(Error.InvalidConfig { .. })
+            assert (try { provide { TelemetrySqliteGuard(same_inode_tel_cfg.clone(), with_migrations) } {} }) is .Err(Error.InvalidConfig { .. })
+            assert (try open_telemetry_sqlite(same_inode_tel_cfg, no_migrations)) is .Err(Error.InvalidConfig { .. })
+            assert (try open_telemetry_sqlite(same_inode_tel_cfg, with_migrations)) is .Err(Error.InvalidConfig { .. })
+        }
+
+        // 2. Distinct-file replacement at the exact same resolved canonical path (same path, new FileId).
+        let rep_cfg = SqliteStoreConfig {
+            state_path: "$root/rep_state.db",
+            telemetry_path: "$root/rep_tel.db",
+            telemetry_readers: 2u64,
+        }
+        let fresh_state_cfg = SqliteStoreConfig {
+            state_path: "$root/fresh_state.db",
+            telemetry_path: "$root/fresh_tel.db",
+            telemetry_readers: 2u64,
+        }
+        provide { TrackSqliteFile(rep_cfg.state_path), SqliteFileFs, sql.sqlite.Open(rep_cfg.state_path, rep_cfg.state_open_options()) } {
+            let _ = open_state_sqlite(rep_cfg)?
+        }
+        provide { TrackSqliteFile(rep_cfg.telemetry_path), SqliteFileFs, sql.sqlite.Open(rep_cfg.telemetry_path, rep_cfg.telemetry_open_options()) } {
+            let _ = open_telemetry_sqlite(rep_cfg)?
+        }
+        provide { TrackSqliteFile(fresh_state_cfg.state_path), SqliteFileFs, sql.sqlite.Open(fresh_state_cfg.state_path, fresh_state_cfg.state_open_options()) } {
+            let _ = open_state_sqlite(fresh_state_cfg)?
+        }
+        provide { TrackSqliteFile(fresh_state_cfg.telemetry_path), SqliteFileFs, sql.sqlite.Open(fresh_state_cfg.telemetry_path, fresh_state_cfg.telemetry_open_options()) } {
+            let _ = open_telemetry_sqlite(fresh_state_cfg)?
+        }
+        provide { TrackSqliteFile(rep_cfg.state_path), SqliteFileFs, sql.sqlite.Open(rep_cfg.state_path, rep_cfg.state_open_options()) } {
+            std.sys.Fs.rename(fresh_state_cfg.state_path, rep_cfg.state_path)?
+            rep_cfg.validate_files()?
+            assert (try { provide { StateSqliteGuard(rep_cfg.clone(), no_migrations) } {} }) is .Err(Error.InvalidConfig { .. })
+            assert (try { provide { StateSqliteGuard(rep_cfg.clone(), with_migrations) } {} }) is .Err(Error.InvalidConfig { .. })
+            assert (try open_state_sqlite(rep_cfg, no_migrations)) is .Err(Error.InvalidConfig { .. })
+            assert (try open_state_sqlite(rep_cfg, with_migrations)) is .Err(Error.InvalidConfig { .. })
+        }
+        provide { TrackSqliteFile(rep_cfg.telemetry_path), SqliteFileFs, sql.sqlite.Open(rep_cfg.telemetry_path, rep_cfg.telemetry_open_options()) } {
+            std.sys.Fs.rename(fresh_state_cfg.telemetry_path, rep_cfg.telemetry_path)?
+            rep_cfg.validate_files()?
+            assert (try { provide { TelemetrySqliteGuard(rep_cfg.clone(), no_migrations) } {} }) is .Err(Error.InvalidConfig { .. })
+            assert (try { provide { TelemetrySqliteGuard(rep_cfg.clone(), with_migrations) } {} }) is .Err(Error.InvalidConfig { .. })
+            assert (try open_telemetry_sqlite(rep_cfg, no_migrations)) is .Err(Error.InvalidConfig { .. })
+            assert (try open_telemetry_sqlite(rep_cfg, with_migrations)) is .Err(Error.InvalidConfig { .. })
+        }
+
+        // 3. Missing replacement target (both empty directory target and broken symlink target).
+        std.sys.Fs.remove(active)?
+        std.sys.Fs.symlink("dir_a", active)?
+        let miss_state_cfg = SqliteStoreConfig {
+            state_path: "$active/state.db",
+            telemetry_path: "$root/peer_tel.db",
+            telemetry_readers: 2u64,
+        }
+        provide { TrackSqliteFile(miss_state_cfg.state_path), SqliteFileFs, sql.sqlite.Open(miss_state_cfg.state_path, miss_state_cfg.state_open_options()) } {
+            std.sys.Fs.remove(active)?
+            std.sys.Fs.symlink("empty_dir", active)?
+            miss_state_cfg.validate_files()?
+            assert (try { provide { StateSqliteGuard(miss_state_cfg.clone(), no_migrations) } {} }) is .Err(Error.InvalidConfig { .. })
+            assert (try { provide { StateSqliteGuard(miss_state_cfg.clone(), with_migrations) } {} }) is .Err(Error.InvalidConfig { .. })
+            assert (try open_state_sqlite(miss_state_cfg, no_migrations)) is .Err(Error.InvalidConfig { .. })
+            assert (try open_state_sqlite(miss_state_cfg, with_migrations)) is .Err(Error.InvalidConfig { .. })
+
+            std.sys.Fs.remove(active)?
+            std.sys.Fs.symlink("does_not_exist", active)?
+            assert (try { provide { StateSqliteGuard(miss_state_cfg.clone(), no_migrations) } {} }) is .Err(Error.InvalidConfig { .. })
+            assert (try open_state_sqlite(miss_state_cfg, no_migrations)) is .Err(Error.InvalidConfig { .. })
+        }
+
+        std.sys.Fs.remove(active)?
+        std.sys.Fs.symlink("dir_a", active)?
+        let miss_tel_cfg = SqliteStoreConfig {
+            state_path: "$root/peer_state.db",
+            telemetry_path: "$active/telemetry.db",
+            telemetry_readers: 2u64,
+        }
+        provide { TrackSqliteFile(miss_tel_cfg.telemetry_path), SqliteFileFs, sql.sqlite.Open(miss_tel_cfg.telemetry_path, miss_tel_cfg.telemetry_open_options()) } {
+            std.sys.Fs.remove(active)?
+            std.sys.Fs.symlink("empty_dir", active)?
+            miss_tel_cfg.validate_files()?
+            assert (try { provide { TelemetrySqliteGuard(miss_tel_cfg.clone(), no_migrations) } {} }) is .Err(Error.InvalidConfig { .. })
+            assert (try { provide { TelemetrySqliteGuard(miss_tel_cfg.clone(), with_migrations) } {} }) is .Err(Error.InvalidConfig { .. })
+            assert (try open_telemetry_sqlite(miss_tel_cfg, no_migrations)) is .Err(Error.InvalidConfig { .. })
+            assert (try open_telemetry_sqlite(miss_tel_cfg, with_migrations)) is .Err(Error.InvalidConfig { .. })
+        }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum SqliteFaultKind {
+    None
+    SwapSymlinkAndRestore { trigger_open_n: u64 }
+    HideFileId { trigger_open_n: u64 }
+    FailReadWriteBeforeFd { trigger_open_n: u64 }
+}
+
+priv struct SqliteFaultControl {
+    priv target_path: str
+    priv link_path: str = ""
+    priv orig_target: str = ""
+    priv swap_target: str = ""
+    priv swapped_file_id: Option<std.sys.FileId> = .None
+    priv kind: SqliteFaultKind = .None
+    priv seen_opens: u64 = 0u64
+    priv faults_fired: u64 = 0u64
+    priv rejected_fd_opens: u64 = 0u64
+    priv rejected_fd_closes: u64 = 0u64
+    priv rejected_fd_io_uses: u64 = 0u64
+    priv hide_next_stat_fd: bool = false
+    priv hidden_fd_raw: Option<i32> = .None
+    priv rw_failures_injected: u64 = 0u64
+    priv read_opens_succeeded: u64 = 0u64
+    priv restored_link: bool = false
+}
+
+priv fn open_read_fails(path: str) -> bool needs { std.sys.Fs } {
+    match move (try std.sys.Fs.open(path, .Read)) {
+        .Ok(fd) => {
+            std.sys.close_quiet(move fd)
+            false
+        }
+        .Err(_) => true
+    }
+}
+
+priv fn stat_fd_file_id_opt(fd: std.os.Fd) -> Option<std.sys.FileId> needs { std.sys.Fs } {
+    match (try std.sys.Fs.stat_fd(fd)) {
+        .Ok(st) => st.file_id()
+        .Err(_) => .None
+    }
+}
+
+/// Test filesystem wrapper placed below `SqliteFileFs` to simulate reader-open races, missing
+/// `FileId` responses, and ordinary `.ReadWrite` -> `.Read` fallbacks while counting exact FD
+/// opens, closes, and I/O uses on rejected descriptors.
+priv layer FaultInjectSqliteFs(move ctrl: std.sync.Shared<std.sync.Mutex<SqliteFaultControl>>): std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        let action = ctrl.with_mutex { mut st =>
+            if path != st.target_path {
+                (0u8, "", "")
+            } else {
+                st.seen_opens += 1u64
+                let n = st.seen_opens
+                match st.kind {
+                    .None => (0u8, "", "")
+                    .SwapSymlinkAndRestore { trigger_open_n } => {
+                        if n == trigger_open_n {
+                            st.faults_fired += 1u64
+                            st.rejected_fd_opens += 1u64
+                            (1u8, st.link_path.clone(), st.swap_target.clone())
+                        } else {
+                            (0u8, "", "")
+                        }
+                    }
+                    .HideFileId { trigger_open_n } => {
+                        if n == trigger_open_n {
+                            st.faults_fired += 1u64
+                            st.rejected_fd_opens += 1u64
+                            st.hide_next_stat_fd = true
+                            (2u8, "", "")
+                        } else {
+                            (0u8, "", "")
+                        }
+                    }
+                    .FailReadWriteBeforeFd { trigger_open_n } => {
+                        if n == trigger_open_n && (how is .ReadWrite) {
+                            st.faults_fired += 1u64
+                            st.rw_failures_injected += 1u64
+                            (3u8, "", "")
+                        } else {
+                            (0u8, "", "")
+                        }
+                    }
+                }
+            }
+        }
+        if action.0 == 3u8 {
+            fail std.sys.io_of(std.os.EACCES, path)
+        }
+        if action.0 == 1u8 {
+            std.sys.Fs.remove(action.1)?
+            std.sys.Fs.symlink(action.2, action.1)?
+        }
+        let fd = std.sys.Fs.open(path, how)?
+        if action.0 == 2u8 {
+            let raw = std.os.into_raw(move fd)
+            ctrl.with_mutex { mut st =>
+                st.hidden_fd_raw = .Some(raw)
+            }
+            return std.os.from_raw(raw)
+        }
+        if how is .Read {
+            ctrl.with_mutex { mut st =>
+                if path == st.target_path {
+                    st.read_opens_succeeded += 1u64
+                }
+            }
+        }
+        move fd
+    }
+
+    fn stat_fd(fd: std.os.Fd) -> std.sys.Stat fails { std.sys.IoError } {
+        let hide = ctrl.with_mutex { mut st =>
+            if st.hide_next_stat_fd {
+                st.hide_next_stat_fd = false
+                true
+            } else {
+                false
+            }
+        }
+        let st = std.sys.Fs.stat_fd(fd)?
+        if hide {
+            return std.sys.Stat {
+                kind: st.kind,
+                len: st.len,
+                modified: st.modified,
+                inode: 0u64,
+                inode_hi: 0u64,
+                mode: st.mode,
+                dev: 0u64,
+                changed: st.changed,
+                nlink: st.nlink,
+            }
+        }
+        st
+    }
+
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let fd_id = stat_fd_file_id_opt(fd)
+        ctrl.with_mutex { mut st =>
+            if st.swapped_file_id is .Some(_) && fd_id == st.swapped_file_id {
+                st.rejected_fd_io_uses += 1u64
+            }
+        }
+        std.sys.Fs.read_at(fd, at, len, mut into)?
+    }
+
+    fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } {
+        let fd_id = stat_fd_file_id_opt(fd)
+        ctrl.with_mutex { mut st =>
+            if st.swapped_file_id is .Some(_) && fd_id == st.swapped_file_id {
+                st.rejected_fd_io_uses += 1u64
+            }
+        }
+        std.sys.Fs.lock(fd, how)?
+    }
+
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        let fd_id = stat_fd_file_id_opt(fd)
+        let raw = std.os.into_raw(move fd)
+        let restore = ctrl.with_mutex { mut st =>
+            let matched_swap = st.swapped_file_id is .Some(_) && fd_id == st.swapped_file_id
+            let matched_hidden = st.hidden_fd_raw == .Some(raw)
+            if matched_swap || matched_hidden {
+                st.rejected_fd_closes += 1u64
+                if matched_hidden {
+                    st.hidden_fd_raw = .None
+                }
+            }
+            if matched_swap && !st.restored_link && !st.link_path.is_empty() && !st.orig_target.is_empty() {
+                st.restored_link = true
+                (true, st.link_path.clone(), st.orig_target.clone())
+            } else {
+                (false, "", "")
+            }
+        }
+        std.sys.Fs.close(std.os.from_raw(raw))?
+        if restore.0 {
+            let _ = (try std.sys.Fs.remove(restore.1)).ok()
+            let _ = (try std.sys.Fs.symlink(restore.2, restore.1)).ok()
+        }
+    }
+    ..
+}
+
+test "sqlite file isolation latches conflicts across swallowed reader fallbacks and closes rejected descriptors" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("gw-store-latch")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.r#test.TempDir.path(tmp)
+        std.sys.Fs.make_dir_all("$root/dir_state")?
+        std.sys.Fs.make_dir_all("$root/dir_tel")?
+        std.sys.Fs.make_dir_all("$root/dir_hardlink")?
+        let no_migrations = SqliteOpenPolicy { run_migrations: false }
+        let with_migrations = SqliteOpenPolicy { run_migrations: true }
+
+        let seed = SqliteStoreConfig {
+            state_path: "$root/dir_state/data.db",
+            telemetry_path: "$root/dir_tel/data.db",
+            telemetry_readers: 2u64,
+        }
+        provide { TrackSqliteFile(seed.state_path), SqliteFileFs, sql.sqlite.Open(seed.state_path, seed.state_open_options()) } {
+            let _ = open_state_sqlite(seed)?
+        }
+        provide { TrackSqliteFile(seed.telemetry_path), SqliteFileFs, sql.sqlite.Open(seed.telemetry_path, seed.telemetry_open_options()) } {
+            let _ = open_telemetry_sqlite(seed)?
+        }
+        std.sys.Fs.link_os(std.path.OsPath.from_str(seed.telemetry_path), std.path.OsPath.from_str("$root/dir_hardlink/data.db"))?
+        let state_id = std.sys.Fs.stat(seed.state_path)?.file_id()
+        assert state_id is .Some(_)
+
+        // Sub-case 1: Reader open #3 encounters a different FileId (state DB), SqliteFileFs rejects
+        // and closes the conflicting fd immediately before SQLite uses it, the symlink is restored
+        // to telemetry, populate_readers swallows the error and falls back to the writer so Open
+        // succeeds, YET the conflict latch forces verify_sqlite_main and TelemetrySqliteGuard to fail!
+        let cur = "$root/cur"
+        std.sys.Fs.symlink("dir_tel", cur)?
+        let tel_cfg = SqliteStoreConfig {
+            state_path: seed.state_path.clone(),
+            telemetry_path: "$cur/data.db",
+            telemetry_readers: 2u64,
+        }
+        let swap_ctrl = std.sync.Shared.new_mutex(SqliteFaultControl {
+            target_path: tel_cfg.telemetry_path.clone(),
+            link_path: cur.clone(),
+            orig_target: "dir_tel",
+            swap_target: "dir_state",
+            swapped_file_id: state_id,
+            kind: .SwapSymlinkAndRestore { trigger_open_n: 3u64 },
+        })
+        defer std.sync.Shared.release_mutex(move swap_ctrl)
+
+        let swap_shared = swap_ctrl.share()
+        provide {
+            FaultInjectSqliteFs(move swap_shared),
+            TrackSqliteFile(tel_cfg.telemetry_path),
+            SqliteFileFs,
+            sql.sqlite.Open(tel_cfg.telemetry_path, tel_cfg.telemetry_open_options()),
+        } {
+            let (fired, opens, closes, uses, restored) = swap_ctrl.with_mutex { mut st =>
+                (st.faults_fired, st.rejected_fd_opens, st.rejected_fd_closes, st.rejected_fd_io_uses, st.restored_link)
+            }
+            assert fired == 1u64
+            assert opens == 1u64
+            assert closes == 1u64
+            assert uses == 0u64
+            assert restored
+            assert SqliteFileIdentity.has_conflict()
+            assert SqliteFileIdentity.verified_file(tel_cfg.telemetry_path) is .None
+            // Even though the symlink is back on dir_tel and validate_files() passes, admission MUST fail!
+            tel_cfg.validate_files()?
+            assert (try { provide { TelemetrySqliteGuard(tel_cfg.clone(), no_migrations) } {} }) is .Err(Error.InvalidConfig { .. })
+            assert (try { provide { TelemetrySqliteGuard(tel_cfg.clone(), with_migrations) } {} }) is .Err(Error.InvalidConfig { .. })
+            assert (try open_telemetry_sqlite(tel_cfg, no_migrations)) is .Err(Error.InvalidConfig { .. })
+            assert (try open_telemetry_sqlite(tel_cfg, with_migrations)) is .Err(Error.InvalidConfig { .. })
+        }
+
+        // Sub-case 2: Missing FileId on reader open #3 latches conflict, closes rejected fd, and rejects admission.
+        let hide_ctrl = std.sync.Shared.new_mutex(SqliteFaultControl {
+            target_path: tel_cfg.telemetry_path.clone(),
+            kind: .HideFileId { trigger_open_n: 3u64 },
+        })
+        defer std.sync.Shared.release_mutex(move hide_ctrl)
+
+        let hide_shared = hide_ctrl.share()
+        provide {
+            FaultInjectSqliteFs(move hide_shared),
+            TrackSqliteFile(tel_cfg.telemetry_path),
+            SqliteFileFs,
+            sql.sqlite.Open(tel_cfg.telemetry_path, tel_cfg.telemetry_open_options()),
+        } {
+            let (fired, opens, closes) = hide_ctrl.with_mutex { mut st =>
+                (st.faults_fired, st.rejected_fd_opens, st.rejected_fd_closes)
+            }
+            assert fired == 1u64
+            assert opens == 1u64
+            assert closes == 1u64
+            assert SqliteFileIdentity.has_conflict()
+            assert SqliteFileIdentity.verified_file(tel_cfg.telemetry_path) is .None
+            assert (try { provide { TelemetrySqliteGuard(tel_cfg.clone(), no_migrations) } {} }) is .Err(Error.InvalidConfig { .. })
+            assert (try open_telemetry_sqlite(tel_cfg, no_migrations)) is .Err(Error.InvalidConfig { .. })
+        }
+
+        // Sub-case 3: Subsequent main open (simulated replacement) encountering a distinct FileId
+        // via retargeting latches conflict, preserves immutable first identity, closes fd, and blocks
+        // both admission and an active guard even after restoring the symlink to the original file.
+        let count_ctrl = std.sync.Shared.new_mutex(SqliteFaultControl {
+            target_path: tel_cfg.telemetry_path.clone(),
+            swapped_file_id: state_id,
+            kind: .None,
+        })
+        defer std.sync.Shared.release_mutex(move count_ctrl)
+
+        let count_shared = count_ctrl.share()
+        provide {
+            FaultInjectSqliteFs(move count_shared),
+            TrackSqliteFile(tel_cfg.telemetry_path),
+            SqliteFileFs,
+            sql.sqlite.Open(tel_cfg.telemetry_path, tel_cfg.telemetry_open_options()),
+        } {
+            assert !SqliteFileIdentity.has_conflict()
+            assert SqliteFileIdentity.verified_file(tel_cfg.telemetry_path) is .Some(_)
+
+            provide { TelemetrySqliteGuard(tel_cfg.clone(), no_migrations) } {
+                assert sql"SELECT 1".scalar<i64>()? == 1i64
+
+                // Retarget `cur -> dir_state` and simulate a replacement open through `SqliteFileFs`.
+                std.sys.Fs.remove(cur)?
+                std.sys.Fs.symlink("dir_state", cur)?
+                assert open_read_fails(tel_cfg.telemetry_path)
+                assert SqliteFileIdentity.has_conflict()
+                assert SqliteFileIdentity.verified_file(tel_cfg.telemetry_path) is .None
+                let (closes, uses) = count_ctrl.with_mutex { mut st =>
+                    (st.rejected_fd_closes, st.rejected_fd_io_uses)
+                }
+                assert closes == 1u64
+                assert uses == 0u64
+
+                // Restore `cur -> dir_tel`: latch remains sticky, subsequent opens still fail closed,
+                // and the active TelemetrySqliteGuard fails closed on new queries!
+                std.sys.Fs.remove(cur)?
+                std.sys.Fs.symlink("dir_tel", cur)?
+                assert open_read_fails(tel_cfg.telemetry_path)
+                assert (try sql"SELECT 1".scalar<i64>()) is .Err(sql.Error.Connection)
+            }
+            assert (try open_telemetry_sqlite(tel_cfg, no_migrations)) is .Err(Error.InvalidConfig { .. })
+        }
+
+        // Sub-case 4: Subsequent main open encountering the SAME FileId at a DIFFERENT resolved path
+        // (hard link) latches conflict and rejects admission even after restoring the symlink, and
+        // an active StateSqliteGuard also fails closed once a conflict latches mid-session.
+        provide { TrackSqliteFile(tel_cfg.telemetry_path), SqliteFileFs, sql.sqlite.Open(tel_cfg.telemetry_path, tel_cfg.telemetry_open_options()) } {
+            assert !SqliteFileIdentity.has_conflict()
+            std.sys.Fs.remove(cur)?
+            std.sys.Fs.symlink("dir_hardlink", cur)?
+            assert open_read_fails(tel_cfg.telemetry_path)
+            assert SqliteFileIdentity.has_conflict()
+            std.sys.Fs.remove(cur)?
+            std.sys.Fs.symlink("dir_tel", cur)?
+            tel_cfg.validate_files()?
+            assert (try { provide { TelemetrySqliteGuard(tel_cfg.clone(), no_migrations) } {} }) is .Err(Error.InvalidConfig { .. })
+            assert (try open_telemetry_sqlite(tel_cfg, no_migrations)) is .Err(Error.InvalidConfig { .. })
+        }
+
+        std.sys.Fs.remove(cur)?
+        std.sys.Fs.symlink("dir_state", cur)?
+        let state_cfg = SqliteStoreConfig {
+            state_path: "$cur/data.db",
+            telemetry_path: seed.telemetry_path.clone(),
+            telemetry_readers: 2u64,
+        }
+        provide {
+            TrackSqliteFile(state_cfg.state_path),
+            SqliteFileFs,
+            sql.sqlite.Open(state_cfg.state_path, state_cfg.state_open_options()),
+            StateSqliteGuard(state_cfg.clone(), no_migrations),
+        } {
+            assert sql"SELECT 1".scalar<i64>()? == 1i64
+            std.sys.Fs.remove(cur)?
+            std.sys.Fs.symlink("dir_tel", cur)?
+            assert open_read_fails(state_cfg.state_path)
+            assert SqliteFileIdentity.has_conflict()
+            assert (try upsert_org(OrgRecord {
+                org_id: must_org("org-latch-blocked")?,
+                name: "Blocked After Conflict",
+                created_at_ms: 1_000i64,
+                updated_at_ms: 1_000i64,
+            })) is .Err(Error.Sql { error: sql.Error.Connection, .. })
+        }
+    }
+}
+
+test "sqlite file isolation preserves normal open fallbacks, concurrent opens, and fails closed without tracking" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("gw-store-normal")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.r#test.TempDir.path(tmp)
+        std.sys.Fs.make_dir_all("$root/state_dir")?
+        std.sys.Fs.make_dir_all("$root/tel_dir")?
+        std.sys.Fs.symlink("state_dir", "$root/state_link")?
+        std.sys.Fs.symlink("tel_dir", "$root/tel_link")?
+
+        let cfg = SqliteStoreConfig {
+            state_path: "$root/state_link/state.db",
+            telemetry_path: "$root/tel_link/telemetry.db",
+            telemetry_readers: 4u64,
+        }
+
+        // 1. Ordinary .CreateNew -> .ReadWrite sequence on brand-new databases (no false latch).
+        provide { TrackSqliteFile(cfg.state_path), SqliteFileFs, sql.sqlite.Open(cfg.state_path, cfg.state_open_options()) } {
+            assert !SqliteFileIdentity.has_conflict()
+            assert SqliteFileIdentity.verified_file(cfg.state_path) is .Some(_)
+            provide { StateSqliteGuard(cfg.clone(), SqliteOpenPolicy {}) } {
+                assert SqliteDurability.report().synchronous == SQLITE_SYNC_FULL
+                upsert_org(OrgRecord {
+                    org_id: must_org("org-normal-create")?,
+                    name: "Created Cleanly",
+                    created_at_ms: 1_000i64,
+                    updated_at_ms: 1_000i64,
+                })?
+            }
+        }
+        provide { TrackSqliteFile(cfg.telemetry_path), SqliteFileFs, sql.sqlite.Open(cfg.telemetry_path, cfg.telemetry_open_options()) } {
+            assert !SqliteFileIdentity.has_conflict()
+            assert SqliteFileIdentity.verified_file(cfg.telemetry_path) is .Some(_)
+            provide { TelemetrySqliteGuard(cfg.clone(), SqliteOpenPolicy {}) } {
+                assert SqliteDurability.report().synchronous == SQLITE_SYNC_NORMAL
+                let tr = make_sample_trace(
+                    "tr-normal-create",
+                    "req-normal-create",
+                    "org-normal-create",
+                    "sess-normal",
+                    "gpt-4o-mini",
+                    200u16,
+                    1_000i64,
+                    "ok",
+                )?
+                insert_trace(tr)?
+            }
+        }
+
+        // 2. Ordinary reader .ReadWrite -> .Read fallback (pre-fd EACCES must NOT falsely latch!).
+        let ro_ctrl = std.sync.Shared.new_mutex(SqliteFaultControl {
+            target_path: cfg.telemetry_path.clone(),
+            kind: .FailReadWriteBeforeFd { trigger_open_n: 3u64 },
+        })
+        defer std.sync.Shared.release_mutex(move ro_ctrl)
+
+        let ro_shared = ro_ctrl.share()
+        provide {
+            FaultInjectSqliteFs(move ro_shared),
+            TrackSqliteFile(cfg.telemetry_path),
+            SqliteFileFs,
+            sql.sqlite.Open(cfg.telemetry_path, cfg.telemetry_open_options()),
+        } {
+            let (injected, read_ok) = ro_ctrl.with_mutex { mut st =>
+                (st.rw_failures_injected, st.read_opens_succeeded)
+            }
+            assert injected == 1u64
+            assert read_ok >= 2u64
+            assert !SqliteFileIdentity.has_conflict()
+            provide { TelemetrySqliteGuard(cfg.clone(), SqliteOpenPolicy { run_migrations: false }) } {
+                assert SqliteDurability.report().synchronous == SQLITE_SYNC_NORMAL
+                assert get_trace(must_trace("tr-normal-create")?)? is .Some(_)
+            }
+        }
+
+        // 3. Valid concurrent opens against the same pinned file (simultaneous state + two live
+        //    telemetry pools with multiple WAL readers and simultaneously-open main descriptors)
+        //    all match the immutable pinned identity with zero false latches.
+        provide {
+            TrackSqliteFile(cfg.state_path),
+            SqliteFileFs,
+            sql.sqlite.Open(cfg.state_path, cfg.state_open_options()),
+            StateSqliteGuard(cfg.clone(), SqliteOpenPolicy { run_migrations: false }),
+        } {
+            let state_expected = SqliteFileIdentity.verified_file(cfg.state_path)
+            assert state_expected is .Some(_)
+            assert SqliteDurability.report().synchronous == SQLITE_SYNC_FULL
+
+            provide {
+                TrackSqliteFile(cfg.telemetry_path),
+                SqliteFileFs,
+                sql.sqlite.Open(cfg.telemetry_path, cfg.telemetry_open_options()),
+                TelemetrySqliteGuard(cfg.clone(), SqliteOpenPolicy { run_migrations: false }),
+            } {
+                let tel_expected = SqliteFileIdentity.verified_file(cfg.telemetry_path)
+                assert tel_expected is .Some(_)
+                assert SqliteDurability.report().synchronous == SQLITE_SYNC_NORMAL
+
+                // Hold multiple concurrent main-file descriptors open simultaneously across .Read and .ReadWrite.
+                let fd1 = std.sys.Fs.open(cfg.telemetry_path, .Read)?
+                defer std.sys.close_quiet(move fd1)
+                let fd2 = std.sys.Fs.open(cfg.telemetry_path, .ReadWrite)?
+                defer std.sys.close_quiet(move fd2)
+                let fd3 = std.sys.Fs.open(cfg.telemetry_path, .Read)?
+                defer std.sys.close_quiet(move fd3)
+
+                // Open a second concurrent telemetry pool against the same live WAL database.
+                let peer_tel_cfg = SqliteStoreConfig {
+                    state_path: cfg.state_path.clone(),
+                    telemetry_path: cfg.telemetry_path.clone(),
+                    telemetry_readers: 2u64,
+                }
+                provide {
+                    TrackSqliteFile(peer_tel_cfg.telemetry_path),
+                    SqliteFileFs,
+                    sql.sqlite.Open(peer_tel_cfg.telemetry_path, peer_tel_cfg.telemetry_open_options()),
+                    TelemetrySqliteGuard(peer_tel_cfg.clone(), SqliteOpenPolicy { run_migrations: false }),
+                } {
+                    assert !SqliteFileIdentity.has_conflict()
+                    assert SqliteFileIdentity.verified_file(peer_tel_cfg.telemetry_path) == tel_expected
+                    assert get_trace(must_trace("tr-normal-create")?)? is .Some(_)
+                }
+
+                assert !SqliteFileIdentity.has_conflict()
+                assert SqliteFileIdentity.verified_file(cfg.telemetry_path) == tel_expected
+                assert get_trace(must_trace("tr-normal-create")?)? is .Some(_)
+            }
+
+            assert !SqliteFileIdentity.has_conflict()
+            assert SqliteFileIdentity.verified_file(cfg.state_path) == state_expected
+            assert get_org(must_org("org-normal-create")?)? is .Some(_)
+        }
+
+        // Distinct parent-directory symlink and single-block flat `provide` composition wire
+        // TrackSqliteFile -> SqliteFileFs -> sql.sqlite.Open -> TelemetrySqliteGuard / StateSqliteGuard
+        // cleanly in one scope.
+        std.sys.Fs.symlink("tel_dir", "$root/tel_link_alt")?
+        let alt_link_cfg = SqliteStoreConfig {
+            state_path: cfg.state_path.clone(),
+            telemetry_path: "$root/tel_link_alt/telemetry.db",
+            telemetry_readers: 2u64,
+        }
+        provide {
+            TrackSqliteFile(alt_link_cfg.telemetry_path),
+            SqliteFileFs,
+            sql.sqlite.Open(alt_link_cfg.telemetry_path, alt_link_cfg.telemetry_open_options()),
+            TelemetrySqliteGuard(alt_link_cfg.clone(), SqliteOpenPolicy { run_migrations: false }),
+        } {
+            assert SqliteDurability.report().synchronous == SQLITE_SYNC_NORMAL
+            assert get_trace(must_trace("tr-normal-create")?)? is .Some(_)
+        }
+        provide {
+            TrackSqliteFile(cfg.state_path),
+            SqliteFileFs,
+            sql.sqlite.Open(cfg.state_path, cfg.state_open_options()),
+            StateSqliteGuard(cfg.clone(), SqliteOpenPolicy { run_migrations: false }),
+        } {
+            assert SqliteDurability.report().synchronous == SQLITE_SYNC_FULL
+            assert get_org(must_org("org-normal-create")?)? is .Some(_)
+        }
+
+        // 4. Missing SqliteFileFs or mismatched TrackSqliteFile evidence is rejected fail-closed.
+        let no_migrations = SqliteOpenPolicy { run_migrations: false }
+        let with_migrations = SqliteOpenPolicy { run_migrations: true }
+        provide { TrackSqliteFile(cfg.state_path), sql.sqlite.Open(cfg.state_path, cfg.state_open_options()) } {
+            assert SqliteFileIdentity.verified_file(cfg.state_path) is .None
+            assert (try { provide { StateSqliteGuard(cfg.clone(), no_migrations) } {} }) is .Err(Error.InvalidConfig { .. })
+            assert (try { provide { StateSqliteGuard(cfg.clone(), with_migrations) } {} }) is .Err(Error.InvalidConfig { .. })
+            assert (try open_state_sqlite(cfg, no_migrations)) is .Err(Error.InvalidConfig { .. })
+            assert (try open_state_sqlite(cfg, with_migrations)) is .Err(Error.InvalidConfig { .. })
+        }
+        provide { TrackSqliteFile(cfg.telemetry_path), sql.sqlite.Open(cfg.telemetry_path, cfg.telemetry_open_options()) } {
+            assert SqliteFileIdentity.verified_file(cfg.telemetry_path) is .None
+            assert (try { provide { TelemetrySqliteGuard(cfg.clone(), no_migrations) } {} }) is .Err(Error.InvalidConfig { .. })
+            assert (try { provide { TelemetrySqliteGuard(cfg.clone(), with_migrations) } {} }) is .Err(Error.InvalidConfig { .. })
+            assert (try open_telemetry_sqlite(cfg, no_migrations)) is .Err(Error.InvalidConfig { .. })
+            assert (try open_telemetry_sqlite(cfg, with_migrations)) is .Err(Error.InvalidConfig { .. })
+        }
+        provide { TrackSqliteFile(cfg.telemetry_path), SqliteFileFs, sql.sqlite.Open(cfg.state_path, cfg.state_open_options()) } {
+            assert (try { provide { StateSqliteGuard(cfg.clone(), no_migrations) } {} }) is .Err(Error.InvalidConfig { .. })
+            assert (try open_state_sqlite(cfg, no_migrations)) is .Err(Error.InvalidConfig { .. })
+        }
+    }
+}
+
 test "sqlite config validation and fail-closed durability checks reject unsafe configurations" {
     let same_path = SqliteStoreConfig {
         state_path: "/tmp/same.db",
@@ -3697,7 +4646,7 @@ test "two-file bsqlite enforces synchronous=FULL on every reopen, runs full dual
         }
 
         // 1. First open of gateway-state.db: WAL + synchronous = FULL + foreign_keys = ON + migrations.
-        provide { sql.sqlite.Open(cfg.state_path, cfg.state_open_options()) } {
+        provide { TrackSqliteFile(cfg.state_path), SqliteFileFs, sql.sqlite.Open(cfg.state_path, cfg.state_open_options()) } {
             provide { StateSqliteGuard(cfg.clone(), SqliteOpenPolicy {}) } {
                 let report = SqliteDurability.report()
                 assert report.synchronous == SQLITE_SYNC_FULL
@@ -3736,8 +4685,8 @@ test "two-file bsqlite enforces synchronous=FULL on every reopen, runs full dual
         provide { sql.sqlite.Open(cfg.state_path, cfg.state_open_options()) } {
             assert sql.sqlite.Sqlite.pragma_i64("synchronous")? == SQLITE_SYNC_NORMAL
         }
-        provide { sql.sqlite.Open(cfg.state_path, cfg.state_open_options()) } {
-            let report = open_state_sqlite(cfg.state_path, SqliteOpenPolicy {})?
+        provide { TrackSqliteFile(cfg.state_path), SqliteFileFs, sql.sqlite.Open(cfg.state_path, cfg.state_open_options()) } {
+            let report = open_state_sqlite(cfg, SqliteOpenPolicy {})?
             assert report.synchronous == SQLITE_SYNC_FULL
             assert sql.sqlite.Sqlite.pragma_i64("synchronous")? == SQLITE_SYNC_FULL
             assert migrate_state()? == 0u64
@@ -3762,7 +4711,7 @@ test "two-file bsqlite enforces synchronous=FULL on every reopen, runs full dual
         }
 
         // 3. File-backed gateway-telemetry.db: WAL + synchronous = NORMAL + WAL readers >= 1 + checkpoint.
-        provide { sql.sqlite.Open(cfg.telemetry_path, cfg.telemetry_open_options()) } {
+        provide { TrackSqliteFile(cfg.telemetry_path), SqliteFileFs, sql.sqlite.Open(cfg.telemetry_path, cfg.telemetry_open_options()) } {
             provide { TelemetrySqliteGuard(cfg.clone(), SqliteOpenPolicy {}) } {
                 let report = SqliteDurability.report()
                 assert report.synchronous == SQLITE_SYNC_NORMAL

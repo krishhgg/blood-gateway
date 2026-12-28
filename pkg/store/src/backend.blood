@@ -125,7 +125,7 @@ pub struct SqliteStoreConfig {
     pub stmt_cache: sql.StmtCache = .Lru { cap: DEFAULT_STMT_CACHE_CAP }
 }
 
-/// Validates two-file SQLite configuration invariants.
+/// Pure configuration checks. File identity is checked separately on each open.
 pub fn SqliteStoreConfig.validate(config: SqliteStoreConfig) fails { Error } {
     if config.state_path.is_empty() {
         fail Error.InvalidConfig {
@@ -154,6 +154,297 @@ pub fn SqliteStoreConfig.validate(config: SqliteStoreConfig) fails { Error } {
     let _ = config.stmt_cache.cap() catch {
         err => fail map_sql_error(err, "sqlite stmt_cache")
     }
+}
+
+priv fn sqlite_file_id(path: str, field: str) -> Option<std.sys.FileId> needs { std.sys.Fs } fails { Error } {
+    let stat = std.sys.Fs.stat(path) catch {
+        err => {
+            if err.kind is .NotFound { return .None }
+            fail Error.InvalidConfig { field: field.clone(), message: "cannot inspect SQLite file" }
+        }
+    }
+    if !(stat.kind is .File) || stat.file_id() is .None {
+        fail Error.InvalidConfig { field: field.clone(), message: "expected a regular file with a stable identity" }
+    }
+    stat.file_id()
+}
+
+/// Verified canonical paths and file IDs for both configured SQLite roles.
+priv struct ResolvedSqliteFiles {
+    priv state_resolved: str
+    priv state_id: Option<std.sys.FileId>
+    priv telemetry_resolved: str
+    priv telemetry_id: Option<std.sys.FileId>
+}
+
+priv fn resolve_and_validate_sqlite_files(
+    config: SqliteStoreConfig,
+) -> ResolvedSqliteFiles needs { std.sys.Fs } fails { Error } {
+    config.validate()?
+    let state_resolved = std.sys.Fs.resolve(config.state_path) catch {
+        _ => fail Error.InvalidConfig { field: "state_path", message: "cannot resolve SQLite path" }
+    }
+    let telemetry_resolved = std.sys.Fs.resolve(config.telemetry_path) catch {
+        _ => fail Error.InvalidConfig { field: "telemetry_path", message: "cannot resolve SQLite path" }
+    }
+    let state_id = sqlite_file_id(state_resolved, "state_path")?
+    let telemetry_id = sqlite_file_id(telemetry_resolved, "telemetry_path")?
+    if state_resolved == telemetry_resolved || (state_id is .Some(_) && state_id == telemetry_id) {
+        fail Error.InvalidConfig {
+            field: "telemetry_path",
+            message: "state and telemetry must use separate SQLite files",
+        }
+    }
+    ResolvedSqliteFiles {
+        state_resolved,
+        state_id,
+        telemetry_resolved,
+        telemetry_id,
+    }
+}
+
+/// Resolves symlinks and missing final components before first use. Existing
+/// files also need a device and file ID comparison to detect hard links.
+pub fn SqliteStoreConfig.validate_files(config: SqliteStoreConfig) needs { std.sys.Fs } fails { Error } {
+    let _ = resolve_and_validate_sqlite_files(config)?
+}
+
+/// Immutable descriptor identity and canonical resolved path observed when a SQLite pool
+/// first opens its configured main database file.
+@derive(Eq)
+pub struct SqliteObservedFile {
+    pub file_id: std.sys.FileId
+    pub resolved_path: str
+}
+
+priv struct TrackedSqliteState {
+    priv first: Option<SqliteObservedFile>
+    priv conflicted: bool
+}
+
+/// Identity observed while opening a SQLite pool's main database file, before any role is assigned.
+///
+/// Required at all SQLite admission entry points (`open_state_sqlite`, `open_telemetry_sqlite`,
+/// `StateSqliteGuard`, and `TelemetrySqliteGuard`). Because Blood 0.0.23 forbids `..` forwarding
+/// on multi-service layers and scopes `sql.sqlite.Open` lexically to `provide`, compose every
+/// file-backed pool with the canonical stack:
+/// - direct open: `provide { TrackSqliteFile(path), SqliteFileFs, sql.sqlite.Open(path, opts) }`
+/// - guarded open: `provide { TrackSqliteFile(path), SqliteFileFs, sql.sqlite.Open(path, opts), StateSqliteGuard(cfg, policy) }`
+///   (or `TelemetrySqliteGuard(cfg, policy)`).
+pub shareable service SqliteFileIdentity {
+    /// Returns true when `path` matches the exact configured main database path for this pool.
+    fn tracks(path: str) -> bool
+    /// Pins the first main-file `(file_id, resolved_path)` immutably and rejects/latches any
+    /// subsequent mismatch or missing identity (`.None`).
+    fn observe(path: str, observed: Option<SqliteObservedFile>) fails { std.sys.IoError }
+    /// Returns the immutable pinned identity for `path`, or `.None` if unobserved, for another
+    /// path, or after any conflict has been latched.
+    fn verified_file(path: str) -> Option<SqliteObservedFile>
+    /// Returns true once any main-path identity mismatch or missing-identity open has latched.
+    fn has_conflict() -> bool
+}
+
+/// One immutable main-file identity and conflict latch per SQLite pool.
+///
+/// A live WAL can keep using its original descriptors even when the configured name now resolves
+/// to a different file or different WAL/SHM sidecar directory. Conflicts latch permanently so
+/// admission still fails even when `sql.sqlite.Open` swallows a reader-open `IoError` and falls
+/// back to the writer. Guarantees apply at admission time and on subsequent main opens in
+/// correctly composed pools operating in application-controlled directories, without probe
+/// transactions.
+pub layer TrackSqliteFile(main_path: str): SqliteFileIdentity {
+    let state: std.sync.Mutex<TrackedSqliteState> = std.sync.Mutex.new<TrackedSqliteState>(
+        TrackedSqliteState { first: .None, conflicted: false },
+    )
+    let conflict_flag: std.sync.Atomic<u8> = std.sync.Atomic.new<u8>(0u8)
+
+    fn tracks(path: str) -> bool {
+        path == main_path
+    }
+
+    fn observe(path: str, observed: Option<SqliteObservedFile>) fails { std.sys.IoError } {
+        if path != main_path { return }
+        let ok = state.with { mut st =>
+            match observed {
+                .None => {
+                    st.conflicted = true
+                    std.sync.Atomic.store(conflict_flag, 1u8, .Release)
+                    false
+                }
+                .Some(current) => {
+                    if st.conflicted {
+                        false
+                    } else {
+                        match st.first {
+                            .None => {
+                                st.first = .Some(current.clone())
+                                true
+                            }
+                            .Some(pinned) => {
+                                if pinned == current {
+                                    true
+                                } else {
+                                    st.conflicted = true
+                                    std.sync.Atomic.store(conflict_flag, 1u8, .Release)
+                                    false
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !ok {
+            fail std.sys.io_of(std.os.EIO, path)
+        }
+    }
+
+    fn verified_file(path: str) -> Option<SqliteObservedFile> {
+        if path != main_path { return .None }
+        state.with { mut st =>
+            if st.conflicted {
+                .None
+            } else {
+                st.first.clone()
+            }
+        }
+    }
+
+    fn has_conflict() -> bool {
+        std.sync.Atomic.load(conflict_flag, .Acquire) != 0u8
+    }
+}
+
+priv fn inspect_opened_sqlite_fd(
+    path: str,
+    fd: std.os.Fd,
+    pre_resolved: Option<str>,
+) -> Option<SqliteObservedFile> needs { std.sys.Fs } {
+    let .Some(before) = pre_resolved else {
+        return .None
+    }
+    let .Ok(fd_stat) = (try std.sys.Fs.stat_fd(fd)) else {
+        return .None
+    }
+    if !(fd_stat.kind is .File) {
+        return .None
+    }
+    let .Some(fd_id) = fd_stat.file_id() else {
+        return .None
+    }
+    let .Ok(resolved) = (try std.sys.Fs.resolve(path)) else {
+        return .None
+    }
+    if resolved != before {
+        return .None
+    }
+    let .Ok(resolved_stat) = (try std.sys.Fs.stat(resolved)) else {
+        return .None
+    }
+    if !(resolved_stat.kind is .File) || resolved_stat.file_id() != .Some(fd_id) {
+        return .None
+    }
+    .Some(SqliteObservedFile {
+        file_id: fd_id,
+        resolved_path: resolved,
+    })
+}
+
+/// Filesystem wrapper layered between `TrackSqliteFile(path)` and `sql.sqlite.Open(path, opts)`.
+///
+/// Intercepts main-file descriptor opens across `.ReadWrite`, `.Read`, and `.CreateNew` (covering
+/// writer, WAL readers, temporary `.Read` WAL probes, and poisoned-connection replacements),
+/// closes any rejected descriptor cleanly via `errdefer`, and leaves ordinary pre-fd open failures
+/// (such as `ENOENT` or reader `.ReadWrite` -> `.Read` fallback) untouched.
+pub layer SqliteFileFs: std.sys.Fs needs { std.sys.Fs, SqliteFileIdentity } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        let track = SqliteFileIdentity.tracks(path)
+        let pre_resolved: Option<str> = if track {
+            (try std.sys.Fs.resolve(path)).ok()
+        } else {
+            .None
+        }
+        let fd = std.sys.Fs.open(path, how)?
+        if !track { return move fd }
+        errdefer std.sys.close_quiet(move fd)
+        let observed = inspect_opened_sqlite_fd(path, fd, pre_resolved)
+        SqliteFileIdentity.observe(path, observed)?
+        move fd
+    }
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        let tracked: Option<str> = match (try path.to_str()).ok() {
+            .Some(s) => if SqliteFileIdentity.tracks(s) { .Some(s) } else { .None }
+            .None => .None
+        }
+        let pre_resolved: Option<str> = match tracked {
+            .Some(s) => (try std.sys.Fs.resolve(s)).ok()
+            .None => .None
+        }
+        let fd = std.sys.Fs.open_mode_os(path, how, mode)?
+        let .Some(s) = tracked else { return move fd }
+        errdefer std.sys.close_quiet(move fd)
+        let observed = inspect_opened_sqlite_fd(s, fd, pre_resolved)
+        SqliteFileIdentity.observe(s, observed)?
+        move fd
+    }
+    ..
+}
+
+/// Verifies before any PRAGMA write or migration that:
+/// 1. `SqliteFileIdentity` observed a main open for `path` with no latched conflict,
+/// 2. the pinned `FileId` and canonical `resolved_path` match the validated role file on disk, and
+/// 3. `PRAGMA database_list` reports `main` with the exact configured `path` spelling (ensuring
+///    WAL and SHM sidecar names agree).
+priv fn verify_sqlite_main(
+    path: str,
+    expected_resolved: str,
+    expected_id: Option<std.sys.FileId>,
+) needs { sql.Db, SqliteFileIdentity } fails { Error } {
+    if SqliteFileIdentity.has_conflict() {
+        fail Error.InvalidConfig {
+            field: "sqlite",
+            message: "SQLite file identity conflict observed while opening pool",
+        }
+    }
+    let .Some(opened) = SqliteFileIdentity.verified_file(path) else {
+        fail Error.InvalidConfig {
+            field: "sqlite",
+            message: "SQLite file identity was not observed for configured path during open",
+        }
+    }
+    let .Some(current_id) = expected_id else {
+        fail Error.InvalidConfig {
+            field: "sqlite",
+            message: "configured SQLite file does not exist on disk",
+        }
+    }
+    if opened.file_id != current_id || opened.resolved_path != expected_resolved {
+        fail Error.InvalidConfig {
+            field: "sqlite",
+            message: "SQLite file identity or resolved path changed after open",
+        }
+    }
+    let out = sql.Db.run(.Auto, .Query, "PRAGMA database_list", [], 0u64) catch {
+        err => fail map_sql_error(err, "sqlite database_list")
+    }
+    if SqliteFileIdentity.has_conflict() {
+        fail Error.InvalidConfig {
+            field: "sqlite",
+            message: "SQLite file identity conflict observed during main verification",
+        }
+    }
+    if out is .Rows { rows } {
+        for row in rows.items {
+            let values = row.vals
+            if values.len() >= 3u64 && values[1u64] == sql.Val.Text("main") {
+                if values[2u64] == sql.Val.Text(path.clone()) {
+                    return
+                }
+                break
+            }
+        }
+    }
+    fail Error.InvalidConfig { field: "sqlite", message: "open database does not match the configured path" }
 }
 
 /// Builds `sql.sqlite.OpenOptions` for the authoritative state database.
@@ -346,30 +637,36 @@ pub service SqliteDurability {
     fn report() -> SqliteDurabilityReport
 }
 
-/// Initializes an already-opened `gateway-state.db` SQLite layer by enforcing
-/// `PRAGMA synchronous = FULL` and `PRAGMA foreign_keys = ON`, reading back `synchronous`,
-/// `foreign_keys`, and `journal_mode` (failing with `Error.DurabilityCheckFailed` if
-/// `synchronous != 2`, `foreign_keys != 1`, or `journal_mode != "wal"`), and optionally
+/// Checks two-file isolation and observed descriptor identity on the already-opened state layer
+/// (composed via `provide { TrackSqliteFile(config.state_path), SqliteFileFs, sql.sqlite.Open(config.state_path, config.state_open_options()) }`),
+/// then enforces `PRAGMA synchronous = FULL` and `PRAGMA foreign_keys = ON`, reading back
+/// `synchronous`, `foreign_keys`, and `journal_mode` (failing with `Error.DurabilityCheckFailed`
+/// if `synchronous != 2`, `foreign_keys != 1`, or `journal_mode != "wal"`), and optionally
 /// applying pending state migrations.
 pub fn open_state_sqlite(
-    path: str,
+    config: SqliteStoreConfig,
     policy: SqliteOpenPolicy = SqliteOpenPolicy {},
-) -> SqliteDurabilityReport needs { sql.Db, sql.sqlite.Sqlite } fails { Error } {
-    let report = enforce_state_sqlite_durability(path, policy.require_wal)?
+) -> SqliteDurabilityReport needs { sql.Db, sql.sqlite.Sqlite, std.sys.Fs, SqliteFileIdentity } fails { Error } {
+    let files = resolve_and_validate_sqlite_files(config)?
+    verify_sqlite_main(config.state_path, files.state_resolved, files.state_id)?
+    let report = enforce_state_sqlite_durability(config.state_path, policy.require_wal)?
     if policy.run_migrations {
         let _ = migrate_state()?
     }
     report
 }
 
-/// Initializes an already-opened `gateway-telemetry.db` SQLite layer after validating `config`
-/// (`telemetry_readers >= 1` and distinct two-file paths), enforcing `PRAGMA synchronous = NORMAL`
-/// and `PRAGMA foreign_keys = ON`, verifying WAL mode, and optionally applying telemetry migrations.
+/// Initializes an already-opened `gateway-telemetry.db` SQLite layer (composed via
+/// `provide { TrackSqliteFile(config.telemetry_path), SqliteFileFs, sql.sqlite.Open(config.telemetry_path, config.telemetry_open_options()) }`)
+/// after validating `config` (`telemetry_readers >= 1` and distinct two-file paths), verifying the
+/// observed descriptor identity and canonical path, enforcing `PRAGMA synchronous = NORMAL` and
+/// `PRAGMA foreign_keys = ON`, verifying WAL mode, and optionally applying telemetry migrations.
 pub fn open_telemetry_sqlite(
     config: SqliteStoreConfig,
     policy: SqliteOpenPolicy = SqliteOpenPolicy {},
-) -> SqliteDurabilityReport needs { sql.Db, sql.sqlite.Sqlite } fails { Error } {
-    config.validate()?
+) -> SqliteDurabilityReport needs { sql.Db, sql.sqlite.Sqlite, std.sys.Fs, SqliteFileIdentity } fails { Error } {
+    let files = resolve_and_validate_sqlite_files(config)?
+    verify_sqlite_main(config.telemetry_path, files.telemetry_resolved, files.telemetry_id)?
     let report = enforce_telemetry_sqlite_pragmas(config.telemetry_path, policy.require_wal)?
     if policy.run_migrations {
         let _ = migrate_telemetry()?
@@ -377,12 +674,10 @@ pub fn open_telemetry_sqlite(
     report
 }
 
-priv fn init_state_sqlite_guard(
-    config: SqliteStoreConfig,
-    policy: SqliteOpenPolicy,
-) -> SqliteDurabilityReport needs { sql.Db, sql.sqlite.Sqlite } fails { Error } {
-    config.validate()?
-    open_state_sqlite(config.state_path, policy)?
+priv fn ensure_sqlite_identity_intact() needs { SqliteFileIdentity } fails { sql.Error } {
+    if SqliteFileIdentity.has_conflict() {
+        fail sql.Error.Connection
+    }
 }
 
 priv fn ensure_sqlite_writer_durability_for_guard(
@@ -418,73 +713,143 @@ priv fn batch_has_write(ops: [sql.BatchOp]) -> bool {
     false
 }
 
-/// Guard layer stacked over `sql.sqlite.Open(config.state_path, config.state_open_options())` that
-/// enforces `WAL` + `synchronous = FULL` + `foreign_keys = ON` on entry AND re-verifies/restores
-/// writer durability (`journal_mode = wal`, `synchronous = FULL`, `foreign_keys = ON`) before every
-/// transaction, auto-commit write, write batch, or script execution (defending against poisoned-writer
-/// replacement resetting `synchronous` to `NORMAL` or losing `WAL` mode).
+/// Guard layer stacked over the canonical pool stack
+/// `provide { TrackSqliteFile(config.state_path), SqliteFileFs, sql.sqlite.Open(config.state_path, config.state_open_options()) }`
+/// that verifies descriptor identity and two-file isolation on entry, enforces `WAL` +
+/// `synchronous = FULL` + `foreign_keys = ON` on entry, fails closed if a subsequent main open
+/// latches an identity conflict, AND re-verifies/restores writer durability (`journal_mode = wal`,
+/// `synchronous = FULL`, `foreign_keys = ON`) before every transaction, auto-commit write, write
+/// batch, or script execution (defending against poisoned-writer replacement resetting `synchronous`
+/// to `NORMAL` or losing `WAL` mode).
 pub layer StateSqliteGuard(
     config: SqliteStoreConfig,
     policy: SqliteOpenPolicy,
-): sql.Db, sql.sqlite.Sqlite, SqliteDurability needs { sql.Db, sql.sqlite.Sqlite } fails { Error } {
-    let verified: SqliteDurabilityReport = init_state_sqlite_guard(config, policy)?
+): sql.Db, sql.sqlite.Sqlite, SqliteDurability needs { sql.Db, sql.sqlite.Sqlite, std.sys.Fs, SqliteFileIdentity } fails { Error } {
+    let verified: SqliteDurabilityReport = open_state_sqlite(config, policy)?
 
     fn dialect() -> sql.Dialect { sql.Db.dialect() }
     fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        ensure_sqlite_identity_intact()?
         if tx is .Auto && !(kind is .Query) {
             ensure_sqlite_writer_durability_for_guard(policy.require_wal)?
         }
         sql.Db.run(tx, kind, s, params, stmt_id)?
     }
     fn run_batch(tx: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } {
+        ensure_sqlite_identity_intact()?
         if tx is .Auto && batch_has_write(ops) {
             ensure_sqlite_writer_durability_for_guard(policy.require_wal)?
         }
         sql.Db.run_batch(tx, ops)?
     }
     fn exec_script(s: str) fails { sql.Error } {
+        ensure_sqlite_identity_intact()?
         ensure_sqlite_writer_durability_for_guard(policy.require_wal)?
         sql.Db.exec_script(s)?
     }
     fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } {
+        ensure_sqlite_identity_intact()?
         ensure_sqlite_writer_durability_for_guard(policy.require_wal)?
         sql.Db.begin(mode)?
     }
-    fn commit(tx_id: u64) fails { sql.Error } { sql.Db.commit(tx_id)? }
+    fn commit(tx_id: u64) fails { sql.Error } {
+        ensure_sqlite_identity_intact()?
+        sql.Db.commit(tx_id)?
+    }
     fn rollback(tx_id: u64) fails { sql.Error } { sql.Db.rollback(tx_id)? }
-    fn run_savepoint(tx_id: u64, op: sql.SavepointOp, seq: u64) fails { sql.Error } { sql.Db.run_savepoint(tx_id, op, seq)? }
-    fn pragma_i64(name: str) -> i64 fails { sql.Error } { sql.sqlite.Sqlite.pragma_i64(name)? }
-    fn pragma_str(name: str) -> str fails { sql.Error } { sql.sqlite.Sqlite.pragma_str(name)? }
-    fn pragma_exec(pragma: str) fails { sql.Error } { sql.sqlite.Sqlite.pragma_exec(pragma)? }
-    fn last_insert_rowid() -> i64 fails { sql.Error } { sql.sqlite.Sqlite.last_insert_rowid()? }
-    fn changes() -> i64 fails { sql.Error } { sql.sqlite.Sqlite.changes()? }
-    fn wal_checkpoint_mode(mode: sql.sqlite.CheckpointMode) -> sql.sqlite.CheckpointStatus fails { sql.Error } { sql.sqlite.Sqlite.wal_checkpoint_mode(mode)? }
+    fn run_savepoint(tx_id: u64, op: sql.SavepointOp, seq: u64) fails { sql.Error } {
+        ensure_sqlite_identity_intact()?
+        sql.Db.run_savepoint(tx_id, op, seq)?
+    }
+    fn pragma_i64(name: str) -> i64 fails { sql.Error } {
+        ensure_sqlite_identity_intact()?
+        sql.sqlite.Sqlite.pragma_i64(name)?
+    }
+    fn pragma_str(name: str) -> str fails { sql.Error } {
+        ensure_sqlite_identity_intact()?
+        sql.sqlite.Sqlite.pragma_str(name)?
+    }
+    fn pragma_exec(pragma: str) fails { sql.Error } {
+        ensure_sqlite_identity_intact()?
+        sql.sqlite.Sqlite.pragma_exec(pragma)?
+    }
+    fn last_insert_rowid() -> i64 fails { sql.Error } {
+        ensure_sqlite_identity_intact()?
+        sql.sqlite.Sqlite.last_insert_rowid()?
+    }
+    fn changes() -> i64 fails { sql.Error } {
+        ensure_sqlite_identity_intact()?
+        sql.sqlite.Sqlite.changes()?
+    }
+    fn wal_checkpoint_mode(mode: sql.sqlite.CheckpointMode) -> sql.sqlite.CheckpointStatus fails { sql.Error } {
+        ensure_sqlite_identity_intact()?
+        sql.sqlite.Sqlite.wal_checkpoint_mode(mode)?
+    }
     fn report() -> SqliteDurabilityReport { verified.clone() }
 }
 
-/// Guard layer stacked over `sql.sqlite.Open(config.telemetry_path, config.telemetry_open_options())`
-/// that enforces `WAL` + `synchronous = NORMAL` + `foreign_keys = ON` + `telemetry_readers >= 1`
-/// on entry, optionally runs telemetry migrations, and exposes `SqliteDurability.report()`.
+/// Guard layer stacked over the canonical pool stack
+/// `provide { TrackSqliteFile(config.telemetry_path), SqliteFileFs, sql.sqlite.Open(config.telemetry_path, config.telemetry_open_options()) }`
+/// that verifies descriptor identity and two-file isolation on entry, enforces `WAL` +
+/// `synchronous = NORMAL` + `foreign_keys = ON` + `telemetry_readers >= 1`, fails closed if a
+/// subsequent main open latches an identity conflict, optionally runs telemetry migrations, and
+/// exposes `SqliteDurability.report()`.
 pub layer TelemetrySqliteGuard(
     config: SqliteStoreConfig,
     policy: SqliteOpenPolicy,
-): sql.Db, sql.sqlite.Sqlite, SqliteDurability needs { sql.Db, sql.sqlite.Sqlite } fails { Error } {
+): sql.Db, sql.sqlite.Sqlite, SqliteDurability needs { sql.Db, sql.sqlite.Sqlite, std.sys.Fs, SqliteFileIdentity } fails { Error } {
     let verified: SqliteDurabilityReport = open_telemetry_sqlite(config, policy)?
 
     fn dialect() -> sql.Dialect { sql.Db.dialect() }
-    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } { sql.Db.run(tx, kind, s, params, stmt_id)? }
-    fn run_batch(tx: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } { sql.Db.run_batch(tx, ops)? }
-    fn exec_script(s: str) fails { sql.Error } { sql.Db.exec_script(s)? }
-    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } { sql.Db.begin(mode)? }
-    fn commit(tx_id: u64) fails { sql.Error } { sql.Db.commit(tx_id)? }
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        ensure_sqlite_identity_intact()?
+        sql.Db.run(tx, kind, s, params, stmt_id)?
+    }
+    fn run_batch(tx: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } {
+        ensure_sqlite_identity_intact()?
+        sql.Db.run_batch(tx, ops)?
+    }
+    fn exec_script(s: str) fails { sql.Error } {
+        ensure_sqlite_identity_intact()?
+        sql.Db.exec_script(s)?
+    }
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } {
+        ensure_sqlite_identity_intact()?
+        sql.Db.begin(mode)?
+    }
+    fn commit(tx_id: u64) fails { sql.Error } {
+        ensure_sqlite_identity_intact()?
+        sql.Db.commit(tx_id)?
+    }
     fn rollback(tx_id: u64) fails { sql.Error } { sql.Db.rollback(tx_id)? }
-    fn run_savepoint(tx_id: u64, op: sql.SavepointOp, seq: u64) fails { sql.Error } { sql.Db.run_savepoint(tx_id, op, seq)? }
-    fn pragma_i64(name: str) -> i64 fails { sql.Error } { sql.sqlite.Sqlite.pragma_i64(name)? }
-    fn pragma_str(name: str) -> str fails { sql.Error } { sql.sqlite.Sqlite.pragma_str(name)? }
-    fn pragma_exec(pragma: str) fails { sql.Error } { sql.sqlite.Sqlite.pragma_exec(pragma)? }
-    fn last_insert_rowid() -> i64 fails { sql.Error } { sql.sqlite.Sqlite.last_insert_rowid()? }
-    fn changes() -> i64 fails { sql.Error } { sql.sqlite.Sqlite.changes()? }
-    fn wal_checkpoint_mode(mode: sql.sqlite.CheckpointMode) -> sql.sqlite.CheckpointStatus fails { sql.Error } { sql.sqlite.Sqlite.wal_checkpoint_mode(mode)? }
+    fn run_savepoint(tx_id: u64, op: sql.SavepointOp, seq: u64) fails { sql.Error } {
+        ensure_sqlite_identity_intact()?
+        sql.Db.run_savepoint(tx_id, op, seq)?
+    }
+    fn pragma_i64(name: str) -> i64 fails { sql.Error } {
+        ensure_sqlite_identity_intact()?
+        sql.sqlite.Sqlite.pragma_i64(name)?
+    }
+    fn pragma_str(name: str) -> str fails { sql.Error } {
+        ensure_sqlite_identity_intact()?
+        sql.sqlite.Sqlite.pragma_str(name)?
+    }
+    fn pragma_exec(pragma: str) fails { sql.Error } {
+        ensure_sqlite_identity_intact()?
+        sql.sqlite.Sqlite.pragma_exec(pragma)?
+    }
+    fn last_insert_rowid() -> i64 fails { sql.Error } {
+        ensure_sqlite_identity_intact()?
+        sql.sqlite.Sqlite.last_insert_rowid()?
+    }
+    fn changes() -> i64 fails { sql.Error } {
+        ensure_sqlite_identity_intact()?
+        sql.sqlite.Sqlite.changes()?
+    }
+    fn wal_checkpoint_mode(mode: sql.sqlite.CheckpointMode) -> sql.sqlite.CheckpointStatus fails { sql.Error } {
+        ensure_sqlite_identity_intact()?
+        sql.sqlite.Sqlite.wal_checkpoint_mode(mode)?
+    }
     fn report() -> SqliteDurabilityReport { verified.clone() }
 }
 
