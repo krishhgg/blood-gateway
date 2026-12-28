@@ -768,7 +768,20 @@ test "migration ordering yields strictly ascending numeric versions [1, 2, 3] on
     assert pg_all[1u64].version == 2i64 && pg_all[1u64].name == "gw_telemetry_v2_postgres"
     assert pg_all[2u64].version == 3i64 && pg_all[2u64].name == "gw_state_v3_postgres"
 
+    let sq_steps = split_migration_steps(.Sqlite)?
+    assert sq_steps.len() == 3u64
+    assert sq_steps[0u64].role == .State && sq_steps[0u64].migrations.len() == 1u64 && sq_steps[0u64].migrations[0u64].version == 1i64
+    assert sq_steps[1u64].role == .Telemetry && sq_steps[1u64].migrations.len() == 1u64 && sq_steps[1u64].migrations[0u64].version == 2i64
+    assert sq_steps[2u64].role == .State && sq_steps[2u64].migrations.len() == 1u64 && sq_steps[2u64].migrations[0u64].version == 3i64
+
+    let pg_steps = split_migration_steps(.Postgres)?
+    assert pg_steps.len() == 3u64
+    assert pg_steps[0u64].role == .State && pg_steps[0u64].migrations.len() == 1u64 && pg_steps[0u64].migrations[0u64].version == 1i64
+    assert pg_steps[1u64].role == .Telemetry && pg_steps[1u64].migrations.len() == 1u64 && pg_steps[1u64].migrations[0u64].version == 2i64
+    assert pg_steps[2u64].role == .State && pg_steps[2u64].migrations.len() == 1u64 && pg_steps[2u64].migrations[0u64].version == 3i64
+
     assert (try all_migrations(.Mysql)) is .Err(Error.UnsupportedDialect { .. })
+    assert (try split_migration_steps(.Mysql)) is .Err(Error.UnsupportedDialect { .. })
 }
 
 test "pricing snapshot conflict readback and lookup mismatch fail closed against stub db" {
@@ -1049,6 +1062,70 @@ priv fn ps_drop_pg_schema_quiet(
     }
 }
 
+priv fn ps_pg_table_exists(table_name: str) -> bool needs { sql.Db } fails { Error } {
+    let count = sql"""
+        SELECT COUNT(*)
+        FROM information_schema.tables
+        WHERE table_schema = current_schema()
+          AND table_name = $table_name
+        """.scalar<i64>() catch {
+        err => fail map_sql_error(err, "ps_pg_table_exists")
+    }
+    count == 1i64
+}
+
+priv fn ps_sample_snapshot(tag: str) -> gw.core.PricingSnapshot fails { Error } {
+    let rev = gw.core.PricingRevision {
+        revision_id: "SplitPool-V1-${tag}",
+        provider: "openai",
+        model: "gpt-4o",
+        effective_from_ms: 10_000i64,
+        input_per_million: gw.core.NanoUsd.from_nanos(2_500_000_000i64),
+        output_per_million: gw.core.NanoUsd.from_nanos(10_000_000_000i64),
+    }
+    ps_make_snapshot(rev, .Standard)?
+}
+
+priv fn ps_verify_pg_cleanup(
+    admin_store: PostgresStore,
+    schemas: Vec<str>,
+    public_before: Vec<str>,
+    canary_rows_before: Option<Vec<str>>,
+) -> str needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    provide { PostgresStateDb(admin_store) } {
+        for i in 0u64..schemas.len() {
+            let s = schemas[i].clone()
+            sql.exec_script("DROP SCHEMA \"${s}\" CASCADE;") catch {
+                err => fail map_sql_error(err, "drop isolated pg test schema")
+            }
+            let remaining = sql"""
+                SELECT COUNT(*)
+                FROM information_schema.schemata
+                WHERE schema_name = $s
+                """.scalar<i64>() catch {
+                err => fail map_sql_error(err, "verify dropped pg schema absent")
+            }
+            assert remaining == 0i64
+        }
+
+        let public_after = ps_list_public_pg_tables()?
+        assert public_after == public_before
+
+        match canary_rows_before {
+            .Some(expected_rows) => {
+                let after_rows = ps_read_canary_rows()?
+                assert after_rows == expected_rows
+                if after_rows.len() > 0u64 {
+                    "verified(rows=${after_rows.len()},first=${after_rows[0u64]})"
+                } else {
+                    "verified(rows=0)"
+                }
+            }
+            .None => "none_present(public_tables=${public_after.len()})"
+        }
+    }
+}
+
 test "postgres 16 forward-upgrades v1+v2 to v3 and passes full pricing snapshot suite" {
     provide { std.sys.Host } {
         let require_pg = (std.sys.Env.var("BLOOD_GATEWAY_REQUIRE_PG") ?? "") == "1"
@@ -1278,6 +1355,451 @@ test "postgres 16 forward-upgrades v1+v2 to v3 and passes full pricing snapshot 
 
                 std.sys.Stdio.write_out(
                     "gw.store: verified live PostgreSQL 16 v1+v2->v3 upgrade and pricing_snapshots suite (schema=${schema}, dropped=true, public_untouched=true, canary=${canary_status})\n",
+                )?
+            }
+            _ => {
+                assert !require_pg
+            }
+        }
+    }
+}
+
+test "postgres 16 split pools on one fresh schema migrate cleanly in ascending version order" {
+    provide { std.sys.Host } {
+        let require_pg = (std.sys.Env.var("BLOOD_GATEWAY_REQUIRE_PG") ?? "") == "1"
+        let maybe_url = std.sys.Env.var("BLOOD_GATEWAY_TEST_PG_URL")
+        match maybe_url {
+            .Some(url) if !url.is_empty() => {
+                let schema = "${ps_make_pg_schema_name()?}_same"
+                let admin_store = PostgresStore.open(PostgresStoreConfig { state_url: url.clone() })?
+                defer PostgresStore.close(move admin_store)
+
+                let (public_before, canary_rows_before) = provide { PostgresStateDb(admin_store) } {
+                    let pub_tables = ps_list_public_pg_tables()?
+                    let canary_opt: Option<Vec<str>> = if ps_has_canary(pub_tables) {
+                        .Some(ps_read_canary_rows()?)
+                    } else {
+                        .None
+                    }
+                    sql.exec_script("CREATE SCHEMA \"${schema}\";") catch {
+                        err => fail map_sql_error(err, "create isolated pg split-same test schema")
+                    }
+                    (pub_tables, canary_opt)
+                }
+
+                let schema_dropped: bool = false
+                defer {
+                    if !schema_dropped {
+                        ps_drop_pg_schema_quiet(admin_store, schema)
+                    }
+                }
+
+                {
+                    let scoped_url = ps_append_pg_search_path(url, schema)
+                    let store = PostgresStore.open(PostgresStoreConfig {
+                        state_url: scoped_url.clone(),
+                        telemetry_url: .Some(scoped_url.clone()),
+                    })?
+                    defer PostgresStore.close(move store)
+                    assert !store.shares_pool()
+
+                    provide { PostgresStateDb(store) } {
+                        assert sql"SELECT current_schema()".scalar<str>()? == schema
+                    }
+                    provide { PostgresTelemetryDb(store) } {
+                        assert sql"SELECT current_schema()".scalar<str>()? == schema
+                    }
+
+                    // Fresh single DB opened with split pools must apply [1, 2, 3] cleanly.
+                    assert store.migrate()? == 3u64
+                    assert store.migrate()? == 0u64
+
+                    provide { PostgresStateDb(store) } {
+                        assert list_applied_migration_versions()? == [1i64, 2i64, 3i64]
+                        assert migrate_all()? == 0u64
+                        assert ps_pg_table_exists("budget_accounts")?
+                        assert ps_pg_table_exists("pricing_snapshots")?
+                        assert ps_pg_table_exists("traces")?
+
+                        let snap = ps_sample_snapshot("same")?
+                        assert put_pricing_snapshot(snap, 10_000i64)?
+                        assert get_pricing_snapshot(snap.snapshot_id().to_owned())? == .Some(snap)
+                    }
+
+                    provide { PostgresTelemetryDb(store) } {
+                        assert list_applied_migration_versions()? == [1i64, 2i64, 3i64]
+                        let trace_id = gw.core.TraceId.from_str("tr-pg-split-same")?
+                        let req_id = gw.core.RequestId.from_str("req-pg-split-same")?
+                        insert_trace(TraceInsert {
+                            trace: gw.core.TraceRecord {
+                                trace_id: trace_id.clone(),
+                                request_id: req_id,
+                                tenant: gw.core.TenantContext { auth_mode: .VirtualKey },
+                                model: "gpt-4o",
+                                started_at_ms: 10_000i64,
+                                outcome: .Succeeded,
+                                http_status: 200u16,
+                                usage: gw.core.TokenUsage {},
+                                cost: gw.core.NanoUsd.zero(),
+                                retention_class: .HotTelemetry,
+                            },
+                            created_at_ms: 10_000i64,
+                        })?
+                        let .Some(loaded) = get_trace(trace_id)? else { assert false }
+                        assert loaded.trace.model == "gpt-4o"
+                    }
+
+                    // Subsequent shared-pool open + migrate_all() must also be a clean no-op.
+                    let shared_store = PostgresStore.open(PostgresStoreConfig {
+                        state_url: scoped_url,
+                    })?
+                    defer PostgresStore.close(move shared_store)
+                    assert shared_store.shares_pool()
+                    assert shared_store.migrate()? == 0u64
+                }
+
+                let canary_status = ps_verify_pg_cleanup(
+                    admin_store,
+                    [schema.clone()],
+                    public_before,
+                    canary_rows_before,
+                )?
+                schema_dropped = true
+
+                std.sys.Stdio.write_out(
+                    "gw.store: verified live PostgreSQL 16 split-pool same-schema migration (schema=${schema}, dropped=true, public_untouched=true, canary=${canary_status})\n",
+                )?
+            }
+            _ => {
+                assert !require_pg
+            }
+        }
+    }
+}
+
+test "postgres 16 split pools on two separate fresh schemas isolate state and telemetry migrations" {
+    provide { std.sys.Host } {
+        let require_pg = (std.sys.Env.var("BLOOD_GATEWAY_REQUIRE_PG") ?? "") == "1"
+        let maybe_url = std.sys.Env.var("BLOOD_GATEWAY_TEST_PG_URL")
+        match maybe_url {
+            .Some(url) if !url.is_empty() => {
+                let base = ps_make_pg_schema_name()?
+                let state_schema = "${base}_st"
+                let tel_schema = "${base}_tl"
+                let admin_store = PostgresStore.open(PostgresStoreConfig { state_url: url.clone() })?
+                defer PostgresStore.close(move admin_store)
+
+                let (public_before, canary_rows_before) = provide { PostgresStateDb(admin_store) } {
+                    let pub_tables = ps_list_public_pg_tables()?
+                    let canary_opt: Option<Vec<str>> = if ps_has_canary(pub_tables) {
+                        .Some(ps_read_canary_rows()?)
+                    } else {
+                        .None
+                    }
+                    sql.exec_script("CREATE SCHEMA \"${state_schema}\"; CREATE SCHEMA \"${tel_schema}\";") catch {
+                        err => fail map_sql_error(err, "create isolated pg split-two test schemas")
+                    }
+                    (pub_tables, canary_opt)
+                }
+
+                let schemas_dropped: bool = false
+                defer {
+                    if !schemas_dropped {
+                        ps_drop_pg_schema_quiet(admin_store, state_schema)
+                        ps_drop_pg_schema_quiet(admin_store, tel_schema)
+                    }
+                }
+
+                {
+                    let state_url = ps_append_pg_search_path(url, state_schema)
+                    let tel_url = ps_append_pg_search_path(url, tel_schema)
+                    let store = PostgresStore.open(PostgresStoreConfig {
+                        state_url,
+                        telemetry_url: .Some(tel_url),
+                    })?
+                    defer PostgresStore.close(move store)
+                    assert !store.shares_pool()
+
+                    provide { PostgresStateDb(store) } {
+                        assert sql"SELECT current_schema()".scalar<str>()? == state_schema
+                    }
+                    provide { PostgresTelemetryDb(store) } {
+                        assert sql"SELECT current_schema()".scalar<str>()? == tel_schema
+                    }
+
+                    assert store.migrate()? == 3u64
+                    assert store.migrate()? == 0u64
+
+                    provide { PostgresStateDb(store) } {
+                        assert list_applied_migration_versions()? == [1i64, 3i64]
+                        assert migrate_state()? == 0u64
+                        assert ps_pg_table_exists("budget_accounts")?
+                        assert ps_pg_table_exists("pricing_snapshots")?
+                        assert !ps_pg_table_exists("traces")?
+
+                        let snap = ps_sample_snapshot("sep")?
+                        assert put_pricing_snapshot(snap, 20_000i64)?
+                        assert get_pricing_snapshot(snap.snapshot_id().to_owned())? == .Some(snap)
+                    }
+
+                    provide { PostgresTelemetryDb(store) } {
+                        assert list_applied_migration_versions()? == [2i64]
+                        assert migrate_telemetry()? == 0u64
+                        assert ps_pg_table_exists("traces")?
+                        assert !ps_pg_table_exists("budget_accounts")?
+                        assert !ps_pg_table_exists("pricing_snapshots")?
+
+                        let trace_id = gw.core.TraceId.from_str("tr-pg-split-sep")?
+                        let req_id = gw.core.RequestId.from_str("req-pg-split-sep")?
+                        insert_trace(TraceInsert {
+                            trace: gw.core.TraceRecord {
+                                trace_id: trace_id.clone(),
+                                request_id: req_id,
+                                tenant: gw.core.TenantContext { auth_mode: .VirtualKey },
+                                model: "gpt-4o",
+                                started_at_ms: 20_000i64,
+                                outcome: .Succeeded,
+                                http_status: 200u16,
+                                usage: gw.core.TokenUsage {},
+                                cost: gw.core.NanoUsd.zero(),
+                                retention_class: .HotTelemetry,
+                            },
+                            created_at_ms: 20_000i64,
+                        })?
+                        let .Some(loaded) = get_trace(trace_id)? else { assert false }
+                        assert loaded.trace.model == "gpt-4o"
+                    }
+                }
+
+                let canary_status = ps_verify_pg_cleanup(
+                    admin_store,
+                    [state_schema.clone(), tel_schema.clone()],
+                    public_before,
+                    canary_rows_before,
+                )?
+                schemas_dropped = true
+
+                std.sys.Stdio.write_out(
+                    "gw.store: verified live PostgreSQL 16 split-pool separate-schemas migration (state=${state_schema}, telemetry=${tel_schema}, dropped=true, public_untouched=true, canary=${canary_status})\n",
+                )?
+            }
+            _ => {
+                assert !require_pg
+            }
+        }
+    }
+}
+
+test "postgres 16 split pools forward-upgrade existing v1+v2 schemas to v3" {
+    provide { std.sys.Host } {
+        let require_pg = (std.sys.Env.var("BLOOD_GATEWAY_REQUIRE_PG") ?? "") == "1"
+        let maybe_url = std.sys.Env.var("BLOOD_GATEWAY_TEST_PG_URL")
+        match maybe_url {
+            .Some(url) if !url.is_empty() => {
+                let base = ps_make_pg_schema_name()?
+                let same_schema = "${base}_u1"
+                let sep_state_schema = "${base}_u2s"
+                let sep_tel_schema = "${base}_u2t"
+                let admin_store = PostgresStore.open(PostgresStoreConfig { state_url: url.clone() })?
+                defer PostgresStore.close(move admin_store)
+
+                let (public_before, canary_rows_before) = provide { PostgresStateDb(admin_store) } {
+                    let pub_tables = ps_list_public_pg_tables()?
+                    let canary_opt: Option<Vec<str>> = if ps_has_canary(pub_tables) {
+                        .Some(ps_read_canary_rows()?)
+                    } else {
+                        .None
+                    }
+                    sql.exec_script(
+                        "CREATE SCHEMA \"${same_schema}\"; CREATE SCHEMA \"${sep_state_schema}\"; CREATE SCHEMA \"${sep_tel_schema}\";",
+                    ) catch {
+                        err => fail map_sql_error(err, "create isolated pg split-upgrade test schemas")
+                    }
+                    (pub_tables, canary_opt)
+                }
+
+                let schemas_dropped: bool = false
+                defer {
+                    if !schemas_dropped {
+                        ps_drop_pg_schema_quiet(admin_store, same_schema)
+                        ps_drop_pg_schema_quiet(admin_store, sep_state_schema)
+                        ps_drop_pg_schema_quiet(admin_store, sep_tel_schema)
+                    }
+                }
+
+                let pg_state = state_migrations(.Postgres)?
+                let pg_tel = telemetry_migrations(.Postgres)?
+                let v1_only: Vec<sql.Migration> = [
+                    sql.Migration {
+                        version: pg_state[0u64].version,
+                        name: pg_state[0u64].name.clone(),
+                        up: pg_state[0u64].up.clone(),
+                    },
+                ]
+                let v2_only: Vec<sql.Migration> = [
+                    sql.Migration {
+                        version: pg_tel[0u64].version,
+                        name: pg_tel[0u64].name.clone(),
+                        up: pg_tel[0u64].up.clone(),
+                    },
+                ]
+                let v1_v2: Vec<sql.Migration> = [
+                    sql.Migration {
+                        version: pg_state[0u64].version,
+                        name: pg_state[0u64].name.clone(),
+                        up: pg_state[0u64].up.clone(),
+                    },
+                    sql.Migration {
+                        version: pg_tel[0u64].version,
+                        name: pg_tel[0u64].name.clone(),
+                        up: pg_tel[0u64].up.clone(),
+                    },
+                ]
+
+                // Case A: Existing v1+v2 single schema opened via split pools upgrades cleanly to v3.
+                {
+                    let same_url = ps_append_pg_search_path(url, same_schema)
+                    let store = PostgresStore.open(PostgresStoreConfig {
+                        state_url: same_url.clone(),
+                        telemetry_url: .Some(same_url),
+                    })?
+                    defer PostgresStore.close(move store)
+
+                    let legacy_org = gw.core.OrgId.from_str("org-split-same-v1v2")?
+                    let legacy_trace = gw.core.TraceId.from_str("tr-split-same-v1v2")?
+                    let legacy_req = gw.core.RequestId.from_str("req-split-same-v1v2")?
+
+                    provide { PostgresStateDb(store) } {
+                        assert sql.migrate(v1_v2.view_of())? == 2u64
+                        assert list_applied_migration_versions()? == [1i64, 2i64]
+                        assert !ps_pg_table_exists("pricing_snapshots")?
+                        upsert_org(OrgRecord {
+                            org_id: legacy_org.clone(),
+                            name: "Split Same Legacy Org",
+                            created_at_ms: 1_000i64,
+                            updated_at_ms: 1_000i64,
+                        })?
+                    }
+                    provide { PostgresTelemetryDb(store) } {
+                        insert_trace(TraceInsert {
+                            trace: gw.core.TraceRecord {
+                                trace_id: legacy_trace.clone(),
+                                request_id: legacy_req,
+                                tenant: gw.core.TenantContext {
+                                    org_id: .Some(legacy_org.clone()),
+                                    auth_mode: .VirtualKey,
+                                },
+                                model: "gpt-4o-mini",
+                                started_at_ms: 2_000i64,
+                                outcome: .Succeeded,
+                                http_status: 200u16,
+                                usage: gw.core.TokenUsage {},
+                                cost: gw.core.NanoUsd.zero(),
+                                retention_class: .HotTelemetry,
+                            },
+                            created_at_ms: 2_000i64,
+                        })?
+                    }
+
+                    assert store.migrate()? == 1u64
+                    assert store.migrate()? == 0u64
+
+                    provide { PostgresStateDb(store) } {
+                        assert list_applied_migration_versions()? == [1i64, 2i64, 3i64]
+                        assert migrate_all()? == 0u64
+                        assert ps_pg_table_exists("pricing_snapshots")?
+                        let .Some(org) = get_org(legacy_org)? else { assert false }
+                        assert org.name == "Split Same Legacy Org"
+                        let snap = ps_sample_snapshot("upg-same")?
+                        assert put_pricing_snapshot(snap, 30_000i64)?
+                        assert get_pricing_snapshot(snap.snapshot_id().to_owned())? == .Some(snap)
+                    }
+                    provide { PostgresTelemetryDb(store) } {
+                        let .Some(tr) = get_trace(legacy_trace)? else { assert false }
+                        assert tr.trace.model == "gpt-4o-mini"
+                    }
+                }
+
+                // Case B: Existing separate v1 state + v2 telemetry schemas opened via split pools upgrade to [1, 3] + [2].
+                {
+                    let sep_state_url = ps_append_pg_search_path(url, sep_state_schema)
+                    let sep_tel_url = ps_append_pg_search_path(url, sep_tel_schema)
+                    let store = PostgresStore.open(PostgresStoreConfig {
+                        state_url: sep_state_url,
+                        telemetry_url: .Some(sep_tel_url),
+                    })?
+                    defer PostgresStore.close(move store)
+
+                    let legacy_org = gw.core.OrgId.from_str("org-split-sep-v1")?
+                    let legacy_trace = gw.core.TraceId.from_str("tr-split-sep-v2")?
+                    let legacy_req = gw.core.RequestId.from_str("req-split-sep-v2")?
+
+                    provide { PostgresStateDb(store) } {
+                        assert sql.migrate(v1_only.view_of())? == 1u64
+                        assert list_applied_migration_versions()? == [1i64]
+                        assert !ps_pg_table_exists("pricing_snapshots")?
+                        upsert_org(OrgRecord {
+                            org_id: legacy_org.clone(),
+                            name: "Split Sep Legacy Org",
+                            created_at_ms: 1_000i64,
+                            updated_at_ms: 1_000i64,
+                        })?
+                    }
+                    provide { PostgresTelemetryDb(store) } {
+                        assert sql.migrate(v2_only.view_of())? == 1u64
+                        assert list_applied_migration_versions()? == [2i64]
+                        insert_trace(TraceInsert {
+                            trace: gw.core.TraceRecord {
+                                trace_id: legacy_trace.clone(),
+                                request_id: legacy_req,
+                                tenant: gw.core.TenantContext {
+                                    org_id: .Some(legacy_org.clone()),
+                                    auth_mode: .VirtualKey,
+                                },
+                                model: "gpt-4o-mini",
+                                started_at_ms: 2_000i64,
+                                outcome: .Succeeded,
+                                http_status: 200u16,
+                                usage: gw.core.TokenUsage {},
+                                cost: gw.core.NanoUsd.zero(),
+                                retention_class: .HotTelemetry,
+                            },
+                            created_at_ms: 2_000i64,
+                        })?
+                    }
+
+                    assert store.migrate()? == 1u64
+                    assert store.migrate()? == 0u64
+
+                    provide { PostgresStateDb(store) } {
+                        assert list_applied_migration_versions()? == [1i64, 3i64]
+                        assert ps_pg_table_exists("pricing_snapshots")?
+                        assert !ps_pg_table_exists("traces")?
+                        let .Some(org) = get_org(legacy_org)? else { assert false }
+                        assert org.name == "Split Sep Legacy Org"
+                        let snap = ps_sample_snapshot("upg-sep")?
+                        assert put_pricing_snapshot(snap, 31_000i64)?
+                        assert get_pricing_snapshot(snap.snapshot_id().to_owned())? == .Some(snap)
+                    }
+                    provide { PostgresTelemetryDb(store) } {
+                        assert list_applied_migration_versions()? == [2i64]
+                        assert ps_pg_table_exists("traces")?
+                        assert !ps_pg_table_exists("pricing_snapshots")?
+                        let .Some(tr) = get_trace(legacy_trace)? else { assert false }
+                        assert tr.trace.model == "gpt-4o-mini"
+                    }
+                }
+
+                let canary_status = ps_verify_pg_cleanup(
+                    admin_store,
+                    [same_schema.clone(), sep_state_schema.clone(), sep_tel_schema.clone()],
+                    public_before,
+                    canary_rows_before,
+                )?
+                schemas_dropped = true
+
+                std.sys.Stdio.write_out(
+                    "gw.store: verified live PostgreSQL 16 split-pool v1+v2->v3 upgrade (same=${same_schema}, sep_state=${sep_state_schema}, sep_tel=${sep_tel_schema}, dropped=true, public_untouched=true, canary=${canary_status})\n",
                 )?
             }
             _ => {

@@ -3,13 +3,22 @@
 /// Uses Blood's first-party `sql.migrate` with explicit SQLite and PostgreSQL DDL scripts
 /// (never regex-rewriting DDL across dialects). State migrations occupy versions 1 and 3 and
 /// telemetry migrations occupy version 2 so:
-/// - Two-file SQLite runs state migrations (`[1, 3]`) on `gateway-state.db` and telemetry
-///   migrations (`[2]`) on `gateway-telemetry.db` independently.
-/// - Single-database PostgreSQL runs `migrate_all()`, which merges state + telemetry migrations
-///   strictly in ascending numeric `version` order (`[1, 2, 3]`) against the shared
-///   `schema_migrations` table with zero version collision.
-/// - Split-database PostgreSQL runs `migrate_state()` (`[1, 3]`) and `migrate_telemetry()` (`[2]`)
-///   against their separate pools independently.
+/// - Two-file SQLite runs `migrate_state()` (`[1, 3]`) on `gateway-state.db` and
+///   `migrate_telemetry()` (`[2]`) on `gateway-telemetry.db` independently (file-identity
+///   validation rejects aliased SQLite paths before migrations run).
+/// - Single-pool PostgreSQL (`PostgresStore.migrate()` with `telemetry_url: .None`) runs
+///   `migrate_all()`, which merges state + telemetry migrations strictly in ascending numeric
+///   `version` order (`[1, 2, 3]`) against the shared `schema_migrations` table with zero
+///   version collision.
+/// - Split-pool PostgreSQL (`PostgresStore.migrate()` with `telemetry_url: .Some(_)`) runs
+///   contiguous same-role batches in strictly ascending numeric `version` order (`State [1]` ->
+///   `Telemetry [2]` -> `State [3]`) across `state_pool` and `telemetry_pool`, succeeding
+///   cleanly whether the two pools target separate PostgreSQL databases/schemas or alias the
+///   same database.
+/// - Direct callers invoking `migrate_state()` and `migrate_telemetry()` manually must only do
+///   so against separate databases/schemas; targeting a single shared PostgreSQL database
+///   directly requires `migrate_all()` (or `PostgresStore.migrate()`) because `sql.migrate`
+///   rejects pending migrations older than the highest applied version (`2 < 3`).
 namespace gw.store
 
 /// Authoritative state schema DDL for embedded `bsqlite` (`gateway-state.db`).
@@ -1078,51 +1087,116 @@ pub fn telemetry_migrations(dialect: sql.Dialect) -> Vec<sql.Migration> fails { 
     }
 }
 
+@derive(Copy, Eq, Show)
+priv enum MigrationRole {
+    State
+    Telemetry
+}
+
+@derive(Eq, Show)
+priv struct SplitMigrationStep {
+    priv role: MigrationRole
+    priv migrations: Vec<sql.Migration>
+}
+
+priv fn clone_migration(m: sql.Migration) -> sql.Migration {
+    sql.Migration {
+        version: m.version,
+        name: m.name.clone(),
+        up: m.up.clone(),
+    }
+}
+
+/// Merges `state_migrations(dialect)` and `telemetry_migrations(dialect)` into contiguous
+/// same-role batches ordered strictly by ascending numeric `version` (`State [1]`,
+/// `Telemetry [2]`, `State [3]`, ...). Fails closed with `sql.Error.Usage` if any version
+/// is non-positive or non-strictly-ascending (including cross-role collisions).
+priv fn split_migration_steps(dialect: sql.Dialect) -> Vec<SplitMigrationStep> fails { Error } {
+    let state = state_migrations(dialect)?
+    let tel = telemetry_migrations(dialect)?
+    let steps: Vec<SplitMigrationStep> = Vec.new<SplitMigrationStep>()
+    let si: u64 = 0u64
+    let ti: u64 = 0u64
+    let prev_version: i64 = 0i64
+    let active_role: Option<MigrationRole> = .None
+    let active_batch: Vec<sql.Migration> = Vec.new<sql.Migration>()
+
+    while si < state.len() || ti < tel.len() {
+        let pick_state = if si < state.len() && ti < tel.len() {
+            if state[si].version == tel[ti].version {
+                fail map_sql_error(sql.Error.Usage, "split_migration_steps: duplicate migration version")
+            }
+            state[si].version < tel[ti].version
+        } else {
+            si < state.len()
+        }
+
+        let (role, mig) = if pick_state {
+            let m = clone_migration(state[si])
+            si += 1u64
+            (MigrationRole.State, m)
+        } else {
+            let m = clone_migration(tel[ti])
+            ti += 1u64
+            (MigrationRole.Telemetry, m)
+        }
+
+        if mig.version <= 0i64 || mig.version <= prev_version {
+            fail map_sql_error(sql.Error.Usage, "split_migration_steps: non-ascending migration version")
+        }
+        prev_version = mig.version
+
+        match active_role {
+            .Some(prev_role) if prev_role == role => {
+                active_batch.push(mig)
+            }
+            .Some(prev_role) => {
+                steps.push(SplitMigrationStep { role: prev_role, migrations: active_batch })
+                active_batch = [mig]
+                active_role = .Some(role)
+            }
+            .None => {
+                active_batch = [mig]
+                active_role = .Some(role)
+            }
+        }
+    }
+
+    if active_role is .Some(last_role) {
+        steps.push(SplitMigrationStep { role: last_role, migrations: active_batch })
+    }
+    steps
+}
+
+/// Applies one role-tagged migration batch against the active `sql.Db`.
+priv fn apply_migration_step(step: SplitMigrationStep) -> u64 needs { sql.Db } fails { Error } {
+    let context = match step.role {
+        .State => "migrate_state"
+        .Telemetry => "migrate_telemetry"
+    }
+    sql.migrate(step.migrations.view_of()) catch {
+        err => fail map_sql_error(err, context)
+    }
+}
+
 /// Returns the combined state + telemetry migrations ordered strictly by ascending numeric
 /// `version` (`1`, `2`, `3`, ...) for a single shared database.
 pub fn all_migrations(dialect: sql.Dialect) -> Vec<sql.Migration> fails { Error } {
-    let state = state_migrations(dialect)?
-    let tel = telemetry_migrations(dialect)?
-    let out: Vec<sql.Migration> = Vec.with_capacity<sql.Migration>(state.len() + tel.len())
-    let si: u64 = 0u64
-    let ti: u64 = 0u64
-    while si < state.len() && ti < tel.len() {
-        if state[si].version <= tel[ti].version {
-            out.push(sql.Migration {
-                version: state[si].version,
-                name: state[si].name.clone(),
-                up: state[si].up.clone(),
-            })
-            si += 1u64
-        } else {
-            out.push(sql.Migration {
-                version: tel[ti].version,
-                name: tel[ti].name.clone(),
-                up: tel[ti].up.clone(),
-            })
-            ti += 1u64
+    let steps = split_migration_steps(dialect)?
+    let out: Vec<sql.Migration> = Vec.new<sql.Migration>()
+    for i in 0u64..steps.len() {
+        for j in 0u64..steps[i].migrations.len() {
+            out.push(clone_migration(steps[i].migrations[j]))
         }
-    }
-    while si < state.len() {
-        out.push(sql.Migration {
-            version: state[si].version,
-            name: state[si].name.clone(),
-            up: state[si].up.clone(),
-        })
-        si += 1u64
-    }
-    while ti < tel.len() {
-        out.push(sql.Migration {
-            version: tel[ti].version,
-            name: tel[ti].name.clone(),
-            up: tel[ti].up.clone(),
-        })
-        ti += 1u64
     }
     out
 }
 
-/// Applies all pending state schema migrations to the active `sql.Db`.
+/// Applies all pending state schema migrations (`[1, 3]`) to the active `sql.Db`.
+///
+/// Only call directly on a dedicated state database/schema (such as `gateway-state.db` or a
+/// dedicated PostgreSQL state schema). For a single shared PostgreSQL database, use
+/// `migrate_all()` or `PostgresStore.migrate()`.
 pub fn migrate_state() -> u64 needs { sql.Db } fails { Error } {
     let migs = state_migrations(sql.Db.dialect())?
     sql.migrate(migs.view_of()) catch {
@@ -1130,7 +1204,11 @@ pub fn migrate_state() -> u64 needs { sql.Db } fails { Error } {
     }
 }
 
-/// Applies all pending telemetry schema migrations to the active `sql.Db`.
+/// Applies all pending telemetry schema migrations (`[2]`) to the active `sql.Db`.
+///
+/// Only call directly on a dedicated telemetry database/schema (such as `gateway-telemetry.db`
+/// or a dedicated PostgreSQL telemetry schema). For a single shared PostgreSQL database, use
+/// `migrate_all()` or `PostgresStore.migrate()`.
 pub fn migrate_telemetry() -> u64 needs { sql.Db } fails { Error } {
     let migs = telemetry_migrations(sql.Db.dialect())?
     sql.migrate(migs.view_of()) catch {
@@ -1138,7 +1216,7 @@ pub fn migrate_telemetry() -> u64 needs { sql.Db } fails { Error } {
     }
 }
 
-/// Applies all pending state and telemetry migrations to a single shared `sql.Db`.
+/// Applies all pending state and telemetry migrations (`[1, 2, 3]`) to a single shared `sql.Db`.
 pub fn migrate_all() -> u64 needs { sql.Db } fails { Error } {
     let migs = all_migrations(sql.Db.dialect())?
     sql.migrate(migs.view_of()) catch {
