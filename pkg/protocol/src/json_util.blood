@@ -227,10 +227,26 @@ pub fn new_upstream_error(
     message: str,
     retryable: bool,
 ) -> gw.core.GatewayError {
+    upstream_error_from_fields(provider, status, code, .Some(message.clone()), retryable)
+}
+
+// A bare tag is the legacy code-only diagnostic. The separator after the tag
+// records that a message field was present, even when it was the empty string.
+priv fn upstream_error_from_fields(
+    provider: str,
+    status: u16,
+    code: Option<str>,
+    message: Option<str>,
+    retryable: bool,
+) -> gw.core.GatewayError {
+    let diagnostic = encode_upstream_error_diagnostic(code, message ?? "")
+    if message is .Some("") && code is .Some(c) && !c.is_empty() {
+        diagnostic = "$diagnostic "
+    }
     gw.core.GatewayError.UpstreamError {
         provider: provider.clone(),
         status,
-        message: encode_upstream_error_diagnostic(code, message),
+        message: diagnostic,
         retryable,
     }
 }
@@ -243,15 +259,11 @@ priv fn resolve_gateway_error_code_and_message(
 ) -> (Option<str>, str) {
     match err {
         .UpstreamError { message, .. } => {
-            let (code_opt, clean_msg) = decode_upstream_error_diagnostic(message)
-            match code_opt {
-                .Some(c) => if clean_msg.is_empty() {
-                    (.Some(c.clone()), c)
-                } else {
-                    (.Some(c), clean_msg)
-                }
-                .None => (.None, clean_msg)
+            let (code, text) = decode_upstream_error_diagnostic(message)
+            if code is .Some(c) && text.is_empty() && message.ends_with("]") {
+                return (.Some(c.clone()), c.clone())
             }
+            (code, text)
         }
         _ => (.None, err.message())
     }
@@ -447,34 +459,75 @@ priv fn hex_upper_nibble(n: u8) -> u8 {
     if n < 10u8 { '0' + n } else { 'A' + (n - 10u8) }
 }
 
-priv fn saturating_sub_u64(a: u64, b: u64) -> u64 {
-    if a >= b { a - b } else { 0u64 }
+/// Sparse wire counters. A missing field leaves its previous value intact, including
+/// breakdowns received before their inclusive counts. Totals are derived, never merged.
+@derive(Eq)
+priv struct WireUsage {
+    input: Option<u64> = .None
+    output: Option<u64> = .None
+    cached: Option<u64> = .None
+    reasoning: Option<u64> = .None
+    audio_in: Option<u64> = .None
+    audio_out: Option<u64> = .None
+    cache_creation: Option<u64> = .None
+    tool_prompt: Option<u64> = .None
 }
 
-/// Normalizes OpenAI inclusive wire token counts into `gw.core.TokenUsage` semantics where:
-/// - `cached_prompt_tokens` is a subset of `prompt_tokens`
-/// - `audio_input_tokens` is additive to `prompt_tokens` (subtracted from OpenAI inclusive `prompt_tokens`)
-/// - `reasoning_tokens` and `audio_output_tokens` are additive to `completion_tokens`
-///   (subtracted from OpenAI inclusive `completion_tokens` / `output_tokens`).
-priv fn normalize_openai_usage(
-    raw_prompt: u64,
-    raw_completion: u64,
-    cached_prompt: u64,
-    reasoning: u64,
-    audio_in: u64,
-    audio_out: u64,
-) -> gw.core.TokenUsage {
-    let prompt_tokens = saturating_sub_u64(raw_prompt, audio_in)
-    let cached_prompt_tokens = if cached_prompt > prompt_tokens { prompt_tokens } else { cached_prompt }
-    let completion_tokens = saturating_sub_u64(raw_completion, reasoning.saturating_add(audio_out))
-    gw.core.TokenUsage {
-        prompt_tokens,
-        completion_tokens,
-        cached_prompt_tokens,
+priv fn merge_usage_fields(mut raw: WireUsage, update: WireUsage) -> bool {
+    if update == (WireUsage {}) {
+        return false
+    }
+    if update.input is .Some(n) { raw.input = .Some(n) }
+    if update.output is .Some(n) { raw.output = .Some(n) }
+    if update.cached is .Some(n) { raw.cached = .Some(n) }
+    if update.reasoning is .Some(n) { raw.reasoning = .Some(n) }
+    if update.audio_in is .Some(n) { raw.audio_in = .Some(n) }
+    if update.audio_out is .Some(n) { raw.audio_out = .Some(n) }
+    if update.cache_creation is .Some(n) { raw.cache_creation = .Some(n) }
+    if update.tool_prompt is .Some(n) { raw.tool_prompt = .Some(n) }
+    true
+}
+
+priv fn usage_counter(node: std.json.DocNode, key: str) -> Option<u64> {
+    match node.get(key) {
+        .Some(v) => v.as_u64()
+        .None => .None
+    }
+}
+
+priv fn bounded_tokens(subset: u64, total: u64) -> u64 {
+    if subset > total { total } else { subset }
+}
+
+/// OpenAI counts include audio and reasoning. Bound details only in the emitted
+/// snapshot, so a later correction to either inclusive count can restore them.
+priv fn normalize_openai_usage(raw: WireUsage) -> Option<gw.core.TokenUsage> {
+    if raw == (WireUsage {}) { return .None }
+    let input = raw.input ?? (raw.audio_in ?? 0u64)
+    let output = raw.output ?? (raw.reasoning ?? 0u64).saturating_add(raw.audio_out ?? 0u64)
+    let audio_in = bounded_tokens(raw.audio_in ?? 0u64, input)
+    let reasoning = bounded_tokens(raw.reasoning ?? 0u64, output)
+    let audio_out = bounded_tokens(raw.audio_out ?? 0u64, output - reasoning)
+    .Some(gw.core.TokenUsage {
+        prompt_tokens: input - audio_in,
+        completion_tokens: output - reasoning - audio_out,
+        cached_prompt_tokens: bounded_tokens(raw.cached ?? 0u64, input - audio_in),
         reasoning_tokens: reasoning,
         audio_input_tokens: audio_in,
         audio_output_tokens: audio_out,
-    }
+    })
+}
+
+/// Gemini and custom adapters report reasoning separately from generated text.
+priv fn normalize_additive_usage(raw: WireUsage) -> Option<gw.core.TokenUsage> {
+    if raw == (WireUsage {}) { return .None }
+    let prompt = (raw.input ?? 0u64).saturating_add(raw.tool_prompt ?? 0u64)
+    .Some(gw.core.TokenUsage {
+        prompt_tokens: prompt,
+        completion_tokens: raw.output ?? 0u64,
+        cached_prompt_tokens: bounded_tokens(raw.cached ?? 0u64, prompt),
+        reasoning_tokens: raw.reasoning ?? 0u64,
+    })
 }
 
 /// Percent-encodes a query parameter component per RFC 3986 unreserved characters.
