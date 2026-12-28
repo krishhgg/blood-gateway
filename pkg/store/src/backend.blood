@@ -125,7 +125,7 @@ pub struct SqliteStoreConfig {
     pub stmt_cache: sql.StmtCache = .Lru { cap: DEFAULT_STMT_CACHE_CAP }
 }
 
-/// Validates two-file SQLite configuration invariants.
+/// Pure configuration checks. File identity is checked separately on each open.
 pub fn SqliteStoreConfig.validate(config: SqliteStoreConfig) fails { Error } {
     if config.state_path.is_empty() {
         fail Error.InvalidConfig {
@@ -154,6 +154,54 @@ pub fn SqliteStoreConfig.validate(config: SqliteStoreConfig) fails { Error } {
     let _ = config.stmt_cache.cap() catch {
         err => fail map_sql_error(err, "sqlite stmt_cache")
     }
+}
+
+priv fn sqlite_file_id(path: str, field: str) -> Option<std.sys.FileId> needs { std.sys.Fs } fails { Error } {
+    let stat = std.sys.Fs.stat(path) catch {
+        err => {
+            if err.kind is .NotFound { return .None }
+            fail Error.InvalidConfig { field: field.clone(), message: "cannot inspect SQLite file" }
+        }
+    }
+    if !(stat.kind is .File) || stat.file_id() is .None {
+        fail Error.InvalidConfig { field: field.clone(), message: "expected a regular file with a stable identity" }
+    }
+    stat.file_id()
+}
+
+/// Resolves symlinks and missing final components before first use. Existing
+/// files also need a device and file ID comparison to detect hard links.
+pub fn SqliteStoreConfig.validate_files(config: SqliteStoreConfig) needs { std.sys.Fs } fails { Error } {
+    config.validate()?
+    let state = std.sys.Fs.resolve(config.state_path) catch {
+        _ => fail Error.InvalidConfig { field: "state_path", message: "cannot resolve SQLite path" }
+    }
+    let telemetry = std.sys.Fs.resolve(config.telemetry_path) catch {
+        _ => fail Error.InvalidConfig { field: "telemetry_path", message: "cannot resolve SQLite path" }
+    }
+    let state_id = sqlite_file_id(state, "state_path")?
+    let telemetry_id = sqlite_file_id(telemetry, "telemetry_path")?
+    if state == telemetry || (state_id is .Some(_) && state_id == telemetry_id) {
+        fail Error.InvalidConfig {
+            field: "telemetry_path",
+            message: "state and telemetry must use separate SQLite files",
+        }
+    }
+}
+
+/// The caller supplies the Open layer. Require the configured spelling for
+/// this role because SQLite also derives WAL and SHM names from that path.
+priv fn verify_sqlite_main(path: str) needs { sql.Db } fails { Error } {
+    let out = sql.Db.run(.Auto, .Query, "PRAGMA database_list", [], 0u64) catch {
+        err => fail map_sql_error(err, "sqlite database_list")
+    }
+    if out is .Rows { rows } && !rows.items.is_empty() {
+        let values = rows.items[0u64].vals
+        if values.len() >= 3u64 && values[1u64] == sql.Val.Text("main") && values[2u64] == sql.Val.Text(path.clone()) {
+            return
+        }
+    }
+    fail Error.InvalidConfig { field: "sqlite", message: "open database does not match the configured path" }
 }
 
 /// Builds `sql.sqlite.OpenOptions` for the authoritative state database.
@@ -346,16 +394,18 @@ pub service SqliteDurability {
     fn report() -> SqliteDurabilityReport
 }
 
-/// Initializes an already-opened `gateway-state.db` SQLite layer by enforcing
+/// Checks two-file isolation on the already-opened state layer, then enforces
 /// `PRAGMA synchronous = FULL` and `PRAGMA foreign_keys = ON`, reading back `synchronous`,
 /// `foreign_keys`, and `journal_mode` (failing with `Error.DurabilityCheckFailed` if
 /// `synchronous != 2`, `foreign_keys != 1`, or `journal_mode != "wal"`), and optionally
 /// applying pending state migrations.
 pub fn open_state_sqlite(
-    path: str,
+    config: SqliteStoreConfig,
     policy: SqliteOpenPolicy = SqliteOpenPolicy {},
-) -> SqliteDurabilityReport needs { sql.Db, sql.sqlite.Sqlite } fails { Error } {
-    let report = enforce_state_sqlite_durability(path, policy.require_wal)?
+) -> SqliteDurabilityReport needs { sql.Db, sql.sqlite.Sqlite, std.sys.Fs } fails { Error } {
+    config.validate_files()?
+    verify_sqlite_main(config.state_path)?
+    let report = enforce_state_sqlite_durability(config.state_path, policy.require_wal)?
     if policy.run_migrations {
         let _ = migrate_state()?
     }
@@ -368,21 +418,14 @@ pub fn open_state_sqlite(
 pub fn open_telemetry_sqlite(
     config: SqliteStoreConfig,
     policy: SqliteOpenPolicy = SqliteOpenPolicy {},
-) -> SqliteDurabilityReport needs { sql.Db, sql.sqlite.Sqlite } fails { Error } {
-    config.validate()?
+) -> SqliteDurabilityReport needs { sql.Db, sql.sqlite.Sqlite, std.sys.Fs } fails { Error } {
+    config.validate_files()?
+    verify_sqlite_main(config.telemetry_path)?
     let report = enforce_telemetry_sqlite_pragmas(config.telemetry_path, policy.require_wal)?
     if policy.run_migrations {
         let _ = migrate_telemetry()?
     }
     report
-}
-
-priv fn init_state_sqlite_guard(
-    config: SqliteStoreConfig,
-    policy: SqliteOpenPolicy,
-) -> SqliteDurabilityReport needs { sql.Db, sql.sqlite.Sqlite } fails { Error } {
-    config.validate()?
-    open_state_sqlite(config.state_path, policy)?
 }
 
 priv fn ensure_sqlite_writer_durability_for_guard(
@@ -426,8 +469,8 @@ priv fn batch_has_write(ops: [sql.BatchOp]) -> bool {
 pub layer StateSqliteGuard(
     config: SqliteStoreConfig,
     policy: SqliteOpenPolicy,
-): sql.Db, sql.sqlite.Sqlite, SqliteDurability needs { sql.Db, sql.sqlite.Sqlite } fails { Error } {
-    let verified: SqliteDurabilityReport = init_state_sqlite_guard(config, policy)?
+): sql.Db, sql.sqlite.Sqlite, SqliteDurability needs { sql.Db, sql.sqlite.Sqlite, std.sys.Fs } fails { Error } {
+    let verified: SqliteDurabilityReport = open_state_sqlite(config, policy)?
 
     fn dialect() -> sql.Dialect { sql.Db.dialect() }
     fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
@@ -468,7 +511,7 @@ pub layer StateSqliteGuard(
 pub layer TelemetrySqliteGuard(
     config: SqliteStoreConfig,
     policy: SqliteOpenPolicy,
-): sql.Db, sql.sqlite.Sqlite, SqliteDurability needs { sql.Db, sql.sqlite.Sqlite } fails { Error } {
+): sql.Db, sql.sqlite.Sqlite, SqliteDurability needs { sql.Db, sql.sqlite.Sqlite, std.sys.Fs } fails { Error } {
     let verified: SqliteDurabilityReport = open_telemetry_sqlite(config, policy)?
 
     fn dialect() -> sql.Dialect { sql.Db.dialect() }
