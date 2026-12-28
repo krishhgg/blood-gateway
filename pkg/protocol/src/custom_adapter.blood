@@ -341,7 +341,7 @@ priv fn custom_map_finish_reason(
     mapping: CustomResponseMapping,
     raw: str,
 ) -> gw.core.FinishReason {
-    mapping.finish_reason_map.lookup(raw) ?? parse_openai_finish_reason(ascii_lower(raw))
+    mapping.finish_reason_map.lookup(raw) ?? (parse_openai_finish_reason(ascii_lower(raw)) ?? .Stop)
 }
 
 /// Derives the effective request-encoding capabilities actually supported by `spec.request`,
@@ -905,7 +905,7 @@ pub struct CustomStreamDecoder {
     priv sse_framer: SseFramer
     priv ndjson_framer: NdjsonFramer
     priv started: bool
-    priv finished: bool
+    priv phase: StreamDecodePhase
     priv pending_finish: Option<gw.core.FinishReason>
     priv usage: WireUsage
 }
@@ -922,7 +922,7 @@ pub fn CustomStreamDecoder.new(
         sse_framer: SseFramer.new(),
         ndjson_framer: NdjsonFramer.new(),
         started: false,
-        finished: false,
+        phase: .Active,
         pending_finish: .None,
         usage: WireUsage {},
     }
@@ -954,12 +954,16 @@ priv fn custom_decode_frame_json(
     payload: str,
     mut out: Vec<gw.core.StreamEvent>,
 ) {
-    if dec.finished {
+    if dec.phase is .Done {
         return
     }
     let doc = parse_upstream_doc(dec.spec.name, payload) catch {
         err => {
-            dec.finished = true
+            if dec.phase is .DrainingUsage {
+                dec.phase = .Done
+                return
+            }
+            dec.phase = .Done
             out.push(.ErrorEvent { error: err })
             return
         }
@@ -982,6 +986,34 @@ priv fn custom_decode_frame_json(
         || doc_opt_str_at(root, dec.spec.stream.reasoning_delta_path) is .Some(_)
         || doc_opt_bool_at(root, dec.spec.stream.done_flag_path) is .Some(_)
         || doc_opt_str_at(root, dec.spec.stream.finish_reason_path) is .Some(_)
+
+    if dec.phase is .DrainingUsage {
+        let is_err = custom_classify_payload_error(
+            dec.spec,
+            root,
+            stream_status_path,
+            stream_message_path,
+            stream_code_path,
+            has_stream_content,
+            502u16,
+        ) is .Some(_)
+        let has_delta = (doc_opt_str_at(root, .Some(dec.spec.stream.text_delta_path.clone())) is .Some(t) && !t.is_empty())
+            || (doc_opt_str_at(root, dec.spec.stream.reasoning_delta_path) is .Some(r) && !r.is_empty())
+        if !is_err && !has_delta {
+            let update = WireUsage {
+                input: doc_opt_u64_at(root, dec.spec.stream.prompt_tokens_path),
+                output: doc_opt_u64_at(root, dec.spec.stream.completion_tokens_path),
+                cached: doc_opt_u64_at(root, dec.spec.stream.cached_tokens_path),
+                reasoning: doc_opt_u64_at(root, dec.spec.stream.reasoning_tokens_path),
+            }
+            let _ = merge_usage_fields(mut dec.usage, update)
+        }
+        if doc_opt_bool_at(root, dec.spec.stream.done_flag_path) == .Some(true) {
+            dec.phase = .Done
+        }
+        return
+    }
+
     if custom_classify_payload_error(
         dec.spec,
         root,
@@ -992,14 +1024,14 @@ priv fn custom_decode_frame_json(
         502u16,
     ) is .Some(err) {
         custom_extract_and_emit_usage(mut dec, root, mut out)
-        dec.finished = true
+        dec.phase = .DrainingUsage
         out.push(.ErrorEvent { error: err })
         return
     }
 
     // Immediately latch mapped .Error / .Cancelled finish_reason BEFORE emitting any text/deltas
     // from this frame so subsequent frames (e.g. COMPLETE + is_final:true) cannot override it,
-    // while preserving any same-frame token usage before ErrorEvent.
+    // while preserving same-frame token usage and continuing to accumulate any trailing usage record.
     let mapped_finish_opt: Option<gw.core.FinishReason> = match doc_opt_str_at(root, dec.spec.stream.finish_reason_path) {
         .Some(raw_fr) => if !raw_fr.is_empty() {
             .Some(custom_map_finish_reason(dec.spec.response, raw_fr))
@@ -1010,7 +1042,7 @@ priv fn custom_decode_frame_json(
     }
     if mapped_finish_opt is .Some(.Error) {
         custom_extract_and_emit_usage(mut dec, root, mut out)
-        dec.finished = true
+        dec.phase = .DrainingUsage
         out.push(.ErrorEvent {
             error: gw.core.GatewayError.UpstreamError {
                 provider: dec.spec.name.clone(),
@@ -1023,7 +1055,7 @@ priv fn custom_decode_frame_json(
     }
     if mapped_finish_opt is .Some(.Cancelled) {
         custom_extract_and_emit_usage(mut dec, root, mut out)
-        dec.finished = true
+        dec.phase = .DrainingUsage
         out.push(.ErrorEvent {
             error: gw.core.GatewayError.UpstreamError {
                 provider: dec.spec.name.clone(),
@@ -1059,8 +1091,8 @@ priv fn custom_decode_frame_json(
     }
 
     let is_done = doc_opt_bool_at(root, dec.spec.stream.done_flag_path) ?? false
-    if is_done && !dec.finished {
-        dec.finished = true
+    if is_done && dec.phase is .Active {
+        dec.phase = .Done
         let fr = dec.pending_finish ?? gw.core.FinishReason.Stop
         let final_usage = normalize_additive_usage(dec.usage)
         out.push(.ResponseDone { finish_reason: fr, usage: final_usage })
@@ -1074,17 +1106,21 @@ pub fn CustomStreamDecoder.feed(
     mut dec: CustomStreamDecoder,
     chunk: [u8],
 ) -> Vec<gw.core.StreamEvent> {
-    if dec.finished {
+    if dec.phase is .Done {
         return []
     }
     let out: Vec<gw.core.StreamEvent> = []
     match dec.spec.stream.format {
         .SseJson { done_sentinel } => {
             dec.sse_framer.push_bytes(chunk)
-            while !dec.finished {
+            while !(dec.phase is .Done) {
                 let .Some(frame) = dec.sse_framer.next_event() catch {
                     err => {
-                        dec.finished = true
+                        if dec.phase is .DrainingUsage {
+                            dec.phase = .Done
+                            break
+                        }
+                        dec.phase = .Done
                         out.push(.ErrorEvent { error: err.to_gateway_error(dec.spec.name) })
                         break
                     }
@@ -1096,7 +1132,11 @@ pub fn CustomStreamDecoder.feed(
                     continue
                 }
                 if done_sentinel is .Some(sentinel) && trimmed == sentinel {
-                    dec.finished = true
+                    if dec.phase is .DrainingUsage {
+                        dec.phase = .Done
+                        break
+                    }
+                    dec.phase = .Done
                     let fr = dec.pending_finish ?? gw.core.FinishReason.Stop
                     let final_usage = normalize_additive_usage(dec.usage)
                     out.push(.ResponseDone { finish_reason: fr, usage: final_usage })
@@ -1104,16 +1144,20 @@ pub fn CustomStreamDecoder.feed(
                 }
                 custom_decode_frame_json(mut dec, trimmed, mut out)
             }
-            if dec.finished {
+            if dec.phase is .Done {
                 dec.sse_framer.clear_buffer()
             }
         }
         .Ndjson => {
             dec.ndjson_framer.push_bytes(chunk)
-            while !dec.finished {
+            while !(dec.phase is .Done) {
                 let .Some(line) = dec.ndjson_framer.next_record() catch {
                     err => {
-                        dec.finished = true
+                        if dec.phase is .DrainingUsage {
+                            dec.phase = .Done
+                            break
+                        }
+                        dec.phase = .Done
                         out.push(.ErrorEvent { error: err.to_gateway_error(dec.spec.name) })
                         break
                     }
@@ -1122,7 +1166,7 @@ pub fn CustomStreamDecoder.feed(
                 }
                 custom_decode_frame_json(mut dec, line, mut out)
             }
-            if dec.finished {
+            if dec.phase is .Done {
                 dec.ndjson_framer.clear_buffer()
             }
         }
@@ -1134,7 +1178,28 @@ pub fn CustomStreamDecoder.feed(
 pub fn CustomStreamDecoder.finish(
     mut dec: CustomStreamDecoder,
 ) -> Vec<gw.core.StreamEvent> fails { gw.core.GatewayError } {
-    if dec.finished {
+    if dec.phase is .Done {
+        return []
+    }
+    if dec.phase is .DrainingUsage {
+        if dec.spec.stream.format is .Ndjson {
+            let tail = dec.ndjson_framer.finish() catch {
+                FrameError.InvalidUtf8 { .. }
+                    | FrameError.TruncatedFrame { .. }
+                    | FrameError.InvalidJson { .. }
+                    | FrameError.MaxFrameBytesExceeded { .. } => []
+            }
+            let ignored: Vec<gw.core.StreamEvent> = []
+            for line in tail {
+                if dec.phase is .Done {
+                    break
+                }
+                custom_decode_frame_json(mut dec, line, mut ignored)
+            }
+        }
+        dec.phase = .Done
+        dec.sse_framer.clear_buffer()
+        dec.ndjson_framer.clear_buffer()
         return []
     }
     let out: Vec<gw.core.StreamEvent> = []
@@ -1149,18 +1214,24 @@ pub fn CustomStreamDecoder.finish(
                 err => fail err.to_gateway_error(dec.spec.name)
             }
             for line in tail {
-                if dec.finished {
+                if dec.phase is .Done {
                     break
                 }
                 custom_decode_frame_json(mut dec, line, mut out)
             }
         }
     }
-    if dec.finished {
+    if dec.phase is .DrainingUsage {
+        dec.phase = .Done
+        dec.sse_framer.clear_buffer()
+        dec.ndjson_framer.clear_buffer()
+        return out
+    }
+    if dec.phase is .Done {
         return out
     }
     if dec.pending_finish is .Some(fr) {
-        dec.finished = true
+        dec.phase = .Done
         let final_usage = normalize_additive_usage(dec.usage)
         out.push(.ResponseDone { finish_reason: fr, usage: final_usage })
         return out

@@ -1151,7 +1151,7 @@ pub fn decode_openai_chat_response(
             gw.core.FinishReason.Stop
         } else {
             match v.as_str() {
-                .Some(s) => parse_openai_finish_reason(s)
+                .Some(s) => parse_openai_finish_reason(s) ?? gw.core.FinishReason.Stop
                 .None => gw.core.FinishReason.Error
             }
         }
@@ -1517,7 +1517,7 @@ pub fn decode_openai_completion_response(
             gw.core.FinishReason.Stop
         } else {
             match v.as_str() {
-                .Some(s) => parse_openai_finish_reason(s)
+                .Some(s) => parse_openai_finish_reason(s) ?? gw.core.FinishReason.Stop
                 .None => gw.core.FinishReason.Error
             }
         }
@@ -2355,8 +2355,9 @@ pub struct OpenAiResponsesStreamDecoder {
     priv framer: SseFramer
     priv provider: str
     priv started: bool
-    priv finished: bool
+    priv phase: StreamDecodePhase
     priv saw_refusal: bool
+    priv refusal_delta_parts: Set<u64>
     priv next_tool_index: u32
     priv output_to_tool_index: Map<u32, u32>
     priv usage: WireUsage
@@ -2368,8 +2369,9 @@ pub fn OpenAiResponsesStreamDecoder.new(provider: str) -> OpenAiResponsesStreamD
         framer: SseFramer.new(),
         provider: provider.clone(),
         started: false,
-        finished: false,
+        phase: .Active,
         saw_refusal: false,
+        refusal_delta_parts: Set.new(),
         next_tool_index: 0u32,
         output_to_tool_index: Map.new(),
         usage: WireUsage {},
@@ -2405,15 +2407,19 @@ pub fn OpenAiResponsesStreamDecoder.feed(
     mut dec: OpenAiResponsesStreamDecoder,
     chunk: [u8],
 ) -> Vec<gw.core.StreamEvent> {
-    if dec.finished {
+    if dec.phase is .Done {
         return []
     }
     dec.framer.push_bytes(chunk)
     let out: Vec<gw.core.StreamEvent> = []
-    while !dec.finished {
+    while !(dec.phase is .Done) {
         let .Some(frame) = dec.framer.next_event() catch {
             err => {
-                dec.finished = true
+                if dec.phase is .DrainingUsage {
+                    dec.phase = .Done
+                    break
+                }
+                dec.phase = .Done
                 out.push(.ErrorEvent { error: err.to_gateway_error(dec.provider) })
                 break
             }
@@ -2421,17 +2427,46 @@ pub fn OpenAiResponsesStreamDecoder.feed(
             break
         }
         let trimmed = frame.data.trim()
-        if trimmed.is_empty() || trimmed == "[DONE]" {
+        if trimmed.is_empty() {
+            continue
+        }
+        if trimmed == "[DONE]" {
+            if dec.phase is .DrainingUsage {
+                dec.phase = .Done
+                break
+            }
             continue
         }
         let doc = parse_upstream_doc(dec.provider, trimmed) catch {
             err => {
-                dec.finished = true
+                if dec.phase is .DrainingUsage {
+                    dec.phase = .Done
+                    break
+                }
+                dec.phase = .Done
                 out.push(.ErrorEvent { error: err })
                 break
             }
         }
         let root = doc.root()
+
+        if dec.phase is .DrainingUsage {
+            let has_top_err = root.get("error") is .Some(ev) && !ev.is_null()
+            let has_resp_err = root.get("response") is .Some(rv)
+                && rv.is_object()
+                && rv.get("error") is .Some(rev)
+                && !rev.is_null()
+            let has_delta_or_item = root.get("delta") is .Some(_) || root.get("item") is .Some(_)
+            if !has_top_err && !has_resp_err && !has_delta_or_item {
+                if root.get("usage") is .Some(u) {
+                    let _ = merge_usage_fields(mut dec.usage, openai_usage_fields(u))
+                }
+                if root.get("response") is .Some(resp) && resp.get("usage") is .Some(u) {
+                    let _ = merge_usage_fields(mut dec.usage, openai_usage_fields(u))
+                }
+            }
+            continue
+        }
 
         // Unconditionally prioritize top-level non-null "error" and nested response.error
         // BEFORE event-type dispatch so malformed/mixed terminal frames never decode as success,
@@ -2439,22 +2474,22 @@ pub fn OpenAiResponsesStreamDecoder.feed(
         if root.get("error") is .Some(err_v) && !err_v.is_null() {
             responses_emit_frame_usage(mut dec, root, mut out)
             let err_status = openai_error_status_from_node(err_v)
-            dec.finished = true
+            dec.phase = .DrainingUsage
             out.push(.ErrorEvent {
                 error: decode_openai_error(dec.provider, err_status, trimmed),
             })
-            break
+            continue
         }
         if root.get("response") is .Some(resp_v) && resp_v.is_object() {
             if resp_v.get("error") is .Some(rerr_v) && !rerr_v.is_null() {
                 responses_emit_frame_usage(mut dec, root, mut out)
                 let err_status = openai_error_status_from_node(rerr_v)
                 let err_raw = doc_node_raw_str(resp_v)
-                dec.finished = true
+                dec.phase = .DrainingUsage
                 out.push(.ErrorEvent {
                     error: decode_openai_error(dec.provider, err_status, err_raw),
                 })
-                break
+                continue
             }
         }
 
@@ -2469,11 +2504,11 @@ pub fn OpenAiResponsesStreamDecoder.feed(
         if ev_type == "error" {
             responses_emit_frame_usage(mut dec, root, mut out)
             let err_status = openai_error_status_from_node(root)
-            dec.finished = true
+            dec.phase = .DrainingUsage
             out.push(.ErrorEvent {
                 error: decode_openai_error(dec.provider, err_status, trimmed),
             })
-            break
+            continue
         } else if ev_type == "response.created" {
             if !dec.started {
                 let resp = match root.get("response") {
@@ -2500,8 +2535,34 @@ pub fn OpenAiResponsesStreamDecoder.feed(
             }
         } else if ev_type == "response.refusal.delta" {
             if root.get("delta") is .Some(v) && v.as_str() is .Some(text) && !text.is_empty() {
+                let out_idx = match root.get("output_index") {
+                    .Some(iv) => (doc_node_as_u64(iv) ?? 0u64).to_u32()
+                    .None => 0u32
+                }
+                let content_idx = match root.get("content_index") {
+                    .Some(iv) => (doc_node_as_u64(iv) ?? 0u64).to_u32()
+                    .None => 0u32
+                }
+                dec.refusal_delta_parts.insert((out_idx.to_u64() << 32u64) | content_idx.to_u64())
                 dec.saw_refusal = true
                 out.push(.TextDelta { index: 0u32, text })
+            }
+        } else if ev_type == "response.refusal.done" {
+            if root.get("refusal") is .Some(v) && v.as_str() is .Some(text) && !text.is_empty() {
+                let out_idx = match root.get("output_index") {
+                    .Some(iv) => (doc_node_as_u64(iv) ?? 0u64).to_u32()
+                    .None => 0u32
+                }
+                let content_idx = match root.get("content_index") {
+                    .Some(iv) => (doc_node_as_u64(iv) ?? 0u64).to_u32()
+                    .None => 0u32
+                }
+                let part_key = (out_idx.to_u64() << 32u64) | content_idx.to_u64()
+                dec.saw_refusal = true
+                if !dec.refusal_delta_parts.contains(part_key) {
+                    dec.refusal_delta_parts.insert(part_key)
+                    out.push(.TextDelta { index: 0u32, text })
+                }
             }
         } else if ev_type == "response.reasoning_summary_text.delta" || ev_type == "response.reasoning_text.delta" {
             if root.get("delta") is .Some(v) && v.as_str() is .Some(text) {
@@ -2577,12 +2638,16 @@ pub fn OpenAiResponsesStreamDecoder.feed(
             } else {
                 .Stop
             }
-            dec.finished = true
             out.push(.ResponseDone { finish_reason, usage: usage_opt })
+            if finish_reason is .Error | .Cancelled {
+                dec.phase = .DrainingUsage
+                continue
+            }
+            dec.phase = .Done
             break
         }
     }
-    if dec.finished {
+    if dec.phase is .Done {
         dec.framer.clear_buffer()
     }
     out
@@ -2592,13 +2657,18 @@ pub fn OpenAiResponsesStreamDecoder.feed(
 pub fn OpenAiResponsesStreamDecoder.finish(
     mut dec: OpenAiResponsesStreamDecoder,
 ) -> Vec<gw.core.StreamEvent> fails { gw.core.GatewayError } {
-    if dec.finished {
+    if dec.phase is .Done {
+        return []
+    }
+    if dec.phase is .DrainingUsage {
+        dec.phase = .Done
+        dec.framer.clear_buffer()
         return []
     }
     dec.framer.finish() catch {
         err => fail err.to_gateway_error(dec.provider)
     }
-    if !dec.finished {
+    if !(dec.phase is .Done) {
         fail gw.core.GatewayError.UpstreamError {
             provider: dec.provider.clone(),
             status: 502u16,
@@ -3296,6 +3366,10 @@ pub fn OpenAiResponsesSseEncoder.last_usage(enc: OpenAiResponsesSseEncoder) -> O
     enc.last_usage.clone()
 }
 
+priv fn openai_responses_sse_sync_usage(mut enc: OpenAiResponsesSseEncoder, usage: gw.core.TokenUsage) {
+    enc.last_usage = .Some(usage.clone())
+}
+
 // ============================================================================
 // OpenAI `/v1/embeddings`
 // ============================================================================
@@ -3671,7 +3745,7 @@ pub struct OpenAiStreamDecoder {
     priv framer: SseFramer
     priv provider: str
     priv started: bool
-    priv emitted_done: bool
+    priv phase: StreamDecodePhase
     priv saw_refusal: bool
     priv pending_finish: Option<gw.core.FinishReason>
     priv usage: WireUsage
@@ -3684,7 +3758,7 @@ pub fn OpenAiStreamDecoder.new(provider: str) -> OpenAiStreamDecoder {
         framer: SseFramer.new(),
         provider: provider.clone(),
         started: false,
-        emitted_done: false,
+        phase: .Active,
         saw_refusal: false,
         pending_finish: .None,
         usage: WireUsage {},
@@ -3713,15 +3787,19 @@ pub fn OpenAiStreamDecoder.feed(
     mut dec: OpenAiStreamDecoder,
     chunk: [u8],
 ) -> Vec<gw.core.StreamEvent> {
-    if dec.emitted_done {
+    if dec.phase is .Done {
         return []
     }
     dec.framer.push_bytes(chunk)
     let out: Vec<gw.core.StreamEvent> = []
-    while !dec.emitted_done {
+    while !(dec.phase is .Done) {
         let .Some(frame) = dec.framer.next_event() catch {
             err => {
-                dec.emitted_done = true
+                if dec.phase is .DrainingUsage {
+                    dec.phase = .Done
+                    break
+                }
+                dec.phase = .Done
                 out.push(.ErrorEvent { error: err.to_gateway_error(dec.provider) })
                 break
             }
@@ -3733,27 +3811,45 @@ pub fn OpenAiStreamDecoder.feed(
             continue
         }
         if trimmed == "[DONE]" {
+            if dec.phase is .DrainingUsage {
+                dec.phase = .Done
+                break
+            }
             let fr = dec.pending_finish ?? gw.core.FinishReason.Stop
             if dec.saw_refusal && fr is .Stop {
                 fr = .ContentFilter
             }
-            dec.emitted_done = true
+            dec.phase = .Done
             out.push(.ResponseDone { finish_reason: fr, usage: normalize_openai_usage(dec.usage) })
             break
         }
 
         let doc = parse_upstream_doc(dec.provider, trimmed) catch {
             err => {
-                dec.emitted_done = true
+                if dec.phase is .DrainingUsage {
+                    dec.phase = .Done
+                    break
+                }
+                dec.phase = .Done
                 out.push(.ErrorEvent { error: err })
                 break
             }
         }
         let root = doc.root()
 
+        if dec.phase is .DrainingUsage {
+            let has_non_empty_choices = root.get("choices") is .Some(cs) && cs.is_array() && cs.len() > 0u64
+            if !(root.get("error") is .Some(en) && !en.is_null()) && !has_non_empty_choices {
+                if root.get("usage") is .Some(unode) {
+                    let _ = merge_usage_fields(mut dec.usage, openai_usage_fields(unode))
+                }
+            }
+            continue
+        }
+
         if root.get("error") is .Some(err_node) && !err_node.is_null() {
             openai_emit_frame_usage(mut dec, root, mut out)
-            dec.emitted_done = true
+            dec.phase = .DrainingUsage
             out.push(.ErrorEvent {
                 error: decode_openai_error(
                     dec.provider,
@@ -3761,12 +3857,13 @@ pub fn OpenAiStreamDecoder.feed(
                     trimmed,
                 ),
             })
-            break
+            continue
         }
 
         // Pre-scan choice 0 for immediate terminal failure/cancellation finish_reason
         // BEFORE emitting ResponseStart or any delta text/tool calls from this frame,
-        // preserving same-frame usage before emitting ErrorEvent.
+        // preserving same-frame usage before emitting ErrorEvent and continuing to drain
+        // any trailing usage-only chunks before [DONE].
         let choice0_pos: Option<u64> = .None
         if root.get("choices") is .Some(choices) && choices.is_array() {
             let cit = choices.elems()
@@ -3784,33 +3881,34 @@ pub fn OpenAiStreamDecoder.feed(
                 cpos += 1u64
             }
             if choice0_pos is .Some(p) && choices.at(p) is .Some(choice) {
-                if choice.get("finish_reason") is .Some(fr) && fr.as_str() is .Some(s) && !s.is_empty() {
-                    let mapped_fr = parse_openai_finish_reason(s)
-                    if mapped_fr is .Error {
-                        openai_emit_frame_usage(mut dec, root, mut out)
-                        dec.emitted_done = true
-                        out.push(.ErrorEvent {
-                            error: gw.core.GatewayError.UpstreamError {
-                                provider: dec.provider.clone(),
-                                status: 502u16,
-                                message: "upstream stream failed with finish_reason '$s'",
-                                retryable: false,
-                            },
-                        })
-                        break
-                    }
-                    if mapped_fr is .Cancelled {
-                        openai_emit_frame_usage(mut dec, root, mut out)
-                        dec.emitted_done = true
-                        out.push(.ErrorEvent {
-                            error: gw.core.GatewayError.UpstreamError {
-                                provider: dec.provider.clone(),
-                                status: 499u16,
-                                message: "upstream stream terminated with finish_reason '$s'",
-                                retryable: false,
-                            },
-                        })
-                        break
+                if choice.get("finish_reason") is .Some(fr) && fr.as_str() is .Some(s) {
+                    if parse_openai_finish_reason(s) is .Some(mapped_fr) {
+                        if mapped_fr is .Error {
+                            openai_emit_frame_usage(mut dec, root, mut out)
+                            dec.phase = .DrainingUsage
+                            out.push(.ErrorEvent {
+                                error: gw.core.GatewayError.UpstreamError {
+                                    provider: dec.provider.clone(),
+                                    status: 502u16,
+                                    message: "upstream stream failed with finish_reason '$s'",
+                                    retryable: false,
+                                },
+                            })
+                            continue
+                        }
+                        if mapped_fr is .Cancelled {
+                            openai_emit_frame_usage(mut dec, root, mut out)
+                            dec.phase = .DrainingUsage
+                            out.push(.ErrorEvent {
+                                error: gw.core.GatewayError.UpstreamError {
+                                    provider: dec.provider.clone(),
+                                    status: 499u16,
+                                    message: "upstream stream terminated with finish_reason '$s'",
+                                    retryable: false,
+                                },
+                            })
+                            continue
+                        }
                     }
                 }
             }
@@ -3892,15 +3990,17 @@ pub fn OpenAiStreamDecoder.feed(
                     }
                 }
 
-                if choice.get("finish_reason") is .Some(fr) && fr.as_str() is .Some(s) && !s.is_empty() {
-                    dec.pending_finish = .Some(parse_openai_finish_reason(s))
+                if choice.get("finish_reason") is .Some(fr) && fr.as_str() is .Some(s) {
+                    if parse_openai_finish_reason(s) is .Some(mapped_fr) {
+                        dec.pending_finish = .Some(mapped_fr)
+                    }
                 }
             }
         }
 
         openai_emit_frame_usage(mut dec, root, mut out)
     }
-    if dec.emitted_done {
+    if dec.phase is .Done {
         dec.framer.clear_buffer()
     }
     out
@@ -3912,7 +4012,12 @@ pub fn OpenAiStreamDecoder.feed(
 pub fn OpenAiStreamDecoder.finish(
     mut dec: OpenAiStreamDecoder,
 ) -> Vec<gw.core.StreamEvent> fails { gw.core.GatewayError } {
-    if dec.emitted_done {
+    if dec.phase is .Done {
+        return []
+    }
+    if dec.phase is .DrainingUsage {
+        dec.phase = .Done
+        dec.framer.clear_buffer()
         return []
     }
     dec.framer.finish() catch {
@@ -3920,7 +4025,7 @@ pub fn OpenAiStreamDecoder.finish(
     }
     if dec.pending_finish is .Some(fr) {
         let resolved_fr = if dec.saw_refusal && fr is .Stop { gw.core.FinishReason.ContentFilter } else { fr }
-        dec.emitted_done = true
+        dec.phase = .Done
         return [.ResponseDone { finish_reason: resolved_fr, usage: normalize_openai_usage(dec.usage) }]
     }
     fail gw.core.GatewayError.UpstreamError {
@@ -4184,6 +4289,10 @@ pub fn OpenAiSseEncoder.encode_event(mut enc: OpenAiSseEncoder, event: gw.core.S
 /// Returns the latest token usage observed by this Chat SSE encoder, if any.
 pub fn OpenAiSseEncoder.last_usage(enc: OpenAiSseEncoder) -> Option<gw.core.TokenUsage> {
     enc.last_usage.clone()
+}
+
+priv fn openai_sse_sync_usage(mut enc: OpenAiSseEncoder, usage: gw.core.TokenUsage) {
+    enc.last_usage = .Some(usage.clone())
 }
 
 // ============================================================================

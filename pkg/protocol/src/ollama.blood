@@ -600,7 +600,7 @@ pub struct OllamaStreamDecoder {
     priv framer: NdjsonFramer
     priv default_model: str
     priv started: bool
-    priv finished: bool
+    priv phase: StreamDecodePhase
     priv has_tool_calls: bool
     priv next_tool_index: u32
     priv usage: WireUsage
@@ -612,7 +612,7 @@ pub fn OllamaStreamDecoder.new(default_model: str) -> OllamaStreamDecoder {
         framer: NdjsonFramer.new(),
         default_model: default_model.clone(),
         started: false,
-        finished: false,
+        phase: .Active,
         has_tool_calls: false,
         next_tool_index: 0u32,
         usage: WireUsage {},
@@ -643,21 +643,49 @@ priv fn ollama_decode_ndjson_line(
     line: str,
     mut out: Vec<gw.core.StreamEvent>,
 ) {
-    if dec.finished {
+    if dec.phase is .Done {
         return
     }
     let doc = parse_upstream_doc("ollama", line) catch {
         err => {
-            dec.finished = true
+            if dec.phase is .DrainingUsage {
+                dec.phase = .Done
+                return
+            }
+            dec.phase = .Done
             out.push(.ErrorEvent { error: err })
             return
         }
     }
     let root = doc.root()
 
+    if dec.phase is .DrainingUsage {
+        if root.get("error") is .Some(err_v) && !err_v.is_null() {
+            return
+        }
+        let has_content = if root.get("message") is .Some(msg) && msg.is_object() {
+            (msg.get("content") is .Some(cv) && cv.as_str() is .Some(t) && !t.is_empty())
+                || (msg.get("thinking") is .Some(th) && th.as_str() is .Some(t) && !t.is_empty())
+                || (msg.get("tool_calls") is .Some(tcs) && tcs.is_array() && tcs.len() > 0u64)
+        } else {
+            false
+        }
+        if !has_content {
+            let update = WireUsage {
+                input: usage_counter(root, "prompt_eval_count"),
+                output: usage_counter(root, "eval_count"),
+            }
+            let _ = merge_usage_fields(mut dec.usage, update)
+        }
+        if root.get("done") is .Some(v) && v.as_bool() == .Some(true) {
+            dec.phase = .Done
+        }
+        return
+    }
+
     if root.get("error") is .Some(err_v) && !err_v.is_null() {
         ollama_emit_frame_usage_if_present(mut dec, root, mut out)
-        dec.finished = true
+        dec.phase = .DrainingUsage
         out.push(.ErrorEvent {
             error: decode_ollama_error(502u16, line),
         })
@@ -665,12 +693,12 @@ priv fn ollama_decode_ndjson_line(
     }
 
     // Immediately latch terminal failure/cancellation done_reason before emitting message content,
-    // preserving same-frame token usage before ErrorEvent.
+    // preserving same-frame token usage before ErrorEvent and draining any late usage record.
     if root.get("done_reason") is .Some(dr_v) && dr_v.as_str() is .Some(dr_s) && !dr_s.is_empty() {
         let mapped_dr = parse_ollama_done_reason(dr_s, dec.has_tool_calls)
         if mapped_dr is .Error {
             ollama_emit_frame_usage_if_present(mut dec, root, mut out)
-            dec.finished = true
+            dec.phase = .DrainingUsage
             out.push(.ErrorEvent {
                 error: gw.core.GatewayError.UpstreamError {
                     provider: "ollama",
@@ -683,7 +711,7 @@ priv fn ollama_decode_ndjson_line(
         }
         if mapped_dr is .Cancelled {
             ollama_emit_frame_usage_if_present(mut dec, root, mut out)
-            dec.finished = true
+            dec.phase = .DrainingUsage
             out.push(.ErrorEvent {
                 error: gw.core.GatewayError.UpstreamError {
                     provider: "ollama",
@@ -734,7 +762,7 @@ priv fn ollama_decode_ndjson_line(
         .Some(v) => v.as_bool() ?? false
         .None => false
     }
-    if done && !dec.finished {
+    if done && dec.phase is .Active {
         let finish_reason = match root.get("done_reason") {
             .Some(v) => if v.is_null() {
                 parse_ollama_done_reason("", dec.has_tool_calls)
@@ -746,7 +774,7 @@ priv fn ollama_decode_ndjson_line(
             }
             .None => parse_ollama_done_reason("", dec.has_tool_calls)
         }
-        dec.finished = true
+        dec.phase = .Done
         out.push(.ResponseDone { finish_reason, usage: normalize_additive_usage(dec.usage) })
     }
 }
@@ -758,15 +786,19 @@ pub fn OllamaStreamDecoder.feed(
     mut dec: OllamaStreamDecoder,
     chunk: [u8],
 ) -> Vec<gw.core.StreamEvent> {
-    if dec.finished {
+    if dec.phase is .Done {
         return []
     }
     dec.framer.push_bytes(chunk)
     let out: Vec<gw.core.StreamEvent> = []
-    while !dec.finished {
+    while !(dec.phase is .Done) {
         let .Some(line) = dec.framer.next_record() catch {
             err => {
-                dec.finished = true
+                if dec.phase is .DrainingUsage {
+                    dec.phase = .Done
+                    break
+                }
+                dec.phase = .Done
                 out.push(.ErrorEvent { error: err.to_gateway_error("ollama") })
                 break
             }
@@ -775,7 +807,7 @@ pub fn OllamaStreamDecoder.feed(
         }
         ollama_decode_ndjson_line(mut dec, line, mut out)
     }
-    if dec.finished {
+    if dec.phase is .Done {
         dec.framer.clear_buffer()
     }
     out
@@ -786,7 +818,25 @@ pub fn OllamaStreamDecoder.feed(
 pub fn OllamaStreamDecoder.finish(
     mut dec: OllamaStreamDecoder,
 ) -> Vec<gw.core.StreamEvent> fails { gw.core.GatewayError } {
-    if dec.finished {
+    if dec.phase is .Done {
+        return []
+    }
+    if dec.phase is .DrainingUsage {
+        let tail = dec.framer.finish() catch {
+            FrameError.InvalidUtf8 { .. }
+                | FrameError.TruncatedFrame { .. }
+                | FrameError.InvalidJson { .. }
+                | FrameError.MaxFrameBytesExceeded { .. } => []
+        }
+        let ignored: Vec<gw.core.StreamEvent> = []
+        for line in tail {
+            if dec.phase is .Done {
+                break
+            }
+            ollama_decode_ndjson_line(mut dec, line, mut ignored)
+        }
+        dec.phase = .Done
+        dec.framer.clear_buffer()
         return []
     }
     let tail = dec.framer.finish() catch {
@@ -794,12 +844,16 @@ pub fn OllamaStreamDecoder.finish(
     }
     let out: Vec<gw.core.StreamEvent> = []
     for line in tail {
-        if dec.finished {
+        if dec.phase is .Done {
             break
         }
         ollama_decode_ndjson_line(mut dec, line, mut out)
     }
-    if !dec.finished {
+    if dec.phase is .DrainingUsage {
+        dec.phase = .Done
+        dec.framer.clear_buffer()
+    }
+    if !(dec.phase is .Done) {
         fail gw.core.GatewayError.UpstreamError {
             provider: "ollama",
             status: 502u16,

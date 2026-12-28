@@ -2390,3 +2390,159 @@ test "Malformed trailing SSE or NDJSON frames preserve earlier usage decoded in 
     assert upscan.snapshot().usage == .Some(expected)
     assert (try upscan.finish()).is_err()
 }
+
+test "OpenAI-compatible finish_reason aliases, empty finish_reason consistency, and late usage after error finish" {
+    // 1. Stop aliases: eos, eos_token, stop_sequence, end_turn -> .Stop
+    for alias in ["stop", "eos", "eos_token", "stop_sequence", "end_turn"] {
+        let chat_body = "{\"id\":\"c1\",\"model\":\"llama\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"done\"},\"finish_reason\":\"$alias\"}]}"
+        assert decode_openai_chat_response("openai-compatible", chat_body)?.finish_reason == .Stop
+        assert scan_openai_response(chat_body)?.finish_reason == .Some(.Stop)
+
+        let comp_body = "{\"id\":\"cm1\",\"model\":\"llama\",\"choices\":[{\"index\":0,\"text\":\"done\",\"finish_reason\":\"$alias\"}]}"
+        assert decode_openai_completion_response("openai-compatible", comp_body)?.finish_reason == .Stop
+
+        let sse = "data: {\"id\":\"s1\",\"model\":\"llama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"$alias\"}]}\n\ndata: {\"id\":\"s1\",\"model\":\"llama\",\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2}}\n\ndata: [DONE]\n\n"
+        let sdec = OpenAiStreamDecoder.new("openai-compatible")
+        let evs = sdec.feed(sse)
+        assert sdec.finish()?.is_empty()
+        assert evs[evs.len() - 1u64] is .ResponseDone { finish_reason: .Stop, usage: .Some(u) }
+            && u.prompt_tokens == 3u64 && u.completion_tokens == 2u64
+
+        let pscan = OpenAiSsePassthroughScanner.new()
+        let _ = pscan.feed(sse)?
+        let pfin = pscan.finish()?
+        assert pfin.finish_reason == .Some(.Stop)
+        assert pfin.usage == .Some(gw.core.TokenUsage { prompt_tokens: 3u64, completion_tokens: 2u64 })
+    }
+
+    // 2. Length alias: model_length -> .Length
+    let ml_chat = r#"{"id":"c2","model":"llama","choices":[{"index":0,"message":{"role":"assistant","content":"cut"},"finish_reason":"model_length"}]}"#
+    assert decode_openai_chat_response("openai-compatible", ml_chat)?.finish_reason == .Length
+    assert scan_openai_response(ml_chat)?.finish_reason == .Some(.Length)
+    let ml_sse = "data: {\"id\":\"s2\",\"model\":\"llama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"cut\"},\"finish_reason\":\"model_length\"}]}\n\ndata: [DONE]\n\n"
+    let ml_dec = OpenAiStreamDecoder.new("openai-compatible")
+    let ml_evs = ml_dec.feed(ml_sse)
+    assert ml_dec.finish()?.is_empty()
+    assert ml_evs[ml_evs.len() - 1u64] is .ResponseDone { finish_reason: .Length, .. }
+
+    // 3. Empty string finish_reason "" is treated consistently as absent across non-streaming, streaming, and passthrough
+    let empty_chat = r#"{"id":"c3","model":"llama","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":""}]}"#
+    assert decode_openai_chat_response("openai-compatible", empty_chat)?.finish_reason == .Stop
+    assert scan_openai_response(empty_chat)?.finish_reason is .None
+    let empty_comp = r#"{"id":"cm3","model":"llama","choices":[{"index":0,"text":"ok","finish_reason":""}]}"#
+    assert decode_openai_completion_response("openai-compatible", empty_comp)?.finish_reason == .Stop
+    let empty_sse = "data: {\"id\":\"s3\",\"model\":\"llama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"\"}]}\n\ndata: {\"id\":\"s3\",\"model\":\"llama\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+    let edec = OpenAiStreamDecoder.new("openai-compatible")
+    let eevs = edec.feed(empty_sse)
+    assert edec.finish()?.is_empty()
+    assert eevs[eevs.len() - 1u64] is .ResponseDone { finish_reason: .Stop, .. }
+    let escan = OpenAiSsePassthroughScanner.new()
+    let _ = escan.feed(empty_sse)?
+    assert escan.finish()?.finish_reason == .Some(.Stop)
+
+    // 4. Unknown non-empty finish_reason -> .Error AND trailing usage-only chunk before [DONE] is preserved at every split!
+    let err_late_usage = std.bytes.of_str("data: {\"id\":\"c4\",\"model\":\"llama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"\"}]}\n\ndata: {\"id\":\"c4\",\"model\":\"llama\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"provider_fault\"}]}\n\ndata: {\"id\":\"c4\",\"model\":\"llama\",\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2}}\n\ndata: [DONE]\n\n")
+    let raw = err_late_usage.view_of()
+    let expected = gw.core.TokenUsage { prompt_tokens: 3u64, completion_tokens: 2u64 }
+    for split in 0..(raw.len + 1u64) {
+        let dec = OpenAiStreamDecoder.new("openai-compatible")
+        let evs = dec.feed(raw[0..split])
+        let tail = dec.feed(raw[split..raw.len])
+        for ev in move tail { evs.push(move ev) }
+        assert dec.finish()?.is_empty()
+        assert evs.len() == 3u64
+        assert evs[0] is .ResponseStart { .. }
+        assert evs[1] is .TextDelta { text: "hi", .. }
+        assert evs[2] is .ErrorEvent { error: gw.core.GatewayError.UpstreamError { status: 502u16, .. } }
+        assert dec.last_usage() == .Some(expected.clone())
+
+        let pdec = ProviderStreamDecoder.new(.OpenAiCompatible, "llama", .None)?
+        let penc = DownstreamSseEncoder.new(.OpenAiChatSse, 1_700_000_000u64, true)
+        let o1 = translate_stream_chunk(mut pdec, mut penc, raw[0..split])?
+        let o2 = translate_stream_chunk(mut pdec, mut penc, raw[split..raw.len])?
+        let o3 = finish_stream_translation(mut pdec, mut penc)?
+        let out = "$o1$o2$o3"
+        assert out.contains("\"error\"")
+        assert !out.contains("[DONE]")
+        assert !out.contains("\"finish_reason\":\"stop\"")
+        assert pdec.last_usage() == .Some(expected.clone())
+        assert penc.last_usage() == .Some(expected.clone())
+
+        let pt = OpenAiSsePassthroughScanner.new()
+        let _ = pt.feed(raw[0..split])?
+        let _ = pt.feed(raw[split..raw.len])?
+        assert pt.is_done()
+        let fin = pt.finish()?
+        assert fin.finish_reason == .Some(.Error)
+        assert fin.usage == .Some(expected.clone())
+    }
+
+    // 5. Responses SSE also preserves late usage chunk arriving after response.failed without usage
+    let resp_late = std.bytes.of_str("event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"id\":\"r_late\",\"status\":\"failed\",\"error\":{\"code\":\"boom\",\"message\":\"failed\"}}}\n\ndata: {\"usage\":{\"input_tokens\":6,\"output_tokens\":4}}\n\ndata: [DONE]\n\n")
+    let rraw = resp_late.view_of()
+    for split in [0u64, rraw.len / 2u64, rraw.len] {
+        let rdec = ProviderStreamDecoder.openai_responses("openai")
+        let renc = DownstreamSseEncoder.new(.OpenAiResponsesSse, 1_700_000_000u64, true)
+        let _ = translate_stream_chunk(mut rdec, mut renc, rraw[0..split])?
+        let _ = translate_stream_chunk(mut rdec, mut renc, rraw[split..rraw.len])?
+        let _ = finish_stream_translation(mut rdec, mut renc)?
+        assert rdec.last_usage() == .Some(gw.core.TokenUsage { prompt_tokens: 6u64, completion_tokens: 4u64 })
+        assert renc.last_usage() == .Some(gw.core.TokenUsage { prompt_tokens: 6u64, completion_tokens: 4u64 })
+    }
+}
+
+test "OpenAI Responses SSE response.refusal.done without preceding delta emits refusal text and ContentFilter without duplicating after delta" {
+    // 1. response.refusal.done alone (no preceding response.refusal.delta)
+    let done_only = "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"rr_done\",\"model\":\"gpt-4.1\"}}\n\nevent: response.refusal.done\ndata: {\"type\":\"response.refusal.done\",\"output_index\":0,\"content_index\":0,\"refusal\":\"Cannot fulfill this request.\"}\n\nevent: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n"
+    let d1 = OpenAiResponsesStreamDecoder.new("openai")
+    let e1 = d1.feed(done_only)
+    assert d1.finish()?.is_empty()
+    let txt1 = std.bytes.Bytes.new()
+    let fin1: Option<gw.core.FinishReason> = .None
+    for ev in e1 {
+        match ev {
+            .TextDelta { text, .. } => txt1.push_str(text)
+            .ResponseDone { finish_reason, .. } => fin1 = .Some(finish_reason)
+            _ => ()
+        }
+    }
+    assert txt1.into_str_lossy() == "Cannot fulfill this request."
+    assert fin1 == .Some(.ContentFilter)
+
+    // 2. response.refusal.delta followed by response.refusal.done does NOT duplicate text
+    let delta_then_done = "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"rr_dd\",\"model\":\"gpt-4.1\"}}\n\nevent: response.refusal.delta\ndata: {\"type\":\"response.refusal.delta\",\"output_index\":0,\"content_index\":0,\"delta\":\"Cannot \"}\n\nevent: response.refusal.delta\ndata: {\"type\":\"response.refusal.delta\",\"output_index\":0,\"content_index\":0,\"delta\":\"fulfill.\"}\n\nevent: response.refusal.done\ndata: {\"type\":\"response.refusal.done\",\"output_index\":0,\"content_index\":0,\"refusal\":\"Cannot fulfill.\"}\n\nevent: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n"
+    let d2 = OpenAiResponsesStreamDecoder.new("openai")
+    let e2 = d2.feed(delta_then_done)
+    assert d2.finish()?.is_empty()
+    let txt2 = std.bytes.Bytes.new()
+    let fin2: Option<gw.core.FinishReason> = .None
+    for ev in e2 {
+        match ev {
+            .TextDelta { text, .. } => txt2.push_str(text)
+            .ResponseDone { finish_reason, .. } => fin2 = .Some(finish_reason)
+            _ => ()
+        }
+    }
+    assert txt2.into_str_lossy() == "Cannot fulfill."
+    assert fin2 == .Some(.ContentFilter)
+}
+
+test "JSON u64 parser accepts negative zero variants as 0 while rejecting strictly negative values" {
+    for raw_zero in ["-0", "-0.0", "-0e5"] {
+        let req_body = "{\"model\":\"gpt-4o\",\"max_tokens\":$raw_zero,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}"
+        assert decode_openai_chat_request(req_body)?.max_output_tokens == .Some(0u64)
+        assert scan_openai_request(req_body)?.max_tokens == .Some(0u64)
+
+        let resp_body = "{\"id\":\"z\",\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"ok\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":$raw_zero}}"
+        let pt = scan_openai_response(resp_body)?
+        assert pt.usage == .Some(gw.core.TokenUsage { prompt_tokens: 0u64, completion_tokens: 0u64 })
+    }
+
+    for raw_neg in ["-1", "-0.1", "-1e-5"] {
+        let req_body = "{\"model\":\"gpt-4o\",\"max_tokens\":$raw_neg,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}"
+        assert (try decode_openai_chat_request(req_body)).err() is .Some(
+            gw.core.GatewayError.InvalidRequest { param: .Some("max_tokens"), .. },
+        )
+        assert scan_openai_request(req_body)?.max_tokens is .None
+    }
+}
