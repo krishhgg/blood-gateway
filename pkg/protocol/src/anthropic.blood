@@ -48,14 +48,14 @@ pub struct AnthropicEncodeOptions {
 priv fn parse_anthropic_stop_reason(raw: str) -> gw.core.FinishReason {
     if raw == "end_turn" || raw == "stop_sequence" {
         .Stop
-    } else if raw == "max_tokens" {
+    } else if raw == "max_tokens" || raw == "model_context_window_exceeded" {
         .Length
     } else if raw == "tool_use" {
         .ToolCalls
     } else if raw == "refusal" {
         .ContentFilter
     } else {
-        .Stop
+        .Error
     }
 }
 
@@ -116,6 +116,7 @@ priv fn write_anthropic_usage_object(mut w: std.json.Writer, usage: gw.core.Toke
 priv fn write_anthropic_content_block(
     mut w: std.json.Writer,
     part: gw.core.ContentPart,
+    is_response: bool,
 ) fails { gw.core.GatewayError } {
     match part {
         .Text { text } => {
@@ -183,7 +184,24 @@ priv fn write_anthropic_content_block(
             w.field_str("type", "tool_use")
             w.field_str("id", id)
             w.field_str("name", name)
-            write_validated_raw_field(mut w, "input", input_json, "messages.tool_use.input")?
+            if is_response {
+                let valid_obj = match try std.json.Doc.parse(input_json) {
+                    .Ok(d) => d.root().is_object()
+                    .Err(_) => false
+                }
+                if !valid_obj {
+                    fail new_upstream_error(
+                        "upstream",
+                        502u16,
+                        .None,
+                        "upstream response contains invalid or truncated JSON object for 'messages.tool_use.input'",
+                        false,
+                    )
+                }
+                write_validated_response_raw_field(mut w, "input", input_json, "messages.tool_use.input")?
+            } else {
+                write_validated_raw_field(mut w, "input", input_json, "messages.tool_use.input")?
+            }
             w.end_object()
         }
         .ToolResult { tool_call_id, content, is_error } => {
@@ -441,7 +459,7 @@ pub fn encode_anthropic_request_with(
             if should_skip_anthropic_part(part) {
                 continue
             }
-            write_anthropic_content_block(mut w, part)?
+            write_anthropic_content_block(mut w, part, false)?
         }
         w.end_array()
         w.end_object()
@@ -666,9 +684,15 @@ priv fn decode_anthropic_content_block(
             }
             return .ImageUrl { url, detail: .Auto }
         }
-        fail gw.core.GatewayError.InvalidRequest {
-            message: "unsupported Anthropic image source type '$stype'",
-            param: .Some("messages"),
+        if stype.is_empty() {
+            fail gw.core.GatewayError.InvalidRequest {
+                message: "Anthropic image source missing 'type'",
+                param: .Some("messages"),
+            }
+        }
+        fail gw.core.GatewayError.UnsupportedFeature {
+            provider: "anthropic",
+            feature: "image_source_$stype",
         }
     }
     if kind == "document" {
@@ -678,13 +702,44 @@ priv fn decode_anthropic_content_block(
                 param: .Some("messages"),
             }
         }
+        if !src.is_object() {
+            fail gw.core.GatewayError.InvalidRequest {
+                message: "Anthropic document 'source' must be a JSON object",
+                param: .Some("messages"),
+            }
+        }
+        let stype = match src.get("type") {
+            .Some(v) => v.as_str() ?? ""
+            .None => ""
+        }
+        if stype.is_empty() {
+            fail gw.core.GatewayError.InvalidRequest {
+                message: "Anthropic document source missing 'type'",
+                param: .Some("messages"),
+            }
+        }
+        if stype != "base64" {
+            fail gw.core.GatewayError.UnsupportedFeature {
+                provider: "anthropic",
+                feature: "document_source_$stype",
+            }
+        }
         let media_type = match src.get("media_type") {
             .Some(v) => v.as_str() ?? "application/pdf"
             .None => "application/pdf"
         }
         let data = match src.get("data") {
-            .Some(v) => v.as_str() ?? ""
-            .None => ""
+            .Some(v) => match v.as_str() {
+                .Some(s) => s
+                .None => fail gw.core.GatewayError.InvalidRequest {
+                    message: "Anthropic base64 document source must include string 'data'",
+                    param: .Some("messages"),
+                }
+            }
+            .None => fail gw.core.GatewayError.InvalidRequest {
+                message: "Anthropic base64 document source missing 'data'",
+                param: .Some("messages"),
+            }
         }
         let filename: Option<str> = match block.get("title") {
             .Some(v) => v.as_str()
@@ -718,25 +773,79 @@ priv fn decode_anthropic_content_block(
         }
         let content = match block.get("content") {
             .Some(c) => {
-                if c.is_str() {
+                if c.is_null() {
+                    ""
+                } else if c.is_str() {
                     c.as_str() ?? ""
                 } else if c.is_array() {
                     let buf = std.bytes.Bytes.new()
                     let it = c.elems()
                     while true {
                         let .Some(item) = it.next(c) else { break }
-                        if item.get("text") is .Some(tv) && tv.as_str() is .Some(s) {
-                            buf.push_str(s)
+                        if !item.is_object() {
+                            fail gw.core.GatewayError.InvalidRequest {
+                                message: "Anthropic tool_result content item must be a JSON object",
+                                param: .Some("messages"),
+                            }
+                        }
+                        let item_type = match item.get("type") {
+                            .Some(v) => v.as_str() ?? ""
+                            .None => ""
+                        }
+                        if item_type == "text" {
+                            match item.get("text") {
+                                .Some(tv) => match tv.as_str() {
+                                    .Some(s) => buf.push_str(s)
+                                    .None => fail gw.core.GatewayError.InvalidRequest {
+                                        message: "Anthropic tool_result text block must include string 'text'",
+                                        param: .Some("messages"),
+                                    }
+                                }
+                                .None => fail gw.core.GatewayError.InvalidRequest {
+                                    message: "Anthropic tool_result text block missing 'text'",
+                                    param: .Some("messages"),
+                                }
+                            }
+                        } else if item_type.is_empty() {
+                            fail gw.core.GatewayError.InvalidRequest {
+                                message: "Anthropic tool_result content block missing 'type'",
+                                param: .Some("messages"),
+                            }
+                        } else {
+                            fail gw.core.GatewayError.UnsupportedFeature {
+                                provider: "anthropic",
+                                feature: "tool_result_$item_type",
+                            }
                         }
                     }
                     buf.into_str_lossy()
                 } else {
-                    doc_node_raw_str(c)
+                    fail gw.core.GatewayError.InvalidRequest {
+                        message: "Anthropic tool_result 'content' must be a string, array, or null",
+                        param: .Some("messages"),
+                    }
                 }
             }
             .None => ""
         }
         return .ToolResult { tool_call_id, content, is_error }
+    }
+    if kind == "redacted_thinking"
+        || kind == "server_tool_use"
+        || kind == "web_search_tool_result"
+        || kind == "web_fetch_tool_result"
+        || kind == "code_execution_tool_result"
+        || kind == "bash_code_execution_tool_result"
+        || kind == "text_editor_code_execution_tool_result"
+        || kind == "mcp_tool_use"
+        || kind == "mcp_tool_result"
+        || kind == "container_upload"
+        || kind == "search_result"
+    {
+        fail gw.core.GatewayError.UnsupportedFeature {
+            provider: "anthropic",
+            feature: "content_block_$kind",
+        }
     }
     fail gw.core.GatewayError.InvalidRequest {
         message: "unsupported Anthropic content block type '$kind'",
@@ -848,6 +957,25 @@ pub fn decode_anthropic_request(
         let tit = tnode.elems()
         while true {
             let .Some(item) = tit.next(tnode) else { break }
+            if !item.is_object() {
+                fail gw.core.GatewayError.InvalidRequest {
+                    message: "each Anthropic tool must be a JSON object",
+                    param: .Some("tools"),
+                }
+            }
+            if item.get("type") is .Some(tv) {
+                match tv.as_str() {
+                    .Some("custom") => ()
+                    .Some(ttype) if !ttype.is_empty() => fail gw.core.GatewayError.UnsupportedFeature {
+                        provider: "anthropic",
+                        feature: "tool_type_$ttype",
+                    }
+                    _ => fail gw.core.GatewayError.InvalidRequest {
+                        message: "Anthropic tool 'type' must be a non-empty string",
+                        param: .Some("tools"),
+                    }
+                }
+            }
             let name = match item.get("name") {
                 .Some(v) => v.as_str() ?? ""
                 .None => ""
@@ -862,10 +990,19 @@ pub fn decode_anthropic_request(
                 .Some(v) => v.as_str()
                 .None => .None
             }
-            let schema_json = match item.get("input_schema") {
-                .Some(v) => doc_node_raw_str(v)
-                .None => r#"{"type":"object","properties":{}}"#
+            let .Some(schema_node) = item.get("input_schema") else {
+                fail gw.core.GatewayError.InvalidRequest {
+                    message: "Anthropic custom tool '$name' missing required 'input_schema'",
+                    param: .Some("tools"),
+                }
             }
+            if !schema_node.is_object() {
+                fail gw.core.GatewayError.InvalidRequest {
+                    message: "Anthropic custom tool '$name' 'input_schema' must be a JSON object",
+                    param: .Some("tools"),
+                }
+            }
+            let schema_json = doc_node_raw_str(schema_node)
             tools.push(gw.core.ToolDefinition {
                 name,
                 description,
@@ -924,7 +1061,7 @@ pub fn decode_anthropic_request(
     }
 
     let max_output_tokens: Option<u64> = match root.get("max_tokens") {
-        .Some(v) => match v.as_u64() {
+        .Some(v) => match doc_node_as_u64(v) {
             .Some(n) => {
                 if n == 0u64 {
                     fail gw.core.GatewayError.InvalidRequest {
@@ -942,12 +1079,25 @@ pub fn decode_anthropic_request(
         .None => .None
     }
     let max_reasoning_tokens: Option<u64> = match root.get("thinking") {
-        .Some(th) if th.get("type") is .Some(t) && t.as_str() == .Some("disabled") => .Some(0u64)
-        .Some(th) => match th.get("budget_tokens") {
-            .Some(b) => b.as_u64()
-            .None => .None
-        }
         .None => .None
+        .Some(th) if th.is_null() => .None
+        .Some(th) => {
+            if !th.is_object() {
+                fail gw.core.GatewayError.InvalidRequest {
+                    message: "Anthropic 'thinking' must be a JSON object",
+                    param: .Some("thinking"),
+                }
+            }
+            let ttype = match th.get("type") {
+                .Some(t) => t.as_str() ?? ""
+                .None => ""
+            }
+            if ttype == "disabled" {
+                .Some(0u64)
+            } else {
+                parse_opt_u64_field(th, "budget_tokens", "thinking.budget_tokens")?
+            }
+        }
     }
     let temperature: Option<f64> = match root.get("temperature") {
         .Some(v) => v.as_f64()
@@ -1033,7 +1183,14 @@ pub fn decode_anthropic_response_with(
         .None => ""
     }
     let finish_reason = match root.get("stop_reason") {
-        .Some(v) => parse_anthropic_stop_reason(v.as_str() ?? "end_turn")
+        .Some(v) => if v.is_null() {
+            gw.core.FinishReason.Stop
+        } else {
+            match v.as_str() {
+                .Some(s) => parse_anthropic_stop_reason(s)
+                .None => gw.core.FinishReason.Error
+            }
+        }
         .None => gw.core.FinishReason.Stop
     }
 
@@ -1131,7 +1288,7 @@ pub fn encode_anthropic_response(
         if should_skip_anthropic_part(part) {
             continue
         }
-        write_anthropic_content_block(mut w, part)?
+        write_anthropic_content_block(mut w, part, true)?
     }
     w.end_array()
 
@@ -1237,12 +1394,17 @@ pub enum StreamOutputItem {
     ThinkingBlockStop { block_index: u32 }
 }
 
+/// Returns the latest accumulated token usage observed by this Anthropic stream decoder, if any.
+pub fn AnthropicStreamDecoder.last_usage(dec: AnthropicStreamDecoder) -> Option<gw.core.TokenUsage> {
+    normalize_anthropic_usage(dec.usage)
+}
+
 /// Feeds an arbitrary chunk of Anthropic SSE bytes and emits wire-ordered `StreamOutputItem`s
 /// (preserving both canonical `StreamEvent`s and exact `signature_delta` positions).
 pub fn AnthropicStreamDecoder.feed_items(
     mut dec: AnthropicStreamDecoder,
     chunk: [u8],
-) -> Vec<StreamOutputItem> fails { gw.core.GatewayError } {
+) -> Vec<StreamOutputItem> {
     if dec.finished {
         return []
     }
@@ -1250,7 +1412,11 @@ pub fn AnthropicStreamDecoder.feed_items(
     let out: Vec<StreamOutputItem> = []
     while !dec.finished {
         let .Some(frame) = dec.framer.next_event() catch {
-            err => fail err.to_gateway_error("anthropic")
+            err => {
+                dec.finished = true
+                out.push(.Event { event: .ErrorEvent { error: err.to_gateway_error("anthropic") } })
+                break
+            }
         } else {
             break
         }
@@ -1258,7 +1424,13 @@ pub fn AnthropicStreamDecoder.feed_items(
         if trimmed.is_empty() {
             continue
         }
-        let doc = parse_upstream_doc("anthropic", trimmed)?
+        let doc = parse_upstream_doc("anthropic", trimmed) catch {
+            err => {
+                dec.finished = true
+                out.push(.Event { event: .ErrorEvent { error: err } })
+                break
+            }
+        }
         let root = doc.root()
         let ev_type = match frame.event {
             .Some(ev) => ev
@@ -1444,7 +1616,7 @@ pub fn AnthropicStreamDecoder.feed_items(
                 out.push(.ThinkingBlockStop { block_index: block_idx })
             }
         } else if ev_type == "message_delta" {
-            if root.get("delta") is .Some(delta) && delta.get("stop_reason") is .Some(sr) && sr.as_str() is .Some(s) {
+            if root.get("delta") is .Some(delta) && delta.get("stop_reason") is .Some(sr) && sr.as_str() is .Some(s) && !s.is_empty() {
                 let parsed = parse_anthropic_stop_reason(s)
                 if dec.extract_constrained_tool && parsed is .ToolCalls && dec.next_tool_index == 0u32 {
                     dec.finish_reason = .Stop
@@ -1490,8 +1662,8 @@ pub fn AnthropicStreamDecoder.feed_items(
 pub fn AnthropicStreamDecoder.feed(
     mut dec: AnthropicStreamDecoder,
     chunk: [u8],
-) -> Vec<gw.core.StreamEvent> fails { gw.core.GatewayError } {
-    let items = dec.feed_items(chunk)?
+) -> Vec<gw.core.StreamEvent> {
+    let items = dec.feed_items(chunk)
     let out: Vec<gw.core.StreamEvent> = []
     for item in move items {
         if item is .Event { event } {

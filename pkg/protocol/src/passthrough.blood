@@ -75,7 +75,7 @@ priv fn pull_read_opt_u64(mut p: std.json.Pull) -> Option<u64> fails { std.json.
             p.read_null()?
             .None
         }
-        .Number => .Some(p.read_u64()?)
+        .Number => parse_json_number_u64(p.read_raw()?)
         _ => {
             p.skip_value()?
             .None
@@ -360,6 +360,7 @@ priv fn pull_scan_tool_calls(
 priv fn pull_scan_choice_message_or_delta(
     mut p: std.json.Pull,
     mut tool_calls: Vec<ToolCallSummary>,
+    mut saw_refusal: bool,
 ) fails { std.json.Bad } {
     if !(p.peek_kind()? is .Object) {
         p.skip_value()?
@@ -370,6 +371,10 @@ priv fn pull_scan_choice_message_or_delta(
         let .Some(key) = p.next_field_key()? else { break }
         if std.json.key_eq(key, "tool_calls") {
             pull_scan_tool_calls(mut p, mut tool_calls)?
+        } else if std.json.key_eq(key, "refusal") {
+            if pull_read_opt_str(mut p)? is .Some(s) && !s.is_empty() {
+                saw_refusal = true
+            }
         } else {
             p.skip_value()?
         }
@@ -402,10 +407,10 @@ priv fn pull_scan_error(mut p: std.json.Pull) -> Option<OpenAiScanError> fails {
                     error_type = pull_read_opt_str(mut p)?
                 } else if std.json.key_eq(k, "status") {
                     // A present but invalid status takes precedence over a numeric code.
-                    status = .Some(validated_http_error_status(parse_ascii_u64(p.read_raw()?), 502u16))
+                    status = .Some(validated_http_error_status(parse_json_number_u64(p.read_raw()?), 502u16))
                 } else if std.json.key_eq(k, "code") {
                     if p.peek_kind()? is .Number {
-                        numeric_code = parse_ascii_u64(p.read_raw()?)
+                        numeric_code = parse_json_number_u64(p.read_raw()?)
                     } else {
                         code = pull_read_opt_str(mut p)?
                     }
@@ -428,7 +433,12 @@ priv fn pull_scan_error(mut p: std.json.Pull) -> Option<OpenAiScanError> fails {
     }
 }
 
-priv fn pull_scan_response_into(body: [u8], mut out: OpenAiResponseScan, mut raw: WireUsage) fails { gw.core.GatewayError } {
+priv fn pull_scan_response_into(
+    body: [u8],
+    mut out: OpenAiResponseScan,
+    mut raw: WireUsage,
+    mut refusal_choices: Set<u32>,
+) fails { gw.core.GatewayError } {
     let p = std.json.Pull.new(body)
     p.enter_object() catch {
         bad => fail scan_pull_err(bad, false)
@@ -496,6 +506,7 @@ priv fn pull_scan_response_into(body: [u8], mut out: OpenAiResponseScan, mut raw
                     let choice_idx: u32 = choice_pos
                     let choice_fr: Option<gw.core.FinishReason> = .None
                     let choice_tcs: Vec<ToolCallSummary> = []
+                    let choice_saw_refusal = false
                     while true {
                         let ck_opt = p.next_field_key() catch {
                             bad => fail scan_pull_err(bad, false)
@@ -516,7 +527,7 @@ priv fn pull_scan_response_into(body: [u8], mut out: OpenAiResponseScan, mut raw
                                 choice_fr = .Some(parse_openai_finish_reason(s))
                             }
                         } else if std.json.key_eq(ck, "delta") || std.json.key_eq(ck, "message") {
-                            pull_scan_choice_message_or_delta(mut p, mut choice_tcs) catch {
+                            pull_scan_choice_message_or_delta(mut p, mut choice_tcs, mut choice_saw_refusal) catch {
                                 bad => fail scan_pull_err(bad, false)
                             }
                         } else {
@@ -525,6 +536,11 @@ priv fn pull_scan_response_into(body: [u8], mut out: OpenAiResponseScan, mut raw
                             }
                         }
                     }
+
+                    if choice_saw_refusal {
+                        refusal_choices.insert(choice_idx)
+                    }
+                    let has_choice_refusal = refusal_choices.contains(choice_idx)
 
                     // Merge into per-choice list so multi-choice responses never overwrite choice 0.
                     let found_choice: Option<u64> = .None
@@ -542,14 +558,24 @@ priv fn pull_scan_response_into(body: [u8], mut out: OpenAiResponseScan, mut raw
                         }
                     }
                     if choice_fr is .Some(fr) {
+                        let resolved_fr = if has_choice_refusal && fr is .Stop {
+                            gw.core.FinishReason.ContentFilter
+                        } else {
+                            fr
+                        }
                         let choice_sticky = out.choices[target_pos].finish_reason is .Some(.Error) | .Some(.Cancelled)
                         if !choice_sticky {
-                            out.choices[target_pos].finish_reason = .Some(fr)
+                            out.choices[target_pos].finish_reason = .Some(resolved_fr)
                         }
                         // Keep top-level finish_reason sticky once an error envelope or terminal failure was observed.
                         let top_sticky = out.error is .Some(_) || out.finish_reason is .Some(.Error) | .Some(.Cancelled)
                         if choice_idx == 0u32 && !top_sticky {
-                            out.finish_reason = .Some(fr)
+                            out.finish_reason = .Some(resolved_fr)
+                        }
+                    } else if has_choice_refusal && out.choices[target_pos].finish_reason is .Some(.Stop) {
+                        out.choices[target_pos].finish_reason = .Some(.ContentFilter)
+                        if choice_idx == 0u32 && out.error is .None && out.finish_reason is .Some(.Stop) {
+                            out.finish_reason = .Some(.ContentFilter)
                         }
                     }
                     for tc in choice_tcs {
@@ -589,7 +615,8 @@ priv fn pull_scan_response_into(body: [u8], mut out: OpenAiResponseScan, mut raw
 pub fn scan_openai_response(body: [u8]) -> OpenAiResponseScan fails { gw.core.GatewayError } {
     let out = OpenAiResponseScan {}
     let raw = WireUsage {}
-    pull_scan_response_into(body, mut out, mut raw)?
+    let refusals: Set<u32> = Set.new()
+    pull_scan_response_into(body, mut out, mut raw, mut refusals)?
     out
 }
 
@@ -599,6 +626,7 @@ priv enum PassthroughPhase {
     AwaitingDone
     Done
     InvalidSuffix
+    Failed
 }
 
 /// Zero-AST stateful scanner for OpenAI-to-OpenAI SSE passthrough streams.
@@ -608,7 +636,9 @@ pub struct OpenAiSsePassthroughScanner {
     priv framer: SseFramer
     priv state: OpenAiResponseScan
     priv usage: WireUsage
+    priv refusal_choices: Set<u32>
     priv phase: PassthroughPhase
+    priv parse_error: Option<gw.core.GatewayError>
     priv chunks_seen: u64
 }
 
@@ -618,7 +648,9 @@ pub fn OpenAiSsePassthroughScanner.new() -> OpenAiSsePassthroughScanner {
         framer: SseFramer.new(),
         state: OpenAiResponseScan {},
         usage: WireUsage {},
+        refusal_choices: Set.new(),
         phase: .Scanning,
+        parse_error: .None,
         chunks_seen: 0u64,
     }
 }
@@ -653,7 +685,7 @@ pub fn OpenAiSsePassthroughScanner.feed(
     mut s: OpenAiSsePassthroughScanner,
     chunk: [u8],
 ) -> u64 fails { gw.core.GatewayError } {
-    if s.phase is .Done | .InvalidSuffix { return 0u64 }
+    if s.phase is .Done | .InvalidSuffix | .Failed { return 0u64 }
     s.framer.push_bytes(chunk)
     let scanned: u64 = 0u64
     while true {
@@ -664,7 +696,11 @@ pub fn OpenAiSsePassthroughScanner.feed(
                     s.framer.clear_buffer()
                     return scanned
                 }
-                fail err.to_gateway_error("openai")
+                let gw_err = err.to_gateway_error("openai")
+                s.phase = .Failed
+                s.parse_error = .Some(gw_err.clone())
+                s.framer.clear_buffer()
+                fail gw_err
             }
         } else { break }
         let trimmed = frame.data.trim()
@@ -674,7 +710,21 @@ pub fn OpenAiSsePassthroughScanner.feed(
             break
         }
         if trimmed.is_empty() || s.phase is .AwaitingDone { continue }
-        pull_scan_response_into(trimmed, mut s.state, mut s.usage)?
+        // Stage per-frame mutations so a malformed JSON frame can never clobber earlier usage or state.
+        let next_state = s.state.clone()
+        let next_usage = s.usage.clone()
+        let next_refusals = s.refusal_choices.clone()
+        pull_scan_response_into(trimmed, mut next_state, mut next_usage, mut next_refusals) catch {
+            err => {
+                s.phase = .Failed
+                s.parse_error = .Some(err.clone())
+                s.framer.clear_buffer()
+                fail err
+            }
+        }
+        s.state = next_state
+        s.usage = next_usage
+        s.refusal_choices = next_refusals
         // A normal stop can precede a usage-only chunk. Failures freeze all
         // telemetry, but a well-framed DONE can still close the SSE stream.
         if s.state.finish_reason is .Some(.Error) | .Some(.Cancelled) {
@@ -700,6 +750,9 @@ pub fn OpenAiSsePassthroughScanner.finish(
             .Some(err.message.clone())
         }
         fail upstream_error_from_fields("openai", err.status, err.code, message, is_http_status_retryable(err.status))
+    }
+    if s.parse_error is .Some(perr) {
+        fail perr.clone()
     }
     s.framer.finish() catch {
         err => fail err.to_gateway_error("openai")
