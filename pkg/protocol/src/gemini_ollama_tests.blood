@@ -451,6 +451,8 @@ test "Ollama /api/chat, /api/embed, /api/tags -> /v1/models, NDJSON streaming ->
     }
     let vllm_encoded = encode_local_openai_request(.Vllm, reason_req)?
     assert vllm_encoded.contains("\"model\":\"local-qwen\"")
+    let vllm_doc = std.json.Doc.parse(vllm_encoded)?
+    assert vllm_doc.root().get("thinking_token_budget") is .Some(budget) && budget.as_u64() == .Some(512u64)
     assert (try encode_local_openai_request(.LmStudio, reason_req)).err()
         == .Some(gw.core.GatewayError.UnsupportedFeature { provider: "lm-studio", feature: "reasoning" })
 
@@ -1163,4 +1165,114 @@ test "Gemini and Ollama preserve accumulated 150-token usage across empty usage 
     let _ = translate_stream_chunk(mut pgt, mut egt, gem_total_only)?
     let _ = finish_stream_translation(mut pgt, mut egt)?
     assert egt.last_usage() is .Some(ut) && ut.prompt_tokens == 100u64 && ut.completion_tokens == 50u64 && ut.total_tokens()? == 150u64
+}
+
+test "Ollama tag errors take precedence over models and cannot become a successful model list" {
+    let mixed = r#"{"error":"busy","models":[{"name":"m"}]}"#
+    assert (try translate_ollama_tags_to_openai_models(mixed)).err() == .Some(decode_ollama_error(502u16, mixed))
+    assert (try decode_ollama_tags(mixed)).err() == .Some(decode_ollama_error(502u16, mixed))
+    let ok = translate_ollama_tags_to_openai_models(r#"{"error":null,"models":[{"name":"m"}]}"#)?
+    assert decode_openai_models_list("ollama", ok)?[0].id == "m"
+}
+
+test "Gemini response encoding rejects failures and cancellations instead of reporting stop" {
+    let failed = decode_upstream_response(.Gemini, "m", r#"{"candidates":[{"finishReason":"MALFORMED_FUNCTION_CALL"}]}"#, .None)?
+    assert failed.finish_reason == .Error
+    assert (try encode_gemini_response(failed)).err() is .Some(
+        gw.core.GatewayError.UpstreamError { provider: "upstream", status: 502u16, .. },
+    )
+    let cancelled = gw.core.CanonicalChatResponse { finish_reason: .Cancelled, ..failed.clone() }
+    assert (try encode_gemini_response(cancelled)).err() is .Some(
+        gw.core.GatewayError.UpstreamError { provider: "upstream", status: 499u16, .. },
+    )
+    let reasons: Vec<gw.core.FinishReason> = [.Stop, .Length, .ContentFilter]
+    for reason in reasons {
+        let resp = gw.core.CanonicalChatResponse { finish_reason: reason, ..failed.clone() }
+        let wire = encode_gemini_response(resp)?
+        assert decode_upstream_response(.Gemini, "m", wire, .None)?.finish_reason == reason
+    }
+}
+
+test "Numeric reasoning budgets reach supported providers or fail explicitly through the dispatcher" {
+    let req = decode_openai_chat_request(r#"{"model":"local-qwen","messages":[{"role":"user","content":"Think hard"}],"max_reasoning_tokens":512}"#)?
+    assert req.max_reasoning_tokens == .Some(512u64)
+    let unsupported: Vec<(gw.core.ProviderKind, str)> = [
+        (.OpenAi, "openai"), (.OpenAiCompatible, "openai-compatible"), (.Ollama, "ollama"),
+    ]
+    for (kind, provider) in unsupported {
+        assert (try encode_upstream_request(kind, req, .None)).err() == .Some(
+            gw.core.GatewayError.UnsupportedFeature { provider: provider.clone(), feature: "max_reasoning_tokens" },
+        )
+        let plain = gw.core.CanonicalChatRequest { max_reasoning_tokens: .None, ..req.clone() }
+        assert encode_upstream_request(kind, plain, .None)?.body.contains("local-qwen")
+    }
+    let supported = gw.core.CanonicalChatRequest { max_reasoning_tokens: .Some(2_048u64), ..req.clone() }
+    let gemini = encode_upstream_request(.Gemini, supported, .None)?
+    assert decode_gemini_request("m", gemini.body)?.max_reasoning_tokens == .Some(2_048u64)
+    let anthropic = encode_upstream_request(.Anthropic, supported, .None)?
+    assert decode_anthropic_request(anthropic.body)?.max_reasoning_tokens == .Some(2_048u64)
+}
+
+test "Local profiles and direct Chat encoders reject unrepresentable reasoning budgets" {
+    let req = gw.core.CanonicalChatRequest {
+        model: "local-qwen",
+        messages: [gw.core.CanonicalMessage.text(.User, "Think hard")],
+        max_reasoning_tokens: .Some(512u64),
+    }
+    let plain = gw.core.CanonicalChatRequest { max_reasoning_tokens: .None, ..req.clone() }
+    let baseline = encode_local_openai_request(.Vllm, plain)?
+    assert !baseline.contains("thinking_token_budget")
+    assert encode_local_openai_request(.Vllm, req)? != baseline
+    assert (try encode_local_openai_request(.LlamaCpp, req)).err() is .Some(
+        gw.core.GatewayError.UnsupportedFeature { provider: "llama.cpp", feature: "max_reasoning_tokens" },
+    )
+    assert (try encode_openai_chat_request(req)).err() is .Some(gw.core.GatewayError.UnsupportedFeature { .. })
+    assert (try encode_ollama_chat_request(req)).err() is .Some(gw.core.GatewayError.UnsupportedFeature { .. })
+}
+
+test "Explicit zero reasoning budgets remain distinct from an omitted budget" {
+    let req = gw.core.CanonicalChatRequest {
+        model: "model",
+        messages: [gw.core.CanonicalMessage.text(.User, "Hello")],
+        max_reasoning_tokens: .Some(0u64),
+    }
+    let gemini = encode_upstream_request(.Gemini, req, .None)?
+    assert decode_gemini_request("model", gemini.body)?.max_reasoning_tokens == .Some(0u64)
+    let anthropic = encode_upstream_request(.Anthropic, req, .None)?
+    assert decode_anthropic_request(anthropic.body)?.max_reasoning_tokens == .Some(0u64)
+    let vllm = std.json.Doc.parse(encode_local_openai_request(.Vllm, req)?)?
+    assert vllm.root().get("thinking_token_budget") is .Some(b) && b.as_u64() == .Some(0u64)
+    assert (try encode_upstream_request(.Ollama, req, .None)).err() is .Some(gw.core.GatewayError.UnsupportedFeature { .. })
+}
+
+test "OpenAI Responses reject unsupported numeric reasoning limits" {
+    let req = gw.core.CanonicalChatRequest {
+        model: "model",
+        messages: [gw.core.CanonicalMessage.text(.User, "Hello")],
+        max_reasoning_tokens: .Some(512u64),
+    }
+    assert (try encode_openai_responses_request(req)).err() is .Some(
+        gw.core.GatewayError.UnsupportedFeature { feature: "max_reasoning_tokens", .. },
+    )
+}
+
+test "Legacy completion request cannot silently lose a reasoning limit" {
+    let req = gw.core.CanonicalChatRequest {
+        model: "model",
+        messages: [gw.core.CanonicalMessage.text(.User, "Hello")],
+        max_reasoning_tokens: .Some(512u64),
+    }
+    let plain = gw.core.CanonicalChatRequest { max_reasoning_tokens: .None, ..req.clone() }
+    assert encode_openai_completion_request(req) != encode_openai_completion_request(plain)
+}
+
+test "Anthropic rejects undersized manual budgets and impossible default output limits" {
+    let req = gw.core.CanonicalChatRequest {
+        model: "claude-sonnet-4",
+        messages: [gw.core.CanonicalMessage.text(.User, "Hello")],
+        max_reasoning_tokens: .Some(512u64),
+    }
+    assert (try encode_upstream_request(.Anthropic, req, .None)).err() is .Some(gw.core.GatewayError.InvalidRequest { .. })
+    let too_large = gw.core.CanonicalChatRequest { max_reasoning_tokens: .Some(std.u64.MAX), ..req.clone() }
+    assert (try encode_upstream_request(.Anthropic, too_large, .None)).err() is .Some(gw.core.GatewayError.InvalidRequest { .. })
 }
