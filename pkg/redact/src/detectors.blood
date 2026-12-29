@@ -2286,7 +2286,8 @@ priv fn push_proven_live_builtin_unique(
 
 /// Collects EVERY proven live built-in candidate running to `buf.len()` as `(start_pos, slot, kind)`
 /// (deduplicated per `(slot, kind)` with earliest `start_pos`), ignoring unproven `@`-less email
-/// text and 1–2 byte partials. Strictly O(buf.len()).
+/// text and 1–2 byte partials. Runs in O(buf.len()) for fixed holdback (cost scales with
+/// `max_holdback_bytes` on dense trigger prefixes).
 priv fn collect_all_proven_live_builtins_in_text(
     builtins: CompiledBuiltinDetectors,
     buf: str,
@@ -2338,8 +2339,8 @@ priv fn collect_all_proven_live_builtins_in_text(
 }
 
 /// Finds the earliest live candidate start across custom rules that have a compiled Mealy prefix
-/// scanner AND a proven non-wildcard prefix (`rule.has_proven_prefix_for_overlong`), ignoring
-/// scannerless and wildcard-before-literal rules (like `"[^"]*password[^"]*"`) so clean text never stalls.
+/// scanner (exact or relaxed) AND whose runtime post-wildcard gate literals are already satisfied
+/// in `buf`, ignoring unproven wildcard-before-literal patterns so clean text never stalls.
 priv fn earliest_live_scanned_custom_in_text(
     custom_rules: view Vec<CompiledCustomRule>,
     buf: str,
@@ -2349,11 +2350,11 @@ priv fn earliest_live_scanned_custom_in_text(
     let best: Option<(u64, u64)> = .None
     for i in 0..custom_rules.len() {
         let rule = custom_rules[i]
-        if (rule.scanner is .None) || !rule.has_proven_prefix_for_overlong {
+        if (rule.scanner is .None) && (rule.overlong_end_scanner is .None) {
             continue
         }
         let c = custom_rule_earliest_candidate_start(rule, buf, at_start)
-        if c < n {
+        if c < n && custom_rule_gate_satisfied(rule, buf, c) {
             let take = match best {
                 .None => true
                 .Some((bp, _)) => c < bp
@@ -2364,6 +2365,45 @@ priv fn earliest_live_scanned_custom_in_text(
         }
     }
     best
+}
+
+/// Collects EVERY proven live custom rule running to `buf.len()` as `(start_pos, custom_slot)`,
+/// finding the earliest proven start offset `p < buf.len()` per rule slot (at most 1 entry per
+/// configured custom rule so active-set size stays strictly bounded).
+priv fn collect_all_proven_live_customs_in_text(
+    custom_rules: view Vec<CompiledCustomRule>,
+    buf: str,
+    at_start: bool,
+    mut out: Vec<(u64, u64)>,
+) {
+    let n = buf.len()
+    if n == 0u64 {
+        return
+    }
+    for i in 0..custom_rules.len() {
+        let rule = custom_rules[i]
+        if rule.requires_stream_start && !at_start {
+            continue
+        }
+        let c = custom_rule_earliest_candidate_start(rule, buf, at_start)
+        if c < n && custom_rule_proven_candidate_at(rule, buf, c) {
+            let cslot = CUSTOM_SLOT_BASE + i
+            let updated = false
+            for oi in 0..out.len() {
+                let (ep, es) = out[oi]
+                if es == cslot {
+                    if c < ep {
+                        out[oi] = (c, cslot)
+                    }
+                    updated = true
+                    break
+                }
+            }
+            if !updated {
+                out.push((c, cslot))
+            }
+        }
+    }
 }
 
 /// Checks for any live (unclosed) PEM private key header/block or trailing partial `-----BEGIN ` prefix.
@@ -3179,51 +3219,252 @@ priv fn compute_pattern_start_bytes(pattern: str) -> (u64, u64, bool) {
     (all_lo, all_hi, true)
 }
 
-priv fn all_leads_len_at_least(leads: view Vec<str>, min_len: u64) -> bool {
-    if leads.is_empty() {
-        return false
-    }
-    for i in 0..leads.len() {
-        if leads[i].len() < min_len {
-            return false
+/// Relaxes large minimum-repetition quantifiers (`{M,}` with `M >= 2`, or `{M,N}` with `M >= 16`)
+/// into `+` so overlong custom matches (like `tok:[a-zA-Z0-9]{300,}`) compile into a compact Mealy
+/// scanner and detect exact termination even when middle bytes have scrolled out of bounded windows.
+priv fn relax_large_unbounded_repeats(pattern: str) -> str {
+    let n = pattern.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let in_cls = false
+    let cls_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b = pattern.byte(i)
+        if in_cls {
+            if b == '\\' && i + 1u64 < n {
+                out.push_byte(b)
+                out.push_byte(pattern.byte(i + 1u64))
+                i += 2u64
+                continue
+            }
+            if b == '[' && i + 1u64 < n && pattern.byte(i + 1u64) == ':' {
+                let close_opt: Option<u64> = loop (p: u64 = i + 2u64) {
+                    if p + 1u64 >= n { break .None }
+                    if pattern.byte(p) == ':' && pattern.byte(p + 1u64) == ']' {
+                        break .Some(p + 2u64)
+                    }
+                    continue(p + 1u64)
+                }
+                if close_opt is .Some(cend) {
+                    out.push_str(pattern[i..cend])
+                    i = cend
+                    continue
+                }
+            }
+            out.push_byte(b)
+            if b == ']' && i > cls_start {
+                in_cls = false
+            }
+            i += 1u64
+            continue
         }
+        if b == '\\' && i + 1u64 < n {
+            out.push_byte(b)
+            out.push_byte(pattern.byte(i + 1u64))
+            i += 2u64
+            continue
+        }
+        if b == '[' {
+            in_cls = true
+            cls_start = i + 1u64
+            if cls_start < n && pattern.byte(cls_start) == '^' {
+                cls_start += 1u64
+            }
+            out.push_byte(b)
+            i += 1u64
+            continue
+        }
+        if b == '{' {
+            let k = i + 1u64
+            let min_val: u64 = 0u64
+            let has_min = false
+            while k < n && is_ascii_digit(pattern.byte(k)) {
+                has_min = true
+                if min_val < 1_000_000u64 {
+                    min_val = min_val * 10u64 + (pattern.byte(k) - '0').to_u64()
+                }
+                k += 1u64
+            }
+            if has_min && k < n && pattern.byte(k) == ',' {
+                k += 1u64
+                let has_max = false
+                while k < n && is_ascii_digit(pattern.byte(k)) {
+                    has_max = true
+                    k += 1u64
+                }
+                if k < n && pattern.byte(k) == '}' && ((!has_max && min_val >= 2u64) || (has_max && min_val >= 16u64)) {
+                    out.push_byte('+')
+                    i = k + 1u64
+                    continue
+                }
+            }
+        }
+        out.push_byte(b)
+        i += 1u64
     }
-    true
+    out.to_str() ?? pattern.clone()
 }
 
-priv fn is_optional_quantifier_at(pattern: str, pos: u64) -> bool {
+/// Returns true when `pattern` enables inline ASCII/Unicode case folding (`(?i)` / `(?i:...)`).
+priv fn pattern_has_icase_flag(pattern: str) -> bool {
+    let n = pattern.len()
+    let in_cls = false
+    let cls_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b = pattern.byte(i)
+        if b == '\\' && i + 1u64 < n {
+            i += 2u64
+            continue
+        }
+        if in_cls {
+            if b == ']' && i > cls_start {
+                in_cls = false
+            }
+            i += 1u64
+            continue
+        }
+        if b == '[' {
+            in_cls = true
+            cls_start = i + 1u64
+            if cls_start < n && pattern.byte(cls_start) == '^' {
+                cls_start += 1u64
+            }
+            i += 1u64
+            continue
+        }
+        if b == '(' && i + 2u64 < n && pattern.byte(i + 1u64) == '?' {
+            let k = i + 2u64
+            let neg = false
+            let saw_i = false
+            while k < n {
+                let fc = pattern.byte(k)
+                if fc == ')' || fc == ':' {
+                    if saw_i {
+                        return true
+                    }
+                    break
+                }
+                if fc == '-' {
+                    neg = true
+                } else if fc == 'i' && !neg {
+                    saw_i = true
+                } else if fc != 'i' && fc != 'm' && fc != 's' && fc != 'u' && fc != 'U' && fc != 'x' && fc != 'R' {
+                    break
+                }
+                k += 1u64
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Parses any quantifier (`?`, `*`, `+`, `{m}`, `{m,}`, `{m,n}` + optional lazy `?`) at `pos`,
+/// returning `(end_after_quantifier, is_optional, is_unbounded)`.
+priv fn parse_quantifier_at(pattern: str, pos: u64) -> (u64, bool, bool) {
     let n = pattern.len()
     if pos >= n {
-        return false
+        return (pos, false, false)
     }
     let c = pattern.byte(pos)
-    c == '?' || c == '*' || (c == '{' && pos + 1u64 < n && pattern.byte(pos + 1u64) == '0')
+    if c == '?' {
+        let e = if pos + 1u64 < n && (pattern.byte(pos + 1u64) == '?' || pattern.byte(pos + 1u64) == '+') {
+            pos + 2u64
+        } else {
+            pos + 1u64
+        }
+        return (e, true, false)
+    }
+    if c == '*' {
+        let e = if pos + 1u64 < n && (pattern.byte(pos + 1u64) == '?' || pattern.byte(pos + 1u64) == '+') {
+            pos + 2u64
+        } else {
+            pos + 1u64
+        }
+        return (e, true, true)
+    }
+    if c == '+' {
+        let e = if pos + 1u64 < n && (pattern.byte(pos + 1u64) == '?' || pattern.byte(pos + 1u64) == '+') {
+            pos + 2u64
+        } else {
+            pos + 1u64
+        }
+        return (e, false, true)
+    }
+    if c == '{' {
+        let k = pos + 1u64
+        let min_val: u64 = 0u64
+        let has_min = false
+        while k < n && is_ascii_digit(pattern.byte(k)) {
+            has_min = true
+            if min_val < 1_000_000u64 {
+                min_val = min_val * 10u64 + (pattern.byte(k) - '0').to_u64()
+            }
+            k += 1u64
+        }
+        let saw_comma = false
+        let saw_max = false
+        if has_min && k < n && pattern.byte(k) == ',' {
+            saw_comma = true
+            k += 1u64
+            while k < n && is_ascii_digit(pattern.byte(k)) {
+                saw_max = true
+                k += 1u64
+            }
+        }
+        if has_min && k < n && pattern.byte(k) == '}' {
+            let e = k + 1u64
+            if e < n && (pattern.byte(e) == '?' || pattern.byte(e) == '+') {
+                e += 1u64
+            }
+            return (e, min_val == 0u64, saw_comma && !saw_max)
+        }
+    }
+    (pos, false, false)
 }
 
-/// Counts the leading unconditional literal byte prefix of `pattern` (skipping leading anchors and
-/// inline flag groups `(?i)` and returning 0 if a top-level alternation `|` exists).
-priv fn static_leading_literal_len(pattern: str) -> u64 {
+priv fn push_gate_lit_unique(mut gates: Vec<str>, lit: str) {
+    if lit.is_empty() {
+        return
+    }
+    for i in 0..gates.len() {
+        if gates[i] == lit {
+            return
+        }
+    }
+    gates.push(lit.clone())
+}
+
+/// Extracts interior required ASCII literals that sit AFTER an unbounded loop and MUST appear in
+/// the buffered bytes before the rule is considered runtime-proven for overlong suppression:
+/// - Unprefixed leading loops (e.g. `.*password` -> `["password"]`, `\w+_secret` -> `["_secret"]`,
+///   `[a-z]+@corp` -> `["@corp"]`, `[A-Za-z0-9]+-[0-9]{4}` -> `["-"]`, `\w+=.*?;` -> `["="]`).
+/// - Interior required literals between two loops where the second is a broad loop (e.g.
+///   `"[^"]*password[^"]*"` -> `["password"]`, `<secret id="[^"]*">value[^<]*</secret>` ->
+///   `[">value"]`, `<[a-z]+>[^<]*</[a-z]+>` -> `[">"]`).
+/// Legitimate prefixed rules (`[Pp]assword="[^"]+"`, `"[^"]+"`, `"?api_secret"?: "[^"]+"`,
+/// `tok:[a-zA-Z0-9]{300,}`, `BEGIN_BLOB[\s\S]*?END_BLOB`) produce `[]` and enter overlong as soon
+/// as their compiled NFA/scanner reports a live prefix.
+priv fn extract_overlong_gate_literals(pattern: str) -> Vec<str> {
     let n = pattern.len()
-    // Bail out on top-level alternation `|`.
+    let gates: Vec<str> = []
+    // Bail conservatively on top-level alternation `|`.
     let depth: u64 = 0u64
     let in_cls = false
     let cls_start: u64 = 0u64
     let scan: u64 = 0u64
     while scan < n {
         let ch = pattern.byte(scan)
+        if ch == '\\' && scan + 1u64 < n {
+            scan += 2u64
+            continue
+        }
         if in_cls {
-            if ch == '\\' && scan + 1u64 < n {
-                scan += 2u64
-                continue
-            }
             if ch == ']' && scan > cls_start {
                 in_cls = false
             }
             scan += 1u64
-            continue
-        }
-        if ch == '\\' && scan + 1u64 < n {
-            scan += 2u64
             continue
         }
         if ch == '[' {
@@ -3237,156 +3478,94 @@ priv fn static_leading_literal_len(pattern: str) -> u64 {
         } else if ch == ')' && depth > 0u64 {
             depth -= 1u64
         } else if ch == '|' && depth == 0u64 {
-            return 0u64
+            return gates
         }
         scan += 1u64
     }
 
+    let seen_fixed_prefix = false
+    let after_unbounded = false
+    let pending_lit = std.bytes.Bytes.new()
     let i: u64 = 0u64
+
     while i < n {
-        let ch = pattern.byte(i)
-        if ch == '^' {
+        let b = pattern.byte(i)
+
+        // Skip leading/inline zero-width anchors `^`, `$`.
+        if b == '^' || b == '$' {
             i += 1u64
             continue
         }
-        if ch == '\\' && i + 1u64 < n {
-            let nxt = pattern.byte(i + 1u64)
-            if nxt == 'b' || nxt == 'B' || nxt == 'A' {
-                i += 2u64
-                continue
-            }
-            break
-        }
-        if ch == '(' && i + 2u64 < n && pattern.byte(i + 1u64) == '?' {
-            let k = i + 2u64
-            let closed_flags = false
-            while k < n {
-                let fc = pattern.byte(k)
-                if fc == ')' {
-                    closed_flags = true
+
+        // Inline flag group `(?i)` / `(?m)` or parenthesized subexpression `(...)`
+        if b == '(' {
+            if i + 2u64 < n && pattern.byte(i + 1u64) == '?' {
+                let k = i + 2u64
+                let closed_flags = false
+                while k < n {
+                    let fc = pattern.byte(k)
+                    if fc == ')' {
+                        closed_flags = true
+                        k += 1u64
+                        break
+                    }
+                    if fc != 'i' && fc != 'm' && fc != 's' && fc != 'u' && fc != 'U' && fc != 'x' && fc != 'R' && fc != '-' {
+                        break
+                    }
                     k += 1u64
-                    break
                 }
-                if fc != 'i' && fc != 'm' && fc != 's' && fc != 'u' && fc != 'U' && fc != 'x' && fc != 'R' && fc != '-' {
-                    break
+                if closed_flags {
+                    i = k
+                    continue
                 }
-                k += 1u64
             }
-            if closed_flags {
-                i = k
-                continue
+            // Skip past matching `)` conservatively.
+            let g_depth: u64 = 1u64
+            let j = i + 1u64
+            let g_cls = false
+            let g_cs: u64 = 0u64
+            while j < n && g_depth > 0u64 {
+                let gb = pattern.byte(j)
+                if gb == '\\' && j + 1u64 < n {
+                    j += 2u64
+                    continue
+                }
+                if g_cls {
+                    if gb == ']' && j > g_cs { g_cls = false }
+                    j += 1u64
+                    continue
+                }
+                if gb == '[' {
+                    g_cls = true
+                    g_cs = j + 1u64
+                    if g_cs < n && pattern.byte(g_cs) == '^' { g_cs += 1u64 }
+                } else if gb == '(' {
+                    g_depth += 1u64
+                } else if gb == ')' {
+                    g_depth -= 1u64
+                }
+                j += 1u64
             }
-            break
-        }
-        break
-    }
-
-    let count: u64 = 0u64
-    while i < n {
-        let c = pattern.byte(i)
-        if c == '\\' {
-            if i + 1u64 >= n {
-                break
+            let (q_end, is_opt, is_unb) = parse_quantifier_at(pattern, j)
+            if !seen_fixed_prefix && after_unbounded && pending_lit.len() > 0u64 {
+                push_gate_lit_unique(mut gates, pending_lit.to_str() ?? "")
+                seen_fixed_prefix = true
             }
-            let esc = pattern.byte(i + 1u64)
-            // Stop at character-class / boundary / unicode shorthands.
-            if is_ascii_alpha(esc) {
-                break
+            pending_lit = std.bytes.Bytes.new()
+            if is_unb {
+                after_unbounded = true
+            } else if !is_opt && !after_unbounded {
+                seen_fixed_prefix = true
             }
-            if is_optional_quantifier_at(pattern, i + 2u64) {
-                break
-            }
-            count += 1u64
-            i += 2u64
+            i = q_end
             continue
         }
-        if c == '[' || c == '(' || c == ')' || c == '.' || c == '|' || c == '*'
-            || c == '+' || c == '?' || c == '{' || c == '}' || c == '$' || c == '^'
-        {
-            break
-        }
-        if is_optional_quantifier_at(pattern, i + 1u64) {
-            break
-        }
-        count += 1u64
-        i += 1u64
-    }
-    count
-}
 
-priv fn is_unbounded_quantifier_at(pattern: str, pos: u64) -> bool {
-    let n = pattern.len()
-    if pos >= n {
-        return false
-    }
-    let c = pattern.byte(pos)
-    if c == '*' || c == '+' {
-        return true
-    }
-    if c == '{' {
-        let k = pos + 1u64
-        let saw_comma = false
-        let saw_max = false
-        while k < n {
-            let b = pattern.byte(k)
-            if b == '}' {
-                return saw_comma && !saw_max
-            }
-            if b == ',' {
-                saw_comma = true
-            } else if is_ascii_digit(b) {
-                if saw_comma {
-                    saw_max = true
-                }
-            } else {
-                return false
-            }
-            k += 1u64
-        }
-    }
-    false
-}
-
-/// Returns true when `pattern` contains an unbounded broad wildcard loop (`.` / `[^...]` /
-/// `[\s\S]`) followed by required literal ASCII letters and then another unbounded loop (e.g.
-/// `"[^"]*password[^"]*"`, `/*[^*]*password[^*]*\*/`). Such rules MUST NOT enter overlong
-/// suppression before their full regex matches, preventing clean long text from being swallowed.
-priv fn pattern_has_wildcard_before_literal(pattern: str) -> bool {
-    let n = pattern.len()
-    // state 0 = before broad loop, 1 = saw broad unbounded loop, 2 = saw literal letters after it
-    let state: u8 = 0u8
-    let i: u64 = 0u64
-    while i < n {
-        let b = pattern.byte(i)
-        if b == '\\' && i + 1u64 < n {
-            let next_pos = i + 2u64
-            if state == 2u8 && is_unbounded_quantifier_at(pattern, next_pos) {
-                return true
-            }
-            i = next_pos
-            continue
-        }
-        if b == '(' && i + 2u64 < n && pattern.byte(i + 1u64) == '?' {
-            // Skip inline flag prefix `(?i)` or `(?i:` without treating flag letters as literals.
-            let k = i + 2u64
-            while k < n {
-                let fc = pattern.byte(k)
-                if fc == ')' || fc == ':' {
-                    k += 1u64
-                    break
-                }
-                if fc != 'i' && fc != 'm' && fc != 's' && fc != 'u' && fc != 'U' && fc != 'x' && fc != 'R' && fc != '-' {
-                    break
-                }
-                k += 1u64
-            }
-            i = k
-            continue
-        }
+        // Character class `[...]`
         if b == '[' {
             let is_neg = i + 1u64 < n && pattern.byte(i + 1u64) == '^'
-            let cls_start = if is_neg { i + 2u64 } else { i + 1u64 }
-            let j = cls_start
+            let c_start = if is_neg { i + 2u64 } else { i + 1u64 }
+            let j = c_start
             let saw_s = false
             let saw_S = false
             while j < n {
@@ -3398,79 +3577,281 @@ priv fn pattern_has_wildcard_before_literal(pattern: str) -> bool {
                     j += 2u64
                     continue
                 }
-                if cb == ']' && j > cls_start {
+                if cb == '[' && j + 1u64 < n && pattern.byte(j + 1u64) == ':' {
+                    let c_opt: Option<u64> = loop (p: u64 = j + 2u64) {
+                        if p + 1u64 >= n { break .None }
+                        if pattern.byte(p) == ':' && pattern.byte(p + 1u64) == ']' {
+                            break .Some(p + 2u64)
+                        }
+                        continue(p + 1u64)
+                    }
+                    if c_opt is .Some(ce) {
+                        j = ce
+                        continue
+                    }
+                }
+                if cb == ']' && j > c_start {
                     j += 1u64
                     break
                 }
                 j += 1u64
             }
             let is_broad = is_neg || (saw_s && saw_S)
-            if is_unbounded_quantifier_at(pattern, j) {
-                if state == 2u8 {
-                    return true
-                }
-                if is_broad && state == 0u8 {
-                    state = 1u8
+            let (q_end, is_opt, is_unb) = parse_quantifier_at(pattern, j)
+            if after_unbounded && pending_lit.len() > 0u64 {
+                if !seen_fixed_prefix || (is_broad && is_unb) {
+                    push_gate_lit_unique(mut gates, pending_lit.to_str() ?? "")
+                    if !seen_fixed_prefix {
+                        seen_fixed_prefix = true
+                    }
                 }
             }
-            i = j
+            pending_lit = std.bytes.Bytes.new()
+            if is_unb {
+                after_unbounded = true
+            } else if !is_opt && !after_unbounded {
+                seen_fixed_prefix = true
+            }
+            i = q_end
             continue
         }
+
+        // Dot `.` (broad atom)
         if b == '.' {
-            if is_unbounded_quantifier_at(pattern, i + 1u64) {
-                if state == 2u8 {
-                    return true
-                }
-                if state == 0u8 {
-                    state = 1u8
+            let (q_end, is_opt, is_unb) = parse_quantifier_at(pattern, i + 1u64)
+            if after_unbounded && pending_lit.len() > 0u64 {
+                if !seen_fixed_prefix || is_unb {
+                    push_gate_lit_unique(mut gates, pending_lit.to_str() ?? "")
+                    if !seen_fixed_prefix {
+                        seen_fixed_prefix = true
+                    }
                 }
             }
-            i += 1u64
+            pending_lit = std.bytes.Bytes.new()
+            if is_unb {
+                after_unbounded = true
+            } else if !is_opt && !after_unbounded {
+                seen_fixed_prefix = true
+            }
+            i = q_end
             continue
         }
-        if is_ascii_alpha(b) {
-            if state == 1u8 {
-                state = 2u8
-            } else if state == 2u8 && is_unbounded_quantifier_at(pattern, i + 1u64) {
+
+        // Escape `\X`
+        if b == '\\' && i + 1u64 < n {
+            let esc = pattern.byte(i + 1u64)
+            if esc == 'b' || esc == 'B' || esc == 'A' || esc == 'z' {
+                i += 2u64
+                continue
+            }
+            let (q_end, is_opt, is_unb) = parse_quantifier_at(pattern, i + 2u64)
+            // Character-class shorthands (`\w`, `\d`, `\s`, `\S`, `\W`, `\D`, `\p{...}`)
+            if is_ascii_alpha(esc) && esc != 'n' && esc != 'r' && esc != 't' {
+                let next_i = q_end
+                if (esc == 'p' || esc == 'P') && i + 2u64 < n && pattern.byte(i + 2u64) == '{' {
+                    let close_brace = std.text.find_byte_in(pattern, i + 3u64, n, '}')
+                    if close_brace < n {
+                        let (pq_end, _, pq_unb) = parse_quantifier_at(pattern, close_brace + 1u64)
+                        is_unb = pq_unb
+                        next_i = pq_end
+                    }
+                }
+                let is_broad_esc = esc == 'S' || esc == 'D' || esc == 'W'
+                if after_unbounded && pending_lit.len() > 0u64 {
+                    if !seen_fixed_prefix || (is_broad_esc && is_unb) {
+                        push_gate_lit_unique(mut gates, pending_lit.to_str() ?? "")
+                        if !seen_fixed_prefix {
+                            seen_fixed_prefix = true
+                        }
+                    }
+                }
+                pending_lit = std.bytes.Bytes.new()
+                if is_unb {
+                    after_unbounded = true
+                } else if !is_opt && !after_unbounded {
+                    seen_fixed_prefix = true
+                }
+                i = next_i
+                continue
+            }
+            // Escaped literal punctuation or `\n`/`\r`/`\t`
+            let lit_b: u8 = if esc == 'n' { '\n' } else if esc == 'r' { '\r' } else if esc == 't' { '\t' } else { esc }
+            if !is_opt && !is_unb && lit_b < 128u8 {
+                if after_unbounded {
+                    pending_lit.push_byte(lit_b)
+                } else {
+                    seen_fixed_prefix = true
+                }
+            } else {
+                if !seen_fixed_prefix && after_unbounded && pending_lit.len() > 0u64 {
+                    push_gate_lit_unique(mut gates, pending_lit.to_str() ?? "")
+                    seen_fixed_prefix = true
+                }
+                pending_lit = std.bytes.Bytes.new()
+                if is_unb {
+                    after_unbounded = true
+                }
+            }
+            i = q_end
+            continue
+        }
+
+        // Plain literal byte
+        let (q_end, is_opt, is_unb) = parse_quantifier_at(pattern, i + 1u64)
+        if !is_opt && !is_unb && b < 128u8 {
+            if after_unbounded {
+                pending_lit.push_byte(b)
+            } else {
+                seen_fixed_prefix = true
+            }
+        } else {
+            if !seen_fixed_prefix && after_unbounded && pending_lit.len() > 0u64 {
+                push_gate_lit_unique(mut gates, pending_lit.to_str() ?? "")
+                seen_fixed_prefix = true
+            }
+            pending_lit = std.bytes.Bytes.new()
+            if is_unb {
+                after_unbounded = true
+            }
+        }
+        i = q_end
+    }
+
+    if !seen_fixed_prefix && after_unbounded && pending_lit.len() > 0u64 {
+        push_gate_lit_unique(mut gates, pending_lit.to_str() ?? "")
+    }
+    gates
+}
+
+/// Finds the earliest occurrence of `needle` inside `buf[from..buf.len()]` (case-insensitive when
+/// `icase` is true), returning `.Some(start_pos)` or `.None`.
+priv fn find_gate_literal_in(buf: str, from: u64, needle: str, icase: bool) -> Option<u64> {
+    let n = buf.len()
+    let m = needle.len()
+    if m == 0u64 {
+        return .Some(from)
+    }
+    if from + m > n {
+        return .None
+    }
+    if !icase {
+        let first = needle.byte(0u64)
+        let pos = from
+        while pos + m <= n {
+            let hit = std.text.find_byte_in(buf, pos, n - m + 1u64, first)
+            if hit >= n - m + 1u64 {
+                return .None
+            }
+            if starts_with_at(buf, hit, needle) {
+                return .Some(hit)
+            }
+            pos = hit + 1u64
+        }
+        return .None
+    }
+    let pos = from
+    while pos + m <= n {
+        if starts_with_at_ci(buf, pos, needle) {
+            return .Some(pos)
+        }
+        pos += 1u64
+    }
+    .None
+}
+
+/// Returns true iff every post-wildcard gate literal of `rule` has already appeared in `buf[from..]`.
+priv fn custom_rule_gate_satisfied(rule: CompiledCustomRule, buf: str, from: u64) -> bool {
+    for i in 0..rule.overlong_gate_literals.len() {
+        if find_gate_literal_in(buf, from, rule.overlong_gate_literals[i], rule.has_icase) is .None {
+            return false
+        }
+    }
+    true
+}
+
+/// Runs `regex.end_open` against `rule.scanner` or `rule.overlong_end_scanner` without moving
+/// non-`Copy` scanner fields out of borrowed `rule`.
+priv fn custom_rule_end_open(
+    rule: CompiledCustomRule,
+    raw: [u8],
+    pos: u64,
+    prefer_relaxed: bool,
+) -> Option<regex.Cut> {
+    if prefer_relaxed {
+        if rule.overlong_end_scanner is .Some(sc) {
+            return .Some(regex.end_open(sc, raw, pos))
+        }
+        if rule.scanner is .Some(sc) {
+            return .Some(regex.end_open(sc, raw, pos))
+        }
+        return .None
+    }
+    if rule.scanner is .Some(sc) {
+        return .Some(regex.end_open(sc, raw, pos))
+    }
+    if rule.overlong_end_scanner is .Some(sc) {
+        return .Some(regex.end_open(sc, raw, pos))
+    }
+    .None
+}
+
+/// Runs `regex.find` against `rule.overlong_end_matcher` (when `prefer_relaxed` is true and set)
+/// or `rule.matcher` without moving non-`Copy` matcher fields out of borrowed `rule`.
+priv fn custom_rule_find(
+    rule: CompiledCustomRule,
+    text: str,
+    prefer_relaxed: bool,
+) -> Option<regex.Span> {
+    if prefer_relaxed {
+        if rule.overlong_end_matcher is .Some(om) {
+            return regex.find(om, text)
+        }
+    }
+    regex.find(rule.matcher, text)
+}
+
+/// Returns true ONLY when `buf[pos..]` is runtime-proven to be an active match or genuine live
+/// prefix of `rule` (verified against the compiled NFA/scanner AND runtime gate literals so
+/// `"[^"]*password[^"]*"` never swallows clean 100 KB quotes while `[Pp]assword="[^"]+"`,
+/// `"[^"]+"`, `<[a-z]+>[^<]*</[a-z]+>`, `"?api_secret"?: "[^"]+"`, `<secret id="[^"]*">value[^<]*</secret>`,
+/// and `tok:[a-zA-Z0-9]{300,}` all enter overlong suppression cleanly).
+priv fn custom_rule_proven_candidate_at(rule: CompiledCustomRule, buf: str, pos: u64) -> bool {
+    let n = buf.len()
+    if pos >= n {
+        return false
+    }
+    let sub = buf[pos..n]
+    let sn = sub.len()
+    // 1. If `rule.matcher` actually matches `[pos..n)`, it is already a proven active match.
+    if regex.find(rule.matcher, sub) is .Some(sp) && sp.lo == 0u64 && sp.hi == sn {
+        return true
+    }
+    // 2. Before full match, every interior post-wildcard gate literal must already have appeared.
+    if !custom_rule_gate_satisfied(rule, buf, pos) {
+        return false
+    }
+    // 3. Check exact compiled Mealy scanner (or relaxed-quantifier overlong scanner for `{300,}`).
+    let bytes = std.bytes.of_str(buf)
+    if custom_rule_end_open(rule, bytes.view_of(), pos, false) is .Some(cut) {
+        return cut is regex.Cut.Pending {}
+    }
+    // 4. Fallback for no-scanner rules (e.g. complex lazy patterns with fixed lead literals).
+    for li in 0..rule.lead_literals.len() {
+        let lit = rule.lead_literals[li]
+        if starts_with_at(buf, pos, lit) {
+            if regex.find(rule.matcher, sub) is .Some(sp) && sp.lo == 0u64 && sp.hi < sn {
+                return false
+            }
+            if rule.can_match_newline || std.text.find_byte_in(buf, pos, n, '\n') >= n {
                 return true
             }
         }
-        i += 1u64
     }
     false
 }
 
-/// Returns true ONLY when `buf` (starting at byte 0) is PROVEN to be an active match or genuine
-/// prefix of `rule` — NEVER returning true on unproven wildcard-before-literal rules (such as
-/// `"[^"]*password[^"]*"`) or no-scanner fallback over clean prose.
 priv fn custom_rule_proven_candidate_at_zero(rule: CompiledCustomRule, buf: str) -> bool {
-    let n = buf.len()
-    if n == 0u64 {
-        return false
-    }
-    // 1. If `rule.matcher` actually matches `[0..n)`, it is already a proven active match.
-    if regex.find(rule.matcher, buf) is .Some(sp) && sp.lo == 0u64 && sp.hi == n {
-        return true
-    }
-    // 2. Before full match, only rules with a proven non-wildcard prefix (`has_proven_prefix_for_overlong`)
-    //    may enter overlong suppression so `"[^"]*password[^"]*"` never swallows clean long strings.
-    if !rule.has_proven_prefix_for_overlong {
-        return false
-    }
-    if rule.scanner is .Some(sc) {
-        let bytes = std.bytes.of_str(buf)
-        if regex.end_open(sc, bytes.view_of(), 0u64) is regex.Cut.Pending {} {
-            return true
-        }
-        return false
-    }
-    for li in 0..rule.lead_literals.len() {
-        let lit = rule.lead_literals[li]
-        if starts_with_at(buf, 0u64, lit) {
-            return true
-        }
-    }
-    false
+    custom_rule_proven_candidate_at(rule, buf, 0u64)
 }
 
 priv fn custom_rule_byte_can_start(rule: CompiledCustomRule, b: u8) -> bool {
@@ -3529,15 +3910,11 @@ priv fn custom_rule_earliest_candidate_start(
                 return p
             }
             if matched_full {
-                match rule.scanner {
-                    .Some(sc) => {
-                        match regex.end_open(sc, raw, p) {
-                            regex.Cut.Pending {} => return p
-                            regex.Cut.At { end } => {
-                                if need_right_ctx && end == n {
-                                    return p
-                                }
-                            }
+                match custom_rule_end_open(rule, raw, p, false) {
+                    .Some(regex.Cut.Pending {}) => return p
+                    .Some(regex.Cut.At { end }) => {
+                        if need_right_ctx && end == n {
+                            return p
                         }
                     }
                     .None => {
@@ -3579,15 +3956,11 @@ priv fn custom_rule_earliest_candidate_start(
         if p + 1u64 == n {
             return p
         }
-        match rule.scanner {
-            .Some(sc) => {
-                match regex.end_open(sc, raw, p) {
-                    regex.Cut.Pending {} => return p
-                    regex.Cut.At { end } => {
-                        if need_right_ctx && end == n {
-                            return p
-                        }
-                    }
+        match custom_rule_end_open(rule, raw, p, false) {
+            .Some(regex.Cut.Pending {}) => return p
+            .Some(regex.Cut.At { end }) => {
+                if need_right_ctx && end == n {
+                    return p
                 }
             }
             .None => {
