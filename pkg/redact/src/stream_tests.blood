@@ -2273,3 +2273,309 @@ test "S1 streaming: NANP phones after numbers ending in 1 redact cleanly across 
         }
     }
 }
+
+/// Asserts that ZERO 16-byte sliding windows from `secret` (start, middle, or tail) appear in `output`.
+priv fn assert_no_16b_window_leaks(output: str, secret: str) {
+    let n = secret.len()
+    if n < 16u64 {
+        assert !output.contains(secret)
+        return
+    }
+    let pos: u64 = 0u64
+    while pos + 16u64 <= n {
+        assert !output.contains(secret[pos..pos + 16u64])
+        pos += 8u64
+    }
+    assert !output.contains(secret[n - 16u64..n])
+}
+
+/// Builds a synthetic JWT whose second `.` falls after `37 + payload_len` bytes (so at holdback 512,
+/// payloads >= 500 bytes are live uncompleted JWTs before their 2nd `.` arrives).
+priv fn synth_jwt_long_payload(payload_len: u64, sig_len: u64) -> str {
+    let hdr = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"
+    let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-"
+    let buf = std.bytes.Bytes.with_capacity(hdr.len() + 2u64 + payload_len + sig_len)
+    buf.push_str(hdr)
+    buf.push_str(".eyJ")
+    let p_cur: u64 = 3u64
+    while p_cur < payload_len {
+        let idx = (p_cur * 17u64 + 11u64) % alphabet.len()
+        buf.push_byte(alphabet.byte(idx))
+        p_cur += 1u64
+    }
+    buf.push_byte('.')
+    let s_cur: u64 = 0u64
+    while s_cur < sig_len {
+        let idx = (s_cur * 23u64 + 5u64) % alphabet.len()
+        buf.push_byte(alphabet.byte(idx))
+        s_cur += 1u64
+    }
+    buf.to_str() ?? ""
+}
+
+priv fn synth_opaque_bearer_token(target_len: u64) -> str {
+    let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-"
+    let buf = std.bytes.Bytes.with_capacity(target_len)
+    for i in 0..target_len {
+        let idx = (i * 19u64 + 3u64) % alphabet.len()
+        buf.push_byte(alphabet.byte(idx))
+    }
+    buf.to_str() ?? ""
+}
+
+priv fn synth_long_sk_proj_key(target_len: u64) -> str {
+    let buf = std.bytes.Bytes.with_capacity(target_len)
+    buf.push_str("sk-")
+    buf.push_str("proj-")
+    // Include `_` early (so `email` stops at `_` while `api_keys` keeps extending!) plus diverse chars.
+    buf.push_str("Alpha01_Beta23-Gamma45_")
+    let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-"
+    while buf.len() < target_len {
+        let idx = (buf.len() * 13u64 + 7u64) % alphabet.len()
+        buf.push_byte(alphabet.byte(idx))
+    }
+    buf.to_str() ?? ""
+}
+
+priv fn run_r5_matrix(
+    mask_r: Redactor,
+    drop_r: Redactor,
+    block_r: Redactor,
+    inp: str,
+    secret: str,
+    expected_suffix: str,
+    check_valid_json: bool,
+    holdback: u64,
+) fails { RedactionError } {
+    let channels: Vec<StreamChannelKind> = [.Text, .Reasoning, .ToolCallArguments, .RawWireBytes]
+    let steps: Vec<u64> = [1u64, 7u64, 64u64, inp.len()]
+    for ki in 0..channels.len() {
+        let kind = channels[ki]
+        for si in 0..steps.len() {
+            let step = steps[si]
+            let (om, mm, _) = stream_in_fixed_chunks(mask_r, kind, inp, step, holdback)?
+            assert mm
+            assert_no_16b_window_leaks(om, secret)
+            if !expected_suffix.is_empty() {
+                assert om.ends_with(expected_suffix)
+            }
+            if check_valid_json {
+                assert (try std.json.Doc.parse(om)).is_ok()
+            }
+
+            let (od, md, _) = stream_in_fixed_chunks(drop_r, kind, inp, step, holdback)?
+            assert md
+            assert_no_16b_window_leaks(od, secret)
+            if !expected_suffix.is_empty() {
+                assert od.ends_with(expected_suffix)
+            }
+            if check_valid_json {
+                assert (try std.json.Doc.parse(od)).is_ok()
+            }
+
+            let blk = (try stream_in_fixed_chunks(block_r, kind, inp, step, holdback)).err()
+            assert blk is .Some(RedactionError.Blocked { stage: .Streaming, .. })
+        }
+    }
+}
+
+test "R5-B1: Byte-0 hits overlapping streaming secrets enter overlong suppression with zero tail leaks" {
+    let jwt883 = synth_jwt_long_payload(700u64, 145u64)
+    assert jwt883.len() == 883u64
+    let opaque600 = synth_opaque_bearer_token(600u64)
+    assert opaque600.len() == 600u64
+    let sk159 = synth_long_sk_proj_key(159u64)
+    assert sk159.len() == 159u64
+
+    // 1 & 2. Custom `(?i)authorization:\s*bearer` + 883B JWT / 600B opaque token (holdback 512)
+    let auth_mask = Redactor.compile(gw.config.RedactionConfig {
+        mode: .Mask,
+        custom_regex_rules: [gw.config.CustomRegexRule { name: "auth", pattern: "(?i)authorization:\\s*bearer" }],
+    }, 120u64)?
+    let auth_drop = Redactor.compile(gw.config.RedactionConfig {
+        mode: .Drop,
+        custom_regex_rules: [gw.config.CustomRegexRule { name: "auth", pattern: "(?i)authorization:\\s*bearer" }],
+    }, 121u64)?
+    let auth_block = Redactor.compile(gw.config.RedactionConfig {
+        mode: .Block,
+        custom_regex_rules: [
+            gw.config.CustomRegexRule {
+                name: "auth",
+                pattern: "(?i)authorization:\\s*bearer",
+                mode: .Some(.Mask),
+            },
+        ],
+    }, 122u64)?
+
+    run_r5_matrix(
+        auth_mask,
+        auth_drop,
+        auth_block,
+        "Authorization: Bearer ${jwt883} done",
+        jwt883,
+        " done",
+        false,
+        DEFAULT_MAX_HOLDBACK_BYTES,
+    )?
+    run_r5_matrix(
+        auth_mask,
+        auth_drop,
+        auth_block,
+        "Authorization: Bearer ${opaque600} done",
+        opaque600,
+        " done",
+        false,
+        DEFAULT_MAX_HOLDBACK_BYTES,
+    )?
+    // JSON string containing `Authorization: Bearer <883B JWT>` preserves valid JSON too!
+    run_r5_matrix(
+        auth_mask,
+        auth_drop,
+        auth_block,
+        "{\"msg\":\"Authorization: Bearer ${jwt883}\"}",
+        jwt883,
+        "\"}",
+        true,
+        DEFAULT_MAX_HOLDBACK_BYTES,
+    )?
+
+    // 3. Custom `(?i)authorization["': ]+bearer` + `{"Authorization":"Bearer <883B JWT>"}` (holdback 512)
+    let authq_mask = Redactor.compile(gw.config.RedactionConfig {
+        mode: .Mask,
+        custom_regex_rules: [gw.config.CustomRegexRule { name: "authq", pattern: "(?i)authorization[\"' :]+bearer" }],
+    }, 123u64)?
+    let authq_drop = Redactor.compile(gw.config.RedactionConfig {
+        mode: .Drop,
+        custom_regex_rules: [gw.config.CustomRegexRule { name: "authq", pattern: "(?i)authorization[\"' :]+bearer" }],
+    }, 124u64)?
+    let authq_block = Redactor.compile(gw.config.RedactionConfig {
+        mode: .Block,
+        custom_regex_rules: [
+            gw.config.CustomRegexRule {
+                name: "authq",
+                pattern: "(?i)authorization[\"' :]+bearer",
+                mode: .Some(.Mask),
+            },
+        ],
+    }, 125u64)?
+    run_r5_matrix(
+        authq_mask,
+        authq_drop,
+        authq_block,
+        "{\"Authorization\":\"Bearer ${jwt883}\"}",
+        jwt883,
+        "\"}",
+        false,
+        DEFAULT_MAX_HOLDBACK_BYTES,
+    )?
+
+    // 4. Built-ins only: `bob@mail.sk-proj-<159B key>` at holdback 128 AND 64
+    let def_mask = Redactor.compile(gw.config.RedactionConfig { mode: .Mask }, 126u64)?
+    let def_drop = Redactor.compile(gw.config.RedactionConfig { mode: .Drop }, 127u64)?
+    let def_block = Redactor.compile(gw.config.RedactionConfig { mode: .Block }, 128u64)?
+    run_r5_matrix(def_mask, def_drop, def_block, "bob@mail.${sk159} done", sk159, " done", false, 128u64)?
+    run_r5_matrix(def_mask, def_drop, def_block, "bob@mail.${sk159} done", sk159, " done", false, 64u64)?
+    // Default detectors on JSON `{"Authorization":"Bearer <883B JWT>"}` also keep valid JSON!
+    run_r5_matrix(
+        def_mask,
+        def_drop,
+        def_block,
+        "{\"Authorization\":\"Bearer ${jwt883}\"}",
+        jwt883,
+        "\"}",
+        true,
+        DEFAULT_MAX_HOLDBACK_BYTES,
+    )?
+}
+
+priv fn run_r5_b2_prose_rule(pat: str, jwt883: str) fails { RedactionError } {
+    let mask_r = Redactor.compile(gw.config.RedactionConfig {
+        mode: .Mask,
+        custom_regex_rules: [gw.config.CustomRegexRule { name: "c", pattern: pat.clone() }],
+    }, 130u64)?
+    let drop_r = Redactor.compile(gw.config.RedactionConfig {
+        mode: .Drop,
+        custom_regex_rules: [gw.config.CustomRegexRule { name: "c", pattern: pat.clone() }],
+    }, 131u64)?
+    let block_r = Redactor.compile(gw.config.RedactionConfig {
+        mode: .Block,
+        custom_regex_rules: [
+            gw.config.CustomRegexRule {
+                name: "c",
+                pattern: pat.clone(),
+                mode: .Some(.Mask),
+            },
+        ],
+    }, 132u64)?
+    run_r5_matrix(
+        mask_r,
+        drop_r,
+        block_r,
+        "some ordinary intro prose before secret ${jwt883} done",
+        jwt883,
+        " done",
+        false,
+        DEFAULT_MAX_HOLDBACK_BYTES,
+    )?
+}
+
+test "R5-B2: Holdback-full bulk_cut preserves uncompleted live JWTs across custom rules and built-ins" {
+    let jwt1083 = synth_jwt_long_payload(900u64, 145u64)
+    assert jwt1083.len() == 1083u64
+    let jwt883 = synth_jwt_long_payload(700u64, 145u64)
+    assert jwt883.len() == 883u64
+    let jwt124 = synth_jwt_long_payload(65u64, 21u64)
+    assert jwt124.len() == 124u64
+
+    // 5. Custom rule `token[:=] ?\w{8}` + `token: <1083B JWT>` (holdback 512)
+    let tok_mask = Redactor.compile(gw.config.RedactionConfig {
+        mode: .Mask,
+        custom_regex_rules: [gw.config.CustomRegexRule { name: "tok", pattern: "token[:=] ?\\w{8}" }],
+    }, 129u64)?
+    let tok_drop = Redactor.compile(gw.config.RedactionConfig {
+        mode: .Drop,
+        custom_regex_rules: [gw.config.CustomRegexRule { name: "tok", pattern: "token[:=] ?\\w{8}" }],
+    }, 133u64)?
+    let tok_block = Redactor.compile(gw.config.RedactionConfig {
+        mode: .Block,
+        custom_regex_rules: [
+            gw.config.CustomRegexRule {
+                name: "tok",
+                pattern: "token[:=] ?\\w{8}",
+                mode: .Some(.Mask),
+            },
+        ],
+    }, 134u64)?
+    run_r5_matrix(
+        tok_mask,
+        tok_drop,
+        tok_block,
+        "token: ${jwt1083} done",
+        jwt1083,
+        " done",
+        false,
+        DEFAULT_MAX_HOLDBACK_BYTES,
+    )?
+
+    // 6. Prose + `883B JWT` with EACH scannerless / ordinary custom rule (holdback 512)
+    run_r5_b2_prose_rule("\\w+_secret", jwt883)?
+    run_r5_b2_prose_rule(".*password", jwt883)?
+    run_r5_b2_prose_rule("[a-z]+@corp", jwt883)?
+    run_r5_b2_prose_rule("[A-Za-z0-9]+-[0-9]{4}", jwt883)?
+
+    // 7. Built-ins only: `<AKIA key>--<124B JWT>` (holdback 64)
+    let akia = synth_aws_akia()
+    let def_mask = Redactor.compile(gw.config.RedactionConfig { mode: .Mask }, 135u64)?
+    let def_drop = Redactor.compile(gw.config.RedactionConfig { mode: .Drop }, 136u64)?
+    let def_block = Redactor.compile(gw.config.RedactionConfig { mode: .Block }, 137u64)?
+    run_r5_matrix(
+        def_mask,
+        def_drop,
+        def_block,
+        "${akia}--${jwt124} done",
+        jwt124,
+        " done",
+        false,
+        64u64,
+    )?
+}

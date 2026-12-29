@@ -1239,12 +1239,87 @@ priv fn find_pem_end_after_dual(combined: str) -> Option<u64> {
     .None
 }
 
-priv fn seed_pem_overlong_tail(raw_buf: str, max_holdback: u64) -> str {
+priv fn pick_earlier_live_candidate(
+    a: Option<(u64, u64, u8)>,
+    b: Option<(u64, u64, u8)>,
+) -> Option<(u64, u64, u8)> {
+    match (a, b) {
+        (.None, x) => x
+        (x, .None) => x
+        (.Some((pa, sa, ka)), .Some((pb, sb, kb))) => {
+            if pb < pa || (pb == pa && sb == SLOT_API_KEYS && sa != SLOT_API_KEYS) {
+                .Some((pb, sb, kb))
+            } else {
+                .Some((pa, sa, ka))
+            }
+        }
+    }
+}
+
+/// Finds the earliest PROVEN live built-in candidate running to `raw_buf.len()` across raw,
+/// 1-layer escape-decoded, and 2-layer escape-decoded views (computing escape maps at most once),
+/// returning `(earliest_live_candidate, escape_offset_map)`.
+priv fn earliest_proven_live_builtin_dual(
+    builtins: CompiledBuiltinDetectors,
+    raw_buf: str,
+    raw_prev_byte: Option<u8>,
+    dec1_prev_byte: Option<u8>,
+    dec_prev_byte: Option<u8>,
+) -> (Option<(u64, u64, u8)>, Option<DecodedOffsetMap>) {
+    let n = raw_buf.len()
+    let best = earliest_proven_live_builtin_in_text(builtins, raw_buf, raw_prev_byte)
+    let has_bs = std.text.find_byte_in(raw_buf, 0u64, n, '\\') < n
+    if !has_bs {
+        if dec1_prev_byte != raw_prev_byte {
+            let c1 = earliest_proven_live_builtin_in_text(builtins, raw_buf, dec1_prev_byte)
+            best = pick_earlier_live_candidate(best, c1)
+        }
+        if dec_prev_byte != raw_prev_byte && dec_prev_byte != dec1_prev_byte {
+            let c2 = earliest_proven_live_builtin_in_text(builtins, raw_buf, dec_prev_byte)
+            best = pick_earlier_live_candidate(best, c2)
+        }
+        return (best, .None)
+    }
+
+    let (m1, m2_opt) = decode_stream_escapes_both(raw_buf)
+    if earliest_proven_live_builtin_in_text(builtins, m1.decoded, dec1_prev_byte)
+        is .Some((d1_pos, slot1, kind1))
+    {
+        let raw_pos = if d1_pos < m1.raw_offsets.len() { m1.raw_offsets[d1_pos] } else { n }
+        if raw_pos < n {
+            best = pick_earlier_live_candidate(best, .Some((raw_pos, slot1, kind1)))
+        }
+    }
+    match m2_opt {
+        .Some(m2) => {
+            if earliest_proven_live_builtin_in_text(builtins, m2.decoded, dec_prev_byte)
+                is .Some((d2_pos, slot2, kind2))
+            {
+                let raw_pos = if d2_pos < m2.raw_offsets.len() { m2.raw_offsets[d2_pos] } else { n }
+                if raw_pos < n {
+                    best = pick_earlier_live_candidate(best, .Some((raw_pos, slot2, kind2)))
+                }
+            }
+            if best is .Some((bp, bslot, bkind)) && bp > 0u64 && bp < n {
+                best = .Some((floor_raw_escape_boundary(m2, bp), bslot, bkind))
+            }
+            (best, .Some(m2))
+        }
+        .None => {
+            if best is .Some((bp, bslot, bkind)) && bp > 0u64 && bp < n {
+                best = .Some((floor_raw_escape_boundary(m1, bp), bslot, bkind))
+            }
+            (best, .Some(m1))
+        }
+    }
+}
+
+priv fn seed_pem_overlong_tail(raw_buf: str, from: u64, max_holdback: u64) -> str {
     let n = raw_buf.len()
     let beg_pfx = pem_begin_prefix()
-    let body_start: u64 = 0u64
-    if starts_with_at(raw_buf, 0u64, beg_pfx) {
-        let cur = beg_pfx.len()
+    let body_start = from
+    if from < n && starts_with_at(raw_buf, from, beg_pfx) {
+        let cur = from + beg_pfx.len()
         while cur < n && is_pem_label_byte(raw_buf.byte(cur)) {
             cur += 1u64
         }
@@ -1794,9 +1869,10 @@ priv fn channel_drain_holdback(
         ) {
             .None => {
                 // Unproven conservative fallback: commit a bulk safe prefix (up to half the buffer,
-                // never cutting a completed match, JSON escape, or UTF-8 scalar, and ALWAYS running
-                // redaction/Block over it) so streaming stays strictly O(N) amortized and never leaks
-                // an embedded secret.
+                // never cutting a completed match, a proven live built-in candidate running to
+                // `buf_len`, a JSON escape, or a UTF-8 scalar, and ALWAYS running redaction/Block
+                // over it) so streaming stays strictly O(N) amortized and never leaks an embedded
+                // or streaming-in secret.
                 let buf_len = ch.raw_buf.len()
                 let probe_hits = collect_dual_raw_hits(
                     redactor.policy,
@@ -1819,17 +1895,21 @@ priv fn channel_drain_holdback(
                     ch.at_stream_start,
                     false,
                 )?
-                let dmap_fb_opt: Option<DecodedOffsetMap> =
-                    if std.text.find_byte_in(ch.raw_buf, 0u64, buf_len, '\\') < buf_len {
-                        .Some(decode_stream_escapes_mapped(ch.raw_buf))
-                    } else {
-                        .None
-                    }
+                let (live_opt, dmap_fb_opt) = earliest_proven_live_builtin_dual(
+                    redactor.policy.builtins,
+                    ch.raw_buf,
+                    ch.raw_prev_byte,
+                    ch.dec1_prev_byte,
+                    ch.dec_prev_byte,
+                )
 
                 let bulk_cut = snap_utf8_boundary_left(ch.raw_buf, std.num.max<u64>(buf_len / 2u64, 1u64))
                 let prev_bulk = buf_len + 1u64
                 while bulk_cut > 0u64 && bulk_cut != prev_bulk {
                     prev_bulk = bulk_cut
+                    if live_opt is .Some((live_start, _, _)) && live_start < bulk_cut {
+                        bulk_cut = live_start
+                    }
                     bulk_cut = pullback_across_straddling_hits(bulk_cut, probe_hits)
                     if bulk_cut > 0u64 && bulk_cut < buf_len {
                         bulk_cut = floor_raw_escape_boundary_opt(dmap_fb_opt, bulk_cut)
@@ -1852,8 +1932,11 @@ priv fn channel_drain_holdback(
 
                 if bulk_cut == 0u64 {
                     // Never slice 1 raw byte off a completed match covering byte 0 (e.g. a 449..511B
-                    // JWT or 34B API key followed by email-local bytes at holdback capacity): commit
-                    // through the end of the completed match covering byte 0 so it redacts/blocks whole.
+                    // JWT or 34B API key followed by email-local bytes at holdback capacity), AND
+                    // if that byte-0 match overlaps a proven live built-in candidate running to
+                    // `buf_len` (e.g. `Authorization: Bearer <883B JWT>`, `bob@mail.sk-proj-...`,
+                    // `token: <1083B JWT>`), redact/block the whole buffer AND enter overlong
+                    // suppression so the streaming secret tail can never leak raw!
                     let cover_end = completed_hit_cover_end_at_zero(probe_hits)
                     if cover_end > 0u64 {
                         let prev_cov: u64 = 0u64
@@ -1865,7 +1948,109 @@ priv fn channel_drain_holdback(
                             }
                             cover_end = snap_utf8_boundary_right(ch.raw_buf, cover_end)
                         }
-                        bulk_cut = std.num.min<u64>(cover_end, buf_len)
+                        cover_end = std.num.min<u64>(cover_end, buf_len)
+                    }
+
+                    if live_opt is .Some((live_start, live_slot, live_kind))
+                        && (live_start == 0u64 || live_start < cover_end)
+                    {
+                        let head = ch.raw_buf.clone()
+                        ch.raw_buf = ""
+                        let head_hits = collect_dual_raw_hits(
+                            redactor.policy,
+                            config.stage,
+                            head,
+                            ch.raw_prev_byte,
+                            ch.raw_prev2_byte,
+                            ch.dec_prev_byte,
+                            ch.dec_prev2_byte,
+                            ch.dec1_prev_byte,
+                            ch.dec1_prev2_byte,
+                            .None,
+                            .None,
+                            .None,
+                            .None,
+                            .None,
+                            .None,
+                            json_escape_repl,
+                            true,
+                            ch.at_stream_start,
+                            false,
+                        )?
+                        if rule_slot_mode(redactor.policy, live_slot) is .Block {
+                            fail RedactionError.Blocked {
+                                stage: config.stage,
+                                rule: rule_slot_name(redactor.policy, live_slot),
+                                finding_count: 1u64,
+                            }
+                        }
+                        let live_covered = for hi in 0..head_hits.len() {
+                            let h = head_hits[hi]
+                            if h.lo <= live_start && h.hi >= buf_len {
+                                break true
+                            }
+                        } else {
+                            false
+                        }
+                        if !live_covered {
+                            head_hits.push(SpanHit {
+                                lo: live_start,
+                                hi: buf_len,
+                                rule_slot: live_slot,
+                            })
+                        }
+                        let head_res = rewrite_text_with_hits_json(
+                            redactor.policy,
+                            config.stage,
+                            head,
+                            move head_hits,
+                            json_escape_repl,
+                            is_tool_json,
+                            ch.json_in_string,
+                            ch.json_escaped,
+                        )?
+                        emitted.push_str(head_res.as_str())
+                        if head_res.was_modified() {
+                            step_modified = true
+                            ch.modified = true
+                            step_findings += head_res.finding_count()
+                            ch.finding_count += head_res.finding_count()
+                            merge_matched_rules(mut step_rules, mut step_seen, head_res.matched_rules())
+                            record_channel_rules(mut ch, head_res.matched_rules())
+                        }
+
+                        let pem_tail = if live_kind == OVERLONG_PEM {
+                            seed_pem_overlong_tail(head, live_start, config.max_holdback_bytes)
+                        } else {
+                            ""
+                        }
+                        let esc_tail = if live_kind != OVERLONG_PEM {
+                            seed_token_overlong_esc_tail(head)
+                        } else {
+                            ""
+                        }
+                        let ctx_len = if head.len() >= esc_tail.len() {
+                            head.len() - esc_tail.len()
+                        } else {
+                            0u64
+                        }
+                        if ctx_len > 0u64 {
+                            update_channel_context_from_raw(mut ch, head[0..ctx_len])
+                        }
+                        ch.overlong = .Some(OverlongState {
+                            kind: live_kind,
+                            custom_slot: live_slot,
+                            custom_prefix: "",
+                            custom_tail: "",
+                            pem_tail,
+                            esc_tail,
+                        })
+                        record_channel_peak(mut ch)
+                        break
+                    }
+
+                    if cover_end > 0u64 {
+                        bulk_cut = cover_end
                     } else {
                         bulk_cut = std.num.min<u64>(
                             std.text.scalar_len(ch.raw_buf.byte(0u64)),
@@ -1959,7 +2144,7 @@ priv fn channel_drain_holdback(
                 record_channel_rule(mut ch, rule_name)
 
                 let pem_tail = if ov_kind == OVERLONG_PEM {
-                    seed_pem_overlong_tail(ch.raw_buf, config.max_holdback_bytes)
+                    seed_pem_overlong_tail(ch.raw_buf, 0u64, config.max_holdback_bytes)
                 } else {
                     ""
                 }
