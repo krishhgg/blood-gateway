@@ -10,9 +10,9 @@ pub const MAX_EWMA_LATENCY_US: u64 = 600_000_000u64
 /// so a transient spike cannot permanently lock out or starve a target (60 seconds).
 pub const DEFAULT_EWMA_TTL_MS: u64 = 60_000u64
 
-/// Default monotonic interval after which an idle slow target receives a single bounded
-/// exploration probe under `LeastLatencyEwma` (10 seconds).
-pub const DEFAULT_EWMA_EXPLORE_INTERVAL_MS: u64 = 10_000u64
+/// Default monotonic interval after which an idle slow or degraded target may receive a single
+/// bounded exploration probe under `LeastLatencyEwma` (paired with `DEFAULT_EWMA_EXPLORE_EVERY_N`).
+pub const DEFAULT_EWMA_EXPLORE_INTERVAL_MS: u64 = 2_000u64
 
 /// Default route dispatch interval after which an idle slow target receives a single bounded
 /// exploration probe under `LeastLatencyEwma`.
@@ -259,6 +259,21 @@ pub fn RouteRejection.to_gateway_error(rej: RouteRejection) -> gw.core.GatewayEr
     }
 }
 
+/// Specific upstream timeout phase that fired when an attempt timed out.
+@derive(Copy, Eq, Hash, Show)
+pub enum TimeoutPhase {
+    /// TCP/TLS connect timeout (`DeadlinePolicy.connect_ms`).
+    Connect
+    /// Time-to-first-token / response headers timeout (`DeadlinePolicy.ttft_ms`).
+    Ttft
+    /// Inter-chunk stream idle timeout (`DeadlinePolicy.idle_ms`).
+    Idle
+    /// Overall attempt total deadline (`DeadlinePolicy.total_ms`).
+    Total
+    /// Unspecified timeout phase (e.g. generic `UpstreamOutcomeClass.TimedOut` without phase tag).
+    Unspecified
+}
+
 /// Outcome passed to `Router.complete_attempt` when consuming a `TargetDispatchLease`.
 @derive(Copy, Eq, Show)
 pub struct AttemptCompletion {
@@ -266,9 +281,11 @@ pub struct AttemptCompletion {
     /// Optional measured upstream latency in nanoseconds (updates EWMA strictly on `.Success`;
     /// errors and unused completions NEVER poison latency EWMA).
     pub latency_ns: Option<u64> = .None
-    /// True when the attempt ended in a timeout; combined with a caller-tightened deadline, avoids
-    /// tripping the shared circuit breaker when a caller passes an artificially short deadline.
+    /// True when the attempt ended in a timeout; isolated from the shared circuit breaker ONLY
+    /// when the specific timeout phase that fired was genuinely shortened by the caller's deadline.
     pub is_timeout: bool = false
+    /// Optional specific timeout phase (`Connect`, `Ttft`, `Idle`, `Total`) that fired.
+    pub timeout_phase: Option<TimeoutPhase> = .None
     /// Explicitly marks that the failure was caused by the caller's own tight deadline expiring
     /// rather than an upstream outage (releases slot without tripping the shared breaker or EWMA).
     pub caller_deadline_exceeded: bool = false
@@ -293,6 +310,19 @@ pub fn AttemptCompletion.retryable_failure(
     }
 }
 
+/// Helper constructor for a phase-tagged timeout completion (`Connect`, `Ttft`, `Idle`, `Total`).
+pub fn AttemptCompletion.timeout(
+    phase: TimeoutPhase,
+    latency_ns: Option<u64> = .None,
+) -> AttemptCompletion {
+    AttemptCompletion {
+        breaker_outcome: .RetryableFailure {},
+        latency_ns,
+        is_timeout: true,
+        timeout_phase: .Some(phase),
+    }
+}
+
 /// Helper constructor for a caller-imposed tight deadline timeout that must NOT trip the shared
 /// circuit breaker for other tenants.
 pub fn AttemptCompletion.caller_deadline_timeout(
@@ -302,6 +332,7 @@ pub fn AttemptCompletion.caller_deadline_timeout(
         breaker_outcome: .Unused,
         latency_ns,
         is_timeout: true,
+        timeout_phase: .Some(.Total),
         caller_deadline_exceeded: true,
     }
 }
@@ -331,8 +362,9 @@ pub fn AttemptCompletion.from_upstream_outcome(
     retry_after_ms: Option<u64> = .None,
     latency_ns: Option<u64> = .None,
     caller_deadline_exceeded: bool = false,
+    timeout_phase: Option<TimeoutPhase> = .None,
 ) -> AttemptCompletion {
-    let is_to = outcome is .TimedOut
+    let is_to = (outcome is .TimedOut) || timeout_phase.is_some()
     let breaker_out: BreakerOutcome = if caller_deadline_exceeded {
         .Unused
     } else {
@@ -342,6 +374,7 @@ pub fn AttemptCompletion.from_upstream_outcome(
         breaker_outcome: breaker_out,
         latency_ns,
         is_timeout: is_to,
+        timeout_phase,
         caller_deadline_exceeded,
     }
 }
@@ -390,8 +423,12 @@ priv struct TargetRuntime {
     pub ewma_latency_us: u64
     pub ewma_samples: u64
     pub ewma_last_updated_ns: u64
+    pub ever_attempted: bool
+    pub last_attempt_ns: u64
+    pub last_attempt_succeeded: bool
     pub ewma_last_probe_ns: u64
     pub ewma_last_dispatch_seq: u64
+    pub probe_in_flight: bool
     pub swrr_current_weight: i64
 }
 
@@ -425,12 +462,14 @@ priv struct AcquireGrant {
     pub provider_kind: gw.core.ProviderKind
     pub model: str
     pub target_index: u64
+    pub configured_timeout: gw.core.DeadlinePolicy
     pub attempt_timeout: gw.core.DeadlinePolicy
     pub retry_config: gw.config.RetryConfig
     pub ticket: ProbeTicket
     pub config_generation: u64
     pub acquired_at_ns: u64
-    pub caller_tightened_deadline: bool
+    pub has_caller_deadline: bool
+    pub is_ewma_probe: bool
 }
 
 /// Thread-safe intelligent gateway router backed by `std.sync.Shared<std.sync.Mutex<RouterState>>`.
@@ -454,12 +493,14 @@ pub linear struct TargetDispatchLease {
     priv provider_kind: gw.core.ProviderKind
     priv model: str
     priv target_index: u64
+    priv configured_timeout: gw.core.DeadlinePolicy
     priv attempt_timeout: gw.core.DeadlinePolicy
     priv retry_config: gw.config.RetryConfig
     priv ticket: ProbeTicket
     priv config_generation: u64
     priv acquired_at_ns: u64
-    priv caller_tightened_deadline: bool
+    priv has_caller_deadline: bool
+    priv is_ewma_probe: bool
 }
 
 /// Borrows the matched `gw.core.RouteId` for this lease.
@@ -522,10 +563,16 @@ pub fn TargetDispatchLease.acquired_at_ns(lease: TargetDispatchLease) -> u64 {
     lease.acquired_at_ns
 }
 
-/// Returns true when the caller supplied a request deadline tighter than the target provider's
-/// configured `timeout.total_ms` (used to isolate shared circuit breakers from tight caller deadlines).
+/// Returns the configured provider `gw.core.DeadlinePolicy` before caller deadline clamping.
+pub fn TargetDispatchLease.configured_timeout(lease: TargetDispatchLease) -> gw.core.DeadlinePolicy {
+    lease.configured_timeout
+}
+
+/// Returns true when the caller supplied a request deadline that meaningfully tightened the
+/// target's total attempt timeout (>= 10% shorter than `configured_timeout.total_ms`).
 pub fn TargetDispatchLease.is_caller_deadline_tightened(lease: TargetDispatchLease) -> bool {
-    lease.caller_tightened_deadline
+    lease.has_caller_deadline
+        && is_phase_meaningfully_tightened(lease.attempt_timeout.total_ms, lease.configured_timeout.total_ms)
 }
 
 // ---------------------------------------------------------------------------
@@ -586,6 +633,47 @@ priv fn sticky_session_hash(route_id: str, session_key: str) -> u64 {
     buf.push_str(session_key)
     let digest = std.crypto.sha256(buf.view_of())
     load_u64_be(digest, 0u64)
+}
+
+/// Returns true only when `effective_ms` was genuinely shortened by a caller deadline
+/// (at least 10% shorter than `configured_ms` and at least 1ms shorter), preventing
+/// sub-millisecond/ingress transit rounding (e.g. 29_999ms vs 30_000ms) from masking
+/// genuine upstream timeouts.
+priv fn is_phase_meaningfully_tightened(effective_ms: u64, configured_ms: u64) -> bool {
+    if effective_ms >= configured_ms || configured_ms == 0u64 {
+        return false
+    }
+    let saved_ms = configured_ms - effective_ms
+    let min_margin = configured_ms / 10u64
+    let threshold = if min_margin == 0u64 { 1u64 } else { min_margin }
+    saved_ms >= threshold
+}
+
+priv fn is_caller_caused_timeout(
+    has_caller_deadline: bool,
+    configured_timeout: gw.core.DeadlinePolicy,
+    attempt_timeout: gw.core.DeadlinePolicy,
+    completion: AttemptCompletion,
+) -> bool {
+    if completion.caller_deadline_exceeded {
+        return true
+    }
+    let is_to = completion.is_timeout || completion.timeout_phase.is_some()
+    if !is_to || !has_caller_deadline {
+        return false
+    }
+    match completion.timeout_phase {
+        .Some(.Connect) => is_phase_meaningfully_tightened(attempt_timeout.connect_ms, configured_timeout.connect_ms)
+        .Some(.Ttft) => is_phase_meaningfully_tightened(attempt_timeout.ttft_ms, configured_timeout.ttft_ms)
+        .Some(.Idle) => is_phase_meaningfully_tightened(attempt_timeout.idle_ms, configured_timeout.idle_ms)
+        .Some(.Total) => is_phase_meaningfully_tightened(attempt_timeout.total_ms, configured_timeout.total_ms)
+        .Some(.Unspecified) | .None => {
+            // When timeout phase is unspecified, suppress breaker tripping ONLY if the caller
+            // genuinely shortened the connect or TTFT phase (e.g. 2ms deadline against 5s TTFT).
+            is_phase_meaningfully_tightened(attempt_timeout.connect_ms, configured_timeout.connect_ms)
+                || is_phase_meaningfully_tightened(attempt_timeout.ttft_ms, configured_timeout.ttft_ms)
+        }
+    }
 }
 
 priv fn is_ewma_expired(rt: TargetRuntime, now_ns: u64, ewma_ttl_ms: u64) -> bool {
@@ -807,8 +895,12 @@ priv fn compile_router_state(
                         ewma_latency_us: old_ewma_us,
                         ewma_samples: old_ewma_samples,
                         ewma_last_updated_ns: old_ewma_ts,
+                        ever_attempted: old_ever_attempted,
+                        last_attempt_ns: old_last_attempt_ts,
+                        last_attempt_succeeded: old_last_succeeded,
                         ewma_last_probe_ns: old_probe_ts,
                         ewma_last_dispatch_seq: old_disp_seq,
+                        probe_in_flight: old_probe_in_flight,
                         swrr_current_weight: old_swrr,
                     } = move old_rt
                     updated_cb.update_policy(bpolicy)?
@@ -827,8 +919,12 @@ priv fn compile_router_state(
                         ewma_latency_us: old_ewma_us,
                         ewma_samples: old_ewma_samples,
                         ewma_last_updated_ns: old_ewma_ts,
+                        ever_attempted: old_ever_attempted,
+                        last_attempt_ns: old_last_attempt_ts,
+                        last_attempt_succeeded: old_last_succeeded,
                         ewma_last_probe_ns: old_probe_ts,
                         ewma_last_dispatch_seq: old_disp_seq,
+                        probe_in_flight: old_probe_in_flight,
                         swrr_current_weight: next_swrr,
                     }
                     let _ = preserved_keys.insert(tkey.clone())
@@ -849,8 +945,12 @@ priv fn compile_router_state(
                         ewma_latency_us: 0u64,
                         ewma_samples: 0u64,
                         ewma_last_updated_ns: 0u64,
+                        ever_attempted: false,
+                        last_attempt_ns: 0u64,
+                        last_attempt_succeeded: false,
                         ewma_last_probe_ns: 0u64,
                         ewma_last_dispatch_seq: 0u64,
+                        probe_in_flight: false,
                         swrr_current_weight: 0i64,
                     }
                     new_key_by_id.insert(rt_id, tkey.clone())
@@ -1036,7 +1136,6 @@ pub fn Router.target_snapshot(
     std.sync.Shared.with<std.sync.Mutex<RouterState>, Option<TargetHealthSnapshot>>(router.inner) { m =>
         std.sync.Mutex.with<RouterState, Option<TargetHealthSnapshot>>(m) { st =>
             let .Some(rt) = st.targets.get_view(tkey) else { return .None }
-            let ewma_fresh = rt.ewma_samples > 0u64 && !is_ewma_expired(rt, now_ns, st.options.ewma_ttl_ms)
             .Some(TargetHealthSnapshot {
                 target_key: rt.target_key.clone(),
                 provider_id: rt.config.provider_id.clone(),
@@ -1044,8 +1143,8 @@ pub fn Router.target_snapshot(
                 effective_state: rt.breaker.effective_state(now_ns),
                 breaker: rt.breaker.snapshot(),
                 inflight: rt.inflight,
-                ewma_latency_us: if ewma_fresh { .Some(rt.ewma_latency_us) } else { .None },
-                ewma_samples: if ewma_fresh { rt.ewma_samples } else { 0u64 },
+                ewma_latency_us: if rt.ewma_samples > 0u64 { .Some(rt.ewma_latency_us) } else { .None },
+                ewma_samples: rt.ewma_samples,
             })
         }
     }
@@ -1269,13 +1368,18 @@ priv struct CandidateTarget {
     pub inflight: u64
     pub ewma_latency_us: u64
     pub ewma_samples: u64
-    pub ewma_fresh: bool
     pub ewma_last_updated_ns: u64
+    pub ever_attempted: bool
+    pub last_attempt_ns: u64
+    pub last_attempt_succeeded: bool
     pub ewma_last_probe_ns: u64
     pub ewma_last_dispatch_seq: u64
+    pub probe_in_flight: bool
+    pub needs_exclusive_probe: bool
     pub ranking_cost: Option<gw.core.NanoUsd>
+    pub configured_timeout: gw.core.DeadlinePolicy
     pub attempt_timeout: gw.core.DeadlinePolicy
-    pub caller_tightened_deadline: bool
+    pub has_caller_deadline: bool
     pub retry_config: gw.config.RetryConfig
 }
 
@@ -1286,6 +1390,7 @@ priv struct RouteEvaluation {
     pub total_targets: u64
     pub eligible_meta: Vec<StickyTargetInfo>
     pub admissible: Vec<CandidateTarget>
+    pub clock_anchor_keys: Vec<str>
     pub failure: Option<RouteRejection>
 }
 
@@ -1386,6 +1491,7 @@ priv fn evaluate_route_candidates(
     let cap_passed_count: u64 = 0u64
     let eligible_meta: Vec<StickyTargetInfo> = []
     let admissible: Vec<CandidateTarget> = []
+    let clock_anchor_keys: Vec<str> = []
 
     let first_missing_req_cap_on_route_capable: Option<(str, str)> = .None
     let first_missing_req_cap: Option<(str, str)> = .None
@@ -1573,32 +1679,39 @@ priv fn evaluate_route_candidates(
             }
         }
 
-        // Latency predicate check: NEVER drop cold-start or TTL-expired targets so transient
-        // latency spikes automatically recover after `options.ewma_ttl_ms`.
-        let ewma_fresh = rt.ewma_samples > 0u64 && !is_ewma_expired(rt, req.now_ns, st.options.ewma_ttl_ms)
-        if route.predicates.max_latency_ms is .Some(max_lat_ms) && ewma_fresh {
+        // Latency predicate check: NEVER drop cold-start targets; once EWMA exceeds
+        // `max_latency_ms`, reject until `options.ewma_ttl_ms` expires, then admit AT MOST ONE
+        // concurrent recovery probe (`!rt.probe_in_flight`) to prevent thundering herds.
+        let needs_exclusive_probe = false
+        if route.predicates.max_latency_ms is .Some(max_lat_ms) && rt.ewma_samples > 0u64 {
             let max_lat_us = if max_lat_ms > std.u64.MAX / 1_000u64 {
                 std.u64.MAX
             } else {
                 max_lat_ms * 1_000u64
             }
             if rt.ewma_latency_us > max_lat_us {
-                saw_latency_reject = true
-                if first_latency_provider.is_empty() {
-                    first_latency_provider = prov.id.value().to_owned()
-                    first_latency_observed_ms = (rt.ewma_latency_us + 999u64) / 1_000u64
+                let expired = is_ewma_expired(rt, req.now_ns, st.options.ewma_ttl_ms)
+                if !expired || rt.probe_in_flight {
+                    saw_latency_reject = true
+                    if first_latency_provider.is_empty() {
+                        first_latency_provider = prov.id.value().to_owned()
+                        first_latency_observed_ms = (rt.ewma_latency_us + 999u64) / 1_000u64
+                    }
+                    if !expired {
+                        let rem_ttl_ms = ewma_retry_after_ms(rt, req.now_ns, st.options.ewma_ttl_ms)
+                        earliest_latency_retry_after_ms = match earliest_latency_retry_after_ms {
+                            .None => .Some(rem_ttl_ms)
+                            .Some(prev) => .Some(if rem_ttl_ms < prev { rem_ttl_ms } else { prev })
+                        }
+                    }
+                    continue
                 }
-                let rem_ttl_ms = ewma_retry_after_ms(rt, req.now_ns, st.options.ewma_ttl_ms)
-                earliest_latency_retry_after_ms = match earliest_latency_retry_after_ms {
-                    .None => .Some(rem_ttl_ms)
-                    .Some(prev) => .Some(if rem_ttl_ms < prev { rem_ttl_ms } else { prev })
-                }
-                continue
+                needs_exclusive_probe = true
             }
         }
 
-        // Compute deadline-bounded per-attempt timeout and track caller-tightened deadlines.
-        let caller_tightened_deadline = false
+        // Compute deadline-bounded per-attempt timeout while retaining configured phase budgets.
+        let has_caller_deadline = req.deadline_ns.is_some()
         let attempt_timeout: gw.core.DeadlinePolicy = match req.deadline_ns {
             .Some(dl_ns) => {
                 let .Some(bounded) = bound_attempt_deadline(
@@ -1611,9 +1724,6 @@ priv fn evaluate_route_candidates(
                     saw_deadline_reject = true
                     continue
                 }
-                if bounded.total_ms < prov.timeout.total_ms {
-                    caller_tightened_deadline = true
-                }
                 bounded
             }
             .None => prov.timeout
@@ -1625,7 +1735,8 @@ priv fn evaluate_route_candidates(
             priority: rt.config.priority,
         })
 
-        // Health & cooldown admission peek (non-mutating).
+        // Health & cooldown admission peek (non-mutating); record Open/CoolingDown targets so
+        // `acquire_grant_locked` anchors their breaker clocks after clock spikes.
         match rt.breaker.peek_admission(req.now_ns) {
             .Available => {
                 admissible.push(CandidateTarget {
@@ -1639,18 +1750,24 @@ priv fn evaluate_route_candidates(
                     inflight: rt.inflight,
                     ewma_latency_us: rt.ewma_latency_us,
                     ewma_samples: rt.ewma_samples,
-                    ewma_fresh,
                     ewma_last_updated_ns: rt.ewma_last_updated_ns,
+                    ever_attempted: rt.ever_attempted,
+                    last_attempt_ns: rt.last_attempt_ns,
+                    last_attempt_succeeded: rt.last_attempt_succeeded,
                     ewma_last_probe_ns: rt.ewma_last_probe_ns,
                     ewma_last_dispatch_seq: rt.ewma_last_dispatch_seq,
+                    probe_in_flight: rt.probe_in_flight,
+                    needs_exclusive_probe,
                     ranking_cost,
+                    configured_timeout: prov.timeout,
                     attempt_timeout,
-                    caller_tightened_deadline,
+                    has_caller_deadline,
                     retry_config: rt.config.retry.clone(),
                 })
             }
             .Open { retry_after_ms } => {
                 blocked_open_count += 1u64
+                clock_anchor_keys.push(tkey.clone())
                 if first_blocked_provider.is_empty() {
                     first_blocked_provider = prov.id.value().to_owned()
                 }
@@ -1661,6 +1778,7 @@ priv fn evaluate_route_candidates(
             }
             .CoolingDown { retry_after_ms } => {
                 blocked_cooldown_count += 1u64
+                clock_anchor_keys.push(tkey.clone())
                 if first_blocked_provider.is_empty() {
                     first_blocked_provider = prov.id.value().to_owned()
                 }
@@ -1747,6 +1865,7 @@ priv fn evaluate_route_candidates(
         total_targets: target_keys.len(),
         eligible_meta,
         admissible,
+        clock_anchor_keys,
         failure,
     })
 }
@@ -1888,97 +2007,108 @@ priv fn pick_lowest_cost_pos(cands: [CandidateTarget]) -> u64 {
     best
 }
 
+/// Unified "last attempt / next probe due + single in-flight probe" selector for
+/// `RoutingStrategy.LeastLatencyEwma`, returning `(chosen_pos, is_ewma_probe)`.
+///
+/// 1. True cold start (`!ever_attempted && !probe_in_flight && inflight == 0`): admit at most 1
+///    initial measurement probe per never-attempted target.
+/// 2. Bounded recovery / re-measurement probe: an idle target (`!probe_in_flight && inflight == 0`)
+///    is eligible for 1 exclusive probe ONLY when BOTH dispatch-count (`ewma_explore_every_n_dispatches`)
+///    AND time-interval (`ewma_explore_interval_ms`) gates are satisfied.
+/// 3. Tiered ranking: healthy measured targets (`ewma_samples > 0 && last_attempt_succeeded`) ALWAYS
+///    strictly outrank degraded/unmeasured targets, preserving EWMA order on low-traffic routes.
 priv fn pick_least_latency_ewma_pos(
     cands: [CandidateTarget],
     route_seq: u64,
     now_ns: u64,
     options: Options,
-) -> u64 {
-    // 1. Cold-start / TTL-expired exploration: explore idle unmeasured or expired targets one at
-    //    a time so unmeasured/recovered targets are never starved and never stampede.
-    let best_cold_idle: Option<u64> = .None
+) -> (u64, bool) {
+    // 1. True cold start: admit at most 1 initial measurement probe for a never-attempted target.
+    let best_cold: Option<u64> = .None
     for i in 0u64..cands.len() {
-        if !cands[i].ewma_fresh && cands[i].inflight == 0u64 {
-            best_cold_idle = match best_cold_idle {
+        if !cands[i].ever_attempted && !cands[i].probe_in_flight && cands[i].inflight == 0u64 {
+            best_cold = match best_cold {
                 .None => .Some(i)
                 .Some(prev) => if cands[i].target_index < cands[prev].target_index { .Some(i) } else { .Some(prev) }
             }
         }
     }
-    if best_cold_idle is .Some(pos) {
-        return pos
+    if best_cold is .Some(pos) {
+        return (pos, true)
     }
 
-    // 2. Bounded periodic exploration of idle measured targets so a single cold-start outlier
-    //    (e.g. 10s spike) smoothly recovers via fresh probes rather than starving forever.
-    let explore_ns = sat_ms_to_ns(options.ewma_explore_interval_ms)
-    let best_explore: Option<u64> = .None
-    for i in 0u64..cands.len() {
-        if cands[i].ewma_fresh && cands[i].inflight == 0u64 {
-            let count_due = options.ewma_explore_every_n_dispatches > 0u64
-                && route_seq >= cands[i].ewma_last_dispatch_seq
-                && (route_seq - cands[i].ewma_last_dispatch_seq) >= options.ewma_explore_every_n_dispatches
-            let last_touch_ns = if cands[i].ewma_last_probe_ns >= cands[i].ewma_last_updated_ns {
-                cands[i].ewma_last_probe_ns
-            } else {
-                cands[i].ewma_last_updated_ns
-            }
-            let time_due = options.ewma_explore_interval_ms > 0u64
-                && now_ns >= last_touch_ns
-                && (now_ns - last_touch_ns) >= explore_ns
-            if count_due || time_due {
-                best_explore = match best_explore {
-                    .None => .Some(i)
-                    .Some(prev) => {
-                        if cands[i].ewma_last_dispatch_seq < cands[prev].ewma_last_dispatch_seq
-                            || (cands[i].ewma_last_dispatch_seq == cands[prev].ewma_last_dispatch_seq
-                                && cands[i].target_index < cands[prev].target_index)
-                        {
-                            .Some(i)
-                        } else {
-                            .Some(prev)
+    // 2. Bounded single-flight recovery/re-measurement probe when BOTH dispatch count AND time
+    //    interval have elapsed since the target's last probe/attempt.
+    let explore_enabled = options.ewma_explore_every_n_dispatches > 0u64
+        || options.ewma_explore_interval_ms > 0u64
+    if explore_enabled {
+        let explore_ns = sat_ms_to_ns(options.ewma_explore_interval_ms)
+        let best_explore: Option<u64> = .None
+        for i in 0u64..cands.len() {
+            if cands[i].ever_attempted && !cands[i].probe_in_flight && cands[i].inflight == 0u64 {
+                let count_ok = options.ewma_explore_every_n_dispatches == 0u64
+                    || (route_seq >= cands[i].ewma_last_dispatch_seq
+                        && (route_seq - cands[i].ewma_last_dispatch_seq) >= options.ewma_explore_every_n_dispatches)
+                let touch_a = if cands[i].ewma_last_probe_ns >= cands[i].ewma_last_updated_ns {
+                    cands[i].ewma_last_probe_ns
+                } else {
+                    cands[i].ewma_last_updated_ns
+                }
+                let last_touch_ns = if cands[i].last_attempt_ns >= touch_a {
+                    cands[i].last_attempt_ns
+                } else {
+                    touch_a
+                }
+                let time_ok = options.ewma_explore_interval_ms == 0u64
+                    || (now_ns >= last_touch_ns && (now_ns - last_touch_ns) >= explore_ns)
+                if count_ok && time_ok {
+                    best_explore = match best_explore {
+                        .None => .Some(i)
+                        .Some(prev) => {
+                            if cands[i].ewma_last_dispatch_seq < cands[prev].ewma_last_dispatch_seq
+                                || (cands[i].ewma_last_dispatch_seq == cands[prev].ewma_last_dispatch_seq
+                                    && cands[i].target_index < cands[prev].target_index)
+                            {
+                                .Some(i)
+                            } else {
+                                .Some(prev)
+                            }
                         }
                     }
                 }
             }
         }
-    }
-    if best_explore is .Some(pos) {
-        return pos
+        if best_explore is .Some(pos) {
+            return (pos, true)
+        }
     }
 
-    // 3. Compute peer mean EWMA across freshly measured admissible targets for any in-flight cold-start targets.
-    let measured_sum: u64 = 0u64
-    let measured_cnt: u64 = 0u64
+    // 3. Tiered ranking: healthy measured targets (ewma_samples > 0 && last_attempt_succeeded)
+    //    strictly outrank degraded/unmeasured peers, keeping relative EWMA order across low QPS.
+    let best_healthy: Option<u64> = .None
     for i in 0u64..cands.len() {
-        if cands[i].ewma_fresh {
-            measured_sum += cands[i].ewma_latency_us
-            measured_cnt += 1u64
+        if cands[i].ewma_samples > 0u64 && cands[i].last_attempt_succeeded {
+            best_healthy = match best_healthy {
+                .None => .Some(i)
+                .Some(prev) => {
+                    let better = if cands[i].ewma_latency_us != cands[prev].ewma_latency_us {
+                        cands[i].ewma_latency_us < cands[prev].ewma_latency_us
+                    } else if cands[i].inflight != cands[prev].inflight {
+                        cands[i].inflight < cands[prev].inflight
+                    } else {
+                        cands[i].target_index < cands[prev].target_index
+                    }
+                    if better { .Some(i) } else { .Some(prev) }
+                }
+            }
         }
     }
-    if measured_cnt == 0u64 {
-        // Every admissible target is cold-start with in-flight probes: spread by least inflight.
-        return pick_least_inflight_pos(cands)
+    if best_healthy is .Some(pos) {
+        return (pos, false)
     }
-    let peer_avg = measured_sum / measured_cnt
 
-    let best: u64 = 0u64
-    let best_score = if cands[0u64].ewma_fresh { cands[0u64].ewma_latency_us } else { peer_avg }
-    for i in 1u64..cands.len() {
-        let score = if cands[i].ewma_fresh { cands[i].ewma_latency_us } else { peer_avg }
-        let better = if score != best_score {
-            score < best_score
-        } else if cands[i].inflight != cands[best].inflight {
-            cands[i].inflight < cands[best].inflight
-        } else {
-            cands[i].target_index < cands[best].target_index
-        }
-        if better {
-            best = i
-            best_score = score
-        }
-    }
-    best
+    // Fallback when zero healthy measured peers exist: spread by least inflight, deterministic tie-break.
+    (pick_least_inflight_pos(cands), false)
 }
 
 priv fn pick_round_robin_pos(
@@ -2070,6 +2200,16 @@ priv fn acquire_grant_locked(
         .Ok(e) => e
         .Err(rej) => return .Err(rej)
     }
+
+    // Anchor breaker clocks on authorized Open/CoolingDown targets so forward-then-back clock
+    // spikes recover on schedule even on solo-target routes where no lease is acquired.
+    for akey in eval.clock_anchor_keys {
+        if (try st.targets.get(akey)).ok() is .Some(rt) {
+            let _ = rt.breaker.check_admission(req.now_ns)
+            st.targets.insert(akey.clone(), rt)
+        }
+    }
+
     if eval.failure is .Some(rej) {
         return .Err(rej.clone())
     }
@@ -2077,20 +2217,20 @@ priv fn acquire_grant_locked(
     let route_ewma_seq: u64 = (try st.ewma_dispatch_seq.get(eval.route_id)).ok() ?? 0u64
     let sticky_pick = pick_sticky_candidate_pos(eval, req.headers.view_of())
     let used_sticky = sticky_pick.is_some()
-    let chosen_pos: u64 = match sticky_pick {
-        .Some(pos) => pos
+    let (chosen_pos, strategy_ewma_probe): (u64, bool) = match sticky_pick {
+        .Some(pos) => (pos, false)
         .None => match eval.strategy {
-            .Priority => pick_priority_pos(eval.admissible.view_of())
-            .Weighted => pick_and_advance_weighted_pos(mut st, eval.admissible.view_of())
-            .RoundRobin => pick_round_robin_pos(st, eval.route_id, eval.total_targets, eval.admissible.view_of())
+            .Priority => (pick_priority_pos(eval.admissible.view_of()), false)
+            .Weighted => (pick_and_advance_weighted_pos(mut st, eval.admissible.view_of()), false)
+            .RoundRobin => (pick_round_robin_pos(st, eval.route_id, eval.total_targets, eval.admissible.view_of()), false)
             .LeastLatencyEwma => pick_least_latency_ewma_pos(
                 eval.admissible.view_of(),
                 route_ewma_seq,
                 req.now_ns,
                 st.options,
             )
-            .LeastInflight => pick_least_inflight_pos(eval.admissible.view_of())
-            .LowestCost => pick_lowest_cost_pos(eval.admissible.view_of())
+            .LeastInflight => (pick_least_inflight_pos(eval.admissible.view_of()), false)
+            .LowestCost => (pick_lowest_cost_pos(eval.admissible.view_of()), false)
         }
     }
 
@@ -2099,8 +2239,10 @@ priv fn acquire_grant_locked(
     let chosen_prov_kind = eval.admissible[chosen_pos].provider_kind.clone()
     let chosen_model = eval.admissible[chosen_pos].model.clone()
     let chosen_idx = eval.admissible[chosen_pos].target_index
+    let chosen_configured_timeout = eval.admissible[chosen_pos].configured_timeout
     let chosen_timeout = eval.admissible[chosen_pos].attempt_timeout
-    let chosen_tightened = eval.admissible[chosen_pos].caller_tightened_deadline
+    let chosen_has_deadline = eval.admissible[chosen_pos].has_caller_deadline
+    let chosen_is_ewma_probe = strategy_ewma_probe || eval.admissible[chosen_pos].needs_exclusive_probe
     let chosen_retry = eval.admissible[chosen_pos].retry_config.clone()
 
     let .Some(rt) = (try st.targets.get(chosen_key)).ok() else {
@@ -2136,12 +2278,16 @@ priv fn acquire_grant_locked(
         }
     }
 
-    // Increment inflight counter, stamp EWMA exploration tracking, and commit target runtime.
+    // Increment inflight counter, stamp EWMA attempt/probe tracking, and commit target runtime.
     let next_ewma_seq = if route_ewma_seq < std.u64.MAX { route_ewma_seq + 1u64 } else { route_ewma_seq }
     rt.inflight += 1u64
+    rt.ever_attempted = true
     rt.ewma_last_dispatch_seq = next_ewma_seq
     if req.now_ns > rt.ewma_last_probe_ns {
         rt.ewma_last_probe_ns = req.now_ns
+    }
+    if chosen_is_ewma_probe {
+        rt.probe_in_flight = true
     }
     let runtime_id = rt.runtime_id
     st.targets.insert(chosen_key.clone(), rt)
@@ -2159,6 +2305,7 @@ priv fn acquire_grant_locked(
         total_targets: _,
         eligible_meta: _,
         admissible: _,
+        clock_anchor_keys: _,
         failure: _,
     } = move eval
 
@@ -2170,12 +2317,14 @@ priv fn acquire_grant_locked(
         provider_kind: chosen_prov_kind,
         model: chosen_model,
         target_index: chosen_idx,
+        configured_timeout: chosen_configured_timeout,
         attempt_timeout: chosen_timeout,
         retry_config: chosen_retry,
         ticket,
         config_generation: st.config_generation,
         acquired_at_ns: req.now_ns,
-        caller_tightened_deadline: chosen_tightened,
+        has_caller_deadline: chosen_has_deadline,
+        is_ewma_probe: chosen_is_ewma_probe,
     })
 }
 
@@ -2185,14 +2334,21 @@ priv fn release_lease_locked(
     ticket: ProbeTicket,
     completion: AttemptCompletion,
     now_ns: u64,
-    caller_tightened_deadline: bool = false,
+    has_caller_deadline: bool = false,
+    configured_timeout: gw.core.DeadlinePolicy = gw.core.DeadlinePolicy.default(),
+    attempt_timeout: gw.core.DeadlinePolicy = gw.core.DeadlinePolicy.default(),
+    is_ewma_probe: bool = false,
 ) {
-    // Isolate shared circuit breakers from caller-imposed tight deadlines: if the caller explicitly
-    // flagged caller_deadline_exceeded OR imposed a deadline tighter than provider.timeout.total_ms
-    // and timed out, release the slot without tripping the breaker or poisoning EWMA.
-    let effective_outcome: BreakerOutcome = if completion.caller_deadline_exceeded
-        || (caller_tightened_deadline && completion.is_timeout)
-    {
+    // Isolate shared circuit breakers ONLY when the specific timeout phase that fired was
+    // genuinely shortened by the caller's deadline (never masking genuine upstream connect/TTFT
+    // timeouts or 1us/1ms transit rounding on a 30s deadline).
+    let caller_timeout = is_caller_caused_timeout(
+        has_caller_deadline,
+        configured_timeout,
+        attempt_timeout,
+        completion,
+    )
+    let effective_outcome: BreakerOutcome = if caller_timeout {
         .Unused
     } else {
         completion.breaker_outcome
@@ -2204,11 +2360,29 @@ priv fn release_lease_locked(
             if rt.inflight > 0u64 {
                 rt.inflight -= 1u64
             }
+            if is_ewma_probe {
+                rt.probe_in_flight = false
+            }
             rt.breaker.record_outcome(ticket, effective_outcome, now_ns)
-            // Feed latency EWMA strictly on successful upstream completions; never let fast 4xx/5xx
-            // errors lower a broken target's EWMA latency!
-            if (effective_outcome is .Success) && completion.latency_ns is .Some(lat_ns) {
-                update_ewma_us(mut rt, lat_ns, now_ns, st.options.ewma_ttl_ms)
+            if effective_outcome is .Success {
+                rt.last_attempt_succeeded = true
+                if now_ns > rt.last_attempt_ns {
+                    rt.last_attempt_ns = now_ns
+                }
+                // Feed latency EWMA strictly on successful upstream completions; never let fast
+                // 4xx/5xx errors lower a broken target's EWMA latency!
+                if completion.latency_ns is .Some(lat_ns) {
+                    update_ewma_us(mut rt, lat_ns, now_ns, st.options.ewma_ttl_ms)
+                }
+            } else if caller_timeout || !(effective_outcome is .Unused) {
+                // Attempt actually executed and failed / timed out: demote out of healthy EWMA tier.
+                rt.last_attempt_succeeded = false
+                if now_ns > rt.last_attempt_ns {
+                    rt.last_attempt_ns = now_ns
+                }
+            } else if is_ewma_probe && rt.ewma_samples == 0u64 && rt.last_attempt_ns == 0u64 && rt.inflight == 0u64 {
+                // Never-dispatched cold-start lease cancelled before send: allow clean measurement next time.
+                rt.ever_attempted = false
             }
             st.targets.insert(tkey, rt)
             return
@@ -2219,6 +2393,9 @@ priv fn release_lease_locked(
     if (try st.draining_targets.get(runtime_id)).ok() is .Some(dr_rt) {
         if dr_rt.inflight > 0u64 {
             dr_rt.inflight -= 1u64
+        }
+        if is_ewma_probe {
+            dr_rt.probe_in_flight = false
         }
         dr_rt.breaker.record_outcome(ticket, effective_outcome, now_ns)
         if dr_rt.inflight == 0u64 {
@@ -2240,12 +2417,40 @@ priv fn post_release_target_availability(
     let .Some(rt) = st.targets.get_view(tkey) else {
         return (.None, true)
     }
-    match rt.breaker.peek_admission(now_ns) {
+    let (wait_ms, blocked): (Option<u64>, bool) = match rt.breaker.peek_admission(now_ns) {
         .Available => (.None, false)
         .CoolingDown { retry_after_ms } => (.Some(retry_after_ms), false)
         .Open { retry_after_ms } => (.Some(retry_after_ms), false)
         .HalfOpenFull => (.None, true)
     }
+    if blocked {
+        return (.None, true)
+    }
+    // Also honor route `max_latency_ms` exclusion so the retry planner never schedules a same-target
+    // retry that `acquire` will immediately reject with `LatencyExceeded`.
+    if st.routes_by_id.get_view(rt.route_id) is .Some(cr)
+        && cr.config.predicates.max_latency_ms is .Some(max_lat_ms)
+        && rt.ewma_samples > 0u64
+    {
+        let max_lat_us = if max_lat_ms > std.u64.MAX / 1_000u64 {
+            std.u64.MAX
+        } else {
+            max_lat_ms * 1_000u64
+        }
+        if rt.ewma_latency_us > max_lat_us {
+            if !is_ewma_expired(rt, now_ns, st.options.ewma_ttl_ms) {
+                let lat_wait_ms = ewma_retry_after_ms(rt, now_ns, st.options.ewma_ttl_ms)
+                let combined: Option<u64> = match wait_ms {
+                    .Some(bw) => .Some(if lat_wait_ms > bw { lat_wait_ms } else { bw })
+                    .None => .Some(lat_wait_ms)
+                }
+                return (combined, false)
+            } else if rt.probe_in_flight {
+                return (.None, true)
+            }
+        }
+    }
+    (wait_ms, false)
 }
 
 /// Evaluates predicates, auth scopes, passthrough provider pins, health, and routing strategy,
@@ -2272,12 +2477,14 @@ pub fn Router.acquire_target_checked(
         provider_kind: grant.provider_kind,
         model: grant.model,
         target_index: grant.target_index,
+        configured_timeout: grant.configured_timeout,
         attempt_timeout: grant.attempt_timeout,
         retry_config: grant.retry_config,
         ticket: grant.ticket,
         config_generation: grant.config_generation,
         acquired_at_ns: grant.acquired_at_ns,
-        caller_tightened_deadline: grant.caller_tightened_deadline,
+        has_caller_deadline: grant.has_caller_deadline,
+        is_ewma_probe: grant.is_ewma_probe,
     }
 }
 
@@ -2324,23 +2531,35 @@ pub fn Router.complete_attempt(
         provider_kind: _,
         model: _,
         target_index: _,
-        attempt_timeout: _,
+        configured_timeout,
+        attempt_timeout,
         retry_config: _,
         ticket,
         config_generation: _,
         acquired_at_ns: _,
-        caller_tightened_deadline,
+        has_caller_deadline,
+        is_ewma_probe,
     } = move lease
     std.sync.Shared.with<std.sync.Mutex<RouterState>, ()>(lease_router.inner) { m =>
         std.sync.Mutex.with<RouterState, ()>(m) { mut st =>
-            release_lease_locked(mut st, runtime_id, ticket, completion, now_ns, caller_tightened_deadline)
+            release_lease_locked(
+                mut st,
+                runtime_id,
+                ticket,
+                completion,
+                now_ns,
+                has_caller_deadline,
+                configured_timeout,
+                attempt_timeout,
+                is_ewma_probe,
+            )
         }
     }
     lease_router.release_handle()
 }
 
 /// Consumes a linear `TargetDispatchLease` that was never dispatched, releasing its in-flight
-/// counter and any `HalfOpen` probe slot without tripping or closing the circuit breaker.
+/// counter and any `HalfOpen` / EWMA probe slot without tripping or closing the circuit breaker.
 pub fn TargetDispatchLease.release_unused(move lease: TargetDispatchLease, now_ns: u64) {
     let TargetDispatchLease {
         router: lease_router,
@@ -2351,12 +2570,14 @@ pub fn TargetDispatchLease.release_unused(move lease: TargetDispatchLease, now_n
         provider_kind: _,
         model: _,
         target_index: _,
-        attempt_timeout: _,
+        configured_timeout,
+        attempt_timeout,
         retry_config: _,
         ticket,
         config_generation: _,
         acquired_at_ns: _,
-        caller_tightened_deadline: _,
+        has_caller_deadline: _,
+        is_ewma_probe,
     } = move lease
     let unused = AttemptCompletion {
         breaker_outcome: .Unused,
@@ -2364,7 +2585,17 @@ pub fn TargetDispatchLease.release_unused(move lease: TargetDispatchLease, now_n
     }
     std.sync.Shared.with<std.sync.Mutex<RouterState>, ()>(lease_router.inner) { m =>
         std.sync.Mutex.with<RouterState, ()>(m) { mut st =>
-            release_lease_locked(mut st, runtime_id, ticket, unused, now_ns, false)
+            release_lease_locked(
+                mut st,
+                runtime_id,
+                ticket,
+                unused,
+                now_ns,
+                false,
+                configured_timeout,
+                attempt_timeout,
+                is_ewma_probe,
+            )
         }
     }
     lease_router.release_handle()
@@ -2382,6 +2613,7 @@ pub struct FailoverPlanContext {
     pub retry_after_header: Option<str> = .None
     pub retry_after_ms: Option<u64> = .None
     pub latency_ns: Option<u64> = .None
+    pub timeout_phase: Option<TimeoutPhase> = .None
     pub caller_deadline_exceeded: bool = false
     pub now_ns: u64
     pub now_wall_secs: i64 = 0i64
@@ -2401,7 +2633,9 @@ priv fn router_state_complete_and_plan_retry(
     target_timeout: gw.core.DeadlinePolicy,
     ctx: FailoverPlanContext,
     next_route_req: RouteRequest,
-    caller_tightened_deadline: bool = false,
+    has_caller_deadline: bool = false,
+    configured_timeout: gw.core.DeadlinePolicy = gw.core.DeadlinePolicy.default(),
+    is_ewma_probe: bool = false,
 ) -> RetryAction {
     let parsed_ra: Option<u64> = match ctx.retry_after_ms {
         .Some(ms) => .Some(if ms > MAX_SAFE_DURATION_MS { MAX_SAFE_DURATION_MS } else { ms })
@@ -2415,11 +2649,22 @@ priv fn router_state_complete_and_plan_retry(
         parsed_ra,
         ctx.latency_ns,
         ctx.caller_deadline_exceeded,
+        ctx.timeout_phase,
     )
-    release_lease_locked(mut st, runtime_id, ticket, completion, ctx.now_ns, caller_tightened_deadline)
+    release_lease_locked(
+        mut st,
+        runtime_id,
+        ticket,
+        completion,
+        ctx.now_ns,
+        has_caller_deadline,
+        configured_timeout,
+        target_timeout,
+        is_ewma_probe,
+    )
 
-    // Incorporate the target's actual post-completion breaker/cooldown availability window so
-    // same-target retries never schedule earlier than cooldown/open expiry.
+    // Incorporate the target's actual post-completion breaker/cooldown/latency availability window
+    // so same-target retries never schedule earlier than cooldown/open/latency-TTL expiry.
     let (target_unavailable_ms, same_target_blocked) = post_release_target_availability(
         st,
         runtime_id,
@@ -2465,7 +2710,7 @@ priv fn router_state_complete_and_plan_retry(
 /// another eligible, authorized, healthy fallback target exists in `router` (excluding all
 /// previously attempted targets plus the lease that just finished), and returns the deterministic
 /// `RetryAction` bounded by `ctx.deadline_ns`, `ctx.commit_state`, and the target's actual
-/// post-completion cooldown/breaker availability window.
+/// post-completion cooldown/breaker/latency availability window.
 pub fn Router.complete_and_plan_retry(
     _router: Router,
     move lease: TargetDispatchLease,
@@ -2481,12 +2726,14 @@ pub fn Router.complete_and_plan_retry(
         provider_kind: _,
         model: _,
         target_index: _,
+        configured_timeout,
         attempt_timeout: target_timeout,
         retry_config: retry_cfg,
         ticket,
         config_generation: _,
         acquired_at_ns: _,
-        caller_tightened_deadline,
+        has_caller_deadline,
+        is_ewma_probe,
     } = move lease
     let action = std.sync.Shared.with<std.sync.Mutex<RouterState>, RetryAction>(lease_router.inner) { m =>
         std.sync.Mutex.with<RouterState, RetryAction>(m) { mut st =>
@@ -2499,7 +2746,9 @@ pub fn Router.complete_and_plan_retry(
                 target_timeout,
                 ctx,
                 next_route_req,
-                caller_tightened_deadline,
+                has_caller_deadline,
+                configured_timeout,
+                is_ewma_probe,
             )
         }
     }
