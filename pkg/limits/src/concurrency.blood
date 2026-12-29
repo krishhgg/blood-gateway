@@ -1,0 +1,327 @@
+/// Atomic, hierarchical per-process concurrency limiter and sealed `linear` permit handle
+/// (`ConcurrencyPermit`) for Blood Gateway.
+namespace gw.limits
+
+/// Point-in-time operational statistics for a `ConcurrencyLimiter`.
+@derive(Copy, Eq, Show)
+pub struct ConcurrencyStats {
+    pub active_scopes: u64
+    pub tracked_peak_scopes: u64
+    pub max_peak_inflight: u32
+    pub live_permits: u64
+    pub total_acquired: u64
+    pub total_released: u64
+    pub total_rejected: u64
+    pub rejected_invalid_releases: u64
+}
+
+/// Single scope key and finite positive concurrency cap used internally by `ConcurrencyState`.
+@derive(Eq, Show)
+priv struct ConcurrencyScopeCap {
+    priv key: str
+    priv limit: u32
+}
+
+/// Pure inner state machine for `ConcurrencyLimiter`, tracking exact per-scope `inflight` counts,
+/// bounded active-scope `peak_inflight` (pruned when `inflight == 0` to avoid unbounded map
+/// growth across high-cardinality keys), scalar process-wide `max_peak_inflight`, and the set of
+/// live issued permits (`live_permits`).
+priv struct ConcurrencyState {
+    priv next_permit_id: u64
+    priv inflight: Map<str, u32>
+    priv peak_inflight: Map<str, u32>
+    priv max_peak_inflight: u32
+    priv live_permits: Map<u64, Vec<str>>
+    priv total_acquired: u64
+    priv total_released: u64
+    priv total_rejected: u64
+    priv rejected_invalid_releases: u64
+}
+
+priv fn concurrency_state_new() -> ConcurrencyState {
+    ConcurrencyState {
+        next_permit_id: 1u64,
+        inflight: Map.new<str, u32>(),
+        peak_inflight: Map.new<str, u32>(),
+        max_peak_inflight: 0u32,
+        live_permits: Map.new<u64, Vec<str>>(),
+        total_acquired: 0u64,
+        total_released: 0u64,
+        total_rejected: 0u64,
+        rejected_invalid_releases: 0u64,
+    }
+}
+
+priv fn concurrency_state_inflight(state: ConcurrencyState, key: str) -> u32 {
+    match state.inflight.index_of_opt(key) {
+        .Some(idx) => state.inflight.values_view()[idx]
+        .None => 0u32
+    }
+}
+
+priv fn concurrency_state_peak(state: ConcurrencyState, key: str) -> u32 {
+    match state.peak_inflight.index_of_opt(key) {
+        .Some(idx) => state.peak_inflight.values_view()[idx]
+        .None => 0u32
+    }
+}
+
+/// Extracts all concurrency-bounded scopes (`max_concurrency > 0`) from a validated hierarchy.
+priv fn concurrency_caps_from_hierarchy(hierarchy: ResolvedHierarchy) -> Vec<ConcurrencyScopeCap> {
+    let scopes = hierarchy.scopes()
+    let caps: Vec<ConcurrencyScopeCap> = Vec.with_capacity(scopes.len())
+    for i in 0u64..scopes.len() {
+        let sc = scopes[i]
+        if sc.policy.max_concurrency > 0u32 {
+            caps.push(ConcurrencyScopeCap {
+                key: sc.scope.canonical_key(),
+                limit: sc.policy.max_concurrency,
+            })
+        }
+    }
+    caps
+}
+
+/// Atomically acquires permits across every scope in `caps` in deterministic order.
+/// If ANY scope is saturated (`inflight >= limit`), deterministically rolls back every
+/// already-incremented parent scope before failing with `GatewayError.ConcurrencyLimited`.
+/// Returns `(permit_id, acquired_scope_keys)` on success.
+priv fn concurrency_state_acquire(
+    mut state: ConcurrencyState,
+    caps: [ConcurrencyScopeCap],
+) -> (u64, Vec<str>) fails { gw.core.GatewayError } {
+    let acquired_count: u64 = 0u64
+    let blocked_scope: Option<str> = .None
+    let blocked_limit: u32 = 0u32
+
+    for i in 0u64..caps.len() {
+        let cap = caps[i]
+        let cur = concurrency_state_inflight(state, cap.key)
+        if cur >= cap.limit {
+            blocked_scope = .Some(cap.key.clone())
+            blocked_limit = cap.limit
+            break
+        }
+        let _ = state.inflight.put(cap.key.clone(), cur + 1u32)
+        acquired_count += 1u64
+    }
+
+    if blocked_scope is .Some(key) {
+        // Deterministic rollback of every already-incremented ancestor scope.
+        for j in 0u64..acquired_count {
+            let cap = caps[j]
+            let cur = concurrency_state_inflight(state, cap.key)
+            if cur <= 1u32 {
+                let _ = state.inflight.remove(cap.key)
+            } else {
+                let _ = state.inflight.put(cap.key.clone(), cur - 1u32)
+            }
+        }
+        state.total_rejected += 1u64
+        fail gw.core.GatewayError.ConcurrencyLimited {
+            message: "concurrency limit ($blocked_limit) reached for scope '$key'",
+            retry_after_ms: .None,
+        }
+    }
+
+    // All scopes succeeded: record bounded active peaks, global scalar peak, and single-use permit ID.
+    let keys: Vec<str> = Vec.with_capacity(caps.len())
+    for i in 0u64..caps.len() {
+        let cap = caps[i]
+        let now_inflight = concurrency_state_inflight(state, cap.key)
+        let prev_peak = concurrency_state_peak(state, cap.key)
+        if now_inflight > prev_peak {
+            let _ = state.peak_inflight.put(cap.key.clone(), now_inflight)
+        }
+        if now_inflight > state.max_peak_inflight {
+            state.max_peak_inflight = now_inflight
+        }
+        keys.push(cap.key.clone())
+    }
+
+    let permit_id = state.next_permit_id
+    state.next_permit_id = std.u64.saturating_add(state.next_permit_id, 1u64)
+    let _ = state.live_permits.put(permit_id, keys.clone())
+    state.total_acquired += 1u64
+    (permit_id, keys)
+}
+
+/// Releases `permit_id` exactly once, decrementing every scope recorded for that permit and
+/// removing zeroed counters cleanly without underflow. Returns `true` iff `permit_id` was live;
+/// duplicate or unknown permit IDs return `false` with zero mutation to `inflight`.
+priv fn concurrency_state_release(mut state: ConcurrencyState, permit_id: u64) -> bool {
+    let .Some(keys) = state.live_permits.remove(permit_id) else {
+        state.rejected_invalid_releases += 1u64
+        return false
+    }
+    for i in 0u64..keys.len() {
+        let key = keys[i]
+        let cur = concurrency_state_inflight(state, key)
+        if cur <= 1u32 {
+            let _ = state.inflight.remove(key)
+            let _ = state.peak_inflight.remove(key)
+        } else {
+            let _ = state.inflight.put(key.clone(), cur - 1u32)
+        }
+    }
+    state.total_released += 1u64
+    true
+}
+
+/// Sealed single-use `linear` handle representing active in-flight concurrency slots acquired
+/// across a validated scope hierarchy.
+///
+/// Because `ConcurrencyPermit` is a `pub linear struct` with all `priv` fields:
+/// - External packages cannot construct struct literals, mutate fields, copy, `.clone()`, forge,
+///   double-release, or silently drop a permit without releasing it.
+/// - Every permit MUST be explicitly released via `ConcurrencyLimiter.release(move permit)` or
+///   `permit.release()`.
+pub linear struct ConcurrencyPermit {
+    priv permit_id: u64
+    priv scope_keys: Vec<str>
+    priv limiter: std.sync.Shared<std.sync.Mutex<ConcurrencyState>>
+}
+
+/// Returns the monotonic identifier assigned to `permit` when it was acquired.
+pub fn ConcurrencyPermit.permit_id(permit: ConcurrencyPermit) -> u64 {
+    permit.permit_id
+}
+
+/// Returns the number of concurrency-bounded scopes held by `permit`.
+pub fn ConcurrencyPermit.scope_count(permit: ConcurrencyPermit) -> u64 {
+    permit.scope_keys.len()
+}
+
+/// Borrows the canonical scope keys held by `permit`.
+pub fn ConcurrencyPermit.scope_keys(permit: ConcurrencyPermit) -> view Vec<str> {
+    permit.scope_keys
+}
+
+/// Consumes `permit` and atomically decrements every acquired scope exactly once on its owning
+/// `ConcurrencyLimiter`.
+pub fn ConcurrencyPermit.release(move permit: ConcurrencyPermit) {
+    let ConcurrencyPermit { permit_id, scope_keys: _, limiter } = move permit
+    std.sync.Shared.with<std.sync.Mutex<ConcurrencyState>, ()>(limiter) { m =>
+        std.sync.Mutex.with<ConcurrencyState, ()>(m) { mut st =>
+            let _ = concurrency_state_release(mut st, permit_id)
+        }
+    }
+    std.sync.Shared.release_mutex<ConcurrencyState>(move limiter)
+}
+
+/// Thread-safe, per-process hierarchical concurrency limiter shared across all reactor shards.
+/// Clone handles across shards with `ConcurrencyLimiter.share` and release every handle with
+/// `ConcurrencyLimiter.release_handle`.
+pub struct ConcurrencyLimiter {
+    priv inner: std.sync.Shared<std.sync.Mutex<ConcurrencyState>>
+}
+
+/// Creates a new empty `ConcurrencyLimiter`.
+pub fn ConcurrencyLimiter.new() -> ConcurrencyLimiter {
+    ConcurrencyLimiter {
+        inner: std.sync.Shared.new_mutex<ConcurrencyState>(concurrency_state_new()),
+    }
+}
+
+/// Clones a shared handle to the same per-process `ConcurrencyLimiter` for another reactor shard.
+/// Every cloned handle must be released with `ConcurrencyLimiter.release_handle`.
+pub fn ConcurrencyLimiter.share(lim: ConcurrencyLimiter) -> ConcurrencyLimiter {
+    ConcurrencyLimiter {
+        inner: std.sync.Shared.share<std.sync.Mutex<ConcurrencyState>>(lim.inner),
+    }
+}
+
+/// Releases this handle to the `ConcurrencyLimiter`, freeing state when the last handle and
+/// every outstanding `ConcurrencyPermit` have been released.
+pub fn ConcurrencyLimiter.release_handle(move lim: ConcurrencyLimiter) {
+    let ConcurrencyLimiter { inner } = move lim
+    std.sync.Shared.release_mutex<ConcurrencyState>(move inner)
+}
+
+/// Atomically acquires concurrency permits for every scope in `hierarchy` whose policy specifies
+/// `max_concurrency > 0`. Rolls back every parent scope immediately if any scope is saturated and
+/// fails with `GatewayError.ConcurrencyLimited` (HTTP 429).
+pub fn ConcurrencyLimiter.acquire(
+    lim: ConcurrencyLimiter,
+    hierarchy: ResolvedHierarchy,
+) -> ConcurrencyPermit fails { gw.core.GatewayError } {
+    let caps = concurrency_caps_from_hierarchy(hierarchy)
+    let res: Result<(u64, Vec<str>), gw.core.GatewayError> =
+        std.sync.Shared.with<std.sync.Mutex<ConcurrencyState>, Result<(u64, Vec<str>), gw.core.GatewayError>>(lim.inner) { m =>
+            std.sync.Mutex.with<ConcurrencyState, Result<(u64, Vec<str>), gw.core.GatewayError>>(m) { mut st =>
+                try concurrency_state_acquire(mut st, caps.view_of())
+            }
+        }
+    match res {
+        .Ok((permit_id, scope_keys)) => ConcurrencyPermit {
+            permit_id,
+            scope_keys,
+            limiter: std.sync.Shared.share<std.sync.Mutex<ConcurrencyState>>(lim.inner),
+        }
+        .Err(err) => fail err
+    }
+}
+
+/// Consumes `permit` and decrements every acquired scope exactly once.
+pub fn ConcurrencyLimiter.release(_lim: ConcurrencyLimiter, move permit: ConcurrencyPermit) {
+    permit.release()
+}
+
+/// Returns the current in-flight count for `scope` (`0` when idle).
+pub fn ConcurrencyLimiter.inflight(lim: ConcurrencyLimiter, scope: LimitScope) -> u32 {
+    let key = scope.canonical_key()
+    std.sync.Shared.with<std.sync.Mutex<ConcurrencyState>, u32>(lim.inner) { m =>
+        std.sync.Mutex.with<ConcurrencyState, u32>(m) { st =>
+            concurrency_state_inflight(st, key)
+        }
+    }
+}
+
+/// Returns the active-period peak in-flight high-water mark for `scope` (`0` once idle and pruned).
+pub fn ConcurrencyLimiter.peak_inflight(lim: ConcurrencyLimiter, scope: LimitScope) -> u32 {
+    let key = scope.canonical_key()
+    std.sync.Shared.with<std.sync.Mutex<ConcurrencyState>, u32>(lim.inner) { m =>
+        std.sync.Mutex.with<ConcurrencyState, u32>(m) { st =>
+            concurrency_state_peak(st, key)
+        }
+    }
+}
+
+/// Returns the global scalar maximum in-flight high-water mark observed across any scope.
+pub fn ConcurrencyLimiter.max_peak_inflight(lim: ConcurrencyLimiter) -> u32 {
+    std.sync.Shared.with<std.sync.Mutex<ConcurrencyState>, u32>(lim.inner) { m =>
+        std.sync.Mutex.with<ConcurrencyState, u32>(m) { st => st.max_peak_inflight }
+    }
+}
+
+/// Returns the number of entries currently stored in the bounded `peak_inflight` map (`0` when idle).
+pub fn ConcurrencyLimiter.tracked_peak_count(lim: ConcurrencyLimiter) -> u64 {
+    std.sync.Shared.with<std.sync.Mutex<ConcurrencyState>, u64>(lim.inner) { m =>
+        std.sync.Mutex.with<ConcurrencyState, u64>(m) { st => st.peak_inflight.len() }
+    }
+}
+
+/// Returns the number of currently live un-released `ConcurrencyPermit` handles.
+pub fn ConcurrencyLimiter.live_permit_count(lim: ConcurrencyLimiter) -> u64 {
+    std.sync.Shared.with<std.sync.Mutex<ConcurrencyState>, u64>(lim.inner) { m =>
+        std.sync.Mutex.with<ConcurrencyState, u64>(m) { st => st.live_permits.len() }
+    }
+}
+
+/// Returns a point-in-time snapshot of operational counters for `lim`.
+pub fn ConcurrencyLimiter.stats(lim: ConcurrencyLimiter) -> ConcurrencyStats {
+    std.sync.Shared.with<std.sync.Mutex<ConcurrencyState>, ConcurrencyStats>(lim.inner) { m =>
+        std.sync.Mutex.with<ConcurrencyState, ConcurrencyStats>(m) { st =>
+            ConcurrencyStats {
+                active_scopes: st.inflight.len(),
+                tracked_peak_scopes: st.peak_inflight.len(),
+                max_peak_inflight: st.max_peak_inflight,
+                live_permits: st.live_permits.len(),
+                total_acquired: st.total_acquired,
+                total_released: st.total_released,
+                total_rejected: st.total_rejected,
+                rejected_invalid_releases: st.rejected_invalid_releases,
+            }
+        }
+    }
+}

@@ -1,0 +1,1539 @@
+/// Thread-safe, per-process hierarchical RPM/TPM rate limiter built on Blood's first-party
+/// `ratelimit.Limiter`, with late pre-request charging, permanent HTTP 400 rejection when
+/// `prompt_tokens > tpm_burst`, unified token-denominated post-response TPM debt accounting
+/// (exact 128-bit arithmetic across arbitrary rate changes and `tpm = 0` disables), linear
+/// single-use `RateAdmissionReceipt` pinning, and debt/pin-preserving bounded LRU eviction.
+namespace gw.limits
+
+/// Summary returned by `RateLimiter.record_completion_tokens`,
+/// `RateLimiter.debit_post_response_receipt`, and `RateLimiter.debit_post_response`.
+@derive(Copy, Eq, Show)
+pub struct PostDebitReport {
+    pub debited_tokens: u64
+    pub max_debt_tokens: u64
+    pub max_retry_after_ms: u64
+    pub chunks_applied: u64
+}
+
+/// Point-in-time operational statistics for a `RateLimiter`.
+@derive(Eq, Show)
+pub struct RateLimiterStats {
+    pub tracked_keys: u64
+    pub max_keys: u64
+    pub live_receipts: u64
+    pub total_admitted: u64
+    pub total_denied_rate_limit: u64
+    pub total_rejected_exceeds_burst: u64
+    pub total_denied_table_full: u64
+    pub total_evicted_idle: u64
+    pub total_post_debits: u64
+}
+
+/// Per-scope rate limiter entry combining first-party `ratelimit.Limiter` instances for RPM/TPM
+/// (always holding non-negative bucket tokens in `[0, burst]`) with ONE authoritative
+/// token-denominated post-debit debt state `(debt_tokens, debt_rem_num, debt_last_ns)`, in-flight
+/// receipt pinning, and LRU eviction metadata.
+@derive(Eq, Show)
+priv struct ScopeEntry {
+    priv rpm: u64
+    priv rpm_burst: u64
+    priv rpm_limiter: Option<ratelimit.Limiter>
+    priv tpm: u64
+    priv tpm_burst: u64
+    priv tpm_limiter: Option<ratelimit.Limiter>
+    /// Authoritative unpaid post-debit token debt owed below an empty (`0`-token) bucket.
+    /// Rate-independent and preserved intact across TPM rate changes and temporary `tpm = 0`.
+    priv debt_tokens: u64
+    /// Rate-independent fractional repayment credit (`0 <= debt_rem_num < NS_PER_MIN`, i.e.,
+    /// `debt_rem_num / NS_PER_MIN` tokens already earned toward reducing `debt_tokens`).
+    priv debt_rem_num: u64
+    /// Monotonic timestamp at which `(debt_tokens, debt_rem_num)` was last settled.
+    priv debt_last_ns: u64
+    /// Highest monotonic timestamp observed for this scope (guards against backwards clock eviction).
+    priv last_seen_ns: u64
+    /// Monotonic access sequence used for deterministic LRU eviction of settled/idle entries.
+    priv last_touch_seq: u64
+    /// Active unsettled `RateAdmissionReceipt` handles pinning this entry against eviction.
+    priv inflight_receipts: u64
+    /// Monotonic policy revision counter incremented on policy changes.
+    priv policy_version: u64
+}
+
+priv fn make_rpm_limiter(rpm: u64, rpm_burst: u64) -> Option<ratelimit.Limiter> {
+    if rpm == 0u64 {
+        .None
+    } else {
+        .Some(ratelimit.Limiter.new(ratelimit.Config {
+            rate: ratelimit.Rate.per_minute(rpm),
+            burst: rpm_burst,
+        }))
+    }
+}
+
+priv fn make_tpm_limiter(tpm: u64, tpm_burst: u64) -> Option<ratelimit.Limiter> {
+    if tpm == 0u64 {
+        .None
+    } else {
+        .Some(ratelimit.Limiter.new(ratelimit.Config {
+            rate: ratelimit.Rate.per_minute(tpm),
+            burst: tpm_burst,
+        }))
+    }
+}
+
+priv fn scope_entry_new(policy: ScopePolicy, now_ns: u64, touch_seq: u64) -> ScopeEntry {
+    ScopeEntry {
+        rpm: policy.rpm,
+        rpm_burst: policy.rpm_burst,
+        rpm_limiter: make_rpm_limiter(policy.rpm, policy.rpm_burst),
+        tpm: policy.tpm,
+        tpm_burst: policy.tpm_burst,
+        tpm_limiter: make_tpm_limiter(policy.tpm, policy.tpm_burst),
+        debt_tokens: 0u64,
+        debt_rem_num: 0u64,
+        debt_last_ns: now_ns,
+        last_seen_ns: now_ns,
+        last_touch_seq: touch_seq,
+        inflight_receipts: 0u64,
+        policy_version: 1u64,
+    }
+}
+
+/// Empties `lim` cleanly at timestamp `at_ns` so it starts refilling from 0 tokens at `at_ns`.
+priv fn limiter_pin_empty_at(mut lim: ratelimit.Limiter, burst: u64, at_ns: u64) {
+    lim.reset()
+    let _ = lim.check_n(at_ns, burst)
+}
+
+/// Computes logical burst-sized chunk count for `delta_tokens` under `burst`.
+priv fn logical_debit_chunks(delta_tokens: u64, burst: u64) -> u64 {
+    if delta_tokens == 0u64 {
+        return 0u64
+    }
+    if burst == 0u64 {
+        return 1u64
+    }
+    let chunks = ((delta_tokens - 1u64) / burst) + 1u64
+    if chunks > MAX_POST_DEBIT_CHUNKS {
+        MAX_POST_DEBIT_CHUNKS + 1u64
+    } else {
+        chunks
+    }
+}
+
+/// Advances the single authoritative token-denominated debt `(debt_tokens, debt_rem_num)` up to
+/// `now_ns` under the scope's current `entry.tpm`, keeping `tpm_limiter` pinned empty until debt
+/// reaches zero so replenishment time is NEVER double-counted.
+///
+/// When `entry.tpm == 0` (TPM temporarily disabled), debt is strictly preserved (frozen at its
+/// exact token count, never erased or repaid) until TPM is re-enabled.
+priv fn scope_entry_settle_debt(mut entry: ScopeEntry, now_ns: u64) {
+    if entry.debt_tokens == 0u64 {
+        return
+    }
+    if now_ns <= entry.debt_last_ns {
+        return
+    }
+    if entry.tpm == 0u64 {
+        entry.debt_last_ns = now_ns
+        return
+    }
+    let elapsed_ns = now_ns - entry.debt_last_ns
+    let (new_debt, new_rem, consumed_ns) = repay_overflow_debt(
+        entry.debt_tokens,
+        entry.debt_rem_num,
+        elapsed_ns,
+        entry.tpm,
+    )
+    if new_debt == 0u64 {
+        let zero_ns = std.u64.saturating_add(entry.debt_last_ns, consumed_ns)
+        entry.debt_tokens = 0u64
+        entry.debt_rem_num = 0u64
+        entry.debt_last_ns = zero_ns
+        if entry.tpm_limiter is .Some(lim) {
+            let next_lim = lim.clone()
+            limiter_pin_empty_at(mut next_lim, entry.tpm_burst, zero_ns)
+            entry.tpm_limiter = .Some(next_lim)
+        }
+    } else {
+        entry.debt_tokens = new_debt
+        entry.debt_rem_num = new_rem
+        entry.debt_last_ns = now_ns
+        if entry.tpm_limiter is .Some(lim) {
+            let next_lim = lim.clone()
+            limiter_pin_empty_at(mut next_lim, entry.tpm_burst, now_ns)
+            entry.tpm_limiter = .Some(next_lim)
+        }
+    }
+}
+
+/// Reconciles `entry` with an updated `policy` at `now_ns`:
+/// 1. Advances effective time monotonically (`eff_now = max(now_ns, max(last_seen_ns, debt_last_ns))`)
+///    and settles any elapsed debt under the OLD rate first so rate changes never retroactively
+///    distort past repayment and backwards timestamps can NEVER rewind `debt_last_ns`.
+/// 2. Updates `last_seen_ns` even when the policy is unchanged so subsequent earlier timestamps
+///    cannot rewind `debt_last_ns` or forgive debt.
+/// 3. Preserves BOTH whole `debt_tokens` and rate-independent fractional `debt_rem_num` across
+///    rate increases, rate decreases, and temporary `tpm = 0` disables/re-enables.
+/// 4. Pins `tpm_limiter` empty at `eff_now` whenever `debt_tokens > 0` so re-enabling or
+///    changing TPM rates can NEVER grant free burst tokens while indebted.
+priv fn scope_entry_sync_policy(mut entry: ScopeEntry, policy: ScopePolicy, now_ns: u64) {
+    let max_seen = if entry.last_seen_ns > entry.debt_last_ns {
+        entry.last_seen_ns
+    } else {
+        entry.debt_last_ns
+    }
+    let eff_now = if now_ns > max_seen { now_ns } else { max_seen }
+    scope_entry_settle_debt(mut entry, eff_now)
+    if eff_now > entry.last_seen_ns {
+        entry.last_seen_ns = eff_now
+    }
+
+    let rpm_changed = entry.rpm != policy.rpm || entry.rpm_burst != policy.rpm_burst
+    let tpm_changed = entry.tpm != policy.tpm || entry.tpm_burst != policy.tpm_burst
+    if !rpm_changed && !tpm_changed {
+        return
+    }
+
+    if rpm_changed {
+        entry.rpm = policy.rpm
+        entry.rpm_burst = policy.rpm_burst
+        if policy.rpm == 0u64 {
+            entry.rpm_limiter = .None
+        } else {
+            let new_cfg = ratelimit.Config {
+                rate: ratelimit.Rate.per_minute(policy.rpm),
+                burst: policy.rpm_burst,
+            }
+            match entry.rpm_limiter {
+                .Some(lim) => {
+                    let next_lim = lim.clone()
+                    next_lim.set_config(eff_now, new_cfg)
+                    entry.rpm_limiter = .Some(next_lim)
+                }
+                .None => {
+                    entry.rpm_limiter = .Some(ratelimit.Limiter.new(new_cfg))
+                }
+            }
+        }
+    }
+
+    if tpm_changed {
+        entry.tpm = policy.tpm
+        entry.tpm_burst = policy.tpm_burst
+        if policy.tpm == 0u64 {
+            // Preserve `debt_tokens` and `debt_rem_num` intact when TPM is disabled so
+            // disable -> re-enable can NEVER erase existing debt!
+            entry.tpm_limiter = .None
+            if entry.debt_tokens > 0u64 && eff_now > entry.debt_last_ns {
+                entry.debt_last_ns = eff_now
+            }
+        } else {
+            let new_cfg = ratelimit.Config {
+                rate: ratelimit.Rate.per_minute(policy.tpm),
+                burst: policy.tpm_burst,
+            }
+            let next_lim = match entry.tpm_limiter {
+                .Some(lim) => {
+                    let cloned = lim.clone()
+                    cloned.set_config(eff_now, new_cfg)
+                    cloned
+                }
+                .None => ratelimit.Limiter.new(new_cfg)
+            }
+            if entry.debt_tokens > 0u64 {
+                if eff_now > entry.debt_last_ns {
+                    entry.debt_last_ns = eff_now
+                }
+                limiter_pin_empty_at(mut next_lim, policy.tpm_burst, entry.debt_last_ns)
+            }
+            entry.tpm_limiter = .Some(next_lim)
+        }
+    }
+
+    entry.last_seen_ns = eff_now
+    entry.policy_version = std.u64.saturating_add(entry.policy_version, 1u64)
+}
+
+/// Computes remaining unpaid post-debit debt tokens at `now_ns` without mutating `entry`.
+/// Returns preserved frozen debt even when `entry.tpm == 0`.
+priv fn scope_entry_debt_tokens_at(entry: ScopeEntry, now_ns: u64) -> u64 {
+    if entry.debt_tokens == 0u64 {
+        return 0u64
+    }
+    let sim = entry.clone()
+    scope_entry_settle_debt(mut sim, now_ns)
+    sim.debt_tokens
+}
+
+/// Computes exact nanoseconds until `entry`'s post-debit debt clears AND `extra_tokens` become
+/// available from `now_ns` under `entry.tpm`. Returns `0` when no debt remains at `now_ns` (or
+/// when `entry.tpm == 0`).
+///
+/// Computes `debt_clear_ns` (matching `scope_entry_settle_debt`'s `zero_ns`) plus the exact
+/// `ratelimit.Limiter` refill wait from an empty bucket at `zero_ns`, eliminating 1 ns
+/// double-rounding mismatches on non-dividing rates (e.g. `90 TPM` with 2 debt + 1 prompt) and
+/// including `saturating_sub(debt_last_ns, now_ns)` under backwards clock jitter so retrying at
+/// `now_ns + retry_after_ms * NS_PER_MS` is always admitted.
+priv fn scope_entry_debt_wait_ns(entry: ScopeEntry, extra_tokens: u64, now_ns: u64) -> u64 {
+    if entry.debt_tokens == 0u64 || entry.tpm == 0u64 {
+        return 0u64
+    }
+    let sim = entry.clone()
+    scope_entry_settle_debt(mut sim, now_ns)
+    if sim.debt_tokens == 0u64 {
+        return 0u64
+    }
+    let (debt_clear_ns, clear_ovf) = tokens_to_ns_ceil_checked(
+        sim.debt_tokens,
+        sim.tpm,
+        sim.debt_rem_num,
+    )
+    let clock_back_ns = std.u64.saturating_sub(sim.debt_last_ns, now_ns)
+    if clear_ovf {
+        return std.u64.MAX
+    }
+    if extra_tokens == 0u64 {
+        let total_wait = std.u64.saturating_add(clock_back_ns, debt_clear_ns)
+        return if total_wait == 0u64 { 1u64 } else { total_wait }
+    }
+    let bucket_wait_ns: u64 = match sim.tpm_limiter {
+        .Some(lim) => {
+            let probe = lim.clone()
+            limiter_pin_empty_at(mut probe, sim.tpm_burst, 0u64)
+            match probe.check_n(0u64, extra_tokens) {
+                .Allowed => 0u64
+                .Denied { retry_after_ns } => retry_after_ns
+                .ExceedsBurst => tokens_to_ns_ceil_sat(extra_tokens, sim.tpm, 0u64)
+            }
+        }
+        .None => tokens_to_ns_ceil_sat(extra_tokens, sim.tpm, 0u64)
+    }
+    let repay_ns = std.u64.saturating_add(debt_clear_ns, bucket_wait_ns)
+    let total_wait = std.u64.saturating_add(clock_back_ns, repay_ns)
+    if total_wait == 0u64 { 1u64 } else { total_wait }
+}
+
+/// Computes the earliest wait in nanoseconds until `entry` settles completely relative to caller's
+/// `now_ns` (including any backwards-clock gap `eff_now - now_ns`), used to report an accurate
+/// `retry_after_ms` when the key table is 100% full of active/pinned/indebted scopes.
+priv fn scope_entry_time_until_settled_ns(entry: ScopeEntry, now_ns: u64) -> u64 {
+    let max_seen = if entry.last_seen_ns > entry.debt_last_ns {
+        entry.last_seen_ns
+    } else {
+        entry.debt_last_ns
+    }
+    let eff_now = if now_ns > max_seen { now_ns } else { max_seen }
+    let clock_back_ns = std.u64.saturating_sub(eff_now, now_ns)
+    let sim = entry.clone()
+    scope_entry_settle_debt(mut sim, eff_now)
+    let wait_ns: u64 = 0u64
+
+    if sim.debt_tokens > 0u64 {
+        if sim.tpm == 0u64 {
+            wait_ns = std.u64.saturating_add(clock_back_ns, NS_PER_MS)
+        } else {
+            let full_wait = scope_entry_debt_wait_ns(sim, sim.tpm_burst, now_ns)
+            if full_wait > wait_ns {
+                wait_ns = full_wait
+            }
+        }
+    } else if sim.tpm > 0u64 && sim.tpm_limiter is .Some(lim) {
+        let probe = lim.clone()
+        match probe.check_n(eff_now, sim.tpm_burst) {
+            .Allowed => ()
+            .Denied { retry_after_ns } => {
+                let w = std.u64.saturating_add(clock_back_ns, retry_after_ns)
+                if w > wait_ns {
+                    wait_ns = w
+                }
+            }
+            .ExceedsBurst => {
+                let w = std.u64.saturating_add(clock_back_ns, NS_PER_MS)
+                if w > wait_ns {
+                    wait_ns = w
+                }
+            }
+        }
+    }
+
+    if sim.rpm > 0u64 && sim.rpm_limiter is .Some(lim) {
+        let probe = lim.clone()
+        match probe.check_n(eff_now, sim.rpm_burst) {
+            .Allowed => ()
+            .Denied { retry_after_ns } => {
+                let w = std.u64.saturating_add(clock_back_ns, retry_after_ns)
+                if w > wait_ns {
+                    wait_ns = w
+                }
+            }
+            .ExceedsBurst => {
+                let w = std.u64.saturating_add(clock_back_ns, NS_PER_MS)
+                if w > wait_ns {
+                    wait_ns = w
+                }
+            }
+        }
+    }
+
+    if wait_ns == 0u64 {
+        std.u64.saturating_add(clock_back_ns, NS_PER_MS)
+    } else {
+        wait_ns
+    }
+}
+
+/// Returns true ONLY when `entry` is completely unpinned, idle, and settled at `now_ns`:
+/// - zero active in-flight receipts (`inflight_receipts == 0`),
+/// - monotonic observation (`now_ns >= last_seen_ns`),
+/// - zero active or frozen post-debit debt (`debt_tokens == 0`),
+/// - full RPM bucket (`available_tokens == rpm_burst`), and
+/// - full settled TPM bucket (`available_tokens == tpm_burst` AFTER debt settlement).
+///
+/// Evicting an entry for which this predicate is true is 100% observationally equivalent to a
+/// fresh entry and can NEVER lose in-flight post-debits, debt, cooldowns, or active penalties.
+priv fn scope_entry_is_idle_and_settled(entry: ScopeEntry, now_ns: u64) -> bool {
+    if entry.inflight_receipts > 0u64 {
+        return false
+    }
+    if now_ns < entry.last_seen_ns {
+        return false
+    }
+    let sim = entry.clone()
+    scope_entry_settle_debt(mut sim, now_ns)
+    if sim.debt_tokens > 0u64 {
+        return false
+    }
+    if sim.rpm > 0u64 && sim.rpm_limiter is .Some(rpm_lim) {
+        if rpm_lim.available_tokens(now_ns) < sim.rpm_burst {
+            return false
+        }
+    }
+    if sim.tpm > 0u64 && sim.tpm_limiter is .Some(tpm_lim) {
+        if tpm_lim.available_tokens(now_ns) < sim.tpm_burst {
+            return false
+        }
+    }
+    true
+}
+
+/// Dry-run admission probe on a single stack-local `ScopeEntry` clone for `prompt_tokens` at
+/// `now_ns` against `entry`'s OWN stored authoritative policy (never mutating `entry`'s policy or
+/// `policy_version`). Returns `Option.None` on admission (with `entry` mutated to its post-charge
+/// state) or `Option.Some(retry_after_ns)` on denial (`> 0`).
+priv fn scope_entry_try_admit(
+    mut entry: ScopeEntry,
+    prompt_tokens: u64,
+    now_ns: u64,
+    touch_seq: u64,
+) -> Option<u64> {
+    scope_entry_settle_debt(mut entry, now_ns)
+
+    let max_seen = if entry.last_seen_ns > entry.debt_last_ns {
+        entry.last_seen_ns
+    } else {
+        entry.debt_last_ns
+    }
+    let eff_now = if now_ns > max_seen { now_ns } else { max_seen }
+    let clock_back_ns = std.u64.saturating_sub(eff_now, now_ns)
+    let deny_wait_ns: u64 = 0u64
+
+    // 1. Check active post-debit TPM debt first (blocks even prompt_tokens == 0 until debt repaid).
+    if entry.tpm > 0u64 && entry.debt_tokens > 0u64 {
+        let debt_wait = scope_entry_debt_wait_ns(entry, prompt_tokens, now_ns)
+        if debt_wait > deny_wait_ns {
+            deny_wait_ns = debt_wait
+        }
+    }
+
+    // 2. Probe RPM bucket on a local clone.
+    // Under backwards clock jitter (`now_ns < eff_now`), `ratelimit.Limiter` computes
+    // `retry_after_ns` relative to its stored `last_ns` (`<= eff_now`), so adding `clock_back_ns`
+    // ensures `now_ns + deny_wait_ns >= ready_at_ns`.
+    let next_rpm: Option<ratelimit.Limiter> = entry.rpm_limiter.clone()
+    if entry.rpm > 0u64 && next_rpm is .Some(rpm_lim) {
+        let mut_rpm = rpm_lim.clone()
+        match mut_rpm.check(now_ns) {
+            .Allowed => {
+                next_rpm = .Some(mut_rpm)
+            }
+            .Denied { retry_after_ns } => {
+                let raw = if retry_after_ns == 0u64 { 1u64 } else { retry_after_ns }
+                let w = std.u64.saturating_add(clock_back_ns, raw)
+                if w > deny_wait_ns {
+                    deny_wait_ns = w
+                }
+            }
+            .ExceedsBurst => {
+                let w = std.u64.saturating_add(clock_back_ns, tokens_to_ns_ceil_sat(1u64, entry.rpm, 0u64))
+                if w > deny_wait_ns {
+                    deny_wait_ns = w
+                }
+            }
+        }
+    }
+
+    // 3. Probe TPM bucket on a local clone (when no active debt remains).
+    let next_tpm: Option<ratelimit.Limiter> = entry.tpm_limiter.clone()
+    if entry.tpm > 0u64 && entry.debt_tokens == 0u64 && prompt_tokens > 0u64 {
+        if next_tpm is .Some(tpm_lim) {
+            let mut_tpm = tpm_lim.clone()
+            match mut_tpm.check_n(now_ns, prompt_tokens) {
+                .Allowed => {
+                    next_tpm = .Some(mut_tpm)
+                }
+                .Denied { retry_after_ns } => {
+                    let raw = if retry_after_ns == 0u64 { 1u64 } else { retry_after_ns }
+                    let w = std.u64.saturating_add(clock_back_ns, raw)
+                    if w > deny_wait_ns {
+                        deny_wait_ns = w
+                    }
+                }
+                .ExceedsBurst => {
+                    let w = std.u64.saturating_add(
+                        clock_back_ns,
+                        tokens_to_ns_ceil_sat(prompt_tokens, entry.tpm, 0u64),
+                    )
+                    if w > deny_wait_ns {
+                        deny_wait_ns = w
+                    }
+                }
+            }
+        }
+    }
+
+    if deny_wait_ns > 0u64 {
+        return .Some(deny_wait_ns)
+    }
+
+    entry.rpm_limiter = next_rpm
+    entry.tpm_limiter = next_tpm
+    entry.last_seen_ns = eff_now
+    entry.last_touch_seq = touch_seq
+    .None
+}
+
+/// Captures any sub-token fractional credit (`0 <= rem < NS_PER_MIN`) already accrued inside an
+/// empty (`avail == 0`) `ratelimit.Limiter` before transitioning into token-denominated debt.
+priv fn capture_bucket_fractional_credit(lim: ratelimit.Limiter, tpm: u64, at_ns: u64) -> u64 {
+    if tpm == 0u64 {
+        return 0u64
+    }
+    let one_tok_ns = tokens_to_ns_ceil_sat(1u64, tpm, 0u64)
+    if one_tok_ns <= 1u64 {
+        return 0u64
+    }
+    let probe = lim.clone()
+    match probe.check_n(at_ns, 1u64) {
+        .Denied { retry_after_ns } => {
+            if retry_after_ns >= one_tok_ns {
+                return 0u64
+            }
+            let frac_ns = one_tok_ns - retry_after_ns
+            let w: std.u64.Wide = frac_ns.mul_wide(tpm)
+            if w.hi == 0u64 && w.lo < NS_PER_MIN {
+                w.lo
+            } else {
+                0u64
+            }
+        }
+        _ => 0u64
+    }
+}
+
+/// Applies post-response TPM debit (`delta_tokens`) to `entry` at `now_ns` against `entry`'s
+/// **CURRENT active policy** (NEVER overwriting or downgrading `entry`'s policy from a receipt).
+/// - Clamps effective time monotonically to `max(now_ns, max(last_seen_ns, debt_last_ns))` so
+///   earlier timestamps can never rewind `debt_last_ns` or forgive debt.
+/// - When `entry.tpm == 0` (TPM disabled):
+///   - If `freeze_when_tpm_disabled == true` (in-flight receipt admitted while TPM was active
+///     before `update_scope_policy(tpm = 0)` ran), accumulates `delta_tokens` into frozen
+///     non-evictable `entry.debt_tokens`.
+///   - If `freeze_when_tpm_disabled == false` (RPM-only scope or direct `debit_post_response`),
+///     adds `0` debt and leaves the scope 100% evictable with zero ghost debt.
+/// - Safely handles `delta_tokens > tpm_burst` in O(1) exact 128-bit arithmetic without panic,
+///   overflow, truncation, or double-replenishment.
+/// Returns `(chunks_applied, current_debt_tokens, retry_after_ns_for_debt_clear, recorded_debit)`.
+priv fn scope_entry_debit_current_policy_tpm(
+    mut entry: ScopeEntry,
+    delta_tokens: u64,
+    now_ns: u64,
+    touch_seq: u64,
+    freeze_when_tpm_disabled: bool,
+) -> (u64, u64, u64, bool) {
+    let max_seen = if entry.last_seen_ns > entry.debt_last_ns {
+        entry.last_seen_ns
+    } else {
+        entry.debt_last_ns
+    }
+    let eff_now = if now_ns > max_seen { now_ns } else { max_seen }
+    scope_entry_settle_debt(mut entry, eff_now)
+    entry.last_seen_ns = eff_now
+    entry.last_touch_seq = touch_seq
+
+    if delta_tokens == 0u64 {
+        let debt = scope_entry_debt_tokens_at(entry, eff_now)
+        let retry_ns = scope_entry_debt_wait_ns(entry, 0u64, eff_now)
+        return (0u64, debt, retry_ns, false)
+    }
+
+    if entry.tpm == 0u64 {
+        if freeze_when_tpm_disabled {
+            entry.debt_tokens = std.u64.saturating_add(entry.debt_tokens, delta_tokens)
+            entry.debt_last_ns = eff_now
+            return (1u64, entry.debt_tokens, 0u64, true)
+        }
+        let debt = scope_entry_debt_tokens_at(entry, eff_now)
+        return (0u64, debt, 0u64, false)
+    }
+
+    let chunks_applied = logical_debit_chunks(delta_tokens, entry.tpm_burst)
+    if entry.debt_tokens > 0u64 {
+        entry.debt_tokens = std.u64.saturating_add(entry.debt_tokens, delta_tokens)
+        entry.debt_last_ns = eff_now
+        if entry.tpm_limiter is .Some(lim) {
+            let next_lim = lim.clone()
+            limiter_pin_empty_at(mut next_lim, entry.tpm_burst, eff_now)
+            entry.tpm_limiter = .Some(next_lim)
+        }
+    } else if entry.tpm_limiter is .Some(tpm_lim) {
+        let mut_tpm = tpm_lim.clone()
+        let avail = mut_tpm.available_tokens(eff_now)
+        if delta_tokens <= avail {
+            let _ = mut_tpm.check_n(eff_now, delta_tokens)
+            entry.tpm_limiter = .Some(mut_tpm)
+        } else {
+            if avail > 0u64 {
+                let _ = mut_tpm.check_n(eff_now, avail)
+            }
+            let frac_rem = if avail < entry.tpm_burst {
+                capture_bucket_fractional_credit(mut_tpm, entry.tpm, eff_now)
+            } else {
+                0u64
+            }
+            let excess = delta_tokens - avail
+            limiter_pin_empty_at(mut mut_tpm, entry.tpm_burst, eff_now)
+            entry.tpm_limiter = .Some(mut_tpm)
+            entry.debt_tokens = excess
+            entry.debt_rem_num = frac_rem
+            entry.debt_last_ns = eff_now
+        }
+    }
+
+    let debt_toks = scope_entry_debt_tokens_at(entry, eff_now)
+    let retry_ns = scope_entry_debt_wait_ns(entry, 0u64, eff_now)
+    (chunks_applied, debt_toks, retry_ns, true)
+}
+
+/// Per-scope pin entry held inside `RateLimiterState.live_receipts` recording whether TPM was
+/// active on that scope's authoritative policy when the request was admitted.
+@derive(Eq, Show)
+priv struct ReceiptScopePin {
+    priv key: str
+    priv tpm_active_at_admission: bool
+}
+
+/// Pure inner state machine for `RateLimiter` (exposed package-privately for exhaustive
+/// `verify` formal model verification and conformance against the real state transitions).
+priv struct RateLimiterState {
+    priv max_keys: u64
+    priv touch_seq: u64
+    priv next_receipt_id: u64
+    priv entries: Map<str, ScopeEntry>
+    priv live_receipts: Map<u64, Vec<ReceiptScopePin>>
+    priv total_admitted: u64
+    priv total_denied_rate_limit: u64
+    priv total_rejected_exceeds_burst: u64
+    priv total_denied_table_full: u64
+    priv total_evicted_idle: u64
+    priv total_post_debits: u64
+}
+
+priv fn rate_limiter_state_new(max_keys: u64) -> RateLimiterState {
+    RateLimiterState {
+        max_keys,
+        touch_seq: 0u64,
+        next_receipt_id: 1u64,
+        entries: Map.new<str, ScopeEntry>(),
+        live_receipts: Map.new<u64, Vec<ReceiptScopePin>>(),
+        total_admitted: 0u64,
+        total_denied_rate_limit: 0u64,
+        total_rejected_exceeds_burst: 0u64,
+        total_denied_table_full: 0u64,
+        total_evicted_idle: 0u64,
+        total_post_debits: 0u64,
+    }
+}
+
+priv fn str_in_list(needle: str, list: [str]) -> bool {
+    for i in 0u64..list.len() {
+        if list[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+/// Selects up to `count` oldest completely idle, unpinned, settled keys (strictly excluding
+/// `protected_keys` and strictly excluding any entry with `inflight_receipts > 0`, active or
+/// frozen debt, backwards clock observation, or non-full bucket).
+/// Returns `.Some(evict_keys)` iff `evict_keys.len() == count`, otherwise `.None`.
+priv fn rate_limiter_state_select_evictions(
+    state: RateLimiterState,
+    count: u64,
+    protected_keys: [str],
+    now_ns: u64,
+) -> Option<Vec<str>> {
+    if count == 0u64 {
+        return .Some([])
+    }
+    let chosen: Vec<str> = Vec.with_capacity(count)
+    for _ in 0u64..count {
+        let best_key: Option<str> = .None
+        let best_seq: u64 = std.u64.MAX
+        for k in state.entries.keys_view() {
+            if str_in_list(k, protected_keys) || str_in_list(k, chosen.view_of()) {
+                continue
+            }
+            if state.entries.index_of_opt(k) is .Some(idx) {
+                let entry = state.entries.values_view()[idx]
+                if !scope_entry_is_idle_and_settled(entry, now_ns) {
+                    continue
+                }
+                let better = match best_key {
+                    .None => true
+                    .Some(bk) => entry.last_touch_seq < best_seq
+                        || (entry.last_touch_seq == best_seq && k < bk)
+                }
+                if better {
+                    best_key = .Some(k.clone())
+                    best_seq = entry.last_touch_seq
+                }
+            }
+        }
+        match best_key {
+            .Some(k) => chosen.push(k)
+            .None => return .None
+        }
+    }
+    .Some(chosen)
+}
+
+/// Computes the earliest nanosecond wait until at least one tracked entry settles.
+priv fn rate_limiter_state_earliest_settle_ns(state: RateLimiterState, now_ns: u64) -> u64 {
+    let best: Option<u64> = .None
+    for k in state.entries.keys_view() {
+        if state.entries.index_of_opt(k) is .Some(idx) {
+            let entry = state.entries.values_view()[idx]
+            let w = scope_entry_time_until_settled_ns(entry, now_ns)
+            best = match best {
+                .None => .Some(w)
+                .Some(cur) => if w < cur { .Some(w) } else { .Some(cur) }
+            }
+        }
+    }
+    best ?? NS_PER_MS
+}
+
+/// Explicitly updates an already-tracked scope's policy in place at `now_ns`, preserving exact
+/// token balance and debt (including across rate changes and `tpm = 0` disables).
+priv fn rate_limiter_state_update_scope_policy(
+    mut state: RateLimiterState,
+    scope_key: str,
+    policy: ScopePolicy,
+    now_ns: u64,
+) -> bool {
+    if state.entries.index_of_opt(scope_key) is .Some(idx) {
+        let vals: [ScopeEntry] = state.entries.values_view_mut()
+        scope_entry_sync_policy(mut vals[idx], policy, now_ns)
+        return true
+    }
+    false
+}
+
+/// Two-phase atomic hierarchical admission on `state` (single-policy-authority model):
+/// - `update_scope_policy` / `update_hierarchy_policies` is the sole authoritative writer for
+///   changing an already-tracked scope's policy. Admission enforces the stored entry's policy for
+///   every already-tracked scope and uses `hierarchy`'s policy ONLY when inserting a brand-new
+///   untracked scope on admission.
+/// 1. Permanent HTTP 400 (`GatewayError.InvalidRequest`) if `hierarchy.len() > max_keys` or if
+///    `prompt_tokens > effective tpm_burst` on ANY scope (checked BEFORE rate checks, evictions,
+///    or ANY state mutation!).
+/// 2. Dry-run RPM + TPM + debt check on stack-local clones across ALL scopes; on ANY 429 denial,
+///    **ZERO** bucket state, policy, pin, or key-table state is mutated, and `retry_after_ms`
+///    matches the stored authoritative policy's exact admission time.
+/// 3. Key-table capacity planning with strictly debt- and pin-preserving eviction; fails closed
+///    with HTTP 429 (ZERO mutation!) if not enough settled unpinned entries can be reclaimed.
+/// 4. Atomic commit: evict only proven-settled unpinned keys, install all staged buckets with
+///    `inflight_receipts += 1`, and register a single-use `receipt_id`.
+priv fn rate_limiter_state_check_and_reserve(
+    mut state: RateLimiterState,
+    hierarchy: ResolvedHierarchy,
+    prompt_tokens: u64,
+    now_ns: u64,
+) -> (u64, Vec<str>) fails { gw.core.GatewayError } {
+    let scopes = hierarchy.scopes()
+
+    // Phase 1a-0: A hierarchy wider than `max_keys` can never fit — reject permanently with HTTP 400.
+    if scopes.len() > state.max_keys {
+        fail gw.core.GatewayError.InvalidRequest {
+            message: "limit hierarchy scope count (${scopes.len()}) exceeds rate limiter max_keys (${state.max_keys})",
+            param: .Some("hierarchy"),
+        }
+    }
+
+    // Collect canonical keys, count untracked scopes, and enforce permanent HTTP 400 check
+    // against each scope's authoritative effective policy (stored policy if tracked, else incoming).
+    let scope_keys: Vec<str> = Vec.with_capacity(scopes.len())
+    let missing_count: u64 = 0u64
+    for i in 0u64..scopes.len() {
+        let sc = scopes[i]
+        let key = sc.scope.canonical_key()
+        let (eff_tpm, eff_tpm_burst) = match state.entries.index_of_opt(key) {
+            .Some(idx) => {
+                let existing = state.entries.values_view()[idx]
+                (existing.tpm, existing.tpm_burst)
+            }
+            .None => {
+                missing_count += 1u64
+                (sc.policy.tpm, sc.policy.tpm_burst)
+            }
+        }
+        if eff_tpm > 0u64 && prompt_tokens > eff_tpm_burst {
+            state.total_rejected_exceeds_burst += 1u64
+            fail gw.core.GatewayError.InvalidRequest {
+                message: "prompt_tokens ($prompt_tokens) exceeds configured tpm_burst ($eff_tpm_burst) for scope '$key'",
+                param: .Some("prompt_tokens"),
+            }
+        }
+        scope_keys.push(key)
+    }
+
+    // Phase 1b: Dry-run RPM/TPM/debt checks strictly on stack-local clones (ZERO state mutation!).
+    // Tracked scopes strictly enforce their stored authoritative policy (never overwritten here).
+    let next_touch = std.u64.saturating_add(state.touch_seq, 1u64)
+    let staged: Vec<ScopeEntry> = Vec.with_capacity(scopes.len())
+    let max_deny_ns: u64 = 0u64
+    let blocking_scope: str = ""
+    for i in 0u64..scopes.len() {
+        let sc = scopes[i]
+        let key = scope_keys[i]
+        let candidate = match state.entries.index_of_opt(key) {
+            .Some(idx) => state.entries.values_view()[idx].clone()
+            .None => scope_entry_new(sc.policy, now_ns, next_touch)
+        }
+        match scope_entry_try_admit(mut candidate, prompt_tokens, now_ns, next_touch) {
+            .None => staged.push(candidate)
+            .Some(wait_ns) => {
+                if wait_ns > max_deny_ns {
+                    max_deny_ns = wait_ns
+                    blocking_scope = key.clone()
+                }
+                staged.push(candidate)
+            }
+        }
+    }
+
+    if max_deny_ns > 0u64 {
+        state.total_denied_rate_limit += 1u64
+        fail gw.core.GatewayError.RateLimited {
+            message: "rate limit exceeded for scope '$blocking_scope'",
+            retry_after_ms: .Some(ns_to_ms_ceil(max_deny_ns)),
+        }
+    }
+
+    // Phase 1c: Verify bounded key-table capacity with strictly debt- and pin-preserving eviction.
+    let free_slots = std.u64.saturating_sub(state.max_keys, state.entries.len())
+    let needed_evictions = std.u64.saturating_sub(missing_count, free_slots)
+    let evict_keys: Vec<str> = if needed_evictions > 0u64 {
+        match rate_limiter_state_select_evictions(
+            state,
+            needed_evictions,
+            scope_keys.view_of(),
+            now_ns,
+        ) {
+            .Some(ks) => ks
+            .None => {
+                state.total_denied_table_full += 1u64
+                let retry_ns = rate_limiter_state_earliest_settle_ns(state, now_ns)
+                fail gw.core.GatewayError.RateLimited {
+                    message: "rate limiter key table saturated with active, pinned, or indebted scopes",
+                    retry_after_ms: .Some(ns_to_ms_ceil(retry_ns)),
+                }
+            }
+        }
+    } else {
+        []
+    }
+
+    // Phase 2: Atomic commit (evict only proven-settled unpinned keys, install staged buckets,
+    // pin each admitted scope with `inflight_receipts += 1`, and register `receipt_id`).
+    for i in 0u64..evict_keys.len() {
+        if state.entries.remove(evict_keys[i]).is_some() {
+            state.total_evicted_idle += 1u64
+        }
+    }
+    state.touch_seq = next_touch
+    let pins: Vec<ReceiptScopePin> = Vec.with_capacity(scopes.len())
+    for i in 0u64..scopes.len() {
+        let committed = staged[i].clone()
+        let tpm_active = committed.tpm > 0u64
+        committed.inflight_receipts = std.u64.saturating_add(committed.inflight_receipts, 1u64)
+        let _ = state.entries.put(scope_keys[i].clone(), committed)
+        pins.push(ReceiptScopePin {
+            key: scope_keys[i].clone(),
+            tpm_active_at_admission: tpm_active,
+        })
+    }
+
+    let receipt_id = state.next_receipt_id
+    state.next_receipt_id = std.u64.saturating_add(state.next_receipt_id, 1u64)
+    let _ = state.live_receipts.put(receipt_id, pins)
+    state.total_admitted += 1u64
+    (receipt_id, scope_keys)
+}
+
+/// Atomically settles and unpins `receipt_id` exactly once, debiting `delta_tokens` against EVERY
+/// still-tracked scope's **current** active policy (never overwriting/rolling back policy from the
+/// receipt and never aborting the hierarchy if any scope were absent).
+///
+/// If a scope currently has `tpm == 0`:
+/// - Freezes positive `delta_tokens` into `debt_tokens` ONLY when `tpm_active_at_admission == true`
+///   (TPM was disabled mid-request after this receipt was admitted).
+/// - Records `0` debt on RPM-only scopes (`tpm_active_at_admission == false`), keeping them 100%
+///   evictable with zero ghost debt.
+priv fn rate_limiter_state_settle_receipt(
+    mut state: RateLimiterState,
+    receipt_id: u64,
+    delta_tokens: u64,
+    now_ns: u64,
+) -> PostDebitReport {
+    let .Some(pins) = state.live_receipts.remove(receipt_id) else {
+        return PostDebitReport {
+            debited_tokens: 0u64,
+            max_debt_tokens: 0u64,
+            max_retry_after_ms: 0u64,
+            chunks_applied: 0u64,
+        }
+    }
+
+    let next_touch = std.u64.saturating_add(state.touch_seq, 1u64)
+    state.touch_seq = next_touch
+    let max_debt: u64 = 0u64
+    let max_retry_ns: u64 = 0u64
+    let total_chunks: u64 = 0u64
+    let any_recorded: bool = false
+
+    for i in 0u64..pins.len() {
+        let pin = pins[i]
+        if state.entries.index_of_opt(pin.key) is .Some(idx) {
+            let vals: [ScopeEntry] = state.entries.values_view_mut()
+            vals[idx].inflight_receipts = std.u64.saturating_sub(vals[idx].inflight_receipts, 1u64)
+            let (chunks, debt, retry_ns, recorded) = scope_entry_debit_current_policy_tpm(
+                mut vals[idx],
+                delta_tokens,
+                now_ns,
+                next_touch,
+                pin.tpm_active_at_admission,
+            )
+            if recorded {
+                any_recorded = true
+            }
+            total_chunks = std.u64.saturating_add(total_chunks, chunks)
+            if debt > max_debt {
+                max_debt = debt
+            }
+            if retry_ns > max_retry_ns {
+                max_retry_ns = retry_ns
+            }
+        }
+    }
+
+    if any_recorded {
+        state.total_post_debits += 1u64
+    }
+    PostDebitReport {
+        debited_tokens: if any_recorded { delta_tokens } else { 0u64 },
+        max_debt_tokens: max_debt,
+        max_retry_after_ms: ns_to_ms_ceil(max_retry_ns),
+        chunks_applied: total_chunks,
+    }
+}
+
+/// Direct non-receipt post-response TPM debit (`delta_tokens`) across every TPM-active scope in
+/// `hierarchy` at `now_ns`.
+///
+/// Defensive guarantees:
+/// - Always charges EVERY already-tracked TPM-active scope first against its **current** active
+///   policy (never overwriting/rolling back a scope's policy and never losing ancestor debt if a
+///   missing scope cannot be inserted).
+/// - Tracked scopes with `entry.tpm == 0` record `0` debt and remain 100% evictable.
+/// - Inserts missing TPM-active scopes only when capacity (or debt/pin-preserving eviction) allows;
+///   fails closed with `GatewayError.RateLimited` if a missing scope could not be inserted.
+priv fn rate_limiter_state_debit_post_response(
+    mut state: RateLimiterState,
+    hierarchy: ResolvedHierarchy,
+    delta_tokens: u64,
+    now_ns: u64,
+) -> PostDebitReport fails { gw.core.GatewayError } {
+    let scopes = hierarchy.scopes()
+    if delta_tokens == 0u64 {
+        return PostDebitReport {
+            debited_tokens: 0u64,
+            max_debt_tokens: 0u64,
+            max_retry_after_ms: 0u64,
+            chunks_applied: 0u64,
+        }
+    }
+
+    let next_touch = std.u64.saturating_add(state.touch_seq, 1u64)
+    state.touch_seq = next_touch
+    let max_debt: u64 = 0u64
+    let max_retry_ns: u64 = 0u64
+    let total_chunks: u64 = 0u64
+    let any_recorded: bool = false
+
+    let scope_keys: Vec<str> = Vec.with_capacity(scopes.len())
+    let missing_indices: Vec<u64> = []
+    for i in 0u64..scopes.len() {
+        let sc = scopes[i]
+        let key = sc.scope.canonical_key()
+        if state.entries.index_of_opt(key) is .Some(idx) {
+            let vals: [ScopeEntry] = state.entries.values_view_mut()
+            let (chunks, debt, retry_ns, recorded) = scope_entry_debit_current_policy_tpm(
+                mut vals[idx],
+                delta_tokens,
+                now_ns,
+                next_touch,
+                false,
+            )
+            if recorded {
+                any_recorded = true
+            }
+            total_chunks = std.u64.saturating_add(total_chunks, chunks)
+            if debt > max_debt {
+                max_debt = debt
+            }
+            if retry_ns > max_retry_ns {
+                max_retry_ns = retry_ns
+            }
+        } else if sc.policy.tpm > 0u64 {
+            missing_indices.push(i)
+        }
+        scope_keys.push(key)
+    }
+
+    // Attempt to insert any missing TPM-active scopes using strictly debt- and pin-preserving eviction.
+    if !missing_indices.is_empty() {
+        if missing_indices.len() > state.max_keys {
+            fail gw.core.GatewayError.InvalidRequest {
+                message: "post-debit missing scope count (${missing_indices.len()}) exceeds rate limiter max_keys (${state.max_keys})",
+                param: .Some("hierarchy"),
+            }
+        }
+        let free_slots = std.u64.saturating_sub(state.max_keys, state.entries.len())
+        let needed_evictions = std.u64.saturating_sub(missing_indices.len(), free_slots)
+        let evict_keys: Vec<str> = if needed_evictions > 0u64 {
+            match rate_limiter_state_select_evictions(
+                state,
+                needed_evictions,
+                scope_keys.view_of(),
+                now_ns,
+            ) {
+                .Some(ks) => ks
+                .None => {
+                    state.total_denied_table_full += 1u64
+                    let retry_ns = rate_limiter_state_earliest_settle_ns(state, now_ns)
+                    fail gw.core.GatewayError.RateLimited {
+                        message: "rate limiter key table saturated with active, pinned, or indebted scopes during post-debit",
+                        retry_after_ms: .Some(ns_to_ms_ceil(retry_ns)),
+                    }
+                }
+            }
+        } else {
+            []
+        }
+
+        for i in 0u64..evict_keys.len() {
+            if state.entries.remove(evict_keys[i]).is_some() {
+                state.total_evicted_idle += 1u64
+            }
+        }
+
+        for m in 0u64..missing_indices.len() {
+            let si = missing_indices[m]
+            let sc = scopes[si]
+            let key = scope_keys[si]
+            let entry = scope_entry_new(sc.policy, now_ns, next_touch)
+            let (chunks, debt, retry_ns, recorded) = scope_entry_debit_current_policy_tpm(
+                mut entry,
+                delta_tokens,
+                now_ns,
+                next_touch,
+                false,
+            )
+            if recorded {
+                any_recorded = true
+            }
+            total_chunks = std.u64.saturating_add(total_chunks, chunks)
+            if debt > max_debt {
+                max_debt = debt
+            }
+            if retry_ns > max_retry_ns {
+                max_retry_ns = retry_ns
+            }
+            let _ = state.entries.put(key.clone(), entry)
+        }
+    }
+
+    if any_recorded {
+        state.total_post_debits += 1u64
+    }
+    PostDebitReport {
+        debited_tokens: if any_recorded { delta_tokens } else { 0u64 },
+        max_debt_tokens: max_debt,
+        max_retry_after_ms: ns_to_ms_ceil(max_retry_ns),
+        chunks_applied: total_chunks,
+    }
+}
+
+/// Evicts all settled, unpinned, idle entries at `now_ns` while strictly preserving every entry
+/// with in-flight receipts, active/frozen debt, or non-full buckets. Returns the count evicted.
+priv fn rate_limiter_state_prune_idle(mut state: RateLimiterState, now_ns: u64) -> u64 {
+    let to_remove: Vec<str> = []
+    for k in state.entries.keys_view() {
+        if state.entries.index_of_opt(k) is .Some(idx) {
+            let entry = state.entries.values_view()[idx]
+            if scope_entry_is_idle_and_settled(entry, now_ns) {
+                to_remove.push(k.clone())
+            }
+        }
+    }
+    let removed: u64 = 0u64
+    for i in 0u64..to_remove.len() {
+        if state.entries.remove(to_remove[i]).is_some() {
+            removed += 1u64
+            state.total_evicted_idle += 1u64
+        }
+    }
+    removed
+}
+
+/// Sealed single-use `linear` receipt returned by `RateLimiter.check_and_reserve_rate` /
+/// `RateLimiter.admit_request`, pinning every admitted scope against eviction until settled.
+///
+/// Because `RateAdmissionReceipt` is a `pub linear struct` with all `priv` fields:
+/// - External packages cannot construct, copy, `.clone()`, forge, double-settle, or silently drop
+///   a receipt without releasing its in-flight scope pins.
+/// - Every receipt MUST be consumed exactly once via `RateLimiter.record_completion_tokens`,
+///   `RateLimiter.debit_post_response_receipt`, `RateLimiter.settle_no_extra_tokens`, or
+///   `receipt.settle_no_extra_tokens(now_ns)`.
+pub linear struct RateAdmissionReceipt {
+    priv receipt_id: u64
+    priv scope_keys: Vec<str>
+    priv precharged_prompt_tokens: u64
+    priv admitted_at_ns: u64
+    priv limiter: std.sync.Shared<std.sync.Mutex<RateLimiterState>>
+}
+
+/// Returns the monotonic identifier assigned to `receipt` at admission.
+pub fn RateAdmissionReceipt.receipt_id(receipt: RateAdmissionReceipt) -> u64 {
+    receipt.receipt_id
+}
+
+/// Returns the prompt token count pre-charged when `receipt` was admitted.
+pub fn RateAdmissionReceipt.precharged_prompt_tokens(receipt: RateAdmissionReceipt) -> u64 {
+    receipt.precharged_prompt_tokens
+}
+
+/// Returns the monotonic nanosecond timestamp at which `receipt` was admitted.
+pub fn RateAdmissionReceipt.admitted_at_ns(receipt: RateAdmissionReceipt) -> u64 {
+    receipt.admitted_at_ns
+}
+
+/// Returns the number of admitted scopes pinned by `receipt`.
+pub fn RateAdmissionReceipt.scope_count(receipt: RateAdmissionReceipt) -> u64 {
+    receipt.scope_keys.len()
+}
+
+/// Borrows the canonical scope keys pinned by `receipt`.
+pub fn RateAdmissionReceipt.scope_keys(receipt: RateAdmissionReceipt) -> view Vec<str> {
+    receipt.scope_keys
+}
+
+/// Consumes `receipt`, debiting explicit `delta_tokens` against every pinned scope's current
+/// active policy and releasing all in-flight pins on the owning `RateLimiter`.
+pub fn RateAdmissionReceipt.debit_delta(
+    move receipt: RateAdmissionReceipt,
+    delta_tokens: u64,
+    now_ns: u64,
+) -> PostDebitReport {
+    let RateAdmissionReceipt {
+        receipt_id,
+        scope_keys: _,
+        precharged_prompt_tokens: _,
+        admitted_at_ns: _,
+        limiter,
+    } = move receipt
+    let rep = std.sync.Shared.with<std.sync.Mutex<RateLimiterState>, PostDebitReport>(limiter) { m =>
+        std.sync.Mutex.with<RateLimiterState, PostDebitReport>(m) { mut st =>
+            rate_limiter_state_settle_receipt(mut st, receipt_id, delta_tokens, now_ns)
+        }
+    }
+    std.sync.Shared.release_mutex<RateLimiterState>(move limiter)
+    rep
+}
+
+/// Consumes `receipt` with zero extra completion tokens, releasing every in-flight pin cleanly.
+pub fn RateAdmissionReceipt.settle_no_extra_tokens(
+    move receipt: RateAdmissionReceipt,
+    now_ns: u64,
+) {
+    let _ = receipt.debit_delta(0u64, now_ns)
+}
+
+/// Thread-safe, per-process hierarchical RPM/TPM rate limiter shared across all reactor shards.
+/// Clone handles across shards with `RateLimiter.share` and release every handle with
+/// `RateLimiter.release`.
+pub struct RateLimiter {
+    priv inner: std.sync.Shared<std.sync.Mutex<RateLimiterState>>
+}
+
+/// Constructs a new `RateLimiter` after validating `config`.
+pub fn RateLimiter.new(
+    config: RateLimiterConfig = RateLimiterConfig {},
+) -> RateLimiter fails { LimitPolicyError } {
+    config.validate()?
+    let state = rate_limiter_state_new(config.max_keys)
+    RateLimiter {
+        inner: std.sync.Shared.new_mutex<RateLimiterState>(move state),
+    }
+}
+
+/// Clones a shared handle to the same per-process `RateLimiter` state for another reactor shard.
+/// Every cloned handle must be released with `RateLimiter.release`.
+pub fn RateLimiter.share(lim: RateLimiter) -> RateLimiter {
+    RateLimiter {
+        inner: std.sync.Shared.share<std.sync.Mutex<RateLimiterState>>(lim.inner),
+    }
+}
+
+/// Releases this handle to the `RateLimiter`, freeing state when the last handle and every
+/// outstanding `RateAdmissionReceipt` have been released.
+pub fn RateLimiter.release(move lim: RateLimiter) {
+    let RateLimiter { inner } = move lim
+    std.sync.Shared.release_mutex<RateLimiterState>(move inner)
+}
+
+/// Single authoritative writer for live policy changes on an already-tracked `scope` at `now_ns`.
+/// Preserves exact token balance and debt across rate increases, rate decreases, and `tpm = 0`
+/// disables/re-enables, and increments `policy_version` when the policy changes.
+///
+/// Admission (`check_and_reserve_rate` / `admit_request`) never overwrites a tracked scope's
+/// policy; live configuration reloads MUST be applied via `update_scope_policy` or
+/// `update_hierarchy_policies`. Returns `true` when `scope` was currently tracked.
+pub fn RateLimiter.update_scope_policy(
+    lim: RateLimiter,
+    scope: LimitScope,
+    policy: ScopePolicy,
+    now_ns: u64,
+) -> bool fails { LimitPolicyError } {
+    let key = scope.canonical_key()
+    policy.validate(key)?
+    std.sync.Shared.with<std.sync.Mutex<RateLimiterState>, bool>(lim.inner) { m =>
+        std.sync.Mutex.with<RateLimiterState, bool>(m) { mut st =>
+            rate_limiter_state_update_scope_policy(mut st, key, policy, now_ns)
+        }
+    }
+}
+
+/// Authoritatively applies live policy updates for every already-tracked scope in `hierarchy` at
+/// `now_ns`, preserving exact token balance and debt. Returns the count of tracked scopes updated.
+pub fn RateLimiter.update_hierarchy_policies(
+    lim: RateLimiter,
+    hierarchy: ResolvedHierarchy,
+    now_ns: u64,
+) -> u64 {
+    let scopes = hierarchy.scopes()
+    std.sync.Shared.with<std.sync.Mutex<RateLimiterState>, u64>(lim.inner) { m =>
+        std.sync.Mutex.with<RateLimiterState, u64>(m) { mut st =>
+            let updated: u64 = 0u64
+            for i in 0u64..scopes.len() {
+                let sc = scopes[i]
+                let key = sc.scope.canonical_key()
+                if rate_limiter_state_update_scope_policy(mut st, key, sc.policy, now_ns) {
+                    updated += 1u64
+                }
+            }
+            updated
+        }
+    }
+}
+
+/// Atomically checks and charges RPM (cost 1) and pre-request TPM (`prompt_tokens`) across all
+/// scopes in `hierarchy` at monotonic timestamp `now_ns`, returning a single-use linear
+/// `RateAdmissionReceipt` pinning every admitted scope until settled.
+///
+/// Single-policy-authority contract:
+/// - For every scope ALREADY tracked in the limiter, admission strictly enforces that scope's
+///   stored authoritative policy (live policy updates MUST go through `update_scope_policy` or
+///   `update_hierarchy_policies`). Incoming policies from `hierarchy` are used ONLY when
+///   inserting a brand-new untracked scope on admission.
+/// - Returns permanent HTTP 400 (`GatewayError.InvalidRequest`) whenever `hierarchy.len() > max_keys`
+///   or `prompt_tokens > effective tpm_burst` on ANY scope, with ZERO token consumption, ZERO
+///   policy overwrite, and ZERO table mutation.
+/// - All-or-nothing across the entire hierarchy: if any scope denies (RPM, TPM, active post-debit
+///   debt, or debt/pin-saturated key table), ZERO scopes are mutated and HTTP 429
+///   (`GatewayError.RateLimited`) includes the exact `retry_after_ms` matching when the stored
+///   authoritative policy will actually admit.
+pub fn RateLimiter.check_and_reserve_rate(
+    lim: RateLimiter,
+    hierarchy: ResolvedHierarchy,
+    prompt_tokens: u64,
+    now_ns: u64,
+) -> RateAdmissionReceipt fails { gw.core.GatewayError } {
+    let res: Result<(u64, Vec<str>), gw.core.GatewayError> =
+        std.sync.Shared.with<std.sync.Mutex<RateLimiterState>, Result<(u64, Vec<str>), gw.core.GatewayError>>(lim.inner) { m =>
+            std.sync.Mutex.with<RateLimiterState, Result<(u64, Vec<str>), gw.core.GatewayError>>(m) { mut st =>
+                try rate_limiter_state_check_and_reserve(mut st, hierarchy, prompt_tokens, now_ns)
+            }
+        }
+    match res {
+        .Ok((receipt_id, scope_keys)) => RateAdmissionReceipt {
+            receipt_id,
+            scope_keys,
+            precharged_prompt_tokens: prompt_tokens,
+            admitted_at_ns: now_ns,
+            limiter: std.sync.Shared.share<std.sync.Mutex<RateLimiterState>>(lim.inner),
+        }
+        .Err(err) => fail err
+    }
+}
+
+/// Alias for `RateLimiter.check_and_reserve_rate` using explicit monotonic nanoseconds.
+pub fn RateLimiter.admit_request(
+    lim: RateLimiter,
+    hierarchy: ResolvedHierarchy,
+    prompt_tokens: u64,
+    now_ns: u64,
+) -> RateAdmissionReceipt fails { gw.core.GatewayError } {
+    lim.check_and_reserve_rate(hierarchy, prompt_tokens, now_ns)?
+}
+
+/// Convenience wrapper accepting an injected millisecond timestamp `now_ms: i64`.
+/// Fails closed with `LimitPolicyError` if `now_ms` is negative or overflows nanoseconds.
+pub fn RateLimiter.check_and_reserve_rate_ms(
+    lim: RateLimiter,
+    hierarchy: ResolvedHierarchy,
+    prompt_tokens: u64,
+    now_ms: i64,
+) -> RateAdmissionReceipt fails { LimitPolicyError, gw.core.GatewayError } {
+    let now_ns = ms_to_ns(now_ms)?
+    lim.check_and_reserve_rate(hierarchy, prompt_tokens, now_ns)?
+}
+
+/// Consumes linear `receipt`, unpins every admitted scope, and debits
+/// `delta = saturating_sub(actual_total_tokens, receipt.precharged_prompt_tokens)` against every
+/// scope's **current** active policy (never rolling back reloaded policies and never losing debt).
+pub fn RateLimiter.record_completion_tokens(
+    _lim: RateLimiter,
+    move receipt: RateAdmissionReceipt,
+    actual_total_tokens: u64,
+    now_ns: u64,
+) -> PostDebitReport {
+    let delta = std.u64.saturating_sub(actual_total_tokens, receipt.precharged_prompt_tokens)
+    receipt.debit_delta(delta, now_ns)
+}
+
+/// Consumes linear `receipt`, unpins every admitted scope, and debits explicit `delta_tokens`
+/// against every scope's **current** active policy.
+pub fn RateLimiter.debit_post_response_receipt(
+    _lim: RateLimiter,
+    move receipt: RateAdmissionReceipt,
+    delta_tokens: u64,
+    now_ns: u64,
+) -> PostDebitReport {
+    receipt.debit_delta(delta_tokens, now_ns)
+}
+
+/// Consumes linear `receipt` with zero extra tokens, unpinning every admitted scope.
+pub fn RateLimiter.settle_no_extra_tokens(
+    _lim: RateLimiter,
+    move receipt: RateAdmissionReceipt,
+    now_ns: u64,
+) {
+    receipt.settle_no_extra_tokens(now_ns)
+}
+
+/// Direct non-receipt post-response debit of `delta_tokens` across every TPM-active scope in
+/// `hierarchy` at `now_ns`.
+///
+/// **Non-retryable on error:** Already-tracked scopes are ALWAYS debited first against their
+/// current active policy before attempting to insert any untracked scopes (so ancestor debt is
+/// never lost). Therefore, if this call returns `GatewayError.RateLimited` (or `InvalidRequest`
+/// when missing scopes exceed `max_keys`), callers MUST NOT retry this call blindly or already-
+/// tracked scopes would be double-debited. Prefer linear `RateAdmissionReceipt` settlement via
+/// `record_completion_tokens` / `debit_post_response_receipt`, which pins every admitted scope
+/// until settled and cannot fail on table saturation.
+pub fn RateLimiter.debit_post_response(
+    lim: RateLimiter,
+    hierarchy: ResolvedHierarchy,
+    delta_tokens: u64,
+    now_ns: u64,
+) -> PostDebitReport fails { gw.core.GatewayError } {
+    let res: Result<PostDebitReport, gw.core.GatewayError> =
+        std.sync.Shared.with<std.sync.Mutex<RateLimiterState>, Result<PostDebitReport, gw.core.GatewayError>>(lim.inner) { m =>
+            std.sync.Mutex.with<RateLimiterState, Result<PostDebitReport, gw.core.GatewayError>>(m) { mut st =>
+                try rate_limiter_state_debit_post_response(mut st, hierarchy, delta_tokens, now_ns)
+            }
+        }
+    match res {
+        .Ok(rep) => rep
+        .Err(err) => fail err
+    }
+}
+
+/// Evicts all completely settled, unpinned, idle scope entries at `now_ns`, preserving every entry
+/// with in-flight receipts, active/frozen debt, or non-full buckets.
+pub fn RateLimiter.prune_idle(lim: RateLimiter, now_ns: u64) -> u64 {
+    std.sync.Shared.with<std.sync.Mutex<RateLimiterState>, u64>(lim.inner) { m =>
+        std.sync.Mutex.with<RateLimiterState, u64>(m) { mut st =>
+            rate_limiter_state_prune_idle(mut st, now_ns)
+        }
+    }
+}
+
+/// Returns the number of currently tracked scopes in `lim`.
+pub fn RateLimiter.tracked_key_count(lim: RateLimiter) -> u64 {
+    std.sync.Shared.with<std.sync.Mutex<RateLimiterState>, u64>(lim.inner) { m =>
+        std.sync.Mutex.with<RateLimiterState, u64>(m) { st => st.entries.len() }
+    }
+}
+
+/// Returns the number of currently live unsettled `RateAdmissionReceipt` handles.
+pub fn RateLimiter.live_receipt_count(lim: RateLimiter) -> u64 {
+    std.sync.Shared.with<std.sync.Mutex<RateLimiterState>, u64>(lim.inner) { m =>
+        std.sync.Mutex.with<RateLimiterState, u64>(m) { st => st.live_receipts.len() }
+    }
+}
+
+/// Returns the number of active in-flight receipt pins held on `scope`.
+pub fn RateLimiter.inflight_receipts(lim: RateLimiter, scope: LimitScope) -> u64 {
+    let key = scope.canonical_key()
+    std.sync.Shared.with<std.sync.Mutex<RateLimiterState>, u64>(lim.inner) { m =>
+        std.sync.Mutex.with<RateLimiterState, u64>(m) { st =>
+            match st.entries.index_of_opt(key) {
+                .Some(idx) => st.entries.values_view()[idx].inflight_receipts
+                .None => 0u64
+            }
+        }
+    }
+}
+
+/// Returns true when `scope` currently has a tracked entry in `lim`.
+pub fn RateLimiter.contains_scope(lim: RateLimiter, scope: LimitScope) -> bool {
+    let key = scope.canonical_key()
+    std.sync.Shared.with<std.sync.Mutex<RateLimiterState>, bool>(lim.inner) { m =>
+        std.sync.Mutex.with<RateLimiterState, bool>(m) { st =>
+            st.entries.index_of_opt(key).is_some()
+        }
+    }
+}
+
+/// Returns remaining unpaid post-debit TPM debt tokens for `scope` at `now_ns` (`0` if absent or
+/// clear; preserves frozen debt when `tpm == 0`).
+pub fn RateLimiter.debt_tokens(lim: RateLimiter, scope: LimitScope, now_ns: u64) -> u64 {
+    let key = scope.canonical_key()
+    std.sync.Shared.with<std.sync.Mutex<RateLimiterState>, u64>(lim.inner) { m =>
+        std.sync.Mutex.with<RateLimiterState, u64>(m) { st =>
+            match st.entries.index_of_opt(key) {
+                .Some(idx) => scope_entry_debt_tokens_at(st.entries.values_view()[idx], now_ns)
+                .None => 0u64
+            }
+        }
+    }
+}
+
+/// Returns the whole RPM tokens currently available for `scope` at `now_ns` (or `Option.None` if
+/// the scope is not tracked or has RPM disabled).
+pub fn RateLimiter.available_rpm_tokens(lim: RateLimiter, scope: LimitScope, now_ns: u64) -> Option<u64> {
+    let key = scope.canonical_key()
+    std.sync.Shared.with<std.sync.Mutex<RateLimiterState>, Option<u64>>(lim.inner) { m =>
+        std.sync.Mutex.with<RateLimiterState, Option<u64>>(m) { st =>
+            match st.entries.index_of_opt(key) {
+                .Some(idx) => {
+                    let entry = st.entries.values_view()[idx]
+                    match entry.rpm_limiter {
+                        .Some(rl) => .Some(rl.available_tokens(now_ns))
+                        .None => .None
+                    }
+                }
+                .None => .None
+            }
+        }
+    }
+}
+
+/// Returns the whole TPM tokens currently available for `scope` at `now_ns` (`0` while any
+/// post-debit debt remains; `Option.None` if the scope is not tracked or has TPM disabled).
+pub fn RateLimiter.available_tpm_tokens(lim: RateLimiter, scope: LimitScope, now_ns: u64) -> Option<u64> {
+    let key = scope.canonical_key()
+    std.sync.Shared.with<std.sync.Mutex<RateLimiterState>, Option<u64>>(lim.inner) { m =>
+        std.sync.Mutex.with<RateLimiterState, Option<u64>>(m) { st =>
+            match st.entries.index_of_opt(key) {
+                .Some(idx) => {
+                    let entry = st.entries.values_view()[idx]
+                    if entry.tpm == 0u64 {
+                        .None
+                    } else {
+                        let sim = entry.clone()
+                        scope_entry_settle_debt(mut sim, now_ns)
+                        if sim.debt_tokens > 0u64 {
+                            .Some(0u64)
+                        } else {
+                            match sim.tpm_limiter {
+                                .Some(tl) => .Some(tl.available_tokens(now_ns))
+                                .None => .None
+                            }
+                        }
+                    }
+                }
+                .None => .None
+            }
+        }
+    }
+}
+
+/// Returns the monotonic policy revision counter for `scope` (incremented only by
+/// `update_scope_policy` / `update_hierarchy_policies`, never by admission), or `Option.None`
+/// when `scope` is not currently tracked.
+pub fn RateLimiter.policy_version(lim: RateLimiter, scope: LimitScope) -> Option<u64> {
+    let key = scope.canonical_key()
+    std.sync.Shared.with<std.sync.Mutex<RateLimiterState>, Option<u64>>(lim.inner) { m =>
+        std.sync.Mutex.with<RateLimiterState, Option<u64>>(m) { st =>
+            match st.entries.index_of_opt(key) {
+                .Some(idx) => .Some(st.entries.values_view()[idx].policy_version)
+                .None => .None
+            }
+        }
+    }
+}
+
+/// Returns a point-in-time snapshot of operational counters for `lim`.
+pub fn RateLimiter.stats(lim: RateLimiter) -> RateLimiterStats {
+    std.sync.Shared.with<std.sync.Mutex<RateLimiterState>, RateLimiterStats>(lim.inner) { m =>
+        std.sync.Mutex.with<RateLimiterState, RateLimiterStats>(m) { st =>
+            RateLimiterStats {
+                tracked_keys: st.entries.len(),
+                max_keys: st.max_keys,
+                live_receipts: st.live_receipts.len(),
+                total_admitted: st.total_admitted,
+                total_denied_rate_limit: st.total_denied_rate_limit,
+                total_rejected_exceeds_burst: st.total_rejected_exceeds_burst,
+                total_denied_table_full: st.total_denied_table_full,
+                total_evicted_idle: st.total_evicted_idle,
+                total_post_debits: st.total_post_debits,
+            }
+        }
+    }
+}
