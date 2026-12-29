@@ -1,0 +1,169 @@
+namespace gw.config
+
+/// Returns the minimum required process open-file-descriptor soft limit (`2 * max_connections`)
+/// so every accepted inbound connection has headroom for a paired upstream socket.
+pub fn required_fd_limit(max_connections: u32) -> u64 {
+    max_connections.to_u64() * 2u64
+}
+
+/// Process open-file-descriptor soft and hard limits (`RLIMIT_NOFILE`).
+@derive(Copy, Eq, Show)
+pub struct ProcessFdLimits {
+    pub soft_limit: u64
+    pub hard_limit: u64
+}
+
+/// Startup file-descriptor limit validation or probe error.
+@derive(Eq, Show)
+pub enum FdLimitError {
+    InsufficientHeadroom {
+        required_fds: u64
+        soft_limit: u64
+        hard_limit: u64
+        max_connections: u32
+    }
+    ProbeFailed {
+        message: str
+    }
+}
+
+/// Validates that `limits.soft_limit` satisfies `>= 2 * max_connections` headroom (and `max_connections > 0`).
+pub fn validate_fd_limit(max_connections: u32, limits: ProcessFdLimits) fails { FdLimitError } {
+    let required_fds = required_fd_limit(max_connections)
+    if max_connections == 0u32 || limits.soft_limit < required_fds {
+        fail FdLimitError.InsufficientHeadroom {
+            required_fds,
+            soft_limit: limits.soft_limit,
+            hard_limit: limits.hard_limit,
+            max_connections,
+        }
+    }
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r'
+}
+
+priv fn parse_rlimit_token(token: str) -> u64 fails { FdLimitError } {
+    if token.is_empty() {
+        fail FdLimitError.ProbeFailed {
+            message: "empty limit value in /proc/self/limits",
+        }
+    }
+    if std.text.eq_ignore_ascii_case(token, "unlimited") {
+        return std.u64.MAX
+    }
+    for i in 0..token.len() {
+        if !std.text.is_ascii_digit(token.byte(i)) {
+            fail FdLimitError.ProbeFailed {
+                message: "invalid non-numeric RLIMIT_NOFILE value in /proc/self/limits",
+            }
+        }
+    }
+    let parsed: Option<u64> = try std.num.parse_u64(token)
+    let .Some(value) = parsed else {
+        fail FdLimitError.ProbeFailed {
+            message: "RLIMIT_NOFILE value overflowed u64 in /proc/self/limits",
+        }
+    }
+    value
+}
+
+priv fn split_ascii_ws_tokens(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && is_ascii_ws(s.byte(i)) {
+            i += 1
+        }
+        let start = i
+        while i < n && !is_ascii_ws(s.byte(i)) {
+            i += 1
+        }
+        if i > start {
+            out.push(s[start..i].clone())
+        }
+    }
+    out
+}
+
+/// Parses the Linux `/proc/self/limits` `"Max open files"` entry into `ProcessFdLimits`,
+/// mapping `"unlimited"` to `std.u64.MAX`.
+pub fn parse_proc_limits_nofile(content: str) -> ProcessFdLimits fails { FdLimitError } {
+    let prefix = "Max open files"
+    let plen = prefix.len()
+    for raw_line in content.split("\n") {
+        let line = if raw_line.ends_with("\r") {
+            raw_line[0..raw_line.len() - 1]
+        } else {
+            raw_line[0..raw_line.len()]
+        }
+        if line.len() < plen || !line.starts_with(prefix) {
+            continue
+        }
+        if line.len() == plen || !is_ascii_ws(line.byte(plen)) {
+            continue
+        }
+        let rest: view str = line[plen..line.len()]
+        let tokens = split_ascii_ws_tokens(rest)
+        // Skip distinct limit names that share the "Max open files " prefix (single space + name word).
+        if tokens.len() >= 4
+            && line.byte(plen) == ' '
+            && (plen + 1 < line.len() && !is_ascii_ws(line.byte(plen + 1)))
+            && std.text.is_ascii_alpha(tokens[0].byte(0))
+            && !std.text.eq_ignore_ascii_case(tokens[0], "unlimited")
+        {
+            continue
+        }
+        if tokens.len() < 2 || tokens.len() > 3 {
+            fail FdLimitError.ProbeFailed {
+                message: "malformed 'Max open files' line in /proc/self/limits",
+            }
+        }
+        if tokens.len() == 3 && !std.text.eq_ignore_ascii_case(tokens[2], "files") {
+            fail FdLimitError.ProbeFailed {
+                message: "unexpected units on 'Max open files' line in /proc/self/limits",
+            }
+        }
+        let soft_limit = parse_rlimit_token(tokens[0])?
+        let hard_limit = parse_rlimit_token(tokens[1])?
+        if soft_limit > hard_limit {
+            fail FdLimitError.ProbeFailed {
+                message: "soft RLIMIT_NOFILE exceeds hard limit in /proc/self/limits",
+            }
+        }
+        return ProcessFdLimits { soft_limit, hard_limit }
+    }
+    fail FdLimitError.ProbeFailed {
+        message: "missing 'Max open files' entry in /proc/self/limits",
+    }
+}
+
+/// Probes the current process open-file-descriptor limits by reading `/proc/self/limits`
+/// through `std.sys.Fs` and parsing the `"Max open files"` line.
+pub fn probe_process_fd_limits() -> ProcessFdLimits needs { std.sys.Fs } fails { FdLimitError } {
+    let content = std.sys.Fs.read_text("/proc/self/limits") catch {
+        std.sys.IoError { .. } => {
+            fail FdLimitError.ProbeFailed {
+                message: "failed to read /proc/self/limits",
+            }
+        }
+        std.Malformed { .. } => {
+            fail FdLimitError.ProbeFailed {
+                message: "/proc/self/limits is not valid UTF-8",
+            }
+        }
+    }
+    parse_proc_limits_nofile(content)?
+}
+
+/// Probes the process `RLIMIT_NOFILE` limits at startup and verifies that the soft limit
+/// provides at least `2 * server.max_connections` headroom.
+pub fn check_startup_fd_limit(
+    server: ServerConfig,
+) -> ProcessFdLimits needs { std.sys.Fs } fails { FdLimitError } {
+    let limits = probe_process_fd_limits()?
+    validate_fd_limit(server.max_connections, limits)?
+    limits
+}

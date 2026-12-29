@@ -54,7 +54,7 @@ pub struct ServerConfig {
     pub host: str = "127.0.0.1"
     pub port: u16 = 8080u16
     pub shard_count: u32 = 4u32
-    pub max_connections: u32 = 4_096u32
+    pub max_connections: u32 = 8_192u32
     pub max_stream_queue_bytes: u64 = DEFAULT_MAX_STREAM_QUEUE_BYTES
     pub idle_timeout_ms: u64 = 60_000
     pub read_timeout_ms: u64 = 30_000
@@ -88,6 +88,7 @@ pub enum StorageBackend {
     }
     Postgres {
         url_env: str = "BLOOD_GATEWAY_PG_URL"
+        telemetry_url_env: Option<str> = .None
         max_pool_size: u32 = 32u32
         min_idle: u32 = 4u32
         acquire_timeout_ms: u64 = 5_000
@@ -104,8 +105,10 @@ impl Show for StorageBackend {
                 s.push(std.text.fmt_quoted(telemetry_path))
                 s.push(", readers: $readers, busy_ms: $busy_ms }")
             }
-            .Postgres { max_pool_size, min_idle, acquire_timeout_ms, .. } => {
-                s.push("StorageBackend.Postgres { url_env: [REDACTED], max_pool_size: $max_pool_size, min_idle: $min_idle, acquire_timeout_ms: $acquire_timeout_ms }")
+            .Postgres { telemetry_url_env, max_pool_size, min_idle, acquire_timeout_ms, .. } => {
+                s.push("StorageBackend.Postgres { url_env: [REDACTED], telemetry_url_env: ")
+                show_redacted_opt_str(telemetry_url_env, mut s)
+                s.push(", max_pool_size: $max_pool_size, min_idle: $min_idle, acquire_timeout_ms: $acquire_timeout_ms }")
             }
         }
     }
@@ -177,6 +180,7 @@ pub enum RoutingStrategy {
     RoundRobin
     LeastLatencyEwma
     LeastInflight
+    LowestCost
 }
 
 /// Per-target circuit breaker thresholds and probe settings.
@@ -261,10 +265,39 @@ pub struct BudgetDefaults {
     pub mode: gw.core.BudgetMode = .StrictTx
     pub soft_warning_ratio: f64 = 0.8
     pub crash_recovery: CrashRecoveryPolicy = .ConservativeCharge
-    pub reservation_ttl_ms: u64 = 60_000
+    pub reservation_ttl_ms: u64 = 330_000
+    pub reservation_grace_ms: u64 = 30_000
     pub org_default: Option<BudgetTierDefault> = .None
     pub project_default: Option<BudgetTierDefault> = .None
     pub user_default: Option<BudgetTierDefault> = .None
+}
+
+/// Computes the per-request budget hold TTL (`effective_attempt_deadline_ms + budgets.reservation_grace_ms`).
+/// Fails closed if either value is zero or if `u64` addition overflows.
+pub fn compute_budget_hold_ttl_ms(
+    effective_attempt_deadline_ms: u64,
+    budgets: BudgetDefaults,
+) -> u64 fails { gw.core.InvalidPolicyError } {
+    if effective_attempt_deadline_ms == 0 {
+        fail gw.core.InvalidPolicyError {
+            field: "effective_attempt_deadline_ms",
+            message: "effective_attempt_deadline_ms must be positive",
+        }
+    }
+    if budgets.reservation_grace_ms == 0 {
+        fail gw.core.InvalidPolicyError {
+            field: "reservation_grace_ms",
+            message: "reservation_grace_ms must be positive",
+        }
+    }
+    std.u64.checked_add(effective_attempt_deadline_ms, budgets.reservation_grace_ms) catch {
+        std.Overflow => {
+            fail gw.core.InvalidPolicyError {
+                field: "reservation_ttl_ms",
+                message: "budget hold TTL overflowed u64",
+            }
+        }
+    }
 }
 
 /// Exact and semantic response cache configuration.
@@ -943,7 +976,7 @@ priv fn validate_storage(
                 push_err(mut errs, .InvalidTimeout, "storage.backend.busy_ms", "busy_ms must be positive")
             }
         }
-        .Postgres { url_env, max_pool_size, min_idle, acquire_timeout_ms } => {
+        .Postgres { url_env, telemetry_url_env, max_pool_size, min_idle, acquire_timeout_ms } => {
             if !is_valid_env_var_name(url_env) {
                 push_err(
                     mut errs,
@@ -951,6 +984,16 @@ priv fn validate_storage(
                     "storage.backend.url_env",
                     "url_env must be a valid environment variable name",
                 )
+            }
+            if telemetry_url_env is .Some(t_env) {
+                if !is_valid_env_var_name(t_env) {
+                    push_err(
+                        mut errs,
+                        .InvalidEnvRef,
+                        "storage.backend.telemetry_url_env",
+                        "telemetry_url_env must be a valid environment variable name",
+                    )
+                }
             }
             if max_pool_size == 0u32 {
                 push_err(mut errs, .InvalidValue, "storage.backend.max_pool_size", "max_pool_size must be positive")
@@ -1117,8 +1160,8 @@ priv fn validate_routes(
                 push_err(mut errs, .InvalidTimeout, "$tbase.retry.max_backoff_ms", "max_backoff_ms must be >= initial_backoff_ms")
             }
             for status in retry.retry_on_status {
-                if status < 100u16 || status > 599u16 {
-                    push_err(mut errs, .InvalidValue, "$tbase.retry.retry_on_status", "HTTP status codes must be in 100..=599")
+                if status < 400u16 || status > 599u16 {
+                    push_err(mut errs, .InvalidValue, "$tbase.retry.retry_on_status", "HTTP status codes must be in 400..=599")
                 }
             }
         }
@@ -1169,6 +1212,7 @@ pub fn validate_crash_recovery_for_hard_cap(
 
 priv fn validate_policy(
     policy: PolicyConfig,
+    providers: [ProviderConfig],
     route_ids: Set<gw.core.RouteId>,
     mut errs: Vec<ConfigValidationError>,
 ) {
@@ -1197,6 +1241,25 @@ priv fn validate_policy(
     }
     if b.reservation_ttl_ms == 0 {
         push_err(mut errs, .InvalidTimeout, "policy.budgets.reservation_ttl_ms", "reservation_ttl_ms must be positive")
+    }
+    if b.reservation_grace_ms == 0 {
+        push_err(mut errs, .InvalidTimeout, "policy.budgets.reservation_grace_ms", "reservation_grace_ms must be positive")
+    }
+    if b.reservation_ttl_ms > 0 {
+        let max_provider_total_ms: u64 = 0
+        for p in providers {
+            if p.timeout.total_ms > max_provider_total_ms {
+                max_provider_total_ms = p.timeout.total_ms
+            }
+        }
+        if max_provider_total_ms > 0 && b.reservation_ttl_ms < max_provider_total_ms {
+            push_err(
+                mut errs,
+                .InvalidTimeout,
+                "policy.budgets.reservation_ttl_ms",
+                "static reservation_ttl_ms must be greater than or equal to every provider timeout.total_ms",
+            )
+        }
     }
     let has_default_hard_cap = b.org_default.is_some()
         || b.project_default.is_some()
@@ -1544,7 +1607,7 @@ pub fn validate_config(config: GatewayConfig) -> Vec<ConfigValidationError> {
     validate_storage(config.storage, mut errs)
     let provider_ids = validate_providers(config.providers.view_of(), mut errs)
     let route_ids = validate_routes(config.routes.view_of(), provider_ids, mut errs)
-    validate_policy(config.policy, route_ids, mut errs)
+    validate_policy(config.policy, config.providers.view_of(), route_ids, mut errs)
     validate_telemetry_eval_pricing(config, route_ids, mut errs)
     errs
 }

@@ -754,30 +754,197 @@ pub fn Metrics.snapshot(metrics: Metrics) -> MetricsSnapshot {
 // Pre-commit failover policy & AttemptGuard wired to gw.core.CommitState
 // ---------------------------------------------------------------------------
 
+/// Minimum HTTP status code supported in `RetryStatusMask` (`400 Bad Request`).
+pub const RETRY_STATUS_MIN: u16 = 400u16
+
+/// Maximum HTTP status code supported in `RetryStatusMask` (`599`).
+pub const RETRY_STATUS_MAX: u16 = 599u16
+
+priv const DEFAULT_RETRY_MASK_W0: u64 = 1u64 << 29u64 // HTTP 429 (offset 29)
+priv const DEFAULT_RETRY_MASK_W1: u64 = 1u64 << 39u64 // HTTP 503 (offset 103 = 64 + 39)
+
+/// Compact 200-bit `Copy` bitset covering HTTP error status codes `400..=599` in O(1) with zero allocation.
+@derive(Copy, Eq, Show)
+pub struct RetryStatusMask {
+    priv w0: u64 = 0u64
+    priv w1: u64 = 0u64
+    priv w2: u64 = 0u64
+    priv w3: u64 = 0u64
+}
+
+/// Returns an empty `RetryStatusMask` matching no HTTP status codes.
+pub fn RetryStatusMask.empty() -> RetryStatusMask {
+    RetryStatusMask {}
+}
+
+/// Returns the default pre-commit retryable status mask (`[429, 503]`).
+pub fn RetryStatusMask.default_precommit() -> RetryStatusMask {
+    RetryStatusMask {
+        w0: DEFAULT_RETRY_MASK_W0,
+        w1: DEFAULT_RETRY_MASK_W1,
+        w2: 0u64,
+        w3: 0u64,
+    }
+}
+
+/// Inserts HTTP status code `status` (`400..=599`) into `mask`. Returns `false` if out of range.
+pub fn RetryStatusMask.insert(mut mask: RetryStatusMask, status: u16) -> bool {
+    if status < RETRY_STATUS_MIN || status > RETRY_STATUS_MAX {
+        return false
+    }
+    let idx = (status - RETRY_STATUS_MIN).to_u64()
+    let bit = 1u64 << (idx % 64u64)
+    let word = idx / 64u64
+    if word == 0u64 {
+        mask.w0 = mask.w0 | bit
+    } else if word == 1u64 {
+        mask.w1 = mask.w1 | bit
+    } else if word == 2u64 {
+        mask.w2 = mask.w2 | bit
+    } else {
+        mask.w3 = mask.w3 | bit
+    }
+    true
+}
+
+/// Removes HTTP status code `status` (`400..=599`) from `mask`. Returns `false` if out of range.
+pub fn RetryStatusMask.remove(mut mask: RetryStatusMask, status: u16) -> bool {
+    if status < RETRY_STATUS_MIN || status > RETRY_STATUS_MAX {
+        return false
+    }
+    let idx = (status - RETRY_STATUS_MIN).to_u64()
+    let clear = (1u64 << (idx % 64u64)) ^ std.u64.MAX
+    let word = idx / 64u64
+    if word == 0u64 {
+        mask.w0 = mask.w0 & clear
+    } else if word == 1u64 {
+        mask.w1 = mask.w1 & clear
+    } else if word == 2u64 {
+        mask.w2 = mask.w2 & clear
+    } else {
+        mask.w3 = mask.w3 & clear
+    }
+    true
+}
+
+/// Returns `true` when `status` is in `400..=599` and enabled in `mask`.
+pub fn RetryStatusMask.contains(mask: RetryStatusMask, status: u16) -> bool {
+    if status < RETRY_STATUS_MIN || status > RETRY_STATUS_MAX {
+        return false
+    }
+    let idx = (status - RETRY_STATUS_MIN).to_u64()
+    let bit = 1u64 << (idx % 64u64)
+    let word = idx / 64u64
+    if word == 0u64 {
+        (mask.w0 & bit) != 0u64
+    } else if word == 1u64 {
+        (mask.w1 & bit) != 0u64
+    } else if word == 2u64 {
+        (mask.w2 & bit) != 0u64
+    } else {
+        (mask.w3 & bit) != 0u64
+    }
+}
+
+/// Builds a `RetryStatusMask` from `statuses`, ignoring any codes outside `400..=599`.
+pub fn RetryStatusMask.from_statuses(statuses: [u16]) -> RetryStatusMask {
+    let mask = RetryStatusMask.empty()
+    for status in statuses {
+        let _ = mask.insert(status)
+    }
+    mask
+}
+
+/// Returns `true` when no HTTP status codes are enabled in `mask`.
+pub fn RetryStatusMask.is_empty(mask: RetryStatusMask) -> bool {
+    mask.w0 == 0u64 && mask.w1 == 0u64 && mask.w2 == 0u64 && mask.w3 == 0u64
+}
+
 /// Policy governing pre-commit upstream failover and ambiguous-billing safety.
 @derive(Copy, Eq, Show)
 pub struct FailoverPolicy {
     /// Maximum total upstream attempts per inbound request (including attempt 1).
     pub max_attempts: u32 = 2u32
-    /// Fail over pre-commit when upstream responds `429 Too Many Requests`.
-    pub retry_on_429: bool = true
-    /// Fail over pre-commit when upstream responds `503 Service Unavailable`.
-    pub retry_on_503: bool = true
-    /// Fail over pre-commit on safe pre-write connect/DNS/TLS/connect-timeout failures.
+    /// Configured HTTP error status codes (`400..=599`) eligible for pre-commit failover.
+    pub retry_on_status: RetryStatusMask = RetryStatusMask.default_precommit()
+    /// Fail over pre-commit on safe pre-write connect/DNS failures (and idempotent post-write resets).
     pub retry_on_connect_error: bool = true
-    /// Whether to retry a non-idempotent POST/PATCH when the connection failed after transmitting
-    /// the request body and before receiving headers (defaults to `false` to prevent double-billing).
+    /// Fail over pre-commit on upstream timeouts (`ConnectTimeout`, and `HeaderTimeout` when
+    /// method-safe or opted in via `retry_ambiguous_post`).
+    pub retry_on_timeout: bool = true
+    /// Whether to retry a non-idempotent POST/PATCH when the request may already have executed
+    /// upstream (ambiguous transport reset, TLS close, header timeout, or non-429/503 retryable
+    /// HTTP status). Defaults to `false` to prevent double-billing.
     pub retry_ambiguous_post: bool = false
 }
 
-/// Returns the default streaming-safe failover policy (`retry_ambiguous_post = false`).
+/// Transport-level failover options paired with status-code matching in `FailoverPolicy`.
+@derive(Copy, Eq, Show)
+pub struct FailoverOptions {
+    /// Fail over pre-commit on safe pre-write connect/DNS failures (and idempotent post-write resets).
+    pub retry_on_connect_error: bool = true
+    /// Fail over pre-commit on upstream timeouts (`ConnectTimeout`, and `HeaderTimeout` when
+    /// method-safe or opted in via `retry_ambiguous_post`).
+    pub retry_on_timeout: bool = true
+    /// Whether to retry a non-idempotent POST/PATCH when the request may already have executed
+    /// upstream. Defaults to `false` to prevent double-billing.
+    pub retry_ambiguous_post: bool = false
+}
+
+/// Returns the default streaming-safe failover policy (`[429, 503]`, `retry_on_timeout = true`,
+/// `retry_ambiguous_post = false`).
 pub fn FailoverPolicy.default() -> FailoverPolicy {
     FailoverPolicy {}
 }
 
+/// Builds a `FailoverPolicy` from explicit retry attempt budget, HTTP error status codes (`400..=599`),
+/// and structured `FailoverOptions`.
+pub fn FailoverPolicy.from_statuses(
+    max_attempts: u32,
+    statuses: [u16],
+    options: FailoverOptions = FailoverOptions {},
+) -> FailoverPolicy {
+    FailoverPolicy {
+        max_attempts,
+        retry_on_status: RetryStatusMask.from_statuses(statuses),
+        retry_on_connect_error: options.retry_on_connect_error,
+        retry_on_timeout: options.retry_on_timeout,
+        retry_ambiguous_post: options.retry_ambiguous_post,
+    }
+}
+
+/// Translates a `gw.config.RetryConfig` into a `FailoverPolicy` with safe defaults
+/// (`retry_on_connect_error = true`, `retry_ambiguous_post = false`).
+pub fn FailoverPolicy.from_retry_config(retry: gw.config.RetryConfig) -> FailoverPolicy {
+    FailoverPolicy.from_statuses(
+        retry.max_attempts,
+        retry.retry_on_status.view_of(),
+        FailoverOptions {
+            retry_on_connect_error: true,
+            retry_on_timeout: retry.retry_on_timeout,
+            retry_ambiguous_post: false,
+        },
+    )
+}
+
+/// Returns a copy of `policy` with `retry_on_connect_error` set to `enabled`.
+pub fn FailoverPolicy.with_retry_on_connect_error(policy: FailoverPolicy, enabled: bool) -> FailoverPolicy {
+    FailoverPolicy { retry_on_connect_error: enabled, ..policy }
+}
+
+/// Returns a copy of `policy` with `retry_on_timeout` set to `enabled`.
+pub fn FailoverPolicy.with_retry_on_timeout(policy: FailoverPolicy, enabled: bool) -> FailoverPolicy {
+    FailoverPolicy { retry_on_timeout: enabled, ..policy }
+}
+
+/// Returns a copy of `policy` with `retry_ambiguous_post` set to `enabled`.
+pub fn FailoverPolicy.with_retry_ambiguous_post(policy: FailoverPolicy, enabled: bool) -> FailoverPolicy {
+    FailoverPolicy { retry_ambiguous_post: enabled, ..policy }
+}
+
 /// Returns true when `status` is eligible for pre-commit failover under `policy`.
 pub fn FailoverPolicy.is_retryable_status(policy: FailoverPolicy, status: u16) -> bool {
-    (status == 429u16 && policy.retry_on_429) || (status == 503u16 && policy.retry_on_503)
+    policy.retry_on_status.contains(status)
 }
 
 /// Categorized upstream transport/protocol failure fed into `AttemptGuard`.
@@ -810,6 +977,7 @@ pub enum AttemptFailureKind {
 pub enum FailoverReason {
     Status429
     Status503
+    RetryableStatus { status: u16 }
     ConnectError
     AmbiguousPostOverride
 }
@@ -986,11 +1154,31 @@ pub fn AttemptGuard.on_upstream_status(mut guard: AttemptGuard, status: u16) -> 
     }
     guard.bytes_may_have_been_sent = true
     guard.record.http_status = .Some(status)
-    if guard.record.can_retry() && guard.policy.is_retryable_status(status) && guard.has_remaining_fallback() {
-        guard.retry_pending = true
-        guard.pending_retry_outcome = .Some(gw.core.TerminalOutcome.ProviderError)
-        let reason = if status == 429u16 { FailoverReason.Status429 } else { FailoverReason.Status503 }
-        return .RetryFallback { reason }
+    if guard.record.can_retry() && guard.policy.is_retryable_status(status) {
+        let pre_execution_overload = status == 429u16 || status == 503u16
+        if pre_execution_overload || is_method_idempotent(guard.method) {
+            if guard.has_remaining_fallback() {
+                guard.retry_pending = true
+                guard.pending_retry_outcome = .Some(gw.core.TerminalOutcome.ProviderError)
+                let reason = if status == 429u16 {
+                    FailoverReason.Status429
+                } else if status == 503u16 {
+                    FailoverReason.Status503
+                } else {
+                    FailoverReason.RetryableStatus { status }
+                }
+                return .RetryFallback { reason }
+            }
+        } else {
+            // Non-idempotent method (POST/PATCH/CONNECT/QUERY) with a non-429/503 retryable status
+            // (such as 500/502/504): upstream may already have executed and billed the request.
+            guard.record.ambiguous_billing = true
+            if guard.policy.retry_ambiguous_post && guard.has_remaining_fallback() {
+                guard.retry_pending = true
+                guard.pending_retry_outcome = .Some(gw.core.TerminalOutcome.ProviderError)
+                return .RetryFallback { reason: .AmbiguousPostOverride }
+            }
+        }
     }
     if (try guard.record.commit_state.advance(gw.core.CommitState.HeadersCommitted)) is .Ok(next) {
         guard.record.commit_state = next
@@ -1071,7 +1259,8 @@ pub fn AttemptGuard.on_upstream_failure(
     }
     if may_have_written && !is_method_idempotent(guard.method) {
         guard.record.ambiguous_billing = true
-        if guard.policy.retry_ambiguous_post && guard.has_remaining_fallback() {
+        let timeout_ok = !timeout || guard.policy.retry_on_timeout
+        if guard.policy.retry_ambiguous_post && timeout_ok && guard.has_remaining_fallback() {
             guard.retry_pending = true
             guard.pending_retry_outcome = .Some(fail_outcome)
             guard.record.finished_ns = .Some(clamp_finish_ns(guard.record, now_ns))
@@ -1080,14 +1269,21 @@ pub fn AttemptGuard.on_upstream_failure(
             }
             return .RetryFallback { reason: .AmbiguousPostOverride }
         }
-    } else if guard.record.can_retry() && guard.policy.retry_on_connect_error && guard.has_remaining_fallback() {
-        guard.retry_pending = true
-        guard.pending_retry_outcome = .Some(fail_outcome)
-        guard.record.finished_ns = .Some(clamp_finish_ns(guard.record, now_ns))
-        if now_wall_ms is .Some(_) {
-            guard.record.finished_wall_ms = now_wall_ms
+    } else {
+        let policy_allows = if timeout {
+            guard.policy.retry_on_timeout
+        } else {
+            guard.policy.retry_on_connect_error
         }
-        return .RetryFallback { reason: .ConnectError }
+        if guard.record.can_retry() && policy_allows && guard.has_remaining_fallback() {
+            guard.retry_pending = true
+            guard.pending_retry_outcome = .Some(fail_outcome)
+            guard.record.finished_ns = .Some(clamp_finish_ns(guard.record, now_ns))
+            if now_wall_ms is .Some(_) {
+                guard.record.finished_wall_ms = now_wall_ms
+            }
+            return .RetryFallback { reason: .ConnectError }
+        }
     }
     guard.record.finished_ns = .Some(clamp_finish_ns(guard.record, now_ns))
     if now_wall_ms is .Some(_) {

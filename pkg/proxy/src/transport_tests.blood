@@ -258,7 +258,11 @@ test "attempt guard preserves the first terminal result across every late callba
 }
 
 test "attempt guard keeps committed and ambiguous failures closed to retry" {
-    let policy = FailoverPolicy { retry_on_503: false, retry_ambiguous_post: true }
+    let policy = FailoverPolicy.from_statuses(
+        2u32,
+        [429u16],
+        FailoverOptions { retry_ambiguous_post: true },
+    )
     let guard = AttemptGuard.new(test_req_id(6u64), http.Method.Post, "p", "d", "m", 1u64, policy, 2u32)
     assert guard.on_upstream_status(503u16) == .Commit
     assert guard.on_upstream_status(200u16) == .Ignored
@@ -284,6 +288,127 @@ test "attempt guard keeps committed and ambiguous failures closed to retry" {
     assert blocked.on_upstream_status(503u16) == .Ignored
     assert !blocked.advance_to_fallback("p2", "d2", "m2", 2u64)
     assert blocked.record.ambiguous_billing
+}
+
+test "retry status mask, RetryConfig bridge, configured 500/502/504 failover, and retry_on_timeout wiring" {
+    // 1. RetryStatusMask boundary coverage across 400..=599
+    let mask = RetryStatusMask.empty()
+    assert mask.is_empty()
+    assert !mask.insert(399u16)
+    assert !mask.insert(600u16)
+    assert mask.is_empty()
+    assert mask.insert(400u16)
+    assert mask.insert(429u16)
+    assert mask.insert(500u16)
+    assert mask.insert(502u16)
+    assert mask.insert(503u16)
+    assert mask.insert(504u16)
+    assert mask.insert(599u16)
+    assert !mask.is_empty()
+    assert !mask.contains(399u16)
+    assert mask.contains(400u16)
+    assert mask.contains(429u16)
+    assert mask.contains(500u16)
+    assert mask.contains(502u16)
+    assert mask.contains(503u16)
+    assert mask.contains(504u16)
+    assert mask.contains(599u16)
+    assert !mask.contains(600u16)
+    assert mask.remove(503u16)
+    assert !mask.contains(503u16)
+    assert mask.contains(502u16) && mask.contains(504u16)
+
+    // 2. FailoverPolicy.from_retry_config connects gw.config.RetryConfig directly
+    let default_retry = gw.config.RetryConfig {}
+    let cfg_policy = FailoverPolicy.from_retry_config(default_retry)
+    assert cfg_policy.max_attempts == 2u32
+    assert cfg_policy.retry_on_timeout
+    assert !cfg_policy.retry_ambiguous_post
+    assert cfg_policy.is_retryable_status(429u16)
+    assert cfg_policy.is_retryable_status(500u16)
+    assert cfg_policy.is_retryable_status(502u16)
+    assert cfg_policy.is_retryable_status(503u16)
+    assert cfg_policy.is_retryable_status(504u16)
+    assert !cfg_policy.is_retryable_status(400u16)
+
+    // 3. Configured 500, 502, 504 on idempotent GET retries pre-commit cleanly with RetryableStatus
+    for st in [500u16, 502u16, 504u16] {
+        let g_get = AttemptGuard.new(test_req_id(700u64 + st.to_u64()), http.Method.Get, "p1", "d1", "m1", 100u64, cfg_policy, 2u32)
+        assert g_get.on_upstream_status(st) == .RetryFallback { reason: .RetryableStatus { status: st } }
+        assert !g_get.record.ambiguous_billing
+        assert g_get.advance_to_fallback("p2", "d2", "m2", 200u64)
+        assert g_get.on_upstream_status(200u16) == .Commit
+    }
+
+    // 4. Configured 500, 502, 504 on non-idempotent POST:
+    //    - Blocked (ambiguous_billing = true, Commit) when retry_ambiguous_post == false
+    //    - Retried with AmbiguousPostOverride when retry_ambiguous_post == true
+    let opt_in_cfg = FailoverPolicy.from_retry_config(default_retry).with_retry_ambiguous_post(true)
+    for st in [500u16, 502u16, 504u16] {
+        let g_post_block = AttemptGuard.new(test_req_id(800u64 + st.to_u64()), http.Method.Post, "p1", "d1", "m1", 100u64, cfg_policy, 2u32)
+        assert g_post_block.on_upstream_status(st) == .Commit
+        assert g_post_block.record.ambiguous_billing
+        assert !g_post_block.record.can_retry()
+        assert !g_post_block.advance_to_fallback("p2", "d2", "m2", 200u64)
+
+        let g_post_retry = AttemptGuard.new(test_req_id(900u64 + st.to_u64()), http.Method.Post, "p1", "d1", "m1", 100u64, opt_in_cfg, 2u32)
+        assert g_post_retry.on_upstream_status(st) == .RetryFallback { reason: .AmbiguousPostOverride }
+        assert g_post_retry.record.ambiguous_billing
+        assert g_post_retry.advance_to_fallback("p2", "d2", "m2", 200u64)
+        assert !g_post_retry.record.ambiguous_billing
+    }
+
+    // 5. Omitting 503 from retry_on_status prevents 503 retries on BOTH GET and POST
+    let no_503 = FailoverPolicy.from_retry_config(gw.config.RetryConfig {
+        max_attempts: 3u32,
+        retry_on_status: [429u16, 502u16],
+        retry_on_timeout: true,
+    })
+    let g_get_503 = AttemptGuard.new(test_req_id(950u64), http.Method.Get, "p1", "d1", "m1", 100u64, no_503, 2u32)
+    assert g_get_503.on_upstream_status(503u16) == .Commit
+    assert !g_get_503.record.ambiguous_billing
+    let g_post_503 = AttemptGuard.new(test_req_id(951u64), http.Method.Post, "p1", "d1", "m1", 100u64, no_503, 2u32)
+    assert g_post_503.on_upstream_status(503u16) == .Commit
+    assert !g_post_503.record.ambiguous_billing
+
+    // 6. retry_on_timeout == false disables ConnectTimeout and HeaderTimeout retries (even with retry_ambiguous_post)
+    let no_timeout_retry = FailoverPolicy.from_retry_config(
+        gw.config.RetryConfig {
+            max_attempts: 3u32,
+            retry_on_status: [429u16, 503u16],
+            retry_on_timeout: false,
+        },
+    ).with_retry_ambiguous_post(true)
+    let g_ct_post = AttemptGuard.new(test_req_id(960u64), http.Method.Post, "p1", "d1", "m1", 100u64, no_timeout_retry, 2u32)
+    assert g_ct_post.on_upstream_failure(.ConnectTimeout, 200u64) == .TerminalError { status: 504u16, ambiguous_billing: false }
+    assert !g_ct_post.advance_to_fallback("p2", "d2", "m2", 300u64)
+
+    let g_ct_get = AttemptGuard.new(test_req_id(961u64), http.Method.Get, "p1", "d1", "m1", 100u64, no_timeout_retry, 2u32)
+    assert g_ct_get.on_upstream_failure(.ConnectTimeout, 200u64) == .TerminalError { status: 504u16, ambiguous_billing: false }
+
+    let g_ht_get = AttemptGuard.new(test_req_id(962u64), http.Method.Get, "p1", "d1", "m1", 100u64, no_timeout_retry, 2u32)
+    assert g_ht_get.on_upstream_failure(.HeaderTimeout, 200u64) == .TerminalError { status: 504u16, ambiguous_billing: false }
+
+    let g_ht_post = AttemptGuard.new(test_req_id(963u64), http.Method.Post, "p1", "d1", "m1", 100u64, no_timeout_retry, 2u32)
+    assert g_ht_post.on_upstream_failure(.HeaderTimeout, 200u64) == .TerminalError { status: 504u16, ambiguous_billing: true }
+
+    // Non-timeout ConnectError still retries when retry_on_connect_error == true and retry_on_timeout == false
+    let g_ce_post = AttemptGuard.new(test_req_id(964u64), http.Method.Post, "p1", "d1", "m1", 100u64, no_timeout_retry, 2u32)
+    assert g_ce_post.on_upstream_failure(.ConnectError, 200u64) == .RetryFallback { reason: .ConnectError }
+
+    // Conversely, retry_on_timeout == true and retry_on_connect_error == false retries timeouts on GET/ConnectTimeout
+    // while blocking non-timeout ConnectError
+    let timeout_only = FailoverPolicy.from_statuses(
+        2u32,
+        [429u16, 503u16],
+        FailoverOptions { retry_on_connect_error: false, retry_on_timeout: true, retry_ambiguous_post: false },
+    )
+    let g_to_ct = AttemptGuard.new(test_req_id(965u64), http.Method.Post, "p1", "d1", "m1", 100u64, timeout_only, 2u32)
+    assert g_to_ct.on_upstream_failure(.ConnectTimeout, 200u64) == .RetryFallback { reason: .ConnectError }
+    let g_to_ht_get = AttemptGuard.new(test_req_id(966u64), http.Method.Get, "p1", "d1", "m1", 100u64, timeout_only, 2u32)
+    assert g_to_ht_get.on_upstream_failure(.HeaderTimeout, 200u64) == .RetryFallback { reason: .ConnectError }
+    let g_to_ce = AttemptGuard.new(test_req_id(967u64), http.Method.Get, "p1", "d1", "m1", 100u64, timeout_only, 2u32)
+    assert g_to_ce.on_upstream_failure(.ConnectError, 200u64) == .TerminalError { status: 502u16, ambiguous_billing: false }
 }
 
 test "attempt guard A->B->C fallback chain retains all 3 distinct AttemptRecords with actual models and outcomes" {
