@@ -172,6 +172,7 @@ priv struct CompiledCustomRule {
     pub has_word_boundary: bool
     pub has_start_anchor: bool
     pub has_end_anchor: bool
+    pub is_multiline: bool
     pub replacement: str
     pub mode: gw.config.RedactionMode
 }
@@ -384,7 +385,7 @@ priv fn compile_policy_internal(
         }
 
         let (start_ascii_lo, start_ascii_hi, can_start_wide) = compute_pattern_start_bytes(rule.pattern)
-        let (has_word_boundary, has_start_anchor, has_end_anchor) = analyze_pattern_anchors(rule.pattern)
+        let (has_word_boundary, has_start_anchor, has_end_anchor, is_multiline) = analyze_pattern_anchors(rule.pattern)
 
         let mode = rule.mode ?? config.mode
         let replacement = match rule.replacement {
@@ -403,6 +404,7 @@ priv fn compile_policy_internal(
             has_word_boundary,
             has_start_anchor,
             has_end_anchor,
+            is_multiline,
             replacement,
             mode,
         })
@@ -702,19 +704,24 @@ priv fn collect_all_hits(
     prev_byte: Option<u8>,
     prev2_byte: Option<u8>,
     next_byte: Option<u8> = .None,
+    enforce_block: bool = true,
+    at_start: bool = true,
+    at_end: bool = true,
 ) -> Vec<SpanHit> fails { RedactionError } {
     let hits: Vec<SpanHit> = []
 
     // 1. Collect built-in detector hits.
-    collect_builtin_hits(policy.builtins, text, prev_byte, prev2_byte, mut hits)
+    collect_builtin_hits(policy.builtins, text, prev_byte, prev2_byte, next_byte, mut hits)
     let builtin_hit_count = hits.len()
 
     // 2. Collect custom regex rule hits (custom `.Block` immediately wins over `.Mask`/`.Hash`).
     let custom_count = policy.custom_rules.len()
     for rule_idx in 0..custom_count {
         let rule = policy.custom_rules[rule_idx]
-        let pad_left = rule.has_word_boundary && !rule.has_start_anchor && (prev_byte is .Some(_))
-        let pad_right = rule.has_word_boundary && !rule.has_end_anchor && (next_byte is .Some(_))
+        let pad_left = (rule.has_start_anchor && !at_start)
+            || (rule.has_word_boundary && (prev_byte is .Some(_)) && (!rule.has_start_anchor || !at_start))
+        let pad_right = (rule.has_end_anchor && !at_end)
+            || (rule.has_word_boundary && (next_byte is .Some(_)) && (!rule.has_end_anchor || !at_end))
         let non_empty_count: u64 = 0u64
 
         if !pad_left && !pad_right {
@@ -731,15 +738,38 @@ priv fn collect_all_hits(
                 }
             }
         } else {
-            let probe = std.bytes.Bytes.with_capacity(text.len() + 2u64)
+            let probe = std.bytes.Bytes.with_capacity(text.len() + 3u64)
             let left_shift: u64 = 0u64
-            if pad_left && prev_byte is .Some(pb) {
-                probe.push_byte(if is_word_byte(pb) { 'a' } else { ' ' })
+            if pad_left {
+                let lb: u8 = match prev_byte {
+                    .Some(pb) => {
+                        if pb == '\n' {
+                            '\n'
+                        } else if is_word_byte(pb) {
+                            'a'
+                        } else {
+                            ' '
+                        }
+                    }
+                    .None => ' '
+                }
+                probe.push_byte(lb)
                 left_shift = 1u64
             }
             probe.push_str(text)
-            if pad_right && next_byte is .Some(nb) {
-                probe.push_byte(if is_word_byte(nb) { 'a' } else { ' ' })
+            if pad_right {
+                match next_byte {
+                    .Some(nb) => {
+                        if nb == '\n' {
+                            // Append `\n ` so `(?m)$` still sees line end while `$` and `\Z` see non-EOF.
+                            probe.push_byte('\n')
+                            probe.push_byte(' ')
+                        } else {
+                            probe.push_byte(if is_word_byte(nb) { 'a' } else { ' ' })
+                        }
+                    }
+                    .None => probe.push_byte(' ')
+                }
             }
             let probe_str = probe.to_str() ?? ""
             let spans = regex.find_all(rule.matcher, probe_str)
@@ -756,7 +786,7 @@ priv fn collect_all_hits(
                 }
             }
         }
-        if non_empty_count > 0u64 && (rule.mode is .Block) {
+        if enforce_block && non_empty_count > 0u64 && (rule.mode is .Block) {
             fail RedactionError.Blocked {
                 stage,
                 rule: rule.name.clone(),
@@ -766,7 +796,7 @@ priv fn collect_all_hits(
     }
 
     // 3. Enforce `.Block` when default mode is `.Block` and any built-in detector matched.
-    if builtin_hit_count > 0u64 && (policy.config.mode is .Block) {
+    if enforce_block && builtin_hit_count > 0u64 && (policy.config.mode is .Block) {
         let first_slot = hits[0u64].rule_slot
         let slot_count: u64 = 0u64
         for i in 0..builtin_hit_count {
@@ -782,6 +812,10 @@ priv fn collect_all_hits(
     }
 
     hits
+}
+
+priv fn is_json_number_byte(b: u8) -> bool {
+    is_ascii_digit(b) || b == '-' || b == '+' || b == '.' || b == 'e' || b == 'E'
 }
 
 /// Advances a minimal RFC 8259 JSON string lexer `(in_str, escaped)` across `text[from..to]`.
@@ -872,6 +906,50 @@ priv fn rewrite_text_with_hits_json(
                 idx += 1u64
             } else {
                 break
+            }
+        }
+
+        // When redacting an unquoted JSON number value (e.g. `{"seed": -123456789}` or partial
+        // custom match on `{"id": 1234567}`), expand the span to cover the entire bare JSON number
+        // token (`-?[0-9]+(\.[0-9]+)?([eE][+-]?[0-9]+)?`) so the replacement stays valid JSON.
+        if quote_unquoted_json {
+            let probe_in_str = in_str
+            let probe_esc = esc
+            if span_lo > cursor {
+                advance_json_string_state(text, cursor, span_lo, mut probe_in_str, mut probe_esc)
+            }
+            if !probe_in_str && span_lo < span_hi && is_json_number_byte(text.byte(span_lo)) {
+                let exp_lo = span_lo
+                while exp_lo > cursor && is_json_number_byte(text.byte(exp_lo - 1u64)) {
+                    exp_lo -= 1u64
+                }
+                let first_num = text.byte(exp_lo)
+                if is_ascii_digit(first_num) || first_num == '-' {
+                    span_lo = exp_lo
+                    while span_hi < text.len() && is_json_number_byte(text.byte(span_hi)) {
+                        span_hi += 1u64
+                    }
+                    while idx < total_hits {
+                        let next = sorted[idx]
+                        if next.lo < span_hi {
+                            let next_name = rule_slot_name(policy, next.rule_slot)
+                            push_unique_rule(mut matched_rules, mut seen_rules, next_name)
+                            if rule_slot_mode(policy, next.rule_slot) is .Block {
+                                primary_slot = next.rule_slot
+                                primary_name = next_name
+                            }
+                            if next.hi > span_hi {
+                                span_hi = next.hi
+                                while span_hi < text.len() && is_json_number_byte(text.byte(span_hi)) {
+                                    span_hi += 1u64
+                                }
+                            }
+                            idx += 1u64
+                        } else {
+                            break
+                        }
+                    }
+                }
             }
         }
 

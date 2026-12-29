@@ -748,7 +748,13 @@ test "B1: Secrets after JSON escapes (\\n, \\t, \\u003e, \\u201c, \\\\n) redact 
             let pfx = "{\"v\":\"hdr${esc}"
             let sfx = " end\"}"
             let full = "${pfx}${secret}${sfx}"
-            let expected = "${pfx}${marker}${sfx}"
+            // `\\n` immediately before an email local-part (`hdr\\nalice@example.com`) matches
+            // `CORP\\nathan@corp.com`, redacting from `n` so no local-part prefix ever leaks.
+            let expected = if esc == "\\\\n" && rule_name == "email" {
+                "{\"v\":\"hdr\\\\${marker}${sfx}"
+            } else {
+                "${pfx}${marker}${sfx}"
+            }
 
             // 1. Split RIGHT after the escape sequence (exact B1 trigger!)
             let ch_split = ChannelStreamRedactor.new(StreamChannelKey.new(0u32, 0u32, .ToolCallArguments))?
@@ -1360,4 +1366,335 @@ test "PR18-P2: Long (>25-byte) 15-digit international phones redact completely a
     assert nout == expected_nested
     let ndoc = std.json.Doc.parse(nout)?
     assert ndoc.root().get("arguments") is .Some(av) && av.as_str() == .Some("{\"k\":\"[REDACTED:api_keys]\",\"ok\":true}")
+}
+
+test "R2-1: Secrets after \\r, \\b, \\t, and \\\\ escapes redact and block cleanly in streaming" {
+    let tok_cfg = gw.config.RedactionConfig {
+        mode: .Mask,
+        custom_regex_rules: [
+            gw.config.CustomRegexRule {
+                name: "tok",
+                pattern: "tok_[A-Za-z0-9]{8}",
+            },
+        ],
+    }
+    let tok_block_cfg = gw.config.RedactionConfig {
+        mode: .Block,
+        custom_regex_rules: [
+            gw.config.CustomRegexRule {
+                name: "tok",
+                pattern: "tok_[A-Za-z0-9]{8}",
+                mode: .Some(.Block),
+            },
+        ],
+    }
+    let mask_r = Redactor.compile(tok_cfg, 67u64)?
+    let block_r = Redactor.compile(tok_block_cfg, 68u64)?
+
+    let rk_tok = synth_stripe_restricted()
+    let bearer_tok = "Ab9Xy2Zq7Mn4Kp8Rs1Tu3Vw5"
+
+    // 1. `path C:\keys\rk_live_<26 chars> end` (.Text)
+    let win_rk = "path C:\\keys\\${rk_tok} end"
+    // 2. `\bearer <token>` (.Text)
+    let bs_bearer = "\\bearer ${bearer_tok} end"
+    // 3. `C:\tok_ABCD1234` (.Text)
+    let bs_tok = "C:\\tok_ABCD1234 end"
+    // 4. `CORP\\nathan@corp.com` (.Text) — zero `n` visible!
+    let corp_text = "CORP\\\\nathan@corp.com end"
+
+    let text_cases: Vec<(str, str, str, str)> = [
+        (win_rk, "path C:\\keys\\[REDACTED:api_keys] end", rk_tok.clone(), "api_keys"),
+        (bs_bearer, "\\[REDACTED:api_keys] end", bearer_tok.clone(), "api_keys"),
+        (bs_tok, "C:\\[REDACTED:tok] end", "tok_ABCD1234", "tok"),
+        (corp_text, "CORP\\\\[REDACTED:email] end", "nathan", "email"),
+    ]
+    for ci in 0..text_cases.len() {
+        let (inp, exp, secret_frag, rule_name) = text_cases[ci]
+        let steps: Vec<u64> = [1u64, 3u64, 7u64, inp.len()]
+        for si in 0..steps.len() {
+            let (out, modified, _) = stream_in_fixed_chunks(mask_r, .Text, inp, steps[si], DEFAULT_MAX_HOLDBACK_BYTES)?
+            assert modified
+            assert !out.contains(secret_frag)
+            assert out == exp
+
+            let blk_err = (try stream_in_fixed_chunks(block_r, .Text, inp, steps[si], DEFAULT_MAX_HOLDBACK_BYTES)).err()
+            assert blk_err == .Some(RedactionError.Blocked {
+                stage: .Streaming,
+                rule: rule_name.clone(),
+                finding_count: 1u64,
+            })
+        }
+    }
+
+    // 5. JSON `.ToolCallArguments` cases: `{"p":"C:\\keys\\rk_live_..."}`, `{"u":"CORP\\nathan@corp.com"}`, and `{"p":"\rk_live_..."}`
+    let json_cases: Vec<(str, str, str, str)> = [
+        ("{\"p\":\"C:\\\\keys\\\\${rk_tok}\"}", "{\"p\":\"C:\\\\keys\\\\[REDACTED:api_keys]\"}", rk_tok.clone(), "api_keys"),
+        ("{\"u\":\"CORP\\\\nathan@corp.com\"}", "{\"u\":\"CORP\\\\[REDACTED:email]\"}", "nathan", "email"),
+        ("{\"p\":\"\\${rk_tok}\"}", "{\"p\":\"[REDACTED:api_keys]\"}", rk_tok.clone(), "api_keys"),
+    ]
+    for ci in 0..json_cases.len() {
+        let (inp, exp, secret_frag, rule_name) = json_cases[ci]
+        let steps: Vec<u64> = [1u64, 3u64, 7u64, inp.len()]
+        for si in 0..steps.len() {
+            let (out, modified, _) = stream_in_fixed_chunks(mask_r, .ToolCallArguments, inp, steps[si], DEFAULT_MAX_HOLDBACK_BYTES)?
+            assert modified
+            assert !out.contains(secret_frag)
+            assert out == exp
+            let _ = std.json.Doc.parse(out)?
+
+            let blk_err = (try stream_in_fixed_chunks(block_r, .ToolCallArguments, inp, steps[si], DEFAULT_MAX_HOLDBACK_BYTES)).err()
+            assert blk_err == .Some(RedactionError.Blocked {
+                stage: .Streaming,
+                rule: rule_name.clone(),
+                finding_count: 1u64,
+            })
+        }
+    }
+}
+
+test "R2-3 streaming: ToolCallArguments signed numbers, floats, 256-float embeddings, and partial custom numbers stay valid JSON" {
+    let mask_r = Redactor.compile(gw.config.RedactionConfig { mode: .Mask }, 69u64)?
+    let drop_r = Redactor.compile(gw.config.RedactionConfig { mode: .Drop }, 70u64)?
+    let num_cust_r = Redactor.compile(gw.config.RedactionConfig {
+        mode: .Mask,
+        detectors: disabled_builtin_detectors(),
+        custom_regex_rules: [gw.config.CustomRegexRule { name: "c", pattern: "[0-9]{6}" }],
+    }, 71u64)?
+
+    // 1. `{"seed": -123456789}` in Mask & Drop across 1-byte, 3-byte, and single-push chunks
+    let neg_json = "{\"seed\": -123456789}"
+    let steps: Vec<u64> = [1u64, 3u64, neg_json.len()]
+    for si in 0..steps.len() {
+        let (om, mm, _) = stream_in_fixed_chunks(mask_r, .ToolCallArguments, neg_json, steps[si], DEFAULT_MAX_HOLDBACK_BYTES)?
+        assert mm
+        assert !om.contains("123456789")
+        let dm = std.json.Doc.parse(om)?
+        assert dm.root().get("seed") is .Some(sv) && sv.as_str() == .Some("[REDACTED:ssn]")
+
+        let (od, md, _) = stream_in_fixed_chunks(drop_r, .ToolCallArguments, neg_json, steps[si], DEFAULT_MAX_HOLDBACK_BYTES)?
+        assert md
+        let dd = std.json.Doc.parse(od)?
+        assert dd.root().get("seed") is .Some(sv2) && sv2.is_null()
+    }
+
+    // 2. `{"p": 0.4111111111111111}` and 256-float embedding array stay unchanged & valid JSON
+    let flt_json = "{\"p\": 0.4111111111111111}"
+    for si in 0..steps.len() {
+        let (of, mf, _) = stream_in_fixed_chunks(mask_r, .ToolCallArguments, flt_json, steps[si], DEFAULT_MAX_HOLDBACK_BYTES)?
+        assert !mf
+        assert of == flt_json
+        let _ = std.json.Doc.parse(of)?
+    }
+
+    let emb_buf = std.bytes.Bytes.with_capacity(6000u64)
+    emb_buf.push_str("{\"embedding\":[0.4111111111111111,-0.378282246310005,0.123456789")
+    let rng: u64 = 0x123456789ABCDEF0u64
+    for _i in 0..253 {
+        rng = rng.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+        let frac = 1000000000000000u64 + (rng % 8999999999999999u64)
+        let sign = if (rng & 1u64) == 0u64 { "" } else { "-" }
+        emb_buf.push_str(",${sign}0.$frac")
+    }
+    emb_buf.push_str("]}")
+    let emb_json = emb_buf.to_str() ?? ""
+    let (oe, me, _) = stream_in_fixed_chunks(mask_r, .ToolCallArguments, emb_json, 19u64, DEFAULT_MAX_HOLDBACK_BYTES)?
+    assert !me
+    assert oe == emb_json
+    let _ = std.json.Doc.parse(oe)?
+
+    // 3. `{"id": 1234567}` with custom `[0-9]{6}` -> `{"id": "[REDACTED:c]"}` (valid JSON) across splits
+    let id_json = "{\"id\": 1234567}"
+    for si in 0..steps.len() {
+        let step = std.num.min<u64>(steps[si], id_json.len())
+        let (oi, mi, _) = stream_in_fixed_chunks(num_cust_r, .ToolCallArguments, id_json, step, DEFAULT_MAX_HOLDBACK_BYTES)?
+        assert mi
+        assert !oi.contains("1234567")
+        let di = std.json.Doc.parse(oi)?
+        assert di.root().get("id") is .Some(iv) && iv.as_str() == .Some("[REDACTED:c]")
+    }
+}
+
+test "R2-4: Straddle probe never triggers false .Block on split non-matches" {
+    // 1. `\b[A-Z]{4}-[0-9]{6}\b` on `ref ABCD-123456` + `Y ok`
+    let wb_block = Redactor.compile(gw.config.RedactionConfig {
+        mode: .Block,
+        detectors: disabled_builtin_detectors(),
+        custom_regex_rules: [gw.config.CustomRegexRule { name: "emp", pattern: "\\b[A-Z]{4}-[0-9]{6}\\b" }],
+    }, 72u64)?
+    let wb_mask = Redactor.compile(gw.config.RedactionConfig {
+        mode: .Mask,
+        detectors: disabled_builtin_detectors(),
+        custom_regex_rules: [gw.config.CustomRegexRule { name: "emp", pattern: "\\b[A-Z]{4}-[0-9]{6}\\b" }],
+    }, 73u64)?
+
+    let ch1 = wb_block.new_channel_stream_redactor(StreamChannelKey.new(0u32, 0u32, .Text))?
+    let e1a = ch1.push_chunk(wb_block, "ref ABCD-123456")?
+    let e1b = ch1.push_chunk(wb_block, "Y ok")?
+    let e1f = ch1.finish(wb_block)?
+    assert !ch1.is_blocked() && !ch1.was_modified()
+    assert "${e1a.emitted_str()}${e1b.emitted_str()}${e1f.emitted_str()}" == "ref ABCD-123456Y ok"
+
+    let (m1, mm1, _) = stream_in_fixed_chunks(wb_mask, .Text, "ref ABCD-123456Y ok", 1u64, DEFAULT_MAX_HOLDBACK_BYTES)?
+    assert !mm1 && m1 == "ref ABCD-123456Y ok"
+
+    // 2. Default detectors on `at 173543040` + `0 ok` (10-digit Unix timestamp)
+    let def_block = Redactor.compile(gw.config.RedactionConfig { mode: .Block }, 74u64)?
+    let def_mask = Redactor.compile(gw.config.RedactionConfig { mode: .Mask }, 75u64)?
+
+    let ch2 = def_block.new_channel_stream_redactor(StreamChannelKey.new(0u32, 0u32, .Text))?
+    let e2a = ch2.push_chunk(def_block, "at 173543040")?
+    let e2b = ch2.push_chunk(def_block, "0 ok")?
+    let e2f = ch2.finish(def_block)?
+    assert !ch2.is_blocked() && !ch2.was_modified()
+    assert "${e2a.emitted_str()}${e2b.emitted_str()}${e2f.emitted_str()}" == "at 1735430400 ok"
+
+    // 3. Default detectors on `order 123-45-6789` + `0 ok`
+    let ch3 = def_block.new_channel_stream_redactor(StreamChannelKey.new(0u32, 0u32, .Text))?
+    let e3a = ch3.push_chunk(def_block, "order 123-45-6789")?
+    let e3b = ch3.push_chunk(def_block, "0 ok")?
+    let e3f = ch3.finish(def_block)?
+    assert !ch3.is_blocked() && !ch3.was_modified()
+    assert "${e3a.emitted_str()}${e3b.emitted_str()}${e3f.emitted_str()}" == "order 123-45-67890 ok"
+
+    // 4. 1-byte split parity on `at 1735430400 ok`, `order 123-45-67890 ok`, `order 123-45-6789-0 ok`, `id 123456789.1 ok`
+    let non_matches: Vec<str> = [
+        "at 1735430400 ok",
+        "order 123-45-67890 ok",
+        "order 123-45-6789-0 ok",
+        "id 123456789.1 ok",
+    ]
+    for i in 0..non_matches.len() {
+        let s = non_matches[i]
+        let (ob, mb, _) = stream_in_fixed_chunks(def_block, .Text, s, 1u64, DEFAULT_MAX_HOLDBACK_BYTES)?
+        assert !mb && ob == s
+        let (om, mm, _) = stream_in_fixed_chunks(def_mask, .Text, s, 1u64, DEFAULT_MAX_HOLDBACK_BYTES)?
+        assert !mm && om == s
+    }
+}
+
+test "R2-5: Start (^) and end ($) anchored custom rules match whole-text semantics across all streaming splits" {
+    let start_mask = Redactor.compile(gw.config.RedactionConfig {
+        mode: .Mask,
+        detectors: disabled_builtin_detectors(),
+        custom_regex_rules: [gw.config.CustomRegexRule { name: "c", pattern: "^foo" }],
+    }, 76u64)?
+    let start_block = Redactor.compile(gw.config.RedactionConfig {
+        mode: .Block,
+        detectors: disabled_builtin_detectors(),
+        custom_regex_rules: [gw.config.CustomRegexRule { name: "c", pattern: "^foo" }],
+    }, 77u64)?
+    let end_mask = Redactor.compile(gw.config.RedactionConfig {
+        mode: .Mask,
+        detectors: disabled_builtin_detectors(),
+        custom_regex_rules: [gw.config.CustomRegexRule { name: "c", pattern: "foo$" }],
+    }, 78u64)?
+    let end_block = Redactor.compile(gw.config.RedactionConfig {
+        mode: .Block,
+        detectors: disabled_builtin_detectors(),
+        custom_regex_rules: [gw.config.CustomRegexRule { name: "c", pattern: "foo$" }],
+    }, 79u64)?
+    let both_mask = Redactor.compile(gw.config.RedactionConfig {
+        mode: .Mask,
+        detectors: disabled_builtin_detectors(),
+        custom_regex_rules: [gw.config.CustomRegexRule { name: "c", pattern: "^foo$" }],
+    }, 80u64)?
+
+    let split_steps: Vec<u64> = [1u64, 3u64, 6u64, 64u64]
+    for si in 0..split_steps.len() {
+        let step = split_steps[si]
+
+        // `^foo` on `intro foo bar` MUST NOT match or block
+        let (o1, m1, _) = stream_in_fixed_chunks(start_mask, .Text, "intro foo bar", step, DEFAULT_MAX_HOLDBACK_BYTES)?
+        assert !m1 && o1 == "intro foo bar"
+        let (o1b, m1b, _) = stream_in_fixed_chunks(start_block, .Text, "intro foo bar", step, DEFAULT_MAX_HOLDBACK_BYTES)?
+        assert !m1b && o1b == "intro foo bar"
+
+        // `^foo` on `fofoo` MUST NOT match
+        let (o1c, m1c, _) = stream_in_fixed_chunks(start_mask, .Text, "fofoo", step, DEFAULT_MAX_HOLDBACK_BYTES)?
+        assert !m1c && o1c == "fofoo"
+
+        // `^foo` on `foo bar` MUST match and block
+        let (o2, m2, _) = stream_in_fixed_chunks(start_mask, .Text, "foo bar", step, DEFAULT_MAX_HOLDBACK_BYTES)?
+        assert m2 && o2 == "[REDACTED:c] bar"
+        let b2 = (try stream_in_fixed_chunks(start_block, .Text, "foo bar", step, DEFAULT_MAX_HOLDBACK_BYTES)).err()
+        assert b2 == .Some(RedactionError.Blocked { stage: .Streaming, rule: "c", finding_count: 1u64 })
+
+        // `foo$` on `a foof` and `a foo bar` MUST NOT match or block
+        let (o3, m3, _) = stream_in_fixed_chunks(end_mask, .Text, "a foof", step, DEFAULT_MAX_HOLDBACK_BYTES)?
+        assert !m3 && o3 == "a foof"
+        let (o3b, m3b, _) = stream_in_fixed_chunks(end_block, .Text, "a foof", step, DEFAULT_MAX_HOLDBACK_BYTES)?
+        assert !m3b && o3b == "a foof"
+        let (o3c, m3c, _) = stream_in_fixed_chunks(end_mask, .Text, "a foo bar", step, DEFAULT_MAX_HOLDBACK_BYTES)?
+        assert !m3c && o3c == "a foo bar"
+
+        // `foo$` on `a foo` MUST match and block
+        let (o4, m4, _) = stream_in_fixed_chunks(end_mask, .Text, "a foo", step, DEFAULT_MAX_HOLDBACK_BYTES)?
+        assert m4 && o4 == "a [REDACTED:c]"
+        let b4 = (try stream_in_fixed_chunks(end_block, .Text, "a foo", step, DEFAULT_MAX_HOLDBACK_BYTES)).err()
+        assert b4 == .Some(RedactionError.Blocked { stage: .Streaming, rule: "c", finding_count: 1u64 })
+
+        // `^foo$` on `foo` matches; on `foof` and `a foo` does NOT match
+        let (o5, m5, _) = stream_in_fixed_chunks(both_mask, .Text, "foo", step, DEFAULT_MAX_HOLDBACK_BYTES)?
+        assert m5 && o5 == "[REDACTED:c]"
+        let (o5b, m5b, _) = stream_in_fixed_chunks(both_mask, .Text, "foof", step, DEFAULT_MAX_HOLDBACK_BYTES)?
+        assert !m5b && o5b == "foof"
+        let (o5c, m5c, _) = stream_in_fixed_chunks(both_mask, .Text, "a foo", step, DEFAULT_MAX_HOLDBACK_BYTES)?
+        assert !m5c && o5c == "a foo"
+    }
+}
+
+test "Differential fuzz: Randomized chunks with backslashes, escapes, floats, and timestamps agree in Mask and Block modes" {
+    let mask_r = Redactor.compile(gw.config.RedactionConfig { mode: .Mask }, 81u64)?
+    let block_r = Redactor.compile(gw.config.RedactionConfig { mode: .Block }, 82u64)?
+
+    // Clean corpus (no secrets): backslashes, escapes, floats, timestamps, non-Luhn IDs
+    let clean_corpus: Vec<str> = [
+        "C:\\temp\\readme.txt \\r\\n\\t \\u0020 0.4111111111111111 at 1735430400 ok",
+        "path\\\\sub\\\\file.log order 123-45-67890 and 123-45-6789-0 id 123456789.1",
+        "{\"vec\":[0.4111111111111111,-0.378282246310005],\"ts\":1735430400,\"note\":\"a\\\\b\\nc\\td\"}",
+    ]
+    for ci in 0..clean_corpus.len() {
+        let s = clean_corpus[ci]
+        let ns_mask = mask_r.redact_text(s)?
+        assert !ns_mask.was_modified()
+        let _ = block_r.redact_text(s)?
+
+        for seed in 1u64..6u64 {
+            let (om, mm, _) = stream_in_lcg_chunks(mask_r, .Text, s, seed * 31u64, 13u64, DEFAULT_MAX_HOLDBACK_BYTES)?
+            assert !mm && om == s
+            let (ob, mb, _) = stream_in_lcg_chunks(block_r, .Text, s, seed * 31u64, 13u64, DEFAULT_MAX_HOLDBACK_BYTES)?
+            assert !mb && ob == s
+        }
+    }
+
+    // Secret-bearing corpus with backslashes & escapes: streaming Mask agrees with single-push & leaks 0 secrets; Block ALWAYS blocks!
+    let rk_tok = synth_stripe_restricted()
+    let oai_tok = synth_openai_proj()
+    let secret_corpus: Vec<(str, str)> = [
+        ("win C:\\keys\\${rk_tok}\\nnext 0.4111111111111111", rk_tok.clone()),
+        ("log\\t${oai_tok}\\r\\n1735430400", oai_tok.clone()),
+        ("user CORP\\\\nathan@corp.com\\tend", "nathan"),
+        ("{\"p\":\"C:\\\\keys\\\\${rk_tok}\",\"e\":\"alice\\u0040example.com\",\"n\":-123456789}", rk_tok.clone()),
+    ]
+    for ci in 0..secret_corpus.len() {
+        let (s, frag) = secret_corpus[ci]
+        let kind: StreamChannelKind = if s.starts_with("{") { .ToolCallArguments } else { .Text }
+        let (ref_out, ref_mod, _) = stream_in_fixed_chunks(mask_r, kind, s, s.len(), DEFAULT_MAX_HOLDBACK_BYTES)?
+        assert ref_mod
+        assert !ref_out.contains(frag)
+        if kind is .ToolCallArguments {
+            let _ = std.json.Doc.parse(ref_out)?
+        }
+
+        for seed in 1u64..6u64 {
+            let (om, mm, _) = stream_in_lcg_chunks(mask_r, kind, s, seed * 97u64, 11u64, DEFAULT_MAX_HOLDBACK_BYTES)?
+            assert mm
+            assert !om.contains(frag)
+            assert om == ref_out
+
+            let blk = try stream_in_lcg_chunks(block_r, kind, s, seed * 97u64, 11u64, DEFAULT_MAX_HOLDBACK_BYTES)
+            assert blk.is_err()
+        }
+    }
 }
