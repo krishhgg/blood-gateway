@@ -270,7 +270,7 @@ priv struct PipeWrapperState {
     priv routes: RouteTable
     priv budget: GlobalQueueBudget
     priv metrics: Metrics
-    priv next_req_seq: u64 = 1u64
+    priv id_alloc: gw.core.IdAllocator
     priv stashed_targets: Map<u64, str>
     priv active: Map<u64, PipeAttemptState>
     priv ambiguous_post_seen: u64 = 0u64
@@ -281,13 +281,14 @@ priv fn pipe_wrapper_state_new(
     routes: RouteTable,
     budget: GlobalQueueBudget,
     metrics: Metrics,
+    id_alloc: gw.core.IdAllocator = gw.core.IdAllocator.from_nonce(0u64, 0u32),
 ) -> std.sync.Mutex<PipeWrapperState> {
     let st = PipeWrapperState {
         config: config.clone(),
         routes: routes.clone(),
         budget: budget.share(),
         metrics: metrics.share(),
-        next_req_seq: 1u64,
+        id_alloc: id_alloc.clone(),
         stashed_targets: Map.new<u64, str>(),
         active: Map.new<u64, PipeAttemptState>(),
         ambiguous_post_seen: 0u64,
@@ -391,13 +392,14 @@ priv fn pipe_release_entry(
     raw_conn: u64,
     succeeded: bool,
     was_client_cancel: bool,
+    now_wall_ms: Option<i64> = .None,
 ) {
     if st.active.remove(raw_conn) is .Some(entry) {
         if entry.reserved_bytes > 0u64 {
             st.budget.release_bytes(entry.reserved_bytes)
         }
         if was_client_cancel {
-            entry.guard.mark_client_disconnected(std.perf.now_ns())
+            entry.guard.mark_client_disconnected(std.perf.now_ns(), now_wall_ms)
             st.metrics.on_client_disconnect_cancel()
         }
         st.metrics.on_stream_close(succeeded)
@@ -457,12 +459,14 @@ priv fn pipe_on_open(
     failed: bool,
     has_body: bool,
     perf_ns: u64,
+    now_wall_ms: i64 = 0i64,
 ) -> PipeOpenAction {
     let .Some(entry) = st.active.remove(raw) else { return .Ignore }
     if entry.meta.request_id != request_id || !entry.guard.record.is_pre_commit() {
         let _ = st.active.put(raw, move entry)
         return .Ignore
     }
+    let wall_opt: Option<i64> = if now_wall_ms != 0i64 { .Some(now_wall_ms) } else { .None }
     let decision = if failed {
         // OpenFailed hides ClientError. A POST reset might have followed transmission.
         let kind = if status == 504u16 {
@@ -472,7 +476,7 @@ priv fn pipe_on_open(
         } else {
             AttemptFailureKind.PostWriteTransportReset
         }
-        entry.guard.on_upstream_failure(kind)
+        entry.guard.on_upstream_failure(kind, perf_ns, wall_opt)
     } else {
         entry.guard.on_upstream_status(status)
     }
@@ -485,7 +489,14 @@ priv fn pipe_on_open(
             let idx = entry.guard.attempts_dispatched.to_u64()
             if idx < entry.plan.targets.len() {
                 let target = entry.plan.targets[idx].clone()
-                if entry.guard.advance_to_fallback(target.provider_id, target.deployment_id, perf_ns) {
+                let next_model = target.effective_model(entry.guard.record.model)
+                if entry.guard.advance_to_fallback(
+                    target.provider_id,
+                    target.deployment_id,
+                    next_model,
+                    perf_ns,
+                    now_wall_ms,
+                ) {
                     st.metrics.on_failover()
                     if reason is .AmbiguousPostOverride {
                         st.metrics.on_ambiguous_post_retried()
@@ -516,7 +527,7 @@ priv fn pipe_on_open(
         entry.response_status = status
         let _ = st.active.put(raw, move entry)
     } else {
-        let ok = !failed && entry.guard.mark_completed_status(status, perf_ns)
+        let ok = !failed && entry.guard.mark_completed_status(status, perf_ns, wall_opt)
         st.metrics.on_stream_close(ok)
     }
     .Forward
@@ -530,8 +541,9 @@ pub layer FailoverPipeLane(
     budget: GlobalQueueBudget,
     metrics: Metrics,
     target_stash: TargetStash,
-): http.PipeLane needs { http.PipeLane } {
-    let state: std.sync.Mutex<PipeWrapperState> = pipe_wrapper_state_new(config, routes, budget, metrics)
+    id_alloc: gw.core.IdAllocator,
+): http.PipeLane needs { http.PipeLane, std.sys.Clock } {
+    let state: std.sync.Mutex<PipeWrapperState> = pipe_wrapper_state_new(config, routes, budget, metrics, id_alloc)
     defer pipe_wrapper_state_drop(move state)
 
     fn is_active() -> bool {
@@ -543,13 +555,14 @@ pub layer FailoverPipeLane(
     }
 
     fn release_reactor(reactor_id: u64, mut poll: std.sys.Poller) {
+        let now_wall_ms = std.sys.Clock.wall().ns / 1_000_000i64
         std.sync.Mutex.with<PipeWrapperState, ()>(state) { mut st =>
             let keys: Vec<u64> = []
             for k in st.active.keys_view() {
                 keys.push(k)
             }
             for k in keys {
-                pipe_release_entry(mut st, k, false, false)
+                pipe_release_entry(mut st, k, false, false, .Some(now_wall_ms))
             }
         }
         http.PipeLane.release_reactor(reactor_id, mut poll)
@@ -590,22 +603,29 @@ pub layer FailoverPipeLane(
         }
 
         let now_ns = std.perf.now_ns()
+        let now_wall_ms = std.sys.Clock.wall().ns / 1_000_000i64
         std.sync.Mutex.with<PipeWrapperState, ()>(state) { mut st =>
-            let seq = st.next_req_seq
-            st.next_req_seq += 1u64
+            let req_id = st.id_alloc.next_request_id()
             let plan = st.routes.resolve(req_target)
             let prov = if plan.targets.len() > 0u64 { plan.targets[0].provider_id.clone() } else { "primary" }
             let dep = if plan.targets.len() > 0u64 { plan.targets[0].deployment_id.clone() } else { "dep-0" }
+            let model = if plan.targets.len() > 0u64 {
+                plan.targets[0].effective_model("synthetic-sse")
+            } else {
+                "synthetic-sse"
+            }
             let guard = AttemptGuard.new(
-                seq,
+                req_id,
                 method,
                 prov,
                 dep,
-                "synthetic-sse",
+                model,
                 now_ns,
                 plan.policy,
                 plan.targets.len().to_u32(),
+                now_wall_ms,
             )
+            guard.mark_upstream_send_started()
             st.metrics.on_stream_open()
             let entry = PipeAttemptState {
                 conn,
@@ -628,8 +648,9 @@ pub layer FailoverPipeLane(
     }
 
     fn cancel(reactor_id: u64, conn: http.ConnId) {
+        let now_wall_ms = std.sys.Clock.wall().ns / 1_000_000i64
         std.sync.Mutex.with<PipeWrapperState, ()>(state) { mut st =>
-            pipe_release_entry(mut st, conn.raw(), false, true)
+            pipe_release_entry(mut st, conn.raw(), false, true, .Some(now_wall_ms))
         }
         http.PipeLane.cancel(reactor_id, conn)
     }
@@ -645,12 +666,13 @@ pub layer FailoverPipeLane(
         let inner_more = http.PipeLane.step(reactor_id, mut poll, ready, now_ns, mut inner_actions)
         let need_restep: bool = false
         let perf_ns = std.perf.now_ns()
+        let now_wall_ms = std.sys.Clock.wall().ns / 1_000_000i64
 
         for act in move inner_actions {
             match move act {
                 http.PipeAction.OpenedHead { conn, meta, status, headers, head_only, minor, has_body } => {
                     let action = std.sync.Mutex.with<PipeWrapperState, PipeOpenAction>(state) { mut st =>
-                        pipe_on_open(mut st, conn.raw(), meta.request_id, status, false, has_body, perf_ns)
+                        pipe_on_open(mut st, conn.raw(), meta.request_id, status, false, has_body, perf_ns, now_wall_ms)
                     }
                     match move action {
                         .Ignore => ()
@@ -668,10 +690,16 @@ pub layer FailoverPipeLane(
                                 mn,
                             )
                             if enq_ok {
+                                std.sync.Mutex.with<PipeWrapperState, ()>(state) { mut st =>
+                                    if st.active.remove(conn.raw()) is .Some(entry) {
+                                        entry.guard.mark_upstream_send_started()
+                                        let _ = st.active.put(conn.raw(), move entry)
+                                    }
+                                }
                                 need_restep = true
                             } else {
                                 std.sync.Mutex.with<PipeWrapperState, ()>(state) { mut st =>
-                                    pipe_release_entry(mut st, conn.raw(), false, false)
+                                    pipe_release_entry(mut st, conn.raw(), false, false, .Some(now_wall_ms))
                                 }
                                 out.push(http.PipeAction.OpenFailed {
                                     conn,
@@ -696,7 +724,7 @@ pub layer FailoverPipeLane(
                 }
                 http.PipeAction.OpenFailed { conn, meta, status, head_only } => {
                     let action = std.sync.Mutex.with<PipeWrapperState, PipeOpenAction>(state) { mut st =>
-                        pipe_on_open(mut st, conn.raw(), meta.request_id, status, true, false, perf_ns)
+                        pipe_on_open(mut st, conn.raw(), meta.request_id, status, true, false, perf_ns, now_wall_ms)
                     }
                     match move action {
                         .Ignore => ()
@@ -711,10 +739,16 @@ pub layer FailoverPipeLane(
                                 mn,
                             )
                             if enq_ok {
+                                std.sync.Mutex.with<PipeWrapperState, ()>(state) { mut st =>
+                                    if st.active.remove(conn.raw()) is .Some(entry) {
+                                        entry.guard.mark_upstream_send_started()
+                                        let _ = st.active.put(conn.raw(), move entry)
+                                    }
+                                }
                                 need_restep = true
                             } else {
                                 std.sync.Mutex.with<PipeWrapperState, ()>(state) { mut st =>
-                                    pipe_release_entry(mut st, conn.raw(), false, false)
+                                    pipe_release_entry(mut st, conn.raw(), false, false, .Some(now_wall_ms))
                                 }
                                 out.push(http.PipeAction.OpenFailed { conn, meta, status: 503u16, head_only })
                             }
@@ -736,7 +770,8 @@ pub layer FailoverPipeLane(
                                 return false
                             }
                             if chunk_len > 0u64 {
-                                entry.guard.on_body_byte_sent(perf_ns)
+                                entry.guard.on_upstream_first_byte(perf_ns)
+                                entry.guard.on_body_byte_sent(std.perf.now_ns())
                                 st.metrics.add_bytes_forwarded(chunk_len)
                                 // Best-effort global budget tracking: PipeLane cannot see actual
                                 // Reactor.stream_queued(conn) bytes (Blocker 2).
@@ -747,7 +782,12 @@ pub layer FailoverPipeLane(
                                 if entry.reserved_bytes > 0u64 {
                                     st.budget.release_bytes(entry.reserved_bytes)
                                 }
-                                let ok = entry.guard.mark_completed_status(entry.response_status, perf_ns)
+                                let finish_ns = std.perf.now_ns()
+                                let ok = entry.guard.mark_completed_status(
+                                    entry.response_status,
+                                    finish_ns,
+                                    .Some(now_wall_ms),
+                                )
                                 st.metrics.on_stream_close(ok)
                             } else {
                                 let _ = st.active.put(raw, move entry)
@@ -767,7 +807,8 @@ pub layer FailoverPipeLane(
                                 let _ = st.active.put(raw, move entry)
                                 return false
                             }
-                            let _ = entry.guard.on_upstream_failure(.PostCommitError)
+                            let abort_ns = std.perf.now_ns()
+                            let _ = entry.guard.on_upstream_failure(.PostCommitError, abort_ns, .Some(now_wall_ms))
                             st.metrics.on_post_commit_abort()
                             if entry.reserved_bytes > 0u64 {
                                 st.budget.release_bytes(entry.reserved_bytes)
@@ -820,9 +861,10 @@ pub layer FailoverPipeLane(
         }
         let more = http.PipeLane.refill(reactor_id, mut poll, allowed.view_of(), now_ns, mut aborts)
         if aborts.len() > 0u64 {
+            let now_wall_ms = std.sys.Clock.wall().ns / 1_000_000i64
             std.sync.Mutex.with<PipeWrapperState, ()>(state) { mut st =>
                 for i in 0u64..aborts.len() {
-                    pipe_release_entry(mut st, aborts[i].raw(), false, false)
+                    pipe_release_entry(mut st, aborts[i].raw(), false, false, .Some(now_wall_ms))
                 }
             }
         }
@@ -836,8 +878,9 @@ pub layer FailoverPipeLane(
         abort: bool,
         now_ns: u64,
     ) {
+        let now_wall_ms = std.sys.Clock.wall().ns / 1_000_000i64
         std.sync.Mutex.with<PipeWrapperState, ()>(state) { mut st =>
-            pipe_release_entry(mut st, conn.raw(), !abort, false)
+            pipe_release_entry(mut st, conn.raw(), !abort, false, .Some(now_wall_ms))
         }
         http.PipeLane.finish_conn(reactor_id, mut poll, conn, abort, now_ns)
     }
@@ -1073,6 +1116,7 @@ pub fn PipeServer.run(move server: PipeServer)
         handle.release()
     }
 
+    let boot_seed = resolve_boot_id_seed(config.id_seed)
     let pipe_cfg = http.PipeConfig {
         client: config.to_client_reactor_config(),
         max_in_flight: config.max_conns_per_shard,
@@ -1098,7 +1142,16 @@ pub fn PipeServer.run(move server: PipeServer)
                     http.WorkerLane.None,
                     http.PipeLane.Live(pipe_cfg),
                 } {
-                    provide { FailoverPipeLane(config, routes, budget, metrics, stash) } {
+                    provide {
+                        FailoverPipeLane(
+                            config,
+                            routes,
+                            budget,
+                            metrics,
+                            stash,
+                            gw.core.IdAllocator.new(boot_seed, 0u32),
+                        )
+                    } {
                         only.run()?
                     }
                 }
@@ -1192,7 +1245,16 @@ pub fn PipeServer.run(move server: PipeServer)
                                             http.WorkerLane.None,
                                             http.PipeLane.Live(pipe_cfg),
                                         } {
-                                            provide { FailoverPipeLane(s_cfg, s_routes, s_budget, s_metrics, stash) } {
+                                            provide {
+                                                FailoverPipeLane(
+                                                    s_cfg,
+                                                    s_routes,
+                                                    s_budget,
+                                                    s_metrics,
+                                                    stash,
+                                                    gw.core.IdAllocator.new(boot_seed, shard_idx),
+                                                )
+                                            } {
                                                 srv.run()?
                                             }
                                         }
@@ -1206,7 +1268,16 @@ pub fn PipeServer.run(move server: PipeServer)
                                         http.WorkerLane.None,
                                         http.PipeLane.Live(pipe_cfg),
                                     } {
-                                        provide { FailoverPipeLane(s_cfg, s_routes, s_budget, s_metrics, stash) } {
+                                        provide {
+                                            FailoverPipeLane(
+                                                s_cfg,
+                                                s_routes,
+                                                s_budget,
+                                                s_metrics,
+                                                stash,
+                                                gw.core.IdAllocator.new(boot_seed, shard_idx),
+                                            )
+                                        } {
                                             srv.run()?
                                         }
                                     }

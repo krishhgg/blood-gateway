@@ -134,9 +134,99 @@ priv fn persist_item_chunk(
     )?
 }
 
+priv fn telemetry_item_trace_id(item: TelemetryBatchItem) -> str {
+    match item {
+        .Trace { item: tr } => tr.trace.trace_id.value().to_owned()
+        .Span { span, .. } => span.trace_id.value().to_owned()
+        .Attempt { item: att } => att.trace_id.value().to_owned()
+        .ToolCall { call, .. } => call.trace_id.value().to_owned()
+    }
+}
+
+/// Partitions `items` into ordered atomic trace groups keyed by `trace_id`, so each trace
+/// stays together with its own spans, attempts, and tool calls during bad-row isolation.
+priv fn partition_items_by_trace_id(
+    items: [TelemetryBatchItem],
+) -> Vec<Vec<TelemetryBatchItem>> {
+    let groups: Vec<Vec<TelemetryBatchItem>> = []
+    let index_by_tid: Map<str, u64> = Map.new()
+    for i in 0u64..items.len() {
+        let tid = telemetry_item_trace_id(items[i])
+        match (try index_by_tid.get(tid)) {
+            .Ok(gidx) => {
+                groups[gidx].push(items[i].clone())
+            }
+            .Err(_) => {
+                let gidx = groups.len()
+                index_by_tid.insert(tid, gidx)
+                groups.push([items[i].clone()])
+            }
+        }
+    }
+    groups
+}
+
+priv struct ChunkFlushOutcome {
+    priv flushed: u64
+    priv first_error: Option<Error>
+}
+
+/// Attempts fast-path whole-chunk persistence first; if that fails and the chunk contains
+/// multiple distinct `trace_id`s, retries each atomic trace group independently so one bad
+/// trace group never drops sibling valid traces.
+priv fn flush_chunk_with_trace_isolation(
+    items: [TelemetryBatchItem],
+    flushed_ctr: std.sync.Atomic<u64>,
+    flush_batches_ctr: std.sync.Atomic<u64>,
+    flush_errors_ctr: std.sync.Atomic<u64>,
+    lost_items_ctr: std.sync.Atomic<u64>,
+) -> ChunkFlushOutcome needs { sql.Db } {
+    if items.len() == 0u64 {
+        return ChunkFlushOutcome { flushed: 0u64, first_error: .None }
+    }
+    match (try persist_item_chunk(items)) {
+        .Ok(written) => {
+            let _ = std.sync.Atomic.fetch_add(flushed_ctr, written, std.sync.Ordering.Relaxed)
+            let _ = std.sync.Atomic.fetch_add(flush_batches_ctr, 1u64, std.sync.Ordering.Relaxed)
+            ChunkFlushOutcome { flushed: written, first_error: .None }
+        }
+        .Err(batch_err) => {
+            let groups = partition_items_by_trace_id(items)
+            if groups.len() <= 1u64 {
+                let _ = std.sync.Atomic.fetch_add(flush_errors_ctr, 1u64, std.sync.Ordering.Relaxed)
+                let _ = std.sync.Atomic.fetch_add(lost_items_ctr, items.len(), std.sync.Ordering.Relaxed)
+                return ChunkFlushOutcome { flushed: 0u64, first_error: .Some(batch_err) }
+            }
+            let total_flushed: u64 = 0u64
+            let first_err: Option<Error> = .None
+            for g in 0u64..groups.len() {
+                let g_len = groups[g].len()
+                match (try persist_item_chunk(groups[g].view_of())) {
+                    .Ok(written) => {
+                        total_flushed += written
+                        let _ = std.sync.Atomic.fetch_add(flushed_ctr, written, std.sync.Ordering.Relaxed)
+                        let _ = std.sync.Atomic.fetch_add(flush_batches_ctr, 1u64, std.sync.Ordering.Relaxed)
+                    }
+                    .Err(g_err) => {
+                        let _ = std.sync.Atomic.fetch_add(flush_errors_ctr, 1u64, std.sync.Ordering.Relaxed)
+                        let _ = std.sync.Atomic.fetch_add(lost_items_ctr, g_len, std.sync.Ordering.Relaxed)
+                        if first_err is .None {
+                            first_err = .Some(g_err)
+                        }
+                    }
+                }
+            }
+            ChunkFlushOutcome { flushed: total_flushed, first_error: first_err }
+        }
+    }
+}
+
 /// Drains up to `max_batch_size` currently queued telemetry items non-blockingly and persists
 /// them in a single transaction against the active telemetry `sql.Db`.
-/// Returns the number of items flushed (`0` when the queue is empty).
+/// On whole-batch failure across multiple traces, isolates failures per atomic `trace_id`
+/// group so valid traces still commit while only failed trace groups increment `flush_errors`
+/// and `lost_items`. Returns the number of items flushed (`0` when the queue is empty), or
+/// fails with the first error if zero items in the batch could be persisted.
 pub fn TelemetryWriter.flush_batch(
     writer: TelemetryWriter,
 ) -> u64 needs { sql.Db } fails { Error } {
@@ -150,22 +240,25 @@ pub fn TelemetryWriter.flush_batch(
     if batch.is_empty() {
         return 0u64
     }
-    let batch_len = batch.len()
-    let written = persist_item_chunk(batch.view_of()) catch {
-        err => {
-            let _ = std.sync.Atomic.fetch_add(writer.flush_errors, 1u64, std.sync.Ordering.Relaxed)
-            let _ = std.sync.Atomic.fetch_add(writer.lost_items, batch_len, std.sync.Ordering.Relaxed)
+    let outcome = flush_chunk_with_trace_isolation(
+        batch.view_of(),
+        writer.flushed,
+        writer.flush_batches,
+        writer.flush_errors,
+        writer.lost_items,
+    )
+    if outcome.flushed == 0u64 {
+        if outcome.first_error is .Some(err) {
             fail err
         }
     }
-    let _ = std.sync.Atomic.fetch_add(writer.flushed, written, std.sync.Ordering.Relaxed)
-    let _ = std.sync.Atomic.fetch_add(writer.flush_batches, 1u64, std.sync.Ordering.Relaxed)
-    written
+    outcome.flushed
 }
 
 /// Gracefully closes the channel against new producers, drains EVERY remaining buffered item,
-/// flushes them in `max_batch_size` transactional batches into the telemetry DB, and returns
-/// the final `TelemetryWriterStats`.
+/// flushes them in `max_batch_size` transactional batches with per-`trace_id` bad-row isolation,
+/// and returns the final `TelemetryWriterStats` (failing only if buffered items existed and
+/// zero items could be persisted across the entire drain).
 pub fn TelemetryWriter.shutdown_and_drain(
     move writer: TelemetryWriter,
 ) -> TelemetryWriterStats needs { sql.Db } fails { Error } {
@@ -183,6 +276,8 @@ pub fn TelemetryWriter.shutdown_and_drain(
     let remaining: Vec<TelemetryBatchItem> = std.sync.Channel.into_vec<TelemetryBatchItem>(move ch)
     let total = remaining.len()
     let offset: u64 = 0u64
+    let drained_flushed: u64 = 0u64
+    let first_err: Option<Error> = .None
     while offset < total {
         let end = if total - offset > max_batch_size {
             offset + max_batch_size
@@ -193,16 +288,24 @@ pub fn TelemetryWriter.shutdown_and_drain(
         for i in offset..end {
             chunk.push(remaining[i].clone())
         }
-        let written = persist_item_chunk(chunk.view_of()) catch {
-            err => {
-                let _ = std.sync.Atomic.fetch_add(flush_errors, 1u64, std.sync.Ordering.Relaxed)
-                let _ = std.sync.Atomic.fetch_add(lost_items, total - offset, std.sync.Ordering.Relaxed)
-                fail err
-            }
+        let outcome = flush_chunk_with_trace_isolation(
+            chunk.view_of(),
+            flushed,
+            flush_batches,
+            flush_errors,
+            lost_items,
+        )
+        drained_flushed += outcome.flushed
+        if first_err is .None && outcome.first_error is .Some(err) {
+            first_err = .Some(err)
         }
-        let _ = std.sync.Atomic.fetch_add(flushed, written, std.sync.Ordering.Relaxed)
-        let _ = std.sync.Atomic.fetch_add(flush_batches, 1u64, std.sync.Ordering.Relaxed)
         offset = end
+    }
+
+    if total > 0u64 && drained_flushed == 0u64 {
+        if first_err is .Some(err) {
+            fail err
+        }
     }
 
     TelemetryWriterStats {

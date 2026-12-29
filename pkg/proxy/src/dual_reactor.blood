@@ -1496,7 +1496,7 @@ priv struct InboundBridgeState {
     priv cmd_outbox: Vec<OutboundCmd>
     priv cancel_flags: Vec<Option<std.sync.Shared<std.sync.Atomic<bool>>>>
     priv cancel_free: Vec<u64>
-    priv next_req_seq: u64 = 1u64
+    priv id_alloc: gw.core.IdAllocator
     priv next_attempt_seq: u64 = 1u64
     priv streams: Map<u64, InboundStream>
     priv pump_queue: Vec<u64>
@@ -1576,6 +1576,7 @@ priv fn inbound_bridge_new(
     metrics: Metrics,
     cancel_sweep_needed: std.sync.Shared<std.sync.Atomic<bool>>,
     max_spill: u64 = DEFAULT_MAX_SPILL_ITEMS,
+    id_alloc: gw.core.IdAllocator = gw.core.IdAllocator.from_nonce(0u64, 0u32),
 ) -> InboundBridge {
     let st = InboundBridgeState {
         config: config.clone(),
@@ -1588,7 +1589,7 @@ priv fn inbound_bridge_new(
         cmd_outbox: Vec.new_linear<OutboundCmd>(),
         cancel_flags: Vec.new_linear<Option<std.sync.Shared<std.sync.Atomic<bool>>>>(),
         cancel_free: [],
-        next_req_seq: 1u64,
+        id_alloc: id_alloc.clone(),
         next_attempt_seq: 1u64,
         streams: Map.new<u64, InboundStream>(),
         pump_queue: [],
@@ -1869,6 +1870,7 @@ priv fn inbound_dispatch_attempt(
         inbound_release_stream_cancel(mut st, mut stream, true)
         return false
     }
+    stream.guard.mark_upstream_send_started()
     true
 }
 
@@ -1966,11 +1968,19 @@ priv fn inbound_retry(
     move stream: InboundStream,
     reason: FailoverReason,
     perf_ns: u64,
+    now_wall_ms: i64 = 0i64,
 ) {
     let idx = stream.guard.attempts_dispatched.to_u64()
     if idx < stream.plan.targets.len() {
         let target = stream.plan.targets[idx].clone()
-        if stream.guard.advance_to_fallback(target.provider_id, target.deployment_id, perf_ns) {
+        let next_model = target.effective_model(stream.guard.record.model)
+        if stream.guard.advance_to_fallback(
+            target.provider_id,
+            target.deployment_id,
+            next_model,
+            perf_ns,
+            now_wall_ms,
+        ) {
             if inbound_dispatch_attempt(mut st, mut stream, idx) {
                 st.metrics.on_failover()
                 if reason is .AmbiguousPostOverride {
@@ -1981,11 +1991,16 @@ priv fn inbound_retry(
             }
         }
     }
-    let _ = stream.guard.mark_completed_status(503u16, perf_ns)
+    let _ = stream.guard.mark_completed_status(503u16, perf_ns, .Some(now_wall_ms))
     inbound_finish_with_reply(mut st, move stream, http.Response.status(503u16), false)
 }
 
-priv fn inbound_handle_event(mut st: InboundBridgeState, move ev: InboundEvent, perf_ns: u64) {
+priv fn inbound_handle_event(
+    mut st: InboundBridgeState,
+    move ev: InboundEvent,
+    perf_ns: u64,
+    now_wall_ms: i64 = 0i64,
+) {
     match move ev {
         InboundEvent.Opened { conn, attempt_seq, ticket, status, headers, has_body, declared_content_length } => {
             let raw = conn.raw()
@@ -2019,7 +2034,7 @@ priv fn inbound_handle_event(mut st: InboundBridgeState, move ev: InboundEvent, 
                     if has_body {
                         let _ = inbound_try_send_cmd(mut st, OutboundCmd.Close { ticket, abort: true })
                     }
-                    inbound_retry(mut st, move stream, reason, perf_ns)
+                    inbound_retry(mut st, move stream, reason, perf_ns, now_wall_ms)
                 }
                 FailoverDecision.Commit | FailoverDecision.TerminalError { .. } => {
                     if has_body {
@@ -2030,7 +2045,7 @@ priv fn inbound_handle_event(mut st: InboundBridgeState, move ev: InboundEvent, 
                         if head_bytes > stream.lease.cap_bytes || head_bytes > st.budget.limit() {
                             inbound_release_stream_cancel(mut st, mut stream, true)
                             let _ = inbound_try_send_cmd(mut st, OutboundCmd.Close { ticket, abort: true })
-                            let _ = stream.guard.mark_completed_status(503u16, perf_ns)
+                            let _ = stream.guard.mark_completed_status(503u16, perf_ns, .Some(now_wall_ms))
                             inbound_finish_with_reply(mut st, move stream, http.Response.status(503u16), false)
                             return
                         }
@@ -2064,7 +2079,7 @@ priv fn inbound_handle_event(mut st: InboundBridgeState, move ev: InboundEvent, 
                         let _ = st.streams.put(raw, move stream)
                     } else {
                         inbound_release_stream_cancel(mut st, mut stream, false)
-                        let ok = stream.guard.mark_completed_status(status, perf_ns)
+                        let ok = stream.guard.mark_completed_status(status, perf_ns, .Some(now_wall_ms))
                         let reply = build_bodyless_response_for(
                             status,
                             headers,
@@ -2084,13 +2099,13 @@ priv fn inbound_handle_event(mut st: InboundBridgeState, move ev: InboundEvent, 
                 return
             }
             let kind = classify_client_error(stream.method, err, false)
-            match stream.guard.on_upstream_failure(kind) {
+            match stream.guard.on_upstream_failure(kind, perf_ns, .Some(now_wall_ms)) {
                 FailoverDecision.Ignored => {
                     let _ = st.streams.put(raw, move stream)
                 }
                 FailoverDecision.RetryFallback { reason } => {
                     inbound_release_stream_cancel(mut st, mut stream, false)
-                    inbound_retry(mut st, move stream, reason, perf_ns)
+                    inbound_retry(mut st, move stream, reason, perf_ns, now_wall_ms)
                 }
                 FailoverDecision.TerminalError { status, ambiguous_billing } => {
                     if ambiguous_billing {
@@ -2131,7 +2146,7 @@ priv fn inbound_handle_event(mut st: InboundBridgeState, move ev: InboundEvent, 
                 return
             }
             if dlen > 0u64 {
-                stream.guard.on_body_byte_sent(perf_ns)
+                stream.guard.on_upstream_first_byte(perf_ns)
                 st.metrics.add_bytes_forwarded(dlen)
                 stream.pending_chunks.push(move data)
             }
@@ -2158,7 +2173,7 @@ priv fn inbound_handle_event(mut st: InboundBridgeState, move ev: InboundEvent, 
                 stream.lease.in_flight_credit = 0u64
             }
             // Post-commit error: AttemptGuard forbids retry; abort stream cleanly.
-            let _ = stream.guard.on_upstream_failure(.PostCommitError)
+            let _ = stream.guard.on_upstream_failure(.PostCommitError, perf_ns, .Some(now_wall_ms))
             st.metrics.on_post_commit_abort()
             stream.ticket = .None
             stream.abort_downstream = true
@@ -2186,7 +2201,7 @@ priv fn inbound_extract_forwarded_headers(request: http.Request) -> Vec<(str, st
     out
 }
 
-priv layer DualBridgeWorkerLane(bridge: InboundBridge, net_budget: InboundNetBudget): http.WorkerLane {
+priv layer DualBridgeWorkerLane(bridge: InboundBridge, net_budget: InboundNetBudget): http.WorkerLane needs { std.sys.Clock } {
     fn is_active() -> bool { true }
     fn is_closed() -> bool { false }
     fn max_response_bytes() -> u64 {
@@ -2240,18 +2255,18 @@ priv layer DualBridgeWorkerLane(bridge: InboundBridge, net_budget: InboundNetBud
             body_bytes.push_bytes(body_slice)
         }
         let now_ns = std.perf.now_ns()
+        let now_wall_ms = std.sys.Clock.wall().ns / 1_000_000i64
 
         std.sync.Shared.with<std.sync.Mutex<InboundBridgeState>, ()>(bridge.inner) { m =>
             std.sync.Mutex.with<InboundBridgeState, ()>(m) { mut st =>
                 let plan = st.routes.resolve(req_target)
-                let req_seq = st.next_req_seq
-                st.next_req_seq += 1u64
+                let req_id = st.id_alloc.next_request_id()
                 let overloaded = st.streams.len() >= st.config.max_conns_per_shard
                     || st.cmd_outbox.len_linear() >= st.max_spill
                     || plan.targets.len() == 0u64
                 if overloaded {
                     let guard = AttemptGuard.new(
-                        req_seq,
+                        req_id,
                         method,
                         "unrouted",
                         "none",
@@ -2259,6 +2274,7 @@ priv layer DualBridgeWorkerLane(bridge: InboundBridge, net_budget: InboundNetBud
                         now_ns,
                         plan.policy,
                         0u32,
+                        now_wall_ms,
                     )
                     let reject_stream = InboundStream {
                         conn,
@@ -2279,15 +2295,17 @@ priv layer DualBridgeWorkerLane(bridge: InboundBridge, net_budget: InboundNetBud
                 }
                 let prov = plan.targets[0].provider_id.clone()
                 let dep = plan.targets[0].deployment_id.clone()
+                let target_model = plan.targets[0].effective_model("synthetic-sse")
                 let guard = AttemptGuard.new(
-                    req_seq,
+                    req_id,
                     method,
                     prov,
                     dep,
-                    "synthetic-sse",
+                    target_model,
                     now_ns,
                     plan.policy,
                     plan.targets.len().to_u32(),
+                    now_wall_ms,
                 )
                 let stream = InboundStream {
                     conn,
@@ -2333,7 +2351,7 @@ priv layer DualBridgeWorkerLane(bridge: InboundBridge, net_budget: InboundNetBud
     }
 }
 
-priv layer DualBridgeExchange(bridge: InboundBridge): http.Exchange {
+priv layer DualBridgeExchange(bridge: InboundBridge): http.Exchange needs { std.sys.Clock } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         let wp = http.RoutePolicy { body_plan: http.BodyPlan.Worker { max_bytes: .None } }
         b.add(http.Method.Get, "/*rest", 1u32, wp)?
@@ -2357,6 +2375,7 @@ priv layer DualBridgeExchange(bridge: InboundBridge): http.Exchange {
 
     fn on_close(meta: http.RequestMeta, reason: http.StreamCloseReason) {
         let now_ns = std.perf.now_ns()
+        let now_wall_ms = std.sys.Clock.wall().ns / 1_000_000i64
         std.sync.Shared.with<std.sync.Mutex<InboundBridgeState>, ()>(bridge.inner) { m =>
             std.sync.Mutex.with<InboundBridgeState, ()>(m) { mut st =>
                 let raw = meta.conn_id.raw()
@@ -2373,7 +2392,7 @@ priv layer DualBridgeExchange(bridge: InboundBridge): http.Exchange {
                     // (e.g. client disconnected before upstream headers arrived).
                     inbound_cancel_attempt(mut st, stream.conn, stream.attempt_seq, stream.ticket)
                     if reason is http.StreamCloseReason.PeerClosed {
-                        stream.guard.mark_client_disconnected(now_ns)
+                        stream.guard.mark_client_disconnected(now_ns, .Some(now_wall_ms))
                         st.metrics.on_client_disconnect_cancel()
                     }
                     st.metrics.on_stream_close(false)
@@ -2389,6 +2408,7 @@ priv fn pump_downstream_streams(
     bridge: InboundBridge,
     now_ms: u64,
     perf_ns: u64,
+    now_wall_ms: i64,
 ) needs { std.sys.Net, std.sys.Poll } {
     std.sync.Shared.with<std.sync.Mutex<InboundBridgeState>, ()>(bridge.inner) { m =>
         std.sync.Mutex.with<InboundBridgeState, ()>(m) { mut st =>
@@ -2418,6 +2438,7 @@ priv fn pump_downstream_streams(
                         inbound_release_stream_cancel(mut st, mut stream, true)
                         stream.lease.release_all(st.budget)
                         inbound_cancel_attempt(mut st, conn, stream.attempt_seq, stream.ticket)
+                        stream.guard.mark_client_disconnected(std.perf.now_ns(), .Some(now_wall_ms))
                         st.metrics.on_client_disconnect_cancel()
                         st.metrics.on_stream_close(false)
                         continue
@@ -2432,6 +2453,7 @@ priv fn pump_downstream_streams(
                         inbound_release_stream_cancel(mut st, mut stream, true)
                         stream.lease.release_all(st.budget)
                         inbound_cancel_attempt(mut st, conn, stream.attempt_seq, stream.ticket)
+                        stream.guard.mark_client_disconnected(std.perf.now_ns(), .Some(now_wall_ms))
                         st.metrics.on_client_disconnect_cancel()
                         st.metrics.on_stream_close(false)
                         continue
@@ -2545,7 +2567,9 @@ priv fn pump_downstream_streams(
                             continue
                         }
                         match reactor.push_sse_raw_sockets(transport, conn, ch.view_of(), now_ms) {
-                            http.SsePush.Sent | http.SsePush.Queued => ()
+                            http.SsePush.Sent | http.SsePush.Queued => {
+                                stream.guard.on_body_byte_sent(std.perf.now_ns())
+                            }
                             http.SsePush.Overflow | http.SsePush.Stale | http.SsePush.Closed => {
                                 push_dead = true
                             }
@@ -2558,6 +2582,7 @@ priv fn pump_downstream_streams(
                     inbound_release_stream_cancel(mut st, mut stream, true)
                     stream.lease.release_all(st.budget)
                     inbound_cancel_attempt(mut st, conn, stream.attempt_seq, stream.ticket)
+                    stream.guard.mark_client_disconnected(std.perf.now_ns(), .Some(now_wall_ms))
                     st.metrics.on_client_disconnect_cancel()
                     st.metrics.on_stream_close(false)
                     continue
@@ -2569,6 +2594,7 @@ priv fn pump_downstream_streams(
                     inbound_release_stream_cancel(mut st, mut stream, true)
                     stream.lease.release_all(st.budget)
                     inbound_cancel_attempt(mut st, conn, stream.attempt_seq, stream.ticket)
+                    stream.guard.mark_client_disconnected(std.perf.now_ns(), .Some(now_wall_ms))
                     st.metrics.on_client_disconnect_cancel()
                     st.metrics.on_stream_close(false)
                     continue
@@ -2601,7 +2627,12 @@ priv fn pump_downstream_streams(
                     inbound_clear_observed_queued(mut st, mut stream)
                     inbound_release_stream_cancel(mut st, mut stream, false)
                     stream.lease.release_all(st.budget)
-                    let ok = stream.guard.mark_completed_status(stream.response_status, perf_ns)
+                    let finish_ns = std.perf.now_ns()
+                    let ok = stream.guard.mark_completed_status(
+                        stream.response_status,
+                        finish_ns,
+                        .Some(now_wall_ms),
+                    )
                     st.metrics.on_stream_close(ok)
                     continue
                 }
@@ -2684,6 +2715,8 @@ priv fn dual_take_fatal_error(
 
 priv fn run_dual_shard(
     move listener: std.os.Fd,
+    shard_idx: u32,
+    boot_seed: gw.core.IdSeed,
     config: TransportConfig,
     routes: RouteTable,
     handle: Handle,
@@ -2819,7 +2852,15 @@ priv fn run_dual_shard(
             defer budget.release()
             defer metrics.release()
 
-            let bridge = inbound_bridge_new(config, routes, budget, metrics, cancel_sweep_needed)
+            let bridge = inbound_bridge_new(
+                config,
+                routes,
+                budget,
+                metrics,
+                cancel_sweep_needed,
+                DEFAULT_MAX_SPILL_ITEMS,
+                gw.core.IdAllocator.new(boot_seed, shard_idx),
+            )
             defer inbound_bridge_release(move bridge)
 
             let net_budget = inbound_net_budget_new(budget, config.per_stream_queue_cap_bytes)
@@ -2939,6 +2980,7 @@ priv fn run_dual_shard(
 
                     let cur = date_cache.now()
                     let perf_ns = std.perf.now_ns()
+                    let now_wall_ms = std.sys.Clock.wall().ns / 1_000_000i64
                     if fail_runtime_delay_ms is .Some(delay_ms) && cur.ms >= ready_ms + delay_ms {
                         fail std.sys.io(std.sys.IoKind.BrokenPipe, "injected dual shard runtime failure")
                     }
@@ -2952,7 +2994,7 @@ priv fn run_dual_shard(
                             }
                             loop {
                                 match ev_ch.try_recv() {
-                                    .Ok(ev) => inbound_handle_event(mut st, move ev, perf_ns)
+                                    .Ok(ev) => inbound_handle_event(mut st, move ev, perf_ns, now_wall_ms)
                                     .Err(_) => break
                                 }
                             }
@@ -2963,7 +3005,7 @@ priv fn run_dual_shard(
                     reactor.dispatch_exchange_sockets(transport, router, session, cur)?
 
                     // Step 3: Push arrived SSE chunks, reconcile GlobalQueueBudget, grant Read credits.
-                    pump_downstream_streams(mut reactor, transport, bridge, cur.ms, perf_ns)
+                    pump_downstream_streams(mut reactor, transport, bridge, cur.ms, perf_ns, now_wall_ms)
 
                     // Step 4: Flush outbound commands outside the mutex and ring out_waker ONCE per batch
                     // (or unconditionally if an out-of-band atomic cancellation was armed!).
@@ -3178,6 +3220,7 @@ pub fn DualReactorServer.run(move server: DualReactorServer)
         handle.release()
     }
 
+    let boot_seed = resolve_boot_id_seed(config.id_seed)
     let shard_count = listeners.len_linear()
     if shard_count == 1u64 {
         let init_ch: std.sync.Channel<Result<(), std.sys.IoError>> =
@@ -3192,7 +3235,19 @@ pub fn DualReactorServer.run(move server: DualReactorServer)
         for only in move listeners {
             let s_roots = share_optional_roots(roots)
             try {
-                run_dual_shard(move only, config, routes, handle, move s_roots, init_ch, true, fail0, runtime0)?
+                run_dual_shard(
+                    move only,
+                    0u32,
+                    boot_seed,
+                    config,
+                    routes,
+                    handle,
+                    move s_roots,
+                    init_ch,
+                    true,
+                    fail0,
+                    runtime0,
+                )?
             } catch {
                 std.sys.IoError { kind, path } => {
                     handle.shutdown()
@@ -3290,6 +3345,8 @@ pub fn DualReactorServer.run(move server: DualReactorServer)
                         let shard_res: Option<std.sys.IoError> = try {
                             run_dual_shard(
                                 move fd,
+                                shard_idx,
+                                boot_seed,
                                 s_cfg,
                                 s_routes,
                                 handle,

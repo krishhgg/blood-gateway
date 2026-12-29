@@ -57,6 +57,8 @@ pub struct TransportConfig {
     pub connect_timeout_ms: u64 = DEFAULT_CONNECT_TIMEOUT_MS
     pub headers_timeout_ms: u64 = DEFAULT_HEADERS_TIMEOUT_MS
     pub idle_timeout_ms: u64 = DEFAULT_IDLE_TIMEOUT_MS
+    /// Optional deterministic 128-bit ID allocation seed (defaults to fresh CSPRNG boot entropy).
+    pub id_seed: Option<gw.core.IdSeed> = .None
 }
 
 /// Returns the fail-closed production default transport configuration.
@@ -872,29 +874,16 @@ pub fn classify_client_error(
     }
 }
 
-priv fn make_attempt_id(req_seq: u64, attempt_index: u32) -> gw.core.AttemptId {
-    let raw = "att-${req_seq}-${attempt_index}"
-    if (try gw.core.AttemptId.from_str(raw)) is .Ok(id) {
-        return id
+/// Resolves the process-lifetime 128-bit `gw.core.IdSeed` from explicit config or `std.sys.Random`.
+pub fn resolve_boot_id_seed(
+    configured: Option<gw.core.IdSeed>,
+) -> gw.core.IdSeed needs { std.sys.Random, std.sys.Clock } {
+    if configured is .Some(seed) {
+        return seed
     }
-    loop {
-        if (try gw.core.AttemptId.from_str("att-0")) is .Ok(id) {
-            break id
-        }
-        assert false
-    }
-}
-
-priv fn make_request_id(req_seq: u64) -> gw.core.RequestId {
-    let raw = "req-${req_seq}"
-    if (try gw.core.RequestId.from_str(raw)) is .Ok(id) {
-        return id
-    }
-    loop {
-        if (try gw.core.RequestId.from_str("req-0")) is .Ok(id) {
-            break id
-        }
-        assert false
+    match (try std.sys.Random.bytes(16u64)) {
+        .Ok(raw) => gw.core.IdSeed.from_bytes(raw.view_of())
+        .Err(_) => gw.core.IdSeed.from_u64(std.sys.Clock.now() ^ std.sys.Clock.wall().ns.to_u64())
     }
 }
 
@@ -911,7 +900,7 @@ priv fn make_provider_id(raw: str) -> gw.core.ProviderId {
 }
 
 /// Stateful per-request failover guard wired directly to `gw.core.CommitState` and
-/// `gw.core.AttemptRecord.can_retry()`.
+/// `gw.core.AttemptRecord.can_retry()`, retaining an append-only history of prior attempts.
 pub struct AttemptGuard {
     pub record: gw.core.AttemptRecord
     pub method: http.Method
@@ -919,13 +908,15 @@ pub struct AttemptGuard {
     pub max_targets: u32
     // A suppressed failure authorizes one dispatch. A terminal outcome never does.
     priv retry_pending: bool = false
+    priv pending_retry_outcome: Option<gw.core.TerminalOutcome> = .None
+    priv completed_attempts: Vec<gw.core.AttemptRecord> = []
+    pub bytes_may_have_been_sent: bool = false
     pub attempts_dispatched: u32
-    pub req_seq: u64
 }
 
 /// Constructs a new `AttemptGuard` in `gw.core.CommitState.PreCommit` for attempt 0.
 pub fn AttemptGuard.new(
-    req_seq: u64,
+    request_id: gw.core.RequestId,
     method: http.Method,
     provider_id: str,
     deployment_id: str,
@@ -933,15 +924,17 @@ pub fn AttemptGuard.new(
     started_ns: u64,
     policy: FailoverPolicy,
     max_targets: u32,
+    started_wall_ms: i64 = 0i64,
 ) -> AttemptGuard {
     let rec = gw.core.AttemptRecord {
-        attempt_id: make_attempt_id(req_seq, 0u32),
-        request_id: make_request_id(req_seq),
+        attempt_id: gw.core.attempt_id_for(request_id, 0u32),
+        request_id: request_id.clone(),
         attempt_index: 0u32,
         provider_id: make_provider_id(provider_id),
         deployment_id: deployment_id.clone(),
         model: model.clone(),
         started_ns,
+        started_wall_ms,
         commit_state: gw.core.CommitState.PreCommit,
         ambiguous_billing: false,
     }
@@ -950,9 +943,29 @@ pub fn AttemptGuard.new(
         method,
         policy,
         max_targets,
+        completed_attempts: [],
+        bytes_may_have_been_sent: false,
         attempts_dispatched: 1u32,
-        req_seq,
     }
+}
+
+/// Returns all finalized prior attempts archived during failovers in chronological order.
+pub fn AttemptGuard.completed_attempts(guard: AttemptGuard) -> Vec<gw.core.AttemptRecord> {
+    guard.completed_attempts.clone()
+}
+
+/// Returns the complete append-only attempt history (archived attempts followed by the active attempt).
+pub fn AttemptGuard.all_attempts(guard: AttemptGuard) -> Vec<gw.core.AttemptRecord> {
+    let out = guard.completed_attempts.clone()
+    out.push(guard.record.clone())
+    out
+}
+
+/// Marks that request transmission to the current upstream target has begun, so a subsequent
+/// `.Cancelled` outcome on a non-idempotent method must be treated as ambiguous billing.
+pub fn AttemptGuard.mark_upstream_send_started(mut guard: AttemptGuard) {
+    if guard.record.outcome is .Some(_) { return }
+    guard.bytes_may_have_been_sent = true
 }
 
 /// Returns true when at least one fallback target and attempt budget remains.
@@ -971,9 +984,11 @@ pub fn AttemptGuard.on_upstream_status(mut guard: AttemptGuard, status: u16) -> 
     if guard.record.outcome is .Some(_) || guard.retry_pending || !guard.record.is_pre_commit() {
         return .Ignored
     }
+    guard.bytes_may_have_been_sent = true
     guard.record.http_status = .Some(status)
     if guard.record.can_retry() && guard.policy.is_retryable_status(status) && guard.has_remaining_fallback() {
         guard.retry_pending = true
+        guard.pending_retry_outcome = .Some(gw.core.TerminalOutcome.ProviderError)
         let reason = if status == 429u16 { FailoverReason.Status429 } else { FailoverReason.Status503 }
         return .RetryFallback { reason }
     }
@@ -983,27 +998,51 @@ pub fn AttemptGuard.on_upstream_status(mut guard: AttemptGuard, status: u16) -> 
     .Commit
 }
 
-/// Advances commitment on the first downstream byte, revoking any unconsumed retry.
+/// Records the monotonic timestamp when the first response body byte arrived from upstream
+/// (distinct from `ttft_downstream_ns` recorded when the first chunk is written downstream).
+pub fn AttemptGuard.on_upstream_first_byte(mut guard: AttemptGuard, now_ns: u64) {
+    if guard.record.outcome is .Some(_) || guard.record.ttft_ns is .Some(_) { return }
+    guard.record.ttft_ns = .Some(now_ns)
+}
+
+/// Advances commitment on the first downstream byte written, revoking any unconsumed retry
+/// and recording `ttft_downstream_ns` (and `ttft_ns` if upstream arrival was not recorded earlier).
 pub fn AttemptGuard.on_body_byte_sent(mut guard: AttemptGuard, now_ns: u64) {
     if guard.record.outcome is .Some(_) || guard.record.commit_state is .BodyCommitted { return }
     if (try guard.record.commit_state.advance(gw.core.CommitState.BodyCommitted)) is .Ok(next) {
         guard.retry_pending = false
-        guard.record.ttft_ns = .Some(now_ns)
+        guard.pending_retry_outcome = .None
+        if guard.record.ttft_ns is .None {
+            guard.record.ttft_ns = .Some(now_ns)
+        }
+        guard.record.ttft_downstream_ns = .Some(now_ns)
         guard.record.commit_state = next
     }
 }
 
-/// Evaluates one failure. Only a deliberate billing override may bypass ambiguous billing.
+/// Evaluates one failure at `now_ns` (and optional wall clock `now_wall_ms`).
+/// Always populates `finished_ns` on terminal failure, and marks `ambiguous_billing = true`
+/// on `.Cancelled` for non-idempotent methods when request bytes may have been written upstream.
 pub fn AttemptGuard.on_upstream_failure(
     mut guard: AttemptGuard,
     kind: AttemptFailureKind,
+    now_ns: u64,
+    now_wall_ms: Option<i64> = .None,
 ) -> FailoverDecision {
     if guard.record.outcome is .Some(_) { return .Ignored }
     let may_have_written = match kind {
         .HttpStatus { status } => return guard.on_upstream_status(status)
         .Cancelled => {
             guard.retry_pending = false
-            guard.record.outcome = .Some(.Cancelled)
+            guard.pending_retry_outcome = .None
+            if !is_method_idempotent(guard.method) && guard.bytes_may_have_been_sent {
+                guard.record.ambiguous_billing = true
+            }
+            guard.record.finished_ns = .Some(clamp_finish_ns(guard.record, now_ns))
+            if now_wall_ms is .Some(_) {
+                guard.record.finished_wall_ms = now_wall_ms
+            }
+            guard.record.outcome = .Some(gw.core.TerminalOutcome.Cancelled)
             return .TerminalError { status: 502u16, ambiguous_billing: guard.record.ambiguous_billing }
         }
         .ConnectError | .DnsError | .ConnectTimeout => false
@@ -1011,72 +1050,148 @@ pub fn AttemptGuard.on_upstream_failure(
     }
     if !guard.record.is_pre_commit() || kind is .PostCommitError {
         guard.retry_pending = false
-        guard.record.outcome = .Some(.ProviderError)
+        guard.pending_retry_outcome = .None
+        guard.record.finished_ns = .Some(clamp_finish_ns(guard.record, now_ns))
+        if now_wall_ms is .Some(_) {
+            guard.record.finished_wall_ms = now_wall_ms
+        }
+        guard.record.outcome = .Some(gw.core.TerminalOutcome.ProviderError)
         return .TerminalError { status: 502u16, ambiguous_billing: guard.record.ambiguous_billing }
     }
     if guard.retry_pending { return .Ignored }
 
+    if may_have_written {
+        guard.bytes_may_have_been_sent = true
+    }
     let timeout = kind is .ConnectTimeout || kind is .HeaderTimeout
+    let fail_outcome = if timeout {
+        gw.core.TerminalOutcome.TimedOut
+    } else {
+        gw.core.TerminalOutcome.ProviderError
+    }
     if may_have_written && !is_method_idempotent(guard.method) {
         guard.record.ambiguous_billing = true
         if guard.policy.retry_ambiguous_post && guard.has_remaining_fallback() {
             guard.retry_pending = true
+            guard.pending_retry_outcome = .Some(fail_outcome)
+            guard.record.finished_ns = .Some(clamp_finish_ns(guard.record, now_ns))
+            if now_wall_ms is .Some(_) {
+                guard.record.finished_wall_ms = now_wall_ms
+            }
             return .RetryFallback { reason: .AmbiguousPostOverride }
         }
     } else if guard.record.can_retry() && guard.policy.retry_on_connect_error && guard.has_remaining_fallback() {
         guard.retry_pending = true
+        guard.pending_retry_outcome = .Some(fail_outcome)
+        guard.record.finished_ns = .Some(clamp_finish_ns(guard.record, now_ns))
+        if now_wall_ms is .Some(_) {
+            guard.record.finished_wall_ms = now_wall_ms
+        }
         return .RetryFallback { reason: .ConnectError }
     }
-    guard.record.outcome = .Some(.ProviderError)
+    guard.record.finished_ns = .Some(clamp_finish_ns(guard.record, now_ns))
+    if now_wall_ms is .Some(_) {
+        guard.record.finished_wall_ms = now_wall_ms
+    }
+    guard.record.outcome = .Some(fail_outcome)
     .TerminalError {
         status: if timeout { 504u16 } else { 502u16 },
         ambiguous_billing: guard.record.ambiguous_billing,
     }
 }
 
-/// Consumes one RetryFallback decision. A rejected transition leaves the entire attempt intact.
+/// Consumes one RetryFallback decision, finalizes and archives the prior attempt into
+/// `completed_attempts`, and starts a fresh attempt record using the fallback target's actual `model`.
+/// A rejected transition leaves the entire attempt and history intact.
 pub fn AttemptGuard.advance_to_fallback(
     mut guard: AttemptGuard,
     provider_id: str,
     deployment_id: str,
+    model: str,
     now_ns: u64,
+    now_wall_ms: i64 = 0i64,
 ) -> bool {
     if !guard.retry_pending || guard.record.outcome is .Some(_) || !guard.record.is_pre_commit()
         || !guard.has_remaining_fallback() || (guard.record.ambiguous_billing && !guard.policy.retry_ambiguous_post)
     {
         return false
     }
+    let prior = guard.record.clone()
+    if prior.outcome is .None {
+        prior.outcome = .Some(guard.pending_retry_outcome ?? gw.core.TerminalOutcome.ProviderError)
+    }
+    if prior.finished_ns is .None {
+        prior.finished_ns = .Some(now_ns)
+    }
+    if prior.finished_wall_ms is .None && (now_wall_ms != 0i64 || prior.started_wall_ms != 0i64) {
+        prior.finished_wall_ms = .Some(now_wall_ms)
+    }
+    guard.completed_attempts.push(move prior)
+
     guard.retry_pending = false
+    guard.pending_retry_outcome = .None
+    guard.bytes_may_have_been_sent = false
     let next_idx = guard.attempts_dispatched
     guard.attempts_dispatched += 1u32
+    let req_id = guard.record.request_id.clone()
     guard.record = gw.core.AttemptRecord {
-        attempt_id: make_attempt_id(guard.req_seq, next_idx),
-        request_id: make_request_id(guard.req_seq),
+        attempt_id: gw.core.attempt_id_for(req_id, next_idx),
+        request_id: req_id,
         attempt_index: next_idx,
         provider_id: make_provider_id(provider_id),
         deployment_id: deployment_id.clone(),
-        model: guard.record.model.clone(),
+        model: model.clone(),
         started_ns: now_ns,
+        started_wall_ms: now_wall_ms,
         commit_state: gw.core.CommitState.PreCommit,
         ambiguous_billing: false,
     }
     true
 }
 
+priv fn clamp_finish_ns(record: gw.core.AttemptRecord, now_ns: u64) -> u64 {
+    let out = if now_ns < record.started_ns { record.started_ns } else { now_ns }
+    let out = match record.ttft_ns {
+        .Some(t) if out < t => t
+        _ => out
+    }
+    match record.ttft_downstream_ns {
+        .Some(t) if out < t => t
+        _ => out
+    }
+}
+
 /// Marks the active attempt as completed cleanly at `now_ns`.
-pub fn AttemptGuard.mark_succeeded(mut guard: AttemptGuard, now_ns: u64) {
+pub fn AttemptGuard.mark_succeeded(
+    mut guard: AttemptGuard,
+    now_ns: u64,
+    now_wall_ms: Option<i64> = .None,
+) {
     if guard.record.outcome is .Some(_) { return }
     guard.retry_pending = false
-    guard.record.finished_ns = .Some(now_ns)
+    guard.pending_retry_outcome = .None
+    guard.record.finished_ns = .Some(clamp_finish_ns(guard.record, now_ns))
+    if now_wall_ms is .Some(_) {
+        guard.record.finished_wall_ms = now_wall_ms
+    }
     guard.record.outcome = .Some(gw.core.TerminalOutcome.Succeeded)
 }
 
 /// Records completion of an upstream HTTP response at `now_ns`, classifying `2xx`/`3xx` as
 /// `Succeeded` and `4xx`/`5xx` (or `< 200`) as `ProviderError`. Returns `true` only for a new success.
-pub fn AttemptGuard.mark_completed_status(mut guard: AttemptGuard, status: u16, now_ns: u64) -> bool {
+pub fn AttemptGuard.mark_completed_status(
+    mut guard: AttemptGuard,
+    status: u16,
+    now_ns: u64,
+    now_wall_ms: Option<i64> = .None,
+) -> bool {
     if guard.record.outcome is .Some(_) { return false }
     guard.retry_pending = false
-    guard.record.finished_ns = .Some(now_ns)
+    guard.pending_retry_outcome = .None
+    guard.record.finished_ns = .Some(clamp_finish_ns(guard.record, now_ns))
+    if now_wall_ms is .Some(_) {
+        guard.record.finished_wall_ms = now_wall_ms
+    }
     guard.record.http_status = .Some(status)
     let ok = status >= 200u16 && status < 400u16
     guard.record.outcome = .Some(if ok {
@@ -1088,10 +1203,23 @@ pub fn AttemptGuard.mark_completed_status(mut guard: AttemptGuard, status: u16, 
 }
 
 /// Marks the active attempt as terminated by client disconnect at `now_ns`.
-pub fn AttemptGuard.mark_client_disconnected(mut guard: AttemptGuard, now_ns: u64) {
+/// For non-idempotent methods where request bytes may already have been sent upstream,
+/// marks `ambiguous_billing = true` (matching `.Cancelled` billing protection).
+pub fn AttemptGuard.mark_client_disconnected(
+    mut guard: AttemptGuard,
+    now_ns: u64,
+    now_wall_ms: Option<i64> = .None,
+) {
     if guard.record.outcome is .Some(_) { return }
     guard.retry_pending = false
-    guard.record.finished_ns = .Some(now_ns)
+    guard.pending_retry_outcome = .None
+    if !is_method_idempotent(guard.method) && guard.bytes_may_have_been_sent {
+        guard.record.ambiguous_billing = true
+    }
+    guard.record.finished_ns = .Some(clamp_finish_ns(guard.record, now_ns))
+    if now_wall_ms is .Some(_) {
+        guard.record.finished_wall_ms = now_wall_ms
+    }
     guard.record.outcome = .Some(gw.core.TerminalOutcome.ClientDisconnected)
 }
 
@@ -1104,10 +1232,17 @@ pub fn AttemptGuard.mark_client_disconnected(mut guard: AttemptGuard, now_ns: u6
 pub struct UpstreamTarget {
     pub provider_id: str
     pub deployment_id: str
+    /// Actual upstream model identifier served by this target (empty falls back to request default).
+    pub model: str = ""
     /// Base URL without trailing slash (e.g. `http://127.0.0.1:18080`).
     pub base_url: str
     /// Optional fixed target path overriding the inbound request path on failover.
     pub path_override: Option<str> = .None
+}
+
+/// Returns `target.model` when non-empty, otherwise `fallback`.
+pub fn UpstreamTarget.effective_model(target: UpstreamTarget, fallback: str) -> str {
+    if !target.model.is_empty() { target.model.clone() } else { fallback.clone() }
 }
 
 /// Builds the full upstream URL for `target` and inbound `req_target` (path + optional `?query`).

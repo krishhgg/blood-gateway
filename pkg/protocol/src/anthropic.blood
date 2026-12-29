@@ -71,46 +71,185 @@ priv fn finish_reason_to_anthropic(reason: gw.core.FinishReason) -> str {
 }
 
 priv fn anthropic_usage_fields(node: std.json.DocNode) -> WireUsage {
-    WireUsage {
+    let raw = WireUsage {
         input: usage_counter(node, "input_tokens"),
         cache_creation: usage_counter(node, "cache_creation_input_tokens"),
         cached: usage_counter(node, "cache_read_input_tokens"),
         output: usage_counter(node, "output_tokens"),
         reasoning: usage_counter(node, "thinking_tokens"),
     }
+    if node.get("cache_creation") is .Some(cc) && cc.is_object() {
+        raw.cache_write_short = usage_counter(cc, "ephemeral_5m_input_tokens")
+        raw.cache_write_long = usage_counter(cc, "ephemeral_1h_input_tokens")
+    }
+    raw
 }
 
-/// Cache writes and reads are additional input, while thinking is part of output.
+/// Cache writes (5m short / 1h long) and cache reads are additional input and stay subsets of
+/// `prompt_tokens`, while thinking is part of output.
 priv fn normalize_anthropic_usage(raw: WireUsage) -> Option<gw.core.TokenUsage> {
     if raw == (WireUsage {}) { return .None }
-    let cached = raw.cached ?? 0u64
+    let has_nested = raw.cache_write_short is .Some(_) || raw.cache_write_long is .Some(_)
+    let (cw_short_raw, cw_long_raw): (u64, u64) = if has_nested {
+        let s5 = raw.cache_write_short ?? 0u64
+        let s1 = raw.cache_write_long ?? 0u64
+        let nested_sum = s5.saturating_add(s1)
+        let top = raw.cache_creation ?? 0u64
+        let remainder = if top > nested_sum { top - nested_sum } else { 0u64 }
+        (s5.saturating_add(remainder), s1)
+    } else {
+        (raw.cache_creation ?? 0u64, 0u64)
+    }
+    let cw_short = cw_short_raw
+    let cw_long = bounded_tokens(cw_long_raw, std.u64.MAX - cw_short)
+    let cached = bounded_tokens(raw.cached ?? 0u64, std.u64.MAX - cw_short - cw_long)
+    let prompt_tokens = (raw.input ?? 0u64)
+        .saturating_add(cw_short)
+        .saturating_add(cw_long)
+        .saturating_add(cached)
     let output = raw.output ?? (raw.reasoning ?? 0u64)
     let thinking = bounded_tokens(raw.reasoning ?? 0u64, output)
     .Some(gw.core.TokenUsage {
-        prompt_tokens: (raw.input ?? 0u64).saturating_add(raw.cache_creation ?? 0u64).saturating_add(cached),
+        prompt_tokens,
         cached_prompt_tokens: cached,
+        cache_write_short_input_tokens: cw_short,
+        cache_write_long_input_tokens: cw_long,
         completion_tokens: output - thinking,
         reasoning_tokens: thinking,
     })
 }
 
 priv fn write_anthropic_usage_object(mut w: std.json.Writer, usage: gw.core.TokenUsage) {
-    let uncached = if usage.prompt_tokens >= usage.cached_prompt_tokens {
-        usage.prompt_tokens - usage.cached_prompt_tokens
+    let cache_writes = usage.cache_write_short_input_tokens
+        .saturating_add(usage.cache_write_long_input_tokens)
+    let cached_and_writes = usage.cached_prompt_tokens.saturating_add(cache_writes)
+    let uncached_text = if usage.prompt_tokens >= cached_and_writes {
+        usage.prompt_tokens - cached_and_writes
     } else {
         0u64
     }
+    let cached_audio = bounded_tokens(usage.cached_audio_input_tokens, usage.audio_input_tokens)
+    let uncached_audio = usage.audio_input_tokens - cached_audio
+    let total_cache_read = usage.cached_prompt_tokens.saturating_add(cached_audio)
     // Anthropic `output_tokens` includes thinking/reasoning tokens alongside completion tokens.
     let wire_output = usage.completion_tokens
         .saturating_add(usage.reasoning_tokens)
         .saturating_add(usage.audio_output_tokens)
     w.begin_object()
-    w.field_u64("input_tokens", uncached.saturating_add(usage.audio_input_tokens))
-    if usage.cached_prompt_tokens > 0u64 {
-        w.field_u64("cache_read_input_tokens", usage.cached_prompt_tokens)
+    w.field_u64("input_tokens", uncached_text.saturating_add(uncached_audio))
+    if cache_writes > 0u64 {
+        w.field_u64("cache_creation_input_tokens", cache_writes)
+        w.key("cache_creation")
+        w.begin_object()
+        w.field_u64("ephemeral_5m_input_tokens", usage.cache_write_short_input_tokens)
+        w.field_u64("ephemeral_1h_input_tokens", usage.cache_write_long_input_tokens)
+        w.end_object()
+    }
+    if total_cache_read > 0u64 {
+        w.field_u64("cache_read_input_tokens", total_cache_read)
     }
     w.field_u64("output_tokens", wire_output)
     w.end_object()
+}
+
+/// Extracts normalized `TokenUsage` (including 5m/1h cache writes) from a raw Anthropic JSON
+/// response or SSE frame payload on the passthrough path.
+pub fn extract_anthropic_usage(
+    body: [u8],
+) -> Option<gw.core.TokenUsage> fails { gw.core.GatewayError } {
+    let doc = parse_upstream_doc("anthropic", body)?
+    let root = doc.root()
+    if !root.is_object() {
+        return .None
+    }
+    let raw = WireUsage {}
+    if root.get("message") is .Some(msg) && msg.is_object() && msg.get("usage") is .Some(u) && u.is_object() {
+        let _ = merge_usage_fields(mut raw, anthropic_usage_fields(u))
+    }
+    if root.get("usage") is .Some(u) && u.is_object() {
+        let _ = merge_usage_fields(mut raw, anthropic_usage_fields(u))
+    }
+    normalize_anthropic_usage(raw)
+}
+
+/// Lightweight stateful passthrough scanner accumulating Anthropic `TokenUsage` (including
+/// `cache_write_short_input_tokens` / `cache_write_long_input_tokens`) across SSE chunks.
+pub struct AnthropicSseUsageScanner {
+    priv framer: SseFramer
+    priv usage: WireUsage
+    priv done: bool
+}
+
+/// Creates a new `AnthropicSseUsageScanner`.
+pub fn AnthropicSseUsageScanner.new() -> AnthropicSseUsageScanner {
+    AnthropicSseUsageScanner {
+        framer: SseFramer.new(),
+        usage: WireUsage {},
+        done: false,
+    }
+}
+
+/// Feeds an arbitrary slice of raw Anthropic SSE bytes and updates accumulated usage.
+pub fn AnthropicSseUsageScanner.feed(
+    mut s: AnthropicSseUsageScanner,
+    chunk: [u8],
+) -> u64 fails { gw.core.GatewayError } {
+    if s.done {
+        return 0u64
+    }
+    s.framer.push_bytes(chunk)
+    let frames: u64 = 0u64
+    while !s.done {
+        let .Some(frame) = s.framer.next_event() catch {
+            err => fail err.to_gateway_error("anthropic")
+        } else {
+            break
+        }
+        let trimmed = frame.data.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        let doc = parse_upstream_doc("anthropic", trimmed)?
+        let root = doc.root()
+        if root.is_object() {
+            if root.get("message") is .Some(msg) && msg.is_object() && msg.get("usage") is .Some(u) && u.is_object() {
+                let _ = merge_usage_fields(mut s.usage, anthropic_usage_fields(u))
+            }
+            if root.get("usage") is .Some(u) && u.is_object() {
+                let _ = merge_usage_fields(mut s.usage, anthropic_usage_fields(u))
+            }
+            let ev_type = match frame.event {
+                .Some(ev) => ev
+                .None => match root.get("type") {
+                    .Some(v) => v.as_str() ?? ""
+                    .None => ""
+                }
+            }
+            if ev_type == "message_stop" {
+                s.done = true
+                s.framer.clear_buffer()
+            }
+        }
+        frames += 1u64
+    }
+    frames
+}
+
+/// Returns the latest normalized `TokenUsage` accumulated by this passthrough scanner.
+pub fn AnthropicSseUsageScanner.usage(s: AnthropicSseUsageScanner) -> Option<gw.core.TokenUsage> {
+    normalize_anthropic_usage(s.usage)
+}
+
+/// Flushes EOF on the Anthropic SSE passthrough stream and returns the final accumulated usage.
+pub fn AnthropicSseUsageScanner.finish(
+    mut s: AnthropicSseUsageScanner,
+) -> Option<gw.core.TokenUsage> fails { gw.core.GatewayError } {
+    if !s.done {
+        s.framer.finish() catch {
+            err => fail err.to_gateway_error("anthropic")
+        }
+    }
+    normalize_anthropic_usage(s.usage)
 }
 
 priv fn write_anthropic_content_block(
