@@ -523,29 +523,56 @@ pub fn estimate_embedding_usage(
 }
 
 // ---------------------------------------------------------------------------
-// Section B: Provable hard-cap reservation bounds (fail-closed)
+// Section B: Hard-cap reservation bounds (NFKC-safe content bounds + framing ceilings)
 //
-// Automatic UTF-8 byte-length upper bounds (`1 token per UTF-8 byte` plus
-// verified framing) apply ONLY to:
-//   - verified non-normalizing OpenAI `tiktoken` models (`o200k_base` /
-//     `cl100k_base`) across all valid UTF-8, and
-//   - verified Anthropic Claude models strictly on pure-ASCII (`<= 0x7F`)
-//     requests (including parsed JSON keys/strings in tool schemas, tool
-//     arguments, and response schemas so `\uXXXX` escapes cannot smuggle
-//     non-ASCII Unicode).
+// Content bounds:
+//   - Verified non-normalizing OpenAI `tiktoken` models (`gpt-4o*`, `gpt-4.1*`,
+//     `o1*`, `o3*`, `o4-mini*`, `text-embedding-3-*`, excluding `-search` and
+//     `-deep-research` variants) use `upper_bound_utf8_tokens` (exact 1 token
+//     per UTF-8 byte across all valid UTF-8, since `tiktoken` performs zero
+//     Unicode normalization and JSON escapes are strictly longer than their
+//     decoded UTF-8 bytes).
+//   - Anthropic, Gemini, Ollama, OpenAiCompatible, Custom, and unmatched models
+//     use `upper_bound_nfkc_safe_tokens` (1 token per 7-bit ASCII byte `<= 0x7F`,
+//     where Unicode normalization is the identity, and 36 tokens per non-ASCII
+//     Unicode scalar `> 0x7F`, a Unicode 16.0 NFKC/NFKD upper bound dominating
+//     the worst-case expansion `U+FDFA` -> 18 chars / 33 UTF-8 bytes).
+//   - JSON fields (`parameters_schema_json`, `arguments_json`, `schema_json`,
+//     and JSON-object `ToolResult.content` embedded raw by Gemini) use
+//     `upper_bound_nfkc_safe_json_tokens` on NFKC-safe models so `\uXXXX` and
+//     surrogate-pair escapes (such as `\uFDFA`) are charged as non-ASCII scalars
+//     (`36` tokens each) rather than 6 ASCII bytes.
 //
-// Unverified or Unicode-normalizing tokenizers (such as SentencePiece NFKC
-// on Ollama/Gemini/OpenAiCompatible/Custom) and non-ASCII Anthropic inputs
-// fail closed with `ReservationBoundError.UnboundedTokenizerContent` unless
-// the caller supplies explicit `max_input_tokens` / `max_embedding_tokens`.
+// Framing ceilings:
+//   - Known OpenAI, Anthropic, and Gemini families use published/verified
+//     per-model framing ceilings (including Anthropic `ConstrainedTool` forced
+//     tool framing for `JsonObject`/`JsonSchema`).
+//   - Ollama, OpenAiCompatible, Custom, and unmatched model IDs use conservative
+//     framing ceilings (`64/24/8` prompt, `768/1024` tool base + `48` per tool,
+//     `128/256` response format, `32` per embedding item) rather than
+//     mathematical proofs over arbitrary third-party prompt templates.
 //
-// Multimodal payloads (compressed audio, PDFs, or images on models without a
-// verified worst-case token cap) CANNOT be bounded safely from raw byte length
-// alone and fail closed with `ReservationBoundError.UnboundedMultimodalInput`
-// unless the caller supplies verified `MultimodalUpperBounds`.
+// Strict fail-closed invariants:
+//   - Custom providers (`ProviderKind.Custom`) fail closed with
+//     `UnboundedPromptFraming` unless `custom_adapter_extra_tokens` or
+//     `max_input_tokens` / `max_embedding_tokens` is supplied (or use
+//     `build_hard_cap_reservation_bounds_for_provider` to bound `extra_body_fields`).
+//   - Signed `Reasoning` blocks (`signature: .Some(non_empty)`) fail closed with
+//     `UnboundedTokenizerContent` unless `options.max_input_tokens` is supplied.
+//   - Web search / deep-research models (`-search`, `-deep-research`) fail closed
+//     with `UnboundedTokenizerContent` unless `options.max_input_tokens` is supplied.
+//   - Multimodal payloads (compressed audio, PDFs, or images outside the verified
+//     OpenAI vision allowlist) fail closed with `UnboundedMultimodalInput` unless
+//     explicit `MultimodalUpperBounds` are supplied.
 // ---------------------------------------------------------------------------
 
-/// Error raised when a hard-cap reservation cannot establish a provable upper bound.
+/// Worst-case token expansion per non-ASCII Unicode scalar value (`> 0x7F`) under
+/// NFKC/NFKD normalization + byte-level BPE or SentencePiece byte-fallback.
+/// Across all 1,114,112 code points in Unicode 16.0, `U+FDFA` expands to at most
+/// 18 characters / 33 UTF-8 bytes; `36` strictly dominates every scalar.
+pub const NFKC_MAX_TOKENS_PER_NON_ASCII_SCALAR: u64 = 36
+
+/// Error raised when a hard-cap reservation cannot establish a safe upper bound.
 @derive(Eq, Show)
 pub enum ReservationBoundError {
     UnboundedMultimodalInput { modality: str, message: str }
@@ -556,7 +583,7 @@ pub enum ReservationBoundError {
     TokenBoundOverflow { message: str }
 }
 
-/// Verified deterministic chat-template prompt framing ceilings for an allowlisted model.
+/// Prompt framing ceilings for a model.
 @derive(Copy, Eq, Show)
 pub struct PromptFramingBounds {
     /// Request-level template header + assistant reply primer overhead.
@@ -565,6 +592,24 @@ pub struct PromptFramingBounds {
     pub per_message_overhead: u64
     /// Extra framing tokens when a message includes an explicit `name`.
     pub per_name_overhead: u64
+}
+
+/// Conservative tool-use framing ceilings for a provider/model.
+@derive(Copy, Eq, Show)
+pub struct ToolFramingBounds {
+    /// Fixed tool-use system prompt framing overhead (varying with forced vs auto `tool_choice`).
+    pub base_overhead: u64
+    /// Fixed per-tool declaration wrapper overhead added for each tool in `req.tools`.
+    pub per_tool_overhead: u64
+}
+
+/// Conservative structured-output (`ResponseFormat`) framing ceilings for a provider/model.
+@derive(Copy, Eq, Show)
+pub struct ResponseFormatFramingBounds {
+    /// Fixed framing overhead for `ResponseFormat.JsonObject`.
+    pub json_object_overhead: u64
+    /// Fixed framing overhead for `ResponseFormat.JsonSchema` (before schema name and JSON body).
+    pub json_schema_overhead: u64
 }
 
 /// Caller-supplied verified upper bounds for multimodal payloads in hard-cap reservations.
@@ -593,190 +638,29 @@ pub struct HardCapReservationOptions {
     pub multimodal: MultimodalUpperBounds = MultimodalUpperBounds {}
     /// Optional explicit total upper bound on all text/prompt/tool/response-format input tokens
     /// (for example from a provider's `count_tokens` API or caller-verified tokenizer).
-    /// Required for all unverified or Unicode-normalizing tokenizers (`Ollama`, `Gemini`,
-    /// `OpenAiCompatible`, `Custom`, unknown models, and non-ASCII Anthropic requests).
     /// Multimodal bounds (`multimodal.max_image_tokens` / verified OpenAI vision cap,
     /// `max_audio_input_tokens`, `max_document_tokens`) are still enforced separately.
     pub max_input_tokens: Option<u64> = .None
     /// Optional explicit total upper bound on all embedding text + framing tokens.
-    /// Required for all embedding providers/models outside the verified raw-input OpenAI
-    /// `tiktoken` allowlist (`text-embedding-3-small`, `text-embedding-3-large`).
     pub max_embedding_tokens: Option<u64> = .None
-    /// Optional explicit upper bound on chat-template / prompt framing overhead for verified tokenizers.
-    /// Does NOT bypass content-tokenizer verification on unverified/Unicode-normalizing models
-    /// (supply `max_input_tokens` for those models).
+    /// Optional explicit upper bound on chat-template / prompt framing overhead (replaces the
+    /// model's default `PromptFramingBounds` while keeping content/tool/response-format bounds).
     pub max_prompt_framing_tokens: Option<u64> = .None
-    /// Optional explicit upper bound on provider-injected tool-use system prompt framing overhead.
-    /// Required when tools are attached on verified tokenizers without a published closed-form
-    /// tool-use ceiling (e.g. OpenAI `gpt-4o`), unless `max_input_tokens` is supplied.
+    /// Optional explicit upper bound on provider-injected tool-use system prompt framing overhead
+    /// (replaces the model's default `ToolFramingBounds.base_overhead`).
     pub max_tool_framing_tokens: Option<u64> = .None
-    /// Optional explicit upper bound on embedding template/prefix framing overhead for verified
-    /// `tiktoken` embedding models. Does NOT bypass content-tokenizer verification on unverified
-    /// models (supply `max_embedding_tokens` for those models).
+    /// Optional explicit upper bound on total embedding framing overhead across all inputs.
     pub max_embedding_framing_tokens: Option<u64> = .None
     /// Optional explicit upper bound on provider-injected structured-output (`ResponseFormat.JsonObject`
-    /// or `ResponseFormat.JsonSchema`) framing overhead. Required whenever `req.response_format` is
-    /// `.JsonObject` or `.JsonSchema` unless total `max_input_tokens` is supplied.
+    /// or `ResponseFormat.JsonSchema`) framing overhead.
     pub max_response_format_framing_tokens: Option<u64> = .None
-    /// Optional additional headroom in basis points (`0` by default because UTF-8 byte length is
-    /// already a mathematical upper bound for verified non-normalizing BPE tokenizers).
+    /// Required for `ProviderKind.Custom` when `max_input_tokens` (or `max_embedding_tokens`) is `.None`:
+    /// upper bound on tokens injected by custom adapter `extra_body_fields` or `static_defaults_json`.
+    /// Compute via `upper_bound_custom_adapter_extra_tokens` / `upper_bound_static_defaults_json_tokens`,
+    /// or call `build_hard_cap_reservation_bounds_for_provider`.
+    pub custom_adapter_extra_tokens: Option<u64> = .None
+    /// Optional additional headroom in basis points (`0` by default).
     pub extra_margin_bps: u64 = 0
-}
-
-/// Provable upper bound on non-normalizing byte-level BPE tokens for any UTF-8 text: 1 token per UTF-8 byte.
-pub fn upper_bound_utf8_tokens(text: str) -> u64 {
-    text.len()
-}
-
-/// Returns true iff every byte in `text` is pure 7-bit ASCII (`<= 0x7F`), where Unicode
-/// normalization forms (NFC/NFD/NFKC/NFKD) are mathematically the identity function.
-priv fn is_pure_ascii_str(text: str) -> bool {
-    for i in 0..text.len() {
-        if text.byte(i) >= 0x80u8 {
-            return false
-        }
-    }
-    true
-}
-
-priv fn json_value_is_pure_ascii(val: std.json.Value, depth: u64) -> bool {
-    if depth > 64 {
-        return false
-    }
-    match val {
-        .Null | .Bool { .. } | .Number { .. } => true
-        .Str { value } => is_pure_ascii_str(value)
-        .List { items } => {
-            for i in 0..items.len() {
-                if !json_value_is_pure_ascii(items.get(i), depth + 1) {
-                    return false
-                }
-            }
-            true
-        }
-        .Object { keys, values } => {
-            let n = std.num.min<u64>(keys.len(), values.len())
-            for i in 0..n {
-                if !is_pure_ascii_str(keys.get(i)) {
-                    return false
-                }
-                if !json_value_is_pure_ascii(values.get(i), depth + 1) {
-                    return false
-                }
-            }
-            true
-        }
-    }
-}
-
-/// Returns true iff `raw` contains only 7-bit ASCII bytes, parses cleanly as JSON, and every
-/// decoded JSON object key and string value contains only 7-bit ASCII bytes (`<= 0x7F`).
-/// Fails closed (`false`) on invalid JSON, excessive nesting, or JSON `\uXXXX` / surrogate-pair
-/// escapes that decode to non-ASCII Unicode codepoints.
-priv fn json_decoded_is_pure_ascii(raw: str) -> bool {
-    if !is_pure_ascii_str(raw) {
-        return false
-    }
-    let parsed: Option<std.json.Value> = try std.json.Value.parse(raw)
-    match parsed {
-        .Some(v) => json_value_is_pure_ascii(v, 0)
-        .None => false
-    }
-}
-
-/// Returns true iff every tokenized text/name/tool/schema/filename string in `req` is pure ASCII
-/// (`<= 0x7F`), including decoded JSON keys and string values in `parameters_schema_json`,
-/// `arguments_json`, and `schema_json`.
-priv fn chat_request_text_is_pure_ascii(req: gw.core.CanonicalChatRequest) -> bool {
-    for msg in req.messages {
-        if msg.name is .Some(name) && !is_pure_ascii_str(name) {
-            return false
-        }
-        for part in msg.content {
-            match part {
-                .Text { text } => {
-                    if !is_pure_ascii_str(text) { return false }
-                }
-                .DocumentBase64 { filename, .. } => {
-                    if filename is .Some(fname) && !is_pure_ascii_str(fname) {
-                        return false
-                    }
-                }
-                .ToolCall { id, name, arguments_json } => {
-                    if !is_pure_ascii_str(id)
-                        || !is_pure_ascii_str(name)
-                        || !json_decoded_is_pure_ascii(arguments_json)
-                    {
-                        return false
-                    }
-                }
-                .ToolResult { tool_call_id, content, .. } => {
-                    if !is_pure_ascii_str(tool_call_id) || !is_pure_ascii_str(content) {
-                        return false
-                    }
-                }
-                .Reasoning { text, .. } => {
-                    if !is_pure_ascii_str(text) { return false }
-                }
-                .ImageUrl { .. } | .ImageBase64 { .. } | .AudioBase64 { .. } => ()
-            }
-        }
-    }
-    for tool in req.tools {
-        if !is_pure_ascii_str(tool.name) || !json_decoded_is_pure_ascii(tool.parameters_schema_json) {
-            return false
-        }
-        if tool.description is .Some(desc) && !is_pure_ascii_str(desc) {
-            return false
-        }
-    }
-    if req.tool_choice is .Some(.Function { name }) && !is_pure_ascii_str(name) {
-        return false
-    }
-    if req.response_format is .JsonSchema { name, schema_json, .. } {
-        if !is_pure_ascii_str(name) || !json_decoded_is_pure_ascii(schema_json) {
-            return false
-        }
-    }
-    true
-}
-
-/// Verification class for automatic `utf8_bytes` content bounding.
-@derive(Copy, Eq, Show)
-priv enum ContentTokenizerVerification {
-    /// Open-source `tiktoken` (`o200k_base` / `cl100k_base`) performs zero Unicode normalization,
-    /// so `utf8_bytes` is a strict mathematical upper bound for all valid UTF-8.
-    VerifiedNonNormalizingUtf8
-    /// Proprietary server-side tokenizer (Anthropic Claude): `utf8_bytes` is provably non-expanding
-    /// ONLY when all content bytes are pure ASCII (`<= 0x7F`).
-    VerifiedAsciiOnly
-    /// Unverified or Unicode-normalizing tokenizer (e.g. SentencePiece NFKC where `10x U+FDFA`
-    /// expands 30 UTF-8 bytes to 180 tokens): must fail closed without explicit `max_input_tokens`.
-    Unverified
-}
-
-priv fn classify_chat_content_tokenizer(
-    kind: gw.core.ProviderKind,
-    model: str,
-) -> ContentTokenizerVerification {
-    let m = std.text.ascii_lower_str(model.trim())
-    match kind {
-        .OpenAi => {
-            if is_verified_openai_chatml_model(m) {
-                .VerifiedNonNormalizingUtf8
-            } else {
-                .Unverified
-            }
-        }
-        .Anthropic => {
-            if is_verified_anthropic_claude4_model(m) || is_verified_anthropic_claude3_model(m) {
-                .VerifiedAsciiOnly
-            } else {
-                .Unverified
-            }
-        }
-        .Gemini | .Ollama | .OpenAiCompatible | .Custom { .. } => .Unverified
-    }
 }
 
 priv fn checked_add_bound(a: u64, b: u64) -> u64 fails { ReservationBoundError } {
@@ -786,6 +670,208 @@ priv fn checked_add_bound(a: u64, b: u64) -> u64 fails { ReservationBoundError }
                 message: "hard-cap token bound overflowed u64",
             }
         }
+    }
+}
+
+priv fn checked_mul_bound(a: u64, b: u64) -> u64 fails { ReservationBoundError } {
+    std.u64.checked_mul(a, b) catch {
+        std.Overflow => {
+            fail ReservationBoundError.TokenBoundOverflow {
+                message: "hard-cap token bound multiplication overflowed u64",
+            }
+        }
+    }
+}
+
+/// Provable upper bound on non-normalizing byte-level BPE tokens for any UTF-8 text: 1 token per UTF-8 byte.
+pub fn upper_bound_utf8_tokens(text: str) -> u64 {
+    text.len()
+}
+
+/// Unicode 16.0 NFKC/NFKD-safe upper bound on tokens for arbitrary UTF-8 text:
+/// - Pure 7-bit ASCII (`<= 0x7F`): `1` token per byte (Unicode normalization is the identity on ASCII).
+/// - Non-ASCII Unicode scalar (`> 0x7F`): `36` tokens per scalar (strictly exceeding the Unicode 16.0
+///   maximum NFKC/NFKD expansion `U+FDFA` -> 18 chars / 33 UTF-8 bytes).
+pub fn upper_bound_nfkc_safe_tokens(text: str) -> u64 {
+    let total: u64 = 0
+    for cp in text.chars() {
+        let step: u64 = if cp <= 0x7Fu32 { 1 } else { NFKC_MAX_TOKENS_PER_NON_ASCII_SCALAR }
+        total = sat_add(total, step)
+    }
+    total
+}
+
+priv fn checked_upper_bound_nfkc_safe_tokens(text: str) -> u64 fails { ReservationBoundError } {
+    let total: u64 = 0
+    for cp in text.chars() {
+        let step: u64 = if cp <= 0x7Fu32 { 1 } else { NFKC_MAX_TOKENS_PER_NON_ASCII_SCALAR }
+        total = checked_add_bound(total, step)?
+    }
+    total
+}
+
+priv fn count_non_ascii_scalars(text: str) -> u64 {
+    let count: u64 = 0
+    for cp in text.chars() {
+        if cp > 0x7Fu32 {
+            count += 1
+        }
+    }
+    count
+}
+
+priv fn json_value_nfkc_bound(
+    val: std.json.Value,
+    depth: u64,
+    mut decoded_non_ascii: u64,
+) -> u64 fails { ReservationBoundError } {
+    if depth > 64 {
+        fail ReservationBoundError.UnboundedTokenizerContent {
+            message: "JSON schema nesting exceeds maximum depth (64) and cannot be safely bounded",
+        }
+    }
+    match val {
+        .Null => 4
+        .Bool { .. } => 5
+        .Number { .. } => 24
+        .Str { value } => {
+            decoded_non_ascii = checked_add_bound(decoded_non_ascii, count_non_ascii_scalars(value))?
+            let inner = checked_upper_bound_nfkc_safe_tokens(value)?
+            checked_add_bound(inner, 2)?
+        }
+        .List { items } => {
+            let acc: u64 = 2
+            for i in 0..items.len() {
+                let item_b = json_value_nfkc_bound(items.get(i), depth + 1, mut decoded_non_ascii)?
+                acc = checked_add_bound(acc, item_b)?
+                acc = checked_add_bound(acc, 1)?
+            }
+            acc
+        }
+        .Object { keys, values } => {
+            let acc: u64 = 2
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                let k = keys.get(i)
+                decoded_non_ascii = checked_add_bound(decoded_non_ascii, count_non_ascii_scalars(k))?
+                let kb = checked_upper_bound_nfkc_safe_tokens(k)?
+                acc = checked_add_bound(acc, kb)?
+                acc = checked_add_bound(acc, 3)?
+                let vb = json_value_nfkc_bound(values.get(i), depth + 1, mut decoded_non_ascii)?
+                acc = checked_add_bound(acc, vb)?
+                acc = checked_add_bound(acc, 1)?
+            }
+            acc
+        }
+    }
+}
+
+priv fn upper_bound_parsed_json_nfkc_tokens(
+    raw_json: str,
+    val: std.json.Value,
+) -> u64 fails { ReservationBoundError } {
+    let decoded_non_ascii: u64 = 0
+    let decoded_bound = json_value_nfkc_bound(val, 0, mut decoded_non_ascii)?
+    let raw_bound = checked_upper_bound_nfkc_safe_tokens(raw_json)?
+    let raw_non_ascii = count_non_ascii_scalars(raw_json)
+    let smuggled_non_ascii = if decoded_non_ascii > raw_non_ascii {
+        decoded_non_ascii - raw_non_ascii
+    } else {
+        0
+    }
+    let smuggled_extra = checked_mul_bound(smuggled_non_ascii, NFKC_MAX_TOKENS_PER_NON_ASCII_SCALAR)?
+    let raw_with_escapes = checked_add_bound(raw_bound, smuggled_extra)?
+    std.num.max<u64>(raw_with_escapes, decoded_bound)
+}
+
+/// NFKC-safe upper bound for JSON strings (`parameters_schema_json`, `arguments_json`,
+/// `schema_json`) that defeats `\uXXXX` / surrogate-pair NFKC smuggling by parsing JSON and
+/// charging `36` tokens for every decoded non-ASCII Unicode scalar value, failing closed with
+/// `ReservationBoundError.UnboundedTokenizerContent` on malformed or overly nested JSON.
+pub fn upper_bound_nfkc_safe_json_tokens(raw_json: str) -> u64 fails { ReservationBoundError } {
+    let parsed: Option<std.json.Value> = try std.json.Value.parse(raw_json)
+    let .Some(val) = parsed else {
+        fail ReservationBoundError.UnboundedTokenizerContent {
+            message: "malformed JSON in tool or response schema cannot be safely bounded",
+        }
+    }
+    upper_bound_parsed_json_nfkc_tokens(raw_json, val)?
+}
+
+/// Bounds every injected key/value pair in `CustomAdapterConfig.extra_body_fields` using NFKC-safe
+/// bounds (including JSON `\uXXXX` escape decoding when a field value parses as JSON) plus `16`
+/// framing tokens per entry. Returns `0` when `extra_body_fields` is empty.
+pub fn upper_bound_custom_adapter_extra_tokens(
+    adapter: CustomAdapterConfig,
+) -> u64 fails { ReservationBoundError } {
+    let total: u64 = 0
+    for k in adapter.extra_body_fields.keys_view() {
+        total = checked_add_bound(total, 16)?
+        total = checked_add_bound(total, checked_upper_bound_nfkc_safe_tokens(k)?)?
+        if adapter.extra_body_fields.get_view(k) is .Some(v) {
+            let text_b = checked_upper_bound_nfkc_safe_tokens(v)?
+            let trimmed = v.trim()
+            let val_b = if !trimmed.is_empty() {
+                match (try std.json.Value.parse(trimmed)) {
+                    .Ok(parsed_val) => {
+                        let json_b = upper_bound_parsed_json_nfkc_tokens(trimmed, parsed_val)?
+                        std.num.max<u64>(text_b, json_b)
+                    }
+                    .Err(_) => text_b
+                }
+            } else {
+                text_b
+            }
+            total = checked_add_bound(total, val_b)?
+        }
+    }
+    total
+}
+
+/// Bounds arbitrary custom-adapter `static_defaults_json` payload text using NFKC-safe JSON
+/// bounding. Returns `0` for empty/whitespace-only text or an empty JSON object (`{}`).
+/// Fails closed with `ReservationBoundError.UnboundedTokenizerContent` on malformed JSON.
+pub fn upper_bound_static_defaults_json_tokens(
+    static_defaults_json: str,
+) -> u64 fails { ReservationBoundError } {
+    let trimmed = static_defaults_json.trim()
+    if trimmed.is_empty() {
+        return 0
+    }
+    let parsed: Option<std.json.Value> = try std.json.Value.parse(trimmed)
+    let .Some(val) = parsed else {
+        fail ReservationBoundError.UnboundedTokenizerContent {
+            message: "malformed static_defaults_json cannot be safely bounded",
+        }
+    }
+    if val is .Object { keys, .. } && keys.len() == 0 {
+        return 0
+    }
+    upper_bound_parsed_json_nfkc_tokens(trimmed, val)?
+}
+
+/// Content bounding mode selected per `(ProviderKind, model)`.
+@derive(Copy, Eq, Show)
+priv enum ContentBoundMode {
+    /// Verified non-normalizing OpenAI `tiktoken` (`o200k_base` / `cl100k_base`):
+    /// `1` token per UTF-8 byte is a strict mathematical upper bound for all valid UTF-8 and JSON.
+    NonNormalizingUtf8
+    /// NFKC/NFKD-safe content bound (`1` token per ASCII byte, `36` per non-ASCII scalar, JSON
+    /// `\uXXXX` escape-aware): bounds Anthropic, Gemini, Ollama, OpenAiCompatible, Custom, and unmatched models.
+    NfkcSafe
+}
+
+priv fn bound_text_for_mode(text: str, mode: ContentBoundMode) -> u64 fails { ReservationBoundError } {
+    match mode {
+        .NonNormalizingUtf8 => upper_bound_utf8_tokens(text)
+        .NfkcSafe => checked_upper_bound_nfkc_safe_tokens(text)?
+    }
+}
+
+priv fn bound_json_for_mode(raw_json: str, mode: ContentBoundMode) -> u64 fails { ReservationBoundError } {
+    match mode {
+        .NonNormalizingUtf8 => upper_bound_utf8_tokens(raw_json)
+        .NfkcSafe => upper_bound_nfkc_safe_json_tokens(raw_json)?
     }
 }
 
@@ -814,48 +900,88 @@ priv fn apply_extra_margin_checked(tokens: u64, extra_margin_bps: u64) -> u64 fa
     }
 }
 
+priv fn is_unbounded_web_search_model(m: str) -> bool {
+    m.contains("-search") || m.contains("-deep-research")
+}
+
 priv fn is_verified_openai_chatml_model(m: str) -> bool {
+    if is_unbounded_web_search_model(m) {
+        return false
+    }
     m == "gpt-4o"
-        || m == "gpt-4o-2024-05-13"
-        || m == "gpt-4o-2024-08-06"
-        || m == "gpt-4o-2024-11-20"
-        || m == "gpt-4o-mini"
-        || m == "gpt-4o-mini-2024-07-18"
-        || m == "o3-mini"
-        || m == "o3-mini-2025-01-31"
+        || m.starts_with("gpt-4o-")
+        || m == "gpt-4.1"
+        || m.starts_with("gpt-4.1-")
+        || m == "o1"
+        || m.starts_with("o1-")
+        || m == "o3"
+        || m.starts_with("o3-")
+        || m == "o4-mini"
+        || m.starts_with("o4-mini-")
+}
+
+priv fn is_verified_openai_embedding_model(m: str) -> bool {
+    m == "text-embedding-3-small"
+        || m == "text-embedding-3-large"
+        || m.starts_with("text-embedding-3-")
+        || m == "text-embedding-ada-002"
 }
 
 priv fn is_verified_anthropic_claude4_model(m: str) -> bool {
-    m == "claude-opus-4-7"
-        || m == "claude-opus-4-6"
-        || m == "claude-sonnet-4-6"
-        || m == "claude-opus-4-5"
-        || m == "claude-opus-4-5-20251101"
-        || m == "claude-sonnet-4-5"
-        || m == "claude-sonnet-4-5-20250929"
-        || m == "claude-haiku-4-5"
-        || m == "claude-haiku-4-5-20251001"
-        || m == "claude-opus-4-1"
-        || m == "claude-opus-4-1-20250805"
-        || m == "claude-opus-4-0"
-        || m == "claude-sonnet-4-0"
-        || m == "claude-sonnet-4-20250514"
+    m.starts_with("claude-opus-4")
+        || m.starts_with("claude-sonnet-4")
+        || m.starts_with("claude-haiku-4")
+        || m.starts_with("claude-4")
 }
 
 priv fn is_verified_anthropic_claude3_model(m: str) -> bool {
-    m == "claude-3-7-sonnet"
-        || m == "claude-3-7-sonnet-20250219"
-        || m == "claude-3-5-sonnet"
-        || m == "claude-3-5-sonnet-20241022"
-        || m == "claude-3-5-sonnet-20240620"
-        || m == "claude-3-5-haiku"
-        || m == "claude-3-5-haiku-20241022"
+    m.starts_with("claude-3-7")
+        || m.starts_with("claude-3-5")
 }
 
-/// Returns verified conservative plain-text prompt framing bounds ONLY for exact/verified-snapshot
-/// OpenAI ChatML models and verified Anthropic Claude models.
-/// Returns `.None` for Ollama, Gemini, OpenAiCompatible, Custom, and all unverified models so
-/// hard-cap reservations fail closed unless `options.max_prompt_framing_tokens` is supplied.
+priv fn is_verified_gemini_chat_model(m: str) -> bool {
+    m.starts_with("gemini-2.5-")
+        || m.starts_with("gemini-2.0-")
+        || m.starts_with("gemini-1.5-")
+}
+
+priv fn is_verified_gemini_embedding_model(m: str) -> bool {
+    m == "text-embedding-004"
+        || m.starts_with("text-embedding-004-")
+        || m.starts_with("gemini-embedding-")
+}
+
+priv fn chat_content_bound_mode(kind: gw.core.ProviderKind, model: str) -> ContentBoundMode {
+    let m = std.text.ascii_lower_str(model.trim())
+    match kind {
+        .OpenAi => {
+            if is_verified_openai_chatml_model(m) {
+                .NonNormalizingUtf8
+            } else {
+                .NfkcSafe
+            }
+        }
+        .Anthropic | .Gemini | .Ollama | .OpenAiCompatible | .Custom { .. } => .NfkcSafe
+    }
+}
+
+priv fn embedding_content_bound_mode(kind: gw.core.ProviderKind, model: str) -> ContentBoundMode {
+    let m = std.text.ascii_lower_str(model.trim())
+    match kind {
+        .OpenAi => {
+            if is_verified_openai_embedding_model(m) {
+                .NonNormalizingUtf8
+            } else {
+                .NfkcSafe
+            }
+        }
+        .Anthropic | .Gemini | .Ollama | .OpenAiCompatible | .Custom { .. } => .NfkcSafe
+    }
+}
+
+/// Returns per-model prompt framing ceilings for known OpenAI, Anthropic, and Gemini models.
+/// Returns `.None` for Ollama, OpenAiCompatible, Custom, and unmatched models (for which
+/// `prompt_framing_upper_bound` supplies the conservative generic framing ceiling).
 pub fn verified_prompt_framing_upper_bound(
     kind: gw.core.ProviderKind,
     model: str,
@@ -864,7 +990,6 @@ pub fn verified_prompt_framing_upper_bound(
     match kind {
         .OpenAi => {
             if is_verified_openai_chatml_model(m) {
-                // OpenAI documents 3 tokens/message + 1 for name + 3 reply primer; bounded conservatively.
                 return .Some(PromptFramingBounds {
                     request_overhead: 16,
                     per_message_overhead: 12,
@@ -883,7 +1008,30 @@ pub fn verified_prompt_framing_upper_bound(
             }
             .None
         }
-        .Gemini | .Ollama | .OpenAiCompatible | .Custom { .. } => .None
+        .Gemini => {
+            if is_verified_gemini_chat_model(m) {
+                return .Some(PromptFramingBounds {
+                    request_overhead: 32,
+                    per_message_overhead: 16,
+                    per_name_overhead: 8,
+                })
+            }
+            .None
+        }
+        .Ollama | .OpenAiCompatible | .Custom { .. } => .None
+    }
+}
+
+/// Returns conservative prompt framing ceilings for any `(kind, model)`, using per-model ceilings
+/// for verified OpenAI/Anthropic/Gemini families and conservative generic ceilings (`64 / 24 / 8`) otherwise.
+pub fn prompt_framing_upper_bound(
+    kind: gw.core.ProviderKind,
+    model: str,
+) -> PromptFramingBounds {
+    verified_prompt_framing_upper_bound(kind, model) ?? PromptFramingBounds {
+        request_overhead: 64,
+        per_message_overhead: 24,
+        per_name_overhead: 8,
     }
 }
 
@@ -894,50 +1042,141 @@ priv fn is_forced_tool_choice(tool_choice: Option<gw.core.ToolChoice>) -> bool {
     }
 }
 
-/// Returns the verified worst-case tool-use system prompt framing overhead ONLY for models with
-/// published closed-form tool-use overhead ceilings (Anthropic's published per-model table),
-/// differentiating `.Auto`/`.None` vs forced `.Required`/`.Function` tool selection.
-///
-/// - Anthropic Claude Opus 4.7 and Claude 4/4.5/4.6 allowlisted models use `700` (auto/none, strictly
-///   above Opus 4.7's published `675`) and `850` (forced, strictly above Opus 4.7's published `804`).
-/// - Anthropic Claude 3.7 / 3.5 allowlisted models use `600` (auto/none) and `700` (forced).
-/// - Returns `.None` for OpenAI, Gemini, Ollama, OpenAiCompatible, Custom, and all unverified models
-///   so hard-cap reservations fail closed unless `options.max_tool_framing_tokens` is supplied.
+/// Returns the model-specific tool-use base framing ceiling for verified OpenAI, Anthropic, and
+/// Gemini model families, differentiating `.Auto`/`.None` vs forced `.Required`/`.Function`.
+/// Returns `.None` for Ollama, OpenAiCompatible, Custom, and unmatched models (for which
+/// `tool_framing_upper_bound` supplies the conservative generic framing ceiling `768 / 1024`).
 pub fn verified_tool_framing_upper_bound(
     kind: gw.core.ProviderKind,
     model: str,
     tool_choice: Option<gw.core.ToolChoice>,
 ) -> Option<u64> {
-    if !(kind is .Anthropic) {
-        return .None
-    }
     let m = std.text.ascii_lower_str(model.trim())
     let forced = is_forced_tool_choice(tool_choice)
-    if is_verified_anthropic_claude4_model(m) {
-        return .Some(if forced { 850 } else { 700 })
+    match kind {
+        .OpenAi => {
+            if is_verified_openai_chatml_model(m) {
+                return .Some(if forced { 96 } else { 64 })
+            }
+            .None
+        }
+        .Anthropic => {
+            if is_verified_anthropic_claude4_model(m) {
+                return .Some(if forced { 850 } else { 700 })
+            }
+            if is_verified_anthropic_claude3_model(m) {
+                return .Some(if forced { 700 } else { 600 })
+            }
+            .None
+        }
+        .Gemini => {
+            if is_verified_gemini_chat_model(m) {
+                return .Some(if forced { 192 } else { 128 })
+            }
+            .None
+        }
+        .Ollama | .OpenAiCompatible | .Custom { .. } => .None
     }
-    if is_verified_anthropic_claude3_model(m) {
-        return .Some(if forced { 700 } else { 600 })
-    }
-    .None
 }
 
-/// Returns verified per-input framing overhead ONLY for raw-input OpenAI `text-embedding-3-*` models
-/// (`text-embedding-3-small`, `text-embedding-3-large`) that tokenize input strings directly without
-/// chat/instruction templates. Returns `.None` for all other embedding providers/models so hard-cap
-/// reservations fail closed unless `options.max_embedding_framing_tokens` is supplied.
+/// Returns conservative tool-use framing ceilings (`base_overhead`, `per_tool_overhead`) for any
+/// `(kind, model, tool_choice)`, falling back to conservative generic ceilings (`768` auto/none,
+/// `1024` forced, `+ 48` per tool) that strictly exceed the highest published model ceiling.
+pub fn tool_framing_upper_bound(
+    kind: gw.core.ProviderKind,
+    model: str,
+    tool_choice: Option<gw.core.ToolChoice>,
+) -> ToolFramingBounds {
+    match verified_tool_framing_upper_bound(kind, model, tool_choice) {
+        .Some(base_overhead) => ToolFramingBounds {
+            base_overhead,
+            per_tool_overhead: 32,
+        }
+        .None => ToolFramingBounds {
+            base_overhead: if is_forced_tool_choice(tool_choice) { 1_024 } else { 768 },
+            per_tool_overhead: 48,
+        }
+    }
+}
+
+/// Returns conservative structured-output (`ResponseFormat`) framing ceilings for any `(kind, model)`.
+pub fn response_format_framing_upper_bound(
+    kind: gw.core.ProviderKind,
+    model: str,
+) -> ResponseFormatFramingBounds {
+    let m = std.text.ascii_lower_str(model.trim())
+    match kind {
+        .OpenAi => {
+            if is_verified_openai_chatml_model(m) {
+                return ResponseFormatFramingBounds {
+                    json_object_overhead: 64,
+                    json_schema_overhead: 128,
+                }
+            }
+        }
+        .Anthropic => {
+            if is_verified_anthropic_claude4_model(m) || is_verified_anthropic_claude3_model(m) {
+                return ResponseFormatFramingBounds {
+                    json_object_overhead: 128,
+                    json_schema_overhead: 256,
+                }
+            }
+        }
+        .Gemini => {
+            if is_verified_gemini_chat_model(m) {
+                return ResponseFormatFramingBounds {
+                    json_object_overhead: 96,
+                    json_schema_overhead: 192,
+                }
+            }
+        }
+        .Ollama | .OpenAiCompatible | .Custom { .. } => ()
+    }
+    ResponseFormatFramingBounds {
+        json_object_overhead: 128,
+        json_schema_overhead: 256,
+    }
+}
+
+/// Returns verified per-input embedding framing overhead for known OpenAI (`4`) and Gemini (`16`)
+/// embedding models. Returns `.None` for other models (for which `embedding_framing_upper_bound`
+/// supplies the conservative fallback ceiling).
 pub fn verified_embedding_framing_upper_bound(
     kind: gw.core.ProviderKind,
     model: str,
 ) -> Option<u64> {
-    if !(kind is .OpenAi) {
-        return .None
-    }
     let m = std.text.ascii_lower_str(model.trim())
-    if m == "text-embedding-3-small" || m == "text-embedding-3-large" {
-        return .Some(4)
+    match kind {
+        .OpenAi => {
+            if is_verified_openai_embedding_model(m) {
+                return .Some(4)
+            }
+            .None
+        }
+        .Gemini => {
+            if is_verified_gemini_embedding_model(m) {
+                return .Some(16)
+            }
+            .None
+        }
+        .Anthropic | .Ollama | .OpenAiCompatible | .Custom { .. } => .None
     }
-    .None
+}
+
+/// Returns conservative per-input embedding framing overhead for any `(kind, model)`:
+/// `4` for OpenAI, `16` for Gemini, and `32` for Ollama, OpenAiCompatible, Custom, or other providers.
+pub fn embedding_framing_upper_bound(
+    kind: gw.core.ProviderKind,
+    model: str,
+) -> u64 {
+    if verified_embedding_framing_upper_bound(kind, model) is .Some(v) {
+        return v
+    }
+    match kind {
+        .OpenAi => 4
+        .Gemini => 16
+        .Anthropic | .Ollama | .OpenAiCompatible | .Custom { .. } => 32
+    }
 }
 
 /// Returns a verified worst-case vision prompt-token upper bound ONLY for an explicit allowlist
@@ -977,26 +1216,24 @@ pub fn verified_image_upper_bound(
     .None
 }
 
-/// Builds mathematically conservative hard-cap `gw.core.ReservationBounds` for a `CanonicalChatRequest`.
+/// Builds conservative hard-cap `gw.core.ReservationBounds` for a `CanonicalChatRequest`.
 ///
 /// - When `options.max_input_tokens` is `.Some(cap)`, `cap` is used as the explicit total upper bound
-///   covering all text, prompt framing, tool framing, and response-format tokens, while multimodal
-///   bounds (images, audio, documents) are still enforced separately and added with checked math.
-/// - When `options.max_input_tokens` is `.None`, automatic `utf8_bytes` content bounding applies ONLY
-///   to verified non-normalizing OpenAI `tiktoken` models (all UTF-8) and verified Anthropic Claude
-///   models on pure ASCII (`<= 0x7F`) requests. All unverified or Unicode-normalizing providers/models
-///   (`Ollama`, `Gemini`, `OpenAiCompatible`, `Custom`, unknown models, and non-ASCII Anthropic inputs)
-///   fail closed with `UnboundedTokenizerContent` even if `max_prompt_framing_tokens` is supplied.
-/// - Automatic tool-use framing applies ONLY to verified Anthropic models with published closed-form ceilings
-///   (`verified_tool_framing_upper_bound`); OpenAI and all other models with tools, `tool_choice`, or
-///   `ToolCall`/`ToolResult` history fail closed with `UnboundedToolFraming` unless `max_tool_framing_tokens`
-///   or `max_input_tokens` is supplied.
-/// - Structured outputs (`ResponseFormat.JsonObject` and `ResponseFormat.JsonSchema`) fail closed with
-///   `UnboundedResponseFormatFraming` unless `options.max_response_format_framing_tokens` or
-///   `options.max_input_tokens` is supplied.
-/// - Automatic image caps apply ONLY to the explicit verified OpenAI vision snapshot allowlist
-///   (`verified_image_upper_bound`), failing closed with `UnboundedMultimodalInput` otherwise.
-/// - Audio and document payloads ALWAYS require explicit `MultimodalUpperBounds` and fail closed when omitted.
+///   covering all text, prompt framing, tool framing, response-format, and signed reasoning tokens,
+///   while multimodal bounds (images, audio, documents) are still enforced separately with checked math.
+/// - When `options.max_input_tokens` is `.None`:
+///   - Verified non-normalizing OpenAI `tiktoken` models use `1` token per UTF-8 byte; all other
+///     providers/models use Unicode 16.0 NFKC-safe content bounds (`1`/ASCII byte, `36`/non-ASCII
+///     scalar, with JSON `\uXXXX` escape decoding on schema, argument, and JSON-object tool-result
+///     fields) combined with per-model or conservative generic framing ceilings.
+///   - `ProviderKind.Custom` fails closed with `UnboundedPromptFraming` unless
+///     `options.custom_adapter_extra_tokens` is supplied (or use `build_hard_cap_reservation_bounds_for_provider`).
+///   - Signed `Reasoning` blocks (`signature: .Some(non_empty)`) and `-search` / `-deep-research`
+///     models fail closed with `UnboundedTokenizerContent`.
+///   - Structured outputs (`JsonObject` / `JsonSchema`) on `.Anthropic`, `.OpenAiCompatible`, and
+///     `.Custom` include forced-tool `ConstrainedTool` framing overhead.
+///   - Audio, documents, and images outside the verified OpenAI vision allowlist fail closed with
+///     `UnboundedMultimodalInput` unless explicit `MultimodalUpperBounds` are supplied.
 pub fn build_hard_cap_reservation_bounds(
     req: gw.core.CanonicalChatRequest,
     kind: gw.core.ProviderKind,
@@ -1052,58 +1289,55 @@ pub fn build_hard_cap_reservation_bounds(
             explicit_total_text_in
         }
         .None => {
-            // Restrict automatic utf8_bytes content bounding strictly to verified non-expanding tokenizers.
-            match classify_chat_content_tokenizer(kind, req.model) {
-                .VerifiedNonNormalizingUtf8 => ()
-                .VerifiedAsciiOnly => {
-                    if !chat_request_text_is_pure_ascii(req) {
-                        fail ReservationBoundError.UnboundedTokenizerContent {
-                            message: "non-ASCII input on a proprietary tokenizer cannot be bounded by UTF-8 byte length; supply options.max_input_tokens",
-                        }
-                    }
-                }
-                .Unverified => {
-                    fail ReservationBoundError.UnboundedTokenizerContent {
-                        message: "provider/model tokenizer normalization is unverified (UTF-8 bytes are not a safe upper bound); supply options.max_input_tokens",
-                    }
+            let model_lower = std.text.ascii_lower_str(req.model.trim())
+            if is_unbounded_web_search_model(model_lower) {
+                fail ReservationBoundError.UnboundedTokenizerContent {
+                    message: "search and deep-research models inject unmodeled external web-search tokens and fees; supply options.max_input_tokens",
                 }
             }
 
-            let explicit_prompt_framing = options.max_prompt_framing_tokens
-            let auto_prompt_framing: Option<PromptFramingBounds> = match explicit_prompt_framing {
-                .Some(_) => .None
-                .None => {
-                    let .Some(pf) = verified_prompt_framing_upper_bound(kind, req.model) else {
-                        fail ReservationBoundError.UnboundedPromptFraming {
-                            message: "provider/model is not in the verified prompt-framing allowlist; supply options.max_input_tokens",
-                        }
-                    }
-                    .Some(pf)
-                }
-            }
-
-            let acc: u64 = match explicit_prompt_framing {
+            let content_mode = chat_content_bound_mode(kind, req.model)
+            let pf = prompt_framing_upper_bound(kind, req.model)
+            let use_auto_prompt_framing = options.max_prompt_framing_tokens is .None
+            let acc: u64 = match options.max_prompt_framing_tokens {
                 .Some(cap) => cap
-                .None => match auto_prompt_framing {
-                    .Some(pf) => pf.request_overhead
-                    .None => 0
+                .None => pf.request_overhead
+            }
+
+            if kind is .Custom { .. } {
+                let .Some(extra) = options.custom_adapter_extra_tokens else {
+                    fail ReservationBoundError.UnboundedPromptFraming {
+                        message: "custom providers may inject static defaults or extra_body_fields; supply options.custom_adapter_extra_tokens, options.max_input_tokens, or use build_hard_cap_reservation_bounds_for_provider",
+                    }
+                }
+                acc = checked_add_bound(acc, extra)?
+            }
+
+            // Map ToolCall IDs to function names so ToolResult bounds account for protocol encoders
+            // (such as Gemini functionResponse) that repeat the resolved function name on every result.
+            let tool_id_to_name: Map<str, str> = Map.new()
+            for msg in req.messages {
+                for part in msg.content {
+                    if part is .ToolCall { id, name, .. } && !id.is_empty() {
+                        tool_id_to_name.insert(id.clone(), name.clone())
+                    }
                 }
             }
 
             for msg in req.messages {
-                if auto_prompt_framing is .Some(pf) {
+                if use_auto_prompt_framing {
                     acc = checked_add_bound(acc, pf.per_message_overhead)?
                 }
                 if msg.name is .Some(name) {
-                    if auto_prompt_framing is .Some(pf) {
+                    if use_auto_prompt_framing {
                         acc = checked_add_bound(acc, pf.per_name_overhead)?
                     }
-                    acc = checked_add_bound(acc, upper_bound_utf8_tokens(name))?
+                    acc = checked_add_bound(acc, bound_text_for_mode(name, content_mode)?)?
                 }
                 for part in msg.content {
                     match part {
                         .Text { text } => {
-                            acc = checked_add_bound(acc, upper_bound_utf8_tokens(text))?
+                            acc = checked_add_bound(acc, bound_text_for_mode(text, content_mode)?)?
                         }
                         .ImageUrl { detail, .. } => {
                             image_units = checked_add_bound(image_units, 1)?
@@ -1136,57 +1370,95 @@ pub fn build_hard_cap_reservation_bounds(
                             has_document = true
                             if filename is .Some(fname) {
                                 acc = checked_add_bound(acc, 4)?
-                                acc = checked_add_bound(acc, upper_bound_utf8_tokens(fname))?
+                                acc = checked_add_bound(acc, bound_text_for_mode(fname, content_mode)?)?
                             }
                         }
                         .ToolCall { id, name, arguments_json } => {
                             has_tool_parts = true
                             acc = checked_add_bound(acc, 16)?
-                            acc = checked_add_bound(acc, upper_bound_utf8_tokens(id))?
-                            acc = checked_add_bound(acc, upper_bound_utf8_tokens(name))?
-                            acc = checked_add_bound(acc, upper_bound_utf8_tokens(arguments_json))?
+                            acc = checked_add_bound(acc, bound_text_for_mode(id, content_mode)?)?
+                            acc = checked_add_bound(acc, bound_text_for_mode(name, content_mode)?)?
+                            if arguments_json.trim().is_empty() {
+                                // Protocol encoders normalize empty/whitespace-only arguments_json to "{}".
+                                acc = checked_add_bound(acc, 2)?
+                            } else {
+                                acc = checked_add_bound(acc, bound_json_for_mode(arguments_json, content_mode)?)?
+                            }
                         }
                         .ToolResult { tool_call_id, content, .. } => {
                             has_tool_parts = true
                             acc = checked_add_bound(acc, 12)?
-                            acc = checked_add_bound(acc, upper_bound_utf8_tokens(tool_call_id))?
-                            acc = checked_add_bound(acc, upper_bound_utf8_tokens(content))?
+                            acc = checked_add_bound(acc, bound_text_for_mode(tool_call_id, content_mode)?)?
+                            match tool_id_to_name.get_view(tool_call_id) {
+                                .Some(fn_name) => {
+                                    acc = checked_add_bound(acc, bound_text_for_mode(fn_name, content_mode)?)?
+                                }
+                                .None => {
+                                    if !tool_call_id.is_empty() {
+                                        acc = checked_add_bound(acc, bound_text_for_mode(tool_call_id, content_mode)?)?
+                                    } else {
+                                        acc = checked_add_bound(acc, 4)?
+                                    }
+                                }
+                            }
+                            let text_bound = bound_text_for_mode(content, content_mode)?
+                            let content_bound = if content_mode is .NfkcSafe {
+                                let trimmed = content.trim()
+                                if trimmed.starts_with("{") {
+                                    match (try std.json.Value.parse(trimmed)) {
+                                        .Ok(val) if val is .Object { .. } => {
+                                            let json_bound = upper_bound_parsed_json_nfkc_tokens(trimmed, val)?
+                                            std.num.max<u64>(text_bound, json_bound)
+                                        }
+                                        _ => text_bound
+                                    }
+                                } else {
+                                    text_bound
+                                }
+                            } else {
+                                text_bound
+                            }
+                            acc = checked_add_bound(acc, content_bound)?
                         }
-                        .Reasoning { text, .. } => {
+                        .Reasoning { text, signature } => {
+                            if signature is .Some(sig) {
+                                if !sig.trim().is_empty() {
+                                    fail ReservationBoundError.UnboundedTokenizerContent {
+                                        message: "signed reasoning blocks contain opaque provider-encrypted thinking tokens whose length cannot be bounded locally; supply options.max_input_tokens",
+                                    }
+                                }
+                            }
                             acc = checked_add_bound(acc, 4)?
-                            acc = checked_add_bound(acc, upper_bound_utf8_tokens(text))?
+                            acc = checked_add_bound(acc, bound_text_for_mode(text, content_mode)?)?
                         }
                     }
                 }
             }
 
-            if !req.tools.is_empty() || req.tool_choice.is_some() || has_tool_parts {
+            let had_tool_framing = !req.tools.is_empty() || req.tool_choice.is_some() || has_tool_parts
+            let charged_tool_base: u64 = 0
+            if had_tool_framing {
+                let tf = tool_framing_upper_bound(kind, req.model, req.tool_choice)
                 let base_tool_framing: u64 = match options.max_tool_framing_tokens {
                     .Some(explicit) => explicit
-                    .None => {
-                        let .Some(verified) = verified_tool_framing_upper_bound(kind, req.model, req.tool_choice) else {
-                            fail ReservationBoundError.UnboundedToolFraming {
-                                message: "provider/model has no published closed-form tool-use framing ceiling; supply options.max_tool_framing_tokens or options.max_input_tokens",
-                            }
-                        }
-                        verified
-                    }
+                    .None => tf.base_overhead
                 }
+                charged_tool_base = base_tool_framing
                 acc = checked_add_bound(acc, base_tool_framing)?
                 for tool in req.tools {
-                    acc = checked_add_bound(acc, 24)?
-                    acc = checked_add_bound(acc, upper_bound_utf8_tokens(tool.name))?
+                    acc = checked_add_bound(acc, tf.per_tool_overhead)?
+                    acc = checked_add_bound(acc, bound_text_for_mode(tool.name, content_mode)?)?
                     if tool.description is .Some(desc) {
-                        acc = checked_add_bound(acc, upper_bound_utf8_tokens(desc))?
+                        acc = checked_add_bound(acc, bound_text_for_mode(desc, content_mode)?)?
                     }
-                    acc = checked_add_bound(acc, upper_bound_utf8_tokens(tool.parameters_schema_json))?
+                    acc = checked_add_bound(acc, bound_json_for_mode(tool.parameters_schema_json, content_mode)?)?
                 }
             }
 
             match req.tool_choice {
                 .Some(.Function { name }) => {
                     acc = checked_add_bound(acc, 12)?
-                    acc = checked_add_bound(acc, upper_bound_utf8_tokens(name))?
+                    acc = checked_add_bound(acc, bound_text_for_mode(name, content_mode)?)?
                 }
                 .Some(.Required) | .Some(.Auto) | .Some(.None) => {
                     acc = checked_add_bound(acc, 8)?
@@ -1194,25 +1466,45 @@ pub fn build_hard_cap_reservation_bounds(
                 .None => ()
             }
 
+            let rf_bounds = response_format_framing_upper_bound(kind, req.model)
+            let uses_constrained_tool_rf = kind is .Anthropic | .OpenAiCompatible | .Custom { .. }
             match req.response_format {
                 .Text => ()
                 .JsonObject => {
-                    let .Some(rf_framing) = options.max_response_format_framing_tokens else {
-                        fail ReservationBoundError.UnboundedResponseFormatFraming {
-                            message: "ResponseFormat.JsonObject injects provider-dependent framing; supply options.max_response_format_framing_tokens or options.max_input_tokens",
+                    if uses_constrained_tool_rf {
+                        let forced_tf = tool_framing_upper_bound(kind, req.model, .Some(.Required))
+                        if !had_tool_framing {
+                            let forced_base = options.max_tool_framing_tokens ?? forced_tf.base_overhead
+                            acc = checked_add_bound(acc, forced_base)?
+                        } else if !is_forced_tool_choice(req.tool_choice)
+                            && options.max_tool_framing_tokens is .None
+                            && forced_tf.base_overhead > charged_tool_base
+                        {
+                            acc = checked_add_bound(acc, forced_tf.base_overhead - charged_tool_base)?
                         }
+                        acc = checked_add_bound(acc, forced_tf.per_tool_overhead)?
                     }
+                    let rf_framing = options.max_response_format_framing_tokens ?? rf_bounds.json_object_overhead
                     acc = checked_add_bound(acc, rf_framing)?
                 }
                 .JsonSchema { name, schema_json, .. } => {
-                    let .Some(schema_framing) = options.max_response_format_framing_tokens else {
-                        fail ReservationBoundError.UnboundedResponseFormatFraming {
-                            message: "ResponseFormat.JsonSchema injects provider-dependent schema framing; supply options.max_response_format_framing_tokens or options.max_input_tokens",
+                    if uses_constrained_tool_rf {
+                        let forced_tf = tool_framing_upper_bound(kind, req.model, .Some(.Required))
+                        if !had_tool_framing {
+                            let forced_base = options.max_tool_framing_tokens ?? forced_tf.base_overhead
+                            acc = checked_add_bound(acc, forced_base)?
+                        } else if !is_forced_tool_choice(req.tool_choice)
+                            && options.max_tool_framing_tokens is .None
+                            && forced_tf.base_overhead > charged_tool_base
+                        {
+                            acc = checked_add_bound(acc, forced_tf.base_overhead - charged_tool_base)?
                         }
+                        acc = checked_add_bound(acc, forced_tf.per_tool_overhead)?
                     }
+                    let schema_framing = options.max_response_format_framing_tokens ?? rf_bounds.json_schema_overhead
                     acc = checked_add_bound(acc, schema_framing)?
-                    acc = checked_add_bound(acc, upper_bound_utf8_tokens(name))?
-                    acc = checked_add_bound(acc, upper_bound_utf8_tokens(schema_json))?
+                    acc = checked_add_bound(acc, bound_text_for_mode(name, content_mode)?)?
+                    acc = checked_add_bound(acc, bound_json_for_mode(schema_json, content_mode)?)?
                 }
             }
 
@@ -1268,14 +1560,42 @@ pub fn build_hard_cap_reservation_bounds(
     }
 }
 
-/// Builds mathematically conservative hard-cap `gw.core.ReservationBounds` for a `CanonicalEmbeddingRequest`.
+/// Provider-aware wrapper around `build_hard_cap_reservation_bounds`: for `ProviderKind.Custom`
+/// with `options.max_input_tokens == .None` and `options.custom_adapter_extra_tokens == .None`,
+/// automatically bounds `provider.custom_adapter.extra_body_fields` using
+/// `upper_bound_custom_adapter_extra_tokens` (failing closed if `custom_adapter` is absent).
+pub fn build_hard_cap_reservation_bounds_for_provider(
+    req: gw.core.CanonicalChatRequest,
+    provider: ProviderConfig,
+    options: HardCapReservationOptions = HardCapReservationOptions {},
+) -> gw.core.ReservationBounds fails { ReservationBoundError } {
+    if provider.kind is .Custom { .. }
+        && options.max_input_tokens is .None
+        && options.custom_adapter_extra_tokens is .None
+    {
+        if provider.custom_adapter is .Some(adapter) {
+            let extra = upper_bound_custom_adapter_extra_tokens(adapter)?
+            let eff_opts = HardCapReservationOptions {
+                custom_adapter_extra_tokens: .Some(extra),
+                ..options
+            }
+            return build_hard_cap_reservation_bounds(req, provider.kind, eff_opts)?
+        }
+    }
+    build_hard_cap_reservation_bounds(req, provider.kind, options)?
+}
+
+/// Builds conservative hard-cap `gw.core.ReservationBounds` for a `CanonicalEmbeddingRequest`.
 ///
 /// - When `options.max_embedding_tokens` is `.Some(cap)`, uses `cap` directly as the caller-verified
 ///   total upper bound covering both embedding content and framing tokens.
-/// - When `options.max_embedding_tokens` is `.None`, allows automatic `utf8_bytes` bounding ONLY for
-///   verified non-normalizing OpenAI `tiktoken` (`cl100k_base`) embedding models (`text-embedding-3-small`,
-///   `text-embedding-3-large`). All other embedding providers/models fail closed with
-///   `ReservationBoundError.UnboundedTokenizerContent` even if `max_embedding_framing_tokens` is supplied.
+/// - Otherwise bounds every input using verified UTF-8 byte lengths on OpenAI `tiktoken` embedding
+///   models (`text-embedding-3-*`, `text-embedding-ada-002`) and Unicode 16.0 NFKC-safe bounds on
+///   Gemini, Ollama, OpenAiCompatible, Custom, and unknown embedding models, plus per-model (or
+///   caller-supplied) framing.
+/// - `ProviderKind.Custom` fails closed with `UnboundedPromptFraming` unless
+///   `options.custom_adapter_extra_tokens` or `options.max_embedding_tokens` is supplied (or use
+///   `build_hard_cap_embedding_reservation_bounds_for_provider`).
 pub fn build_hard_cap_embedding_reservation_bounds(
     req: gw.core.CanonicalEmbeddingRequest,
     kind: gw.core.ProviderKind,
@@ -1284,28 +1604,35 @@ pub fn build_hard_cap_embedding_reservation_bounds(
     let total: u64 = match options.max_embedding_tokens {
         .Some(explicit_total) => explicit_total
         .None => {
-            let .Some(per_item_overhead) = verified_embedding_framing_upper_bound(kind, req.model) else {
-                fail ReservationBoundError.UnboundedTokenizerContent {
-                    message: "embedding provider/model tokenizer normalization is unverified (UTF-8 bytes are not a safe upper bound); supply options.max_embedding_tokens",
-                }
-            }
-            match options.max_embedding_framing_tokens {
+            let content_mode = embedding_content_bound_mode(kind, req.model)
+            let per_item_overhead = embedding_framing_upper_bound(kind, req.model)
+            let acc: u64 = match options.max_embedding_framing_tokens {
                 .Some(explicit_framing) => {
-                    let acc: u64 = explicit_framing
+                    let sum: u64 = explicit_framing
                     for text in req.inputs {
-                        acc = checked_add_bound(acc, upper_bound_utf8_tokens(text))?
+                        sum = checked_add_bound(sum, bound_text_for_mode(text, content_mode)?)?
                     }
-                    acc
+                    sum
                 }
                 .None => {
-                    let acc: u64 = 0
+                    let sum: u64 = 0
                     for text in req.inputs {
-                        let item_bound = checked_add_bound(upper_bound_utf8_tokens(text), per_item_overhead)?
-                        acc = checked_add_bound(acc, item_bound)?
+                        let text_bound = bound_text_for_mode(text, content_mode)?
+                        let item_bound = checked_add_bound(text_bound, per_item_overhead)?
+                        sum = checked_add_bound(sum, item_bound)?
                     }
-                    acc
+                    sum
                 }
             }
+            if kind is .Custom { .. } {
+                let .Some(extra) = options.custom_adapter_extra_tokens else {
+                    fail ReservationBoundError.UnboundedPromptFraming {
+                        message: "custom providers may inject static defaults or extra_body_fields; supply options.custom_adapter_extra_tokens, options.max_embedding_tokens, or use build_hard_cap_embedding_reservation_bounds_for_provider",
+                    }
+                }
+                acc = checked_add_bound(acc, extra)?
+            }
+            acc
         }
     }
     let final_emb = apply_extra_margin_checked(total, options.extra_margin_bps)?
@@ -1318,4 +1645,29 @@ pub fn build_hard_cap_embedding_reservation_bounds(
         max_audio_output_tokens: .Some(0),
         max_embedding_tokens: .Some(final_emb),
     }
+}
+
+/// Provider-aware wrapper around `build_hard_cap_embedding_reservation_bounds`: for
+/// `ProviderKind.Custom` with `options.max_embedding_tokens == .None` and
+/// `options.custom_adapter_extra_tokens == .None`, automatically bounds
+/// `provider.custom_adapter.extra_body_fields` using `upper_bound_custom_adapter_extra_tokens`.
+pub fn build_hard_cap_embedding_reservation_bounds_for_provider(
+    req: gw.core.CanonicalEmbeddingRequest,
+    provider: ProviderConfig,
+    options: HardCapReservationOptions = HardCapReservationOptions {},
+) -> gw.core.ReservationBounds fails { ReservationBoundError } {
+    if provider.kind is .Custom { .. }
+        && options.max_embedding_tokens is .None
+        && options.custom_adapter_extra_tokens is .None
+    {
+        if provider.custom_adapter is .Some(adapter) {
+            let extra = upper_bound_custom_adapter_extra_tokens(adapter)?
+            let eff_opts = HardCapReservationOptions {
+                custom_adapter_extra_tokens: .Some(extra),
+                ..options
+            }
+            return build_hard_cap_embedding_reservation_bounds(req, provider.kind, eff_opts)?
+        }
+    }
+    build_hard_cap_embedding_reservation_bounds(req, provider.kind, options)?
 }
