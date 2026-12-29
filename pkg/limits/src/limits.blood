@@ -5,9 +5,9 @@ namespace gw.limits
 /// Default maximum number of distinct scope entries retained in a `RateLimiter` key table.
 pub const DEFAULT_MAX_KEYS: u64 = 16_384u64
 
-/// Maximum number of burst-sized chunks drained directly through `ratelimit.Limiter.reserve_n`
-/// during a single post-response TPM debit before spilling remaining debt into exact 128-bit
-/// overflow debt accounting (prevents O(delta / burst) DoS loops on tiny bursts).
+/// Maximum logical burst-sized chunk count reported by `PostDebitReport.chunks_applied` before
+/// capping at `MAX_POST_DEBIT_CHUNKS + 1` (actual debt accounting runs in O(1) exact 128-bit
+/// integer arithmetic regardless of `delta / burst`).
 pub const MAX_POST_DEBIT_CHUNKS: u64 = 64u64
 
 /// Nanoseconds per millisecond (`1_000_000`).
@@ -21,7 +21,7 @@ pub const NS_PER_MIN: u64 = ratelimit.NS_PER_MIN
 pub enum LimitPolicyError {
     /// Active TPM limiting (`tpm > 0`) requires a finite positive `max_concurrency` so transient
     /// post-response TPM overshoot across simultaneous in-flight requests remains strictly bounded
-    /// by `max_concurrency * max_output_tokens`.
+    /// by `max_concurrency * (max_output_tokens + max_prompt_underestimate)`.
     FiniteConcurrencyRequiredForTpm { scope: str, tpm: u64 }
     /// A positive RPM or TPM rate was paired with a zero burst capacity.
     ZeroBurst { scope: str, dimension: str }
@@ -165,11 +165,12 @@ pub fn LimitScope.canonical_key(scope: LimitScope) -> str {
 ///
 /// Bounded TPM overshoot invariant:
 /// Whenever TPM limiting is active (`tpm > 0`), `ScopePolicy.validate` REQUIRES finite
-/// `max_concurrency > 0`. With at most `C = max_concurrency` simultaneous in-flight requests
-/// and per-request maximum output `O` tokens, at most `C` requests can simultaneously pass the
-/// pre-dispatch prompt-token check and later report completion deltas `<= O`, bounding transient
-/// overshoot above `tpm_burst` strictly by `<= C * O` tokens before post-debit debt blocks all
-/// further admission until repaid.
+/// `max_concurrency > 0`. With at most `C = max_concurrency` simultaneous in-flight requests,
+/// per-request maximum output `O` tokens, and worst-case pre-dispatch prompt-token underestimate
+/// `U` tokens (`U = 0` when prompt tokens are exact), at most `C` requests can simultaneously
+/// pass the pre-dispatch check and later report post-response completion deltas `<= O + U`,
+/// bounding transient overshoot above `tpm_burst` strictly by `<= C * (O + U)` tokens before
+/// post-debit debt blocks all further admission until repaid.
 @derive(Copy, Eq, Show)
 pub struct ScopePolicy {
     /// Requests per minute (`0` disables RPM limiting on this scope).
@@ -256,12 +257,16 @@ pub fn ScopePolicy.validate(policy: ScopePolicy, scope_label: str) fails { Limit
     }
 }
 
-/// Computes the worst-case transient TPM overshoot bound `C * O` (in tokens) for finite
-/// concurrency `max_concurrency = C` and per-request maximum output `max_output_tokens = O`.
-/// Fails closed if `max_concurrency == 0` or if multiplication overflows `u64`.
+/// Computes the worst-case transient TPM overshoot bound `max_concurrency * (max_output_tokens +
+/// max_prompt_underestimate)` in tokens for finite concurrency `C = max_concurrency`.
+///
+/// When `max_prompt_underestimate == 0` (exact pre-dispatch prompt accounting), this equals
+/// `max_concurrency * max_output_tokens`. Fails closed if `max_concurrency == 0` or if addition
+/// or multiplication overflows `u64`.
 pub fn max_tpm_overshoot_tokens(
     max_concurrency: u32,
     max_output_tokens: u64,
+    max_prompt_underestimate: u64 = 0u64,
 ) -> u64 fails { LimitPolicyError } {
     if max_concurrency == 0u32 {
         fail LimitPolicyError.FiniteConcurrencyRequiredForTpm {
@@ -269,11 +274,19 @@ pub fn max_tpm_overshoot_tokens(
             tpm: 1u64,
         }
     }
-    std.u64.checked_mul(max_concurrency.to_u64(), max_output_tokens) catch {
+    let per_request_delta = std.u64.checked_add(max_output_tokens, max_prompt_underestimate) catch {
         std.Overflow => {
             fail LimitPolicyError.Overflow {
                 field: "max_tpm_overshoot_tokens",
-                message: "max_concurrency * max_output_tokens overflows u64",
+                message: "max_output_tokens + max_prompt_underestimate overflows u64",
+            }
+        }
+    }
+    std.u64.checked_mul(max_concurrency.to_u64(), per_request_delta) catch {
+        std.Overflow => {
+            fail LimitPolicyError.Overflow {
+                field: "max_tpm_overshoot_tokens",
+                message: "max_concurrency * (max_output_tokens + max_prompt_underestimate) overflows u64",
             }
         }
     }
@@ -380,12 +393,13 @@ pub fn ResolvedHierarchy.from_scopes(
 /// User -> VirtualKey`, or `Anonymous` when no tenant IDs are set) from `auth`, `defaults`, and
 /// optional per-tier `overrides`.
 ///
-/// Policy assignment rule:
+/// Authoritative scope ownership rule:
 /// - Explicit `overrides.<tier>` always wins for that tier (validated fail-closed).
-/// - The narrowest present principal scope (`VirtualKey`, or else `User`, `Project`, `Org`, or
-///   `Anonymous`) resolves `AuthContext.{rate_limit_rpm, rate_limit_tpm, max_concurrency}` with
-///   fallback to `defaults`.
-/// - Broader ancestor scopes without an explicit override inherit `ScopePolicy.from_defaults(defaults)`.
+/// - Shared tenant scopes (`Org`, `Project`, `User`) ALWAYS use their authoritative tier policy
+///   (`overrides.<tier> ?? ScopePolicy.from_defaults(defaults)`) and are NEVER clobbered by
+///   per-credential `AuthContext.{rate_limit_rpm, rate_limit_tpm, max_concurrency}` overrides.
+/// - Per-credential `AuthContext` overrides apply ONLY to `LimitScope.VirtualKey` (or to
+///   `LimitScope.Anonymous` when no tenant IDs are present), with fallback to `defaults`.
 pub fn ResolvedHierarchy.for_auth(
     auth: gw.core.AuthContext,
     defaults: gw.config.RateLimitDefaults,
@@ -404,27 +418,18 @@ pub fn ResolvedHierarchy.for_auth(
         raw.push(ScopedLimit { scope: .Global, policy: gp })
     }
     if tenant.org_id is .Some(org_id) {
-        let p = match overrides.org {
-            .Some(ov) => ov
-            .None => if !has_project && !has_user && !has_key { auth_policy } else { default_policy }
-        }
+        let p = overrides.org ?? default_policy
         raw.push(ScopedLimit { scope: .Org { org_id: org_id.clone() }, policy: p })
     }
     if tenant.project_id is .Some(project_id) {
-        let p = match overrides.project {
-            .Some(ov) => ov
-            .None => if !has_user && !has_key { auth_policy } else { default_policy }
-        }
+        let p = overrides.project ?? default_policy
         raw.push(ScopedLimit {
             scope: .Project { org_id: tenant.org_id.clone(), project_id: project_id.clone() },
             policy: p,
         })
     }
     if tenant.user_id is .Some(user_id) {
-        let p = match overrides.user {
-            .Some(ov) => ov
-            .None => if !has_key { auth_policy } else { default_policy }
-        }
+        let p = overrides.user ?? default_policy
         raw.push(ScopedLimit {
             scope: .User {
                 org_id: tenant.org_id.clone(),
@@ -546,23 +551,6 @@ priv fn tokens_to_ns_ceil_checked(tokens: u64, rate_per_min: u64, credit_num: u6
 priv fn tokens_to_ns_ceil_sat(tokens: u64, rate_per_min: u64, credit_num: u64) -> u64 {
     let (ns, _) = tokens_to_ns_ceil_checked(tokens, rate_per_min, credit_num)
     ns
-}
-
-/// Computes saturating `ceil(duration_ns * rate_per_min / NS_PER_MIN)` for debt token reporting.
-priv fn ns_to_tokens_ceil_sat(duration_ns: u64, rate_per_min: u64) -> u64 {
-    if duration_ns == 0u64 || rate_per_min == 0u64 {
-        return 0u64
-    }
-    let w: std.u64.Wide = duration_ns.mul_wide(rate_per_min)
-    if w.hi >= NS_PER_MIN {
-        return std.u64.MAX
-    }
-    let (q, rem) = div_u128_by_u64(w.hi, w.lo, NS_PER_MIN)
-    if rem == 0u64 {
-        q
-    } else {
-        std.u64.saturating_add(q, 1u64)
-    }
 }
 
 /// Advances overflow debt `(debt_tokens, rem_num)` by `elapsed_ns` at `tpm` tokens/min.
