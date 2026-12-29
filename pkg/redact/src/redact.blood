@@ -39,7 +39,7 @@ pub fn RedactionStage.is_enabled(stage: RedactionStage, config: gw.config.Redact
 }
 
 /// Returns a `gw.config.BuiltinDetectors` configuration with all built-in PII/credential
-/// detectors explicitly disabled (for custom-regex-only policies prior to Phase 2.1b).
+/// detectors explicitly disabled (for custom-regex-only policies).
 pub fn disabled_builtin_detectors() -> gw.config.BuiltinDetectors {
     gw.config.BuiltinDetectors {
         email: false,
@@ -51,14 +51,17 @@ pub fn disabled_builtin_detectors() -> gw.config.BuiltinDetectors {
 }
 
 /// Typed redaction compilation or enforcement error.
-/// Never embeds raw matched secret text.
+/// Never embeds raw matched secret text or hash salts.
 @derive(Eq, Show)
 pub enum RedactionError {
-    BuiltInDetectorsNotYetImplemented { detectors: Vec<str> }
     InvalidRuleName { message: str }
     DuplicateRuleName { name: str }
     InvalidRegex { rule: str, message: str }
     UnsupportedLookaround { rule: str }
+    InvalidHashSalt { message: str }
+    InvalidStreamConfig { message: str }
+    StreamAlreadyFinished { channel: StreamChannelKey }
+    PolicyVersionMismatch { expected: u64, actual: u64 }
     Blocked { stage: RedactionStage, rule: str, finding_count: u64 }
 }
 
@@ -75,6 +78,24 @@ pub struct RedactedPayload {
     priv finding_count: u64
     priv matched_rules: Vec<str>
     priv policy_version: u64
+}
+
+priv fn make_sealed_payload(
+    stage: RedactionStage,
+    text: str,
+    modified: bool,
+    finding_count: u64,
+    matched_rules: Vec<str>,
+    policy_version: u64,
+) -> RedactedPayload {
+    RedactedPayload {
+        stage,
+        text: text.clone(),
+        modified,
+        finding_count,
+        matched_rules: matched_rules.clone(),
+        policy_version,
+    }
 }
 
 /// Returns the pipeline stage at which this payload was redacted.
@@ -112,7 +133,7 @@ pub fn RedactedPayload.policy_version(p: RedactedPayload) -> u64 {
     p.policy_version
 }
 
-/// Explicit outcome returned by `Redactor.redact_for_stage`, separating genuinely redacted
+/// Explicit outcome returned by stage-gated redaction routines, separating genuinely redacted
 /// payloads from disabled stages so raw unredacted text can NEVER masquerade as a sealed
 /// `RedactedPayload`.
 @derive(Eq, Show)
@@ -142,51 +163,53 @@ pub fn StageRedactionResult.into_payload(move res: StageRedactionResult) -> Opti
 priv struct CompiledCustomRule {
     pub name: str
     pub matcher: regex.Matcher
+    pub scanner: Option<regex.Scanner>
+    pub overlong_end_matcher: Option<regex.Matcher>
+    pub overlong_end_scanner: Option<regex.Scanner>
+    pub min_match_bytes: u64
+    pub lead_literals: Vec<str>
+    pub overlong_gate_literals: Vec<str>
+    pub has_icase: bool
+    pub start_ascii_lo: u64
+    pub start_ascii_hi: u64
+    pub can_start_wide: bool
+    pub can_match_newline: bool
+    pub scannerless_greedy_mode: u8
+    pub has_word_boundary: bool
+    pub has_start_anchor: bool
+    pub has_end_anchor: bool
+    pub is_multiline: bool
+    pub requires_stream_start: bool
+    pub requires_stream_end: bool
     pub replacement: str
     pub mode: gw.config.RedactionMode
 }
 
-/// Validated, pre-compiled NFA-only redaction policy built from `gw.config.RedactionConfig`.
-/// Never uses backtracking PCRE compilation; rejects all lookaround, empty-matching patterns,
-/// and unimplemented built-in detector flags at compile time.
+/// Validated, pre-compiled pure-NFA redaction policy built from `gw.config.RedactionConfig`.
+/// Never uses backtracking PCRE compilation; compiles all enabled built-in PII/credential
+/// detectors and custom regex rules under `BudgetMode.ConstBounded`, rejecting lookaround,
+/// backreferences, empty-matching patterns, duplicate names, and overly complex patterns.
 pub struct CompiledRedactionPolicy {
     priv policy_version: u64
     priv config: gw.config.RedactionConfig
-    priv rules: Vec<CompiledCustomRule>
-}
-
-priv fn collect_enabled_builtin_detectors(detectors: gw.config.BuiltinDetectors) -> Vec<str> {
-    let enabled: Vec<str> = []
-    if detectors.email {
-        enabled.push("email")
-    }
-    if detectors.ssn {
-        enabled.push("ssn")
-    }
-    if detectors.credit_card_luhn {
-        enabled.push("credit_card_luhn")
-    }
-    if detectors.phone {
-        enabled.push("phone")
-    }
-    if detectors.api_keys {
-        enabled.push("api_keys")
-    }
-    enabled
+    priv hash_salt: str
+    priv has_explicit_salt: bool
+    priv builtins: CompiledBuiltinDetectors
+    priv custom_rules: Vec<CompiledCustomRule>
 }
 
 priv fn starts_with_lookaround_at(pattern: str, pos: u64) -> bool {
     let n = pattern.len()
-    if pos + 2 >= n {
+    if pos + 2u64 >= n {
         return false
     }
-    if pattern.byte(pos) == '(' && pattern.byte(pos + 1) == '?' {
-        let c = pattern.byte(pos + 2)
+    if pattern.byte(pos) == '(' && pattern.byte(pos + 1u64) == '?' {
+        let c = pattern.byte(pos + 2u64)
         if c == '=' || c == '!' {
             return true
         }
-        if c == '<' && pos + 3 < n {
-            let d = pattern.byte(pos + 3)
+        if c == '<' && pos + 3u64 < n {
+            let d = pattern.byte(pos + 3u64)
             if d == '=' || d == '!' {
                 return true
             }
@@ -226,27 +249,58 @@ priv fn pattern_contains_lookaround_syntax(pattern: str) -> bool {
     false
 }
 
-/// Compiles `config` into an immutable, NFA-only `CompiledRedactionPolicy`.
-///
-/// Fails closed with `BuiltInDetectorsNotYetImplemented` whenever any built-in detector flag in
-/// `config.detectors` is enabled (built-in PII/key detectors and Luhn validation land in Phase
-/// 2.1b), and rejects empty or duplicate rule names, empty patterns, invalid regex syntax, any
-/// lookaround assertion (including single-symbol negative lookahead via
-/// `PatternInfo.has_lookaround`), and patterns that match the empty string.
-pub fn CompiledRedactionPolicy.compile(
+priv fn config_uses_hash_mode(config: gw.config.RedactionConfig) -> bool {
+    if config.mode is .Hash {
+        return true
+    }
+    for rule in config.custom_regex_rules {
+        if rule.mode == .Some(.Hash) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn compile_policy_internal(
     config: gw.config.RedactionConfig,
-    policy_version: u64 = 1u64,
+    policy_version: u64,
+    hash_salt: str,
+    require_salt_for_hash: bool,
 ) -> CompiledRedactionPolicy fails { RedactionError } {
-    let enabled_builtins = collect_enabled_builtin_detectors(config.detectors)
-    if !enabled_builtins.is_empty() {
-        fail RedactionError.BuiltInDetectorsNotYetImplemented {
-            detectors: enabled_builtins,
+    if require_salt_for_hash && config_uses_hash_mode(config) && hash_salt.trim().is_empty() {
+        fail RedactionError.InvalidHashSalt {
+            message: "hash_salt must be non-empty when RedactionMode.Hash is active",
         }
     }
 
+    let builtins = compile_builtin_detectors(config.detectors)?
+
     let seen_names: Map<str, bool> = Map.new()
+    if config.detectors.email {
+        seen_names.insert("email", true)
+    }
+    if config.detectors.ssn {
+        seen_names.insert("ssn", true)
+    }
+    if config.detectors.credit_card_luhn {
+        seen_names.insert("credit_card_luhn", true)
+    }
+    if config.detectors.phone {
+        seen_names.insert("phone", true)
+    }
+    if config.detectors.api_keys {
+        seen_names.insert("api_keys", true)
+    }
+
     let compiled_rules: Vec<CompiledCustomRule> = []
-    let opts = regex.CompileOptions {}
+    let opts = regex.CompileOptions {
+        unicode: true,
+        ucp: false,
+        word: false,
+        budget: regex.BudgetMode.ConstBounded,
+        longest: false,
+        dialect: regex.Dialect.Default,
+    }
 
     for rule in config.custom_regex_rules {
         let name = rule.name.trim()
@@ -270,7 +324,7 @@ pub fn CompiledRedactionPolicy.compile(
         let parsed = regex.parse_unicode(rule.pattern) catch {
             regex.Refused { from, why, .. } => {
                 if starts_with_lookaround_at(rule.pattern, from)
-                    || (from > 0 && starts_with_lookaround_at(rule.pattern, from - 1))
+                    || (from > 0u64 && starts_with_lookaround_at(rule.pattern, from - 1u64))
                     || pattern_contains_lookaround_syntax(rule.pattern)
                 {
                     fail RedactionError.UnsupportedLookaround { rule: name }
@@ -281,7 +335,8 @@ pub fn CompiledRedactionPolicy.compile(
                 }
             }
         }
-        if parsed.info().has_lookaround {
+        let info = parsed.info()
+        if info.has_lookaround {
             fail RedactionError.UnsupportedLookaround { rule: name }
         }
 
@@ -301,6 +356,88 @@ pub fn CompiledRedactionPolicy.compile(
             }
         }
 
+        // Attempt to build an exact Mealy streaming prefix scanner `(?:<pattern>)|[\s\S]`.
+        // If zero-width anchors (`\b`, `\B`, `^`, `$`, `\A`, `\z`) cause `pattern_unicode` to
+        // refuse the raw pattern, retry with zero-width anchors stripped so streaming still gets
+        // an exact sound prefix oracle while `matcher` enforces the full anchored regex.
+        let split_pat = "(?:${rule.pattern})|[\\s\\S]"
+        let scanner: Option<regex.Scanner> = match (try regex.pattern_unicode(split_pat)).ok() {
+            .Some(compiled) => .Some(regex.scanner(compiled))
+            .None => {
+                let stripped = strip_zero_width_anchors(rule.pattern)
+                if stripped != rule.pattern && !stripped.trim().is_empty() {
+                    let stripped_split = "(?:${stripped})|[\\s\\S]"
+                    match (try regex.pattern_unicode(stripped_split)).ok() {
+                        .Some(compiled2) => .Some(regex.scanner(compiled2))
+                        .None => .None
+                    }
+                } else {
+                    .None
+                }
+            }
+        }
+
+        let valid_leads: Vec<str> = []
+        let all_leads_nonempty = !info.lead_literals.is_empty()
+        if all_leads_nonempty {
+            for li in 0..info.lead_literals.len() {
+                if info.lead_literals[li].is_empty() {
+                    all_leads_nonempty = false
+                    break
+                }
+                valid_leads.push(info.lead_literals[li].clone())
+            }
+        }
+        if !all_leads_nonempty {
+            valid_leads = []
+        }
+
+        let (start_ascii_lo, start_ascii_hi, can_start_wide) = compute_pattern_start_bytes(rule.pattern)
+        let (
+            has_word_boundary,
+            has_start_anchor,
+            has_end_anchor,
+            is_multiline,
+            requires_stream_start,
+            requires_stream_end,
+        ) = analyze_pattern_anchors(rule.pattern)
+
+        let relaxed = relax_large_unbounded_repeats(rule.pattern)
+        let overlong_end_matcher: Option<regex.Matcher> = if relaxed != rule.pattern {
+            (try regex.Matcher.compile(relaxed, opts)).ok()
+        } else {
+            .None
+        }
+        let overlong_end_scanner: Option<regex.Scanner> = if relaxed != rule.pattern {
+            let r_split = "(?:${relaxed})|[\\s\\S]"
+            match (try regex.pattern_unicode(r_split)).ok() {
+                .Some(rc) => .Some(regex.scanner(rc))
+                .None => {
+                    let r_stripped = strip_zero_width_anchors(relaxed)
+                    if r_stripped != relaxed && !r_stripped.trim().is_empty() {
+                        let r_stripped_split = "(?:${r_stripped})|[\\s\\S]"
+                        match (try regex.pattern_unicode(r_stripped_split)).ok() {
+                            .Some(rc2) => .Some(regex.scanner(rc2))
+                            .None => .None
+                        }
+                    } else {
+                        .None
+                    }
+                }
+            }
+        } else {
+            .None
+        }
+
+        let overlong_gate_literals = extract_overlong_gate_literals(rule.pattern)
+        let has_icase = pattern_has_icase_flag(rule.pattern)
+        let min_match_bytes = pattern_min_match_bytes(rule.pattern)
+        let scannerless_greedy_mode: u8 = if (scanner is .None) && (overlong_end_scanner is .None) {
+            analyze_scannerless_greedy_mode(rule.pattern)
+        } else {
+            GREEDY_NONE
+        }
+
         let mode = rule.mode ?? config.mode
         let replacement = match rule.replacement {
             .Some(r) => r.clone()
@@ -309,6 +446,24 @@ pub fn CompiledRedactionPolicy.compile(
         compiled_rules.push(CompiledCustomRule {
             name,
             matcher,
+            scanner,
+            overlong_end_matcher,
+            overlong_end_scanner,
+            min_match_bytes,
+            lead_literals: valid_leads,
+            overlong_gate_literals,
+            has_icase,
+            start_ascii_lo,
+            start_ascii_hi,
+            can_start_wide,
+            can_match_newline: info.can_match_newline,
+            scannerless_greedy_mode,
+            has_word_boundary,
+            has_start_anchor,
+            has_end_anchor,
+            is_multiline,
+            requires_stream_start,
+            requires_stream_end,
             replacement,
             mode,
         })
@@ -317,8 +472,36 @@ pub fn CompiledRedactionPolicy.compile(
     CompiledRedactionPolicy {
         policy_version,
         config: config.clone(),
-        rules: compiled_rules,
+        hash_salt: hash_salt.clone(),
+        has_explicit_salt: !hash_salt.trim().is_empty(),
+        builtins,
+        custom_rules: compiled_rules,
     }
+}
+
+/// Compiles `config` into an immutable, NFA-only `CompiledRedactionPolicy`.
+///
+/// Fails closed with `RedactionError.InvalidHashSalt` when `RedactionMode.Hash` is active (either
+/// as `config.mode` or on any custom rule); use `CompiledRedactionPolicy.compile_with_salt` with
+/// a non-empty per-deployment salt whenever `RedactionMode.Hash` is enabled.
+pub fn CompiledRedactionPolicy.compile(
+    config: gw.config.RedactionConfig,
+    policy_version: u64 = 1u64,
+) -> CompiledRedactionPolicy fails { RedactionError } {
+    compile_policy_internal(config, policy_version, "", true)?
+}
+
+/// Compiles `config` into an immutable, NFA-only `CompiledRedactionPolicy` with an explicit
+/// keyed salt for `RedactionMode.Hash` (`SHA256(salt || 0x00 || rule_name || 0x00 || matched)`).
+///
+/// Fails closed with `RedactionError.InvalidHashSalt` when `RedactionMode.Hash` is active and
+/// `hash_salt` is empty or whitespace-only.
+pub fn CompiledRedactionPolicy.compile_with_salt(
+    config: gw.config.RedactionConfig,
+    policy_version: u64,
+    hash_salt: str,
+) -> CompiledRedactionPolicy fails { RedactionError } {
+    compile_policy_internal(config, policy_version, hash_salt, true)?
 }
 
 /// Returns the version identifier of this compiled redaction policy.
@@ -331,9 +514,24 @@ pub fn CompiledRedactionPolicy.config(policy: CompiledRedactionPolicy) -> view g
     policy.config
 }
 
-/// Returns the number of compiled custom regex rules.
+/// Returns the total number of active detector rules (enabled built-in detectors + custom rules).
 pub fn CompiledRedactionPolicy.rule_count(policy: CompiledRedactionPolicy) -> u64 {
-    policy.rules.len()
+    policy.builtins.enabled_count + policy.custom_rules.len()
+}
+
+/// Returns the number of enabled built-in PII/credential detector families (`0..=5`).
+pub fn CompiledRedactionPolicy.builtin_detector_count(policy: CompiledRedactionPolicy) -> u64 {
+    policy.builtins.enabled_count
+}
+
+/// Returns the number of compiled custom regex rules.
+pub fn CompiledRedactionPolicy.custom_rule_count(policy: CompiledRedactionPolicy) -> u64 {
+    policy.custom_rules.len()
+}
+
+/// Returns true when this policy was compiled with a non-empty hash salt.
+pub fn CompiledRedactionPolicy.has_hash_salt(policy: CompiledRedactionPolicy) -> bool {
+    policy.has_explicit_salt
 }
 
 /// Returns true when `stage` is enabled in this policy.
@@ -345,6 +543,12 @@ pub fn CompiledRedactionPolicy.stage_enabled(
 }
 
 /// Deterministic redactor engine producing sealed `RedactedPayload` values.
+///
+/// **PEM Private-Key Fail-Closed Policy:** When `api_keys` is enabled and a PEM private-key header
+/// (`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----`) appears without a matching `-----END ... PRIVATE KEY-----`
+/// footer in the remaining text or stream, `gw.redact` fails closed by redacting from the header
+/// through the end of the text/stream so truncated, indented, space-flattened, or encrypted PEM
+/// key material can never leak (public certificates such as `-----BEGIN CERTIFICATE-----` are unaffected).
 pub struct Redactor {
     priv policy: CompiledRedactionPolicy
 }
@@ -355,6 +559,9 @@ pub fn Redactor.from_policy(move policy: CompiledRedactionPolicy) -> Redactor {
 }
 
 /// Compiles `config` and constructs a ready-to-use `Redactor`.
+///
+/// Fails closed with `RedactionError.InvalidHashSalt` when `RedactionMode.Hash` is active; use
+/// `Redactor.compile_with_salt` with a non-empty secret salt whenever `RedactionMode.Hash` is used.
 pub fn Redactor.compile(
     config: gw.config.RedactionConfig,
     policy_version: u64 = 1u64,
@@ -363,14 +570,41 @@ pub fn Redactor.compile(
     Redactor { policy }
 }
 
+/// Compiles `config` with a keyed salt for `RedactionMode.Hash` and constructs a `Redactor`.
+/// Fails closed with `RedactionError.InvalidHashSalt` if `Hash` mode is active and `hash_salt`
+/// is empty or whitespace-only.
+pub fn Redactor.compile_with_salt(
+    config: gw.config.RedactionConfig,
+    policy_version: u64,
+    hash_salt: str,
+) -> Redactor fails { RedactionError } {
+    let policy = CompiledRedactionPolicy.compile_with_salt(config, policy_version, hash_salt)?
+    Redactor { policy }
+}
+
 /// Returns the policy version attached to this `Redactor`.
 pub fn Redactor.policy_version(redactor: Redactor) -> u64 {
     redactor.policy.policy_version
 }
 
-/// Returns the number of compiled custom regex rules attached to this `Redactor`.
+/// Returns the total number of active detector rules (enabled built-in detectors + custom rules).
 pub fn Redactor.rule_count(redactor: Redactor) -> u64 {
-    redactor.policy.rules.len()
+    redactor.policy.rule_count()
+}
+
+/// Returns the number of enabled built-in PII/credential detector families (`0..=5`).
+pub fn Redactor.builtin_detector_count(redactor: Redactor) -> u64 {
+    redactor.policy.builtin_detector_count()
+}
+
+/// Returns the number of compiled custom regex rules attached to this `Redactor`.
+pub fn Redactor.custom_rule_count(redactor: Redactor) -> u64 {
+    redactor.policy.custom_rule_count()
+}
+
+/// Returns true when this `Redactor` was compiled with a non-empty hash salt.
+pub fn Redactor.has_hash_salt(redactor: Redactor) -> bool {
+    redactor.policy.has_hash_salt()
 }
 
 /// Returns true when `stage` is enabled by this `Redactor`'s policy.
@@ -379,36 +613,111 @@ pub fn Redactor.stage_enabled(redactor: Redactor, stage: RedactionStage) -> bool
 }
 
 @derive(Copy, Eq)
-priv struct MatchHit {
+priv struct SpanHit {
     pub lo: u64
     pub hi: u64
-    pub rule_idx: u64
+    pub rule_slot: u64
 }
 
-priv fn hit_precedes(a: MatchHit, b: MatchHit) -> bool {
+priv fn rule_slot_name(policy: CompiledRedactionPolicy, slot: u64) -> str {
+    if slot == SLOT_EMAIL {
+        "email"
+    } else if slot == SLOT_SSN {
+        "ssn"
+    } else if slot == SLOT_CREDIT_CARD {
+        "credit_card_luhn"
+    } else if slot == SLOT_PHONE {
+        "phone"
+    } else if slot == SLOT_API_KEYS {
+        "api_keys"
+    } else {
+        let idx = slot - CUSTOM_SLOT_BASE
+        policy.custom_rules[idx].name.clone()
+    }
+}
+
+priv fn rule_slot_mode(policy: CompiledRedactionPolicy, slot: u64) -> gw.config.RedactionMode {
+    if slot < CUSTOM_SLOT_BASE {
+        policy.config.mode
+    } else {
+        let idx = slot - CUSTOM_SLOT_BASE
+        policy.custom_rules[idx].mode
+    }
+}
+
+priv fn rule_slot_mask_replacement(policy: CompiledRedactionPolicy, slot: u64) -> str {
+    if slot == SLOT_EMAIL {
+        "[REDACTED:email]"
+    } else if slot == SLOT_SSN {
+        "[REDACTED:ssn]"
+    } else if slot == SLOT_CREDIT_CARD {
+        "[REDACTED:credit_card_luhn]"
+    } else if slot == SLOT_PHONE {
+        "[REDACTED:phone]"
+    } else if slot == SLOT_API_KEYS {
+        "[REDACTED:api_keys]"
+    } else {
+        let idx = slot - CUSTOM_SLOT_BASE
+        policy.custom_rules[idx].replacement.clone()
+    }
+}
+
+/// Computes domain-separated keyed digest `SHA256(salt || 0x00 || rule_name || 0x00 || matched)`
+/// formatted as `[HASH:<16-hex>]`.
+priv fn compute_salted_hash_token(salt: str, rule_name: str, matched_text: view str) -> str {
+    let payload = std.bytes.Bytes.with_capacity(
+        salt.len() + 1u64 + rule_name.len() + 1u64 + matched_text.len(),
+    )
+    payload.push_str(salt)
+    payload.push_byte(0u8)
+    payload.push_str(rule_name)
+    payload.push_byte(0u8)
+    payload.push_str(matched_text)
+    let digest = std.enc.hex_32(std.crypto.sha256(payload.view_of()))
+    let out = std.bytes.Bytes.with_capacity(23u64)
+    out.push_str("[HASH:")
+    out.push_str(digest[0..16])
+    out.push_byte(']')
+    out.to_str() ?? "[HASH:0000000000000000]"
+}
+
+priv fn format_replacement_for_slot(
+    policy: CompiledRedactionPolicy,
+    slot: u64,
+    matched_text: view str,
+) -> str {
+    match rule_slot_mode(policy, slot) {
+        .Mask => rule_slot_mask_replacement(policy, slot)
+        .Hash => compute_salted_hash_token(policy.hash_salt, rule_slot_name(policy, slot), matched_text)
+        .Drop => ""
+        .Block => ""
+    }
+}
+
+priv fn hit_precedes(a: SpanHit, b: SpanHit) -> bool {
     if a.lo != b.lo {
         return a.lo < b.lo
     }
     if a.hi != b.hi {
         return a.hi > b.hi
     }
-    a.rule_idx <= b.rule_idx
+    a.rule_slot <= b.rule_slot
 }
 
-/// O(N log N) stable bottom-up merge sort for matched spans ordered by `(lo asc, hi desc, rule_idx asc)`.
-priv fn sort_match_hits(move hits: Vec<MatchHit>) -> Vec<MatchHit> {
+/// O(N log N) stable bottom-up merge sort for matched spans ordered by `(lo asc, hi desc, slot asc)`.
+priv fn sort_span_hits(move hits: Vec<SpanHit>) -> Vec<SpanHit> {
     let n = hits.len()
-    if n <= 1 {
+    if n <= 1u64 {
         return hits
     }
     let src = hits
-    let width: u64 = 1
+    let width: u64 = 1u64
     while width < n {
-        let dst: Vec<MatchHit> = []
-        let left: u64 = 0
+        let dst: Vec<SpanHit> = Vec.with_capacity(n)
+        let left: u64 = 0u64
         while left < n {
             let mid = std.num.min<u64>(left + width, n)
-            let right = std.num.min<u64>(left + width * 2, n)
+            let right = std.num.min<u64>(left + width * 2u64, n)
             let i = left
             let j = mid
             while i < mid && j < right {
@@ -416,26 +725,105 @@ priv fn sort_match_hits(move hits: Vec<MatchHit>) -> Vec<MatchHit> {
                 let b = src[j]
                 if hit_precedes(a, b) {
                     dst.push(a)
-                    i += 1
+                    i += 1u64
                 } else {
                     dst.push(b)
-                    j += 1
+                    j += 1u64
                 }
             }
             while i < mid {
                 dst.push(src[i])
-                i += 1
+                i += 1u64
             }
             while j < right {
                 dst.push(src[j])
-                j += 1
+                j += 1u64
             }
             left = right
         }
         src = dst
-        width *= 2
+        width *= 2u64
     }
     src
+}
+
+priv fn hit_precedes_by_slot(a: SpanHit, b: SpanHit) -> bool {
+    if a.rule_slot != b.rule_slot {
+        return a.rule_slot < b.rule_slot
+    }
+    if a.lo != b.lo {
+        return a.lo < b.lo
+    }
+    a.hi > b.hi
+}
+
+/// Bottom-up O(H log H) merge sort ordered by `(rule_slot asc, lo asc, hi desc)` for linear-time
+/// domination deduplication and O(log H) binary-search coverage checks.
+priv fn sort_span_hits_by_slot(move hits: Vec<SpanHit>) -> Vec<SpanHit> {
+    let n = hits.len()
+    if n <= 1u64 {
+        return hits
+    }
+    let src = hits
+    let width: u64 = 1u64
+    while width < n {
+        let dst: Vec<SpanHit> = Vec.with_capacity(n)
+        let left: u64 = 0u64
+        while left < n {
+            let mid = std.num.min<u64>(left + width, n)
+            let right = std.num.min<u64>(left + width * 2u64, n)
+            let i = left
+            let j = mid
+            while i < mid && j < right {
+                let a = src[i]
+                let b = src[j]
+                if hit_precedes_by_slot(a, b) {
+                    dst.push(a)
+                    i += 1u64
+                } else {
+                    dst.push(b)
+                    j += 1u64
+                }
+            }
+            while i < mid {
+                dst.push(src[i])
+                i += 1u64
+            }
+            while j < right {
+                dst.push(src[j])
+                j += 1u64
+            }
+            left = right
+        }
+        src = dst
+        width *= 2u64
+    }
+    src
+}
+
+/// Drops any span hit dominated by an equal-slot enclosing span (`prev.lo <= cur.lo && prev.hi >= cur.hi`)
+/// in strictly O(H log H) time.
+priv fn dedup_hits_by_slot(move hits: Vec<SpanHit>) -> Vec<SpanHit> {
+    if hits.len() <= 1u64 {
+        return hits
+    }
+    let sorted = sort_span_hits_by_slot(move hits)
+    let out: Vec<SpanHit> = Vec.with_capacity(sorted.len())
+    let cur_slot = sorted[0u64].rule_slot
+    let cur_max_hi = sorted[0u64].hi
+    out.push(sorted[0u64])
+    for i in 1u64..sorted.len() {
+        let h = sorted[i]
+        if h.rule_slot != cur_slot {
+            cur_slot = h.rule_slot
+            cur_max_hi = h.hi
+            out.push(h)
+        } else if h.hi > cur_max_hi {
+            cur_max_hi = h.hi
+            out.push(h)
+        }
+    }
+    out
 }
 
 priv fn push_unique_rule(mut matched_rules: Vec<str>, mut seen: Map<str, bool>, name: str) {
@@ -445,38 +833,267 @@ priv fn push_unique_rule(mut matched_rules: Vec<str>, mut seen: Map<str, bool>, 
     }
 }
 
-priv fn apply_redaction(
-    redactor: Redactor,
+/// Collects all built-in and custom-rule hits over `text`. Enforces `.Block` precedence across
+/// every active rule (built-in and custom) so a `.Block` match ALWAYS fails closed over `.Mask`/`.Hash`.
+priv fn collect_all_hits(
+    policy: CompiledRedactionPolicy,
     stage: RedactionStage,
     text: str,
-) -> RedactedPayload fails { RedactionError } {
-    let hits: Vec<MatchHit> = []
-    let rule_count = redactor.policy.rules.len()
+    prev_byte: Option<u8>,
+    prev2_byte: Option<u8>,
+    next_byte: Option<u8> = .None,
+    next2_byte: Option<u8> = .None,
+    enforce_block: bool = true,
+    at_start: bool = true,
+    at_end: bool = true,
+) -> Vec<SpanHit> fails { RedactionError } {
+    let empty_min_starts: Vec<(u64, u64)> = []
+    collect_all_hits_from(
+        policy,
+        stage,
+        text,
+        prev_byte,
+        prev2_byte,
+        next_byte,
+        next2_byte,
+        enforce_block,
+        at_start,
+        at_end,
+        empty_min_starts,
+    )?
+}
 
-    for rule_idx in 0..rule_count {
-        let rule = redactor.policy.rules[rule_idx]
-        let spans = regex.find_all(rule.matcher, text)
-        let non_empty_count: u64 = 0
-        for s_idx in 0..spans.len() {
-            let sp = spans.get(s_idx)
-            if sp.hi > sp.lo && sp.hi <= text.len() {
-                non_empty_count += 1
-                hits.push(MatchHit {
-                    lo: sp.lo,
-                    hi: sp.hi,
-                    rule_idx,
-                })
+/// Like `collect_all_hits`, additionally honoring per-custom-rule minimum allowed start offsets
+/// (`custom_min_starts`) so a symmetric custom rule completing inside `seam_prefix` never re-opens
+/// on its own closing delimiter while all other rules still scan from byte 0.
+priv fn collect_all_hits_from(
+    policy: CompiledRedactionPolicy,
+    stage: RedactionStage,
+    text: str,
+    prev_byte: Option<u8>,
+    prev2_byte: Option<u8>,
+    next_byte: Option<u8>,
+    next2_byte: Option<u8>,
+    enforce_block: bool,
+    at_start: bool,
+    at_end: bool,
+    custom_min_starts: view Vec<(u64, u64)>,
+) -> Vec<SpanHit> fails { RedactionError } {
+    let hits: Vec<SpanHit> = []
+
+    // 1. Collect built-in detector hits.
+    collect_builtin_hits(policy.builtins, text, prev_byte, prev2_byte, next_byte, next2_byte, mut hits)
+    let builtin_hit_count = hits.len()
+
+    // 2. Collect custom regex rule hits (custom `.Block` immediately wins over `.Mask`/`.Hash`).
+    let custom_count = policy.custom_rules.len()
+    for rule_idx in 0..custom_count {
+        let rule = policy.custom_rules[rule_idx]
+        let cslot = CUSTOM_SLOT_BASE + rule_idx
+        let ms = min_start_for_slot(custom_min_starts, cslot)
+        if ms >= text.len() {
+            continue
+        }
+        let rule_text = if ms > 0u64 { text[ms..text.len()] } else { text }
+        let rule_prev: Option<u8> = if ms > 0u64 { .Some(text.byte(ms - 1u64)) } else { prev_byte }
+        let rule_at_start = if ms > 0u64 { false } else { at_start }
+        if rule.requires_stream_start && !rule_at_start {
+            continue
+        }
+        if rule.requires_stream_end && !at_end {
+            continue
+        }
+        let pad_left = (rule.has_start_anchor && !rule_at_start)
+            || (rule.has_word_boundary && (rule_prev is .Some(_)) && (!rule.has_start_anchor || !rule_at_start))
+        let pad_right = (rule.has_end_anchor && !at_end)
+            || (rule.has_word_boundary && (next_byte is .Some(_)) && (!rule.has_end_anchor || !at_end))
+        let non_empty_count: u64 = 0u64
+
+        if !pad_left && !pad_right {
+            let spans = regex.find_all(rule.matcher, rule_text)
+            for s_idx in 0..spans.len() {
+                let sp = spans.get(s_idx)
+                if sp.hi > sp.lo && sp.hi <= rule_text.len() {
+                    non_empty_count += 1u64
+                    hits.push(SpanHit {
+                        lo: ms + sp.lo,
+                        hi: ms + sp.hi,
+                        rule_slot: cslot,
+                    })
+                }
+            }
+        } else {
+            // Use a 2-byte left context (`0x1F + actual_prev_ascii`) when `!rule_at_start` and a
+            // 2-byte right context (`actual_next_ascii + 0x1F`) when `!at_end`. The `0x1F` guard
+            // guarantees `^`/`\A`/`$`/`\z`/`\Z` NEVER spuriously match at `rule_prev`/`next_byte`,
+            // while passing the exact ASCII `rule_prev`/`next_byte` preserves `\b` and `(?m)^/$`
+            // without ever consuming bytes outside `[left_shift, max_hi)`.
+            let probe = std.bytes.Bytes.with_capacity(rule_text.len() + 4u64)
+            let left_shift: u64 = 0u64
+            if pad_left {
+                let lb: u8 = match rule_prev {
+                    .Some(pb) => if pb < 128u8 { pb } else { ' ' }
+                    .None => ' '
+                }
+                if !rule_at_start {
+                    probe.push_byte(0x1Fu8)
+                    probe.push_byte(lb)
+                    left_shift = 2u64
+                } else {
+                    probe.push_byte(lb)
+                    left_shift = 1u64
+                }
+            }
+            probe.push_str(rule_text)
+            let max_hi = left_shift + rule_text.len()
+            if pad_right {
+                let rb: u8 = match next_byte {
+                    .Some(nb) => if nb < 128u8 { nb } else { ' ' }
+                    .None => ' '
+                }
+                probe.push_byte(rb)
+                if !at_end {
+                    probe.push_byte(0x1Fu8)
+                }
+            }
+            let probe_str = probe.to_str() ?? ""
+            let spans = regex.find_all(rule.matcher, probe_str)
+            for s_idx in 0..spans.len() {
+                let sp = spans.get(s_idx)
+                if sp.lo >= left_shift && sp.hi > sp.lo && sp.hi <= max_hi {
+                    non_empty_count += 1u64
+                    hits.push(SpanHit {
+                        lo: ms + (sp.lo - left_shift),
+                        hi: ms + (sp.hi - left_shift),
+                        rule_slot: cslot,
+                    })
+                }
             }
         }
-        if non_empty_count > 0 && (rule.mode is .Block) {
+        if enforce_block && non_empty_count > 0u64 && (rule.mode is .Block) {
             fail RedactionError.Blocked {
                 stage,
-                rule: rule.name.clone(),
+                rule: rule_slot_name(policy, cslot),
                 finding_count: non_empty_count,
             }
         }
     }
 
+    // 3. Enforce `.Block` when default mode is `.Block` and any built-in detector matched.
+    if enforce_block && builtin_hit_count > 0u64 && (policy.config.mode is .Block) {
+        let first_slot = hits[0u64].rule_slot
+        let slot_count: u64 = 0u64
+        for i in 0..builtin_hit_count {
+            if hits[i].rule_slot == first_slot {
+                slot_count += 1u64
+            }
+        }
+        fail RedactionError.Blocked {
+            stage,
+            rule: rule_slot_name(policy, first_slot),
+            finding_count: slot_count,
+        }
+    }
+
+    hits
+}
+
+priv fn is_json_number_byte(b: u8) -> bool {
+    is_ascii_digit(b) || b == '-' || b == '+' || b == '.' || b == 'e' || b == 'E'
+}
+
+/// Checks whether `text[lo..hi]` is a strictly valid RFC 8259 JSON number
+/// (`-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?`).
+priv fn is_valid_rfc8259_json_number(text: str, lo: u64, hi: u64) -> bool {
+    if hi <= lo || hi > text.len() {
+        return false
+    }
+    let i = lo
+    if text.byte(i) == '-' {
+        i += 1u64
+        if i >= hi {
+            return false
+        }
+    }
+    let d0 = text.byte(i)
+    if d0 == '0' {
+        i += 1u64
+    } else if d0 >= '1' && d0 <= '9' {
+        i += 1u64
+        while i < hi && is_ascii_digit(text.byte(i)) {
+            i += 1u64
+        }
+    } else {
+        return false
+    }
+    if i < hi && text.byte(i) == '.' {
+        i += 1u64
+        if i >= hi || !is_ascii_digit(text.byte(i)) {
+            return false
+        }
+        while i < hi && is_ascii_digit(text.byte(i)) {
+            i += 1u64
+        }
+    }
+    if i < hi && (text.byte(i) == 'e' || text.byte(i) == 'E') {
+        i += 1u64
+        if i < hi && (text.byte(i) == '+' || text.byte(i) == '-') {
+            i += 1u64
+        }
+        if i >= hi || !is_ascii_digit(text.byte(i)) {
+            return false
+        }
+        while i < hi && is_ascii_digit(text.byte(i)) {
+            i += 1u64
+        }
+    }
+    i == hi
+}
+
+/// Advances a minimal RFC 8259 JSON string lexer `(in_str, escaped)` across `text[from..to]`.
+priv fn advance_json_string_state(
+    text: str,
+    from: u64,
+    to: u64,
+    mut in_str: bool,
+    mut escaped: bool,
+) {
+    let stop = std.num.min<u64>(to, text.len())
+    let i = from
+    while i < stop {
+        let b = text.byte(i)
+        if in_str {
+            if escaped {
+                escaped = false
+            } else if b == '\\' {
+                escaped = true
+            } else if b == '"' {
+                in_str = false
+            }
+        } else if b == '"' {
+            in_str = true
+            escaped = false
+        }
+        i += 1u64
+    }
+}
+
+/// Applies pre-collected raw byte spans `hits` onto `text` (merging overlapping spans so zero
+/// partial secret bytes leak between overlapping detectors) and builds a sealed `RedactedPayload`.
+///
+/// When `quote_unquoted_json` is true, any match starting outside a JSON string literal (e.g. a
+/// bare JSON number value such as `{"ssn": 123456789}`) is replaced with a valid JSON string
+/// (`"[REDACTED:...]"`) or `null` (in `.Drop` mode) so valid JSON remains parseable.
+priv fn rewrite_text_with_hits_json(
+    policy: CompiledRedactionPolicy,
+    stage: RedactionStage,
+    text: str,
+    move hits: Vec<SpanHit>,
+    escape_replacement_for_json: bool,
+    quote_unquoted_json: bool,
+    json_in_str_init: bool,
+    json_escaped_init: bool,
+) -> RedactedPayload fails { RedactionError } {
     if hits.is_empty() {
         return RedactedPayload {
             stage,
@@ -484,69 +1101,124 @@ priv fn apply_redaction(
             modified: false,
             finding_count: 0u64,
             matched_rules: [],
-            policy_version: redactor.policy.policy_version,
+            policy_version: policy.policy_version,
         }
     }
 
-    let sorted = sort_match_hits(move hits)
+    let sorted = sort_span_hits(move hits)
     let matched_rules: Vec<str> = []
     let seen_rules: Map<str, bool> = Map.new()
     let finding_count: u64 = sorted.len()
 
     let out = std.bytes.Bytes.with_capacity(text.len())
-    let cursor: u64 = 0
-    let idx: u64 = 0
+    let cursor: u64 = 0u64
+    let idx: u64 = 0u64
     let total_hits = sorted.len()
+    let in_str = json_in_str_init
+    let esc = json_escaped_init
 
     while idx < total_hits {
         let first = sorted[idx]
         let span_lo = first.lo
         let span_hi = first.hi
-        let primary_rule_idx = first.rule_idx
-        let primary_rule = redactor.policy.rules[primary_rule_idx]
-        push_unique_rule(mut matched_rules, mut seen_rules, primary_rule.name)
+        let primary_slot = first.rule_slot
+        let primary_name = rule_slot_name(policy, primary_slot)
+        push_unique_rule(mut matched_rules, mut seen_rules, primary_name)
 
-        // Merge any overlapping spans so partial secret bytes can never leak between rules.
-        idx += 1
+        // Merge overlapping spans so partial secret bytes can never leak between rules.
+        idx += 1u64
         while idx < total_hits {
             let next = sorted[idx]
             if next.lo < span_hi {
-                let next_rule = redactor.policy.rules[next.rule_idx]
-                push_unique_rule(mut matched_rules, mut seen_rules, next_rule.name)
+                let next_name = rule_slot_name(policy, next.rule_slot)
+                push_unique_rule(mut matched_rules, mut seen_rules, next_name)
                 if next.hi > span_hi {
                     span_hi = next.hi
                 }
-                idx += 1
+                idx += 1u64
             } else {
                 break
             }
         }
 
-        if span_lo > cursor {
-            out.push_str(text[cursor..span_lo])
-        }
-
-        match primary_rule.mode {
-            .Mask => {
-                out.push_str(primary_rule.replacement)
+        // When redacting an unquoted JSON number value (e.g. `{"seed": -123456789}` or partial
+        // custom match on `{"id": 1234567}`), expand the span to cover the entire bare JSON number
+        // token (`-?[0-9]+(\.[0-9]+)?([eE][+-]?[0-9]+)?`) so the replacement stays valid JSON.
+        if quote_unquoted_json {
+            let probe_in_str = in_str
+            let probe_esc = esc
+            if span_lo > cursor {
+                advance_json_string_state(text, cursor, span_lo, mut probe_in_str, mut probe_esc)
             }
-            .Hash => {
-                let matched_slice: view str = text[span_lo..span_hi]
-                let digest = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(matched_slice.to_owned()).view_of()))
-                out.push_str("[REDACTED:sha256:")
-                out.push_str(digest)
-                out.push_byte(']')
-            }
-            .Drop => ()
-            .Block => {
-                fail RedactionError.Blocked {
-                    stage,
-                    rule: primary_rule.name.clone(),
-                    finding_count,
+            if !probe_in_str && span_lo < span_hi && is_json_number_byte(text.byte(span_lo)) {
+                let exp_lo = span_lo
+                while exp_lo > cursor && is_json_number_byte(text.byte(exp_lo - 1u64)) {
+                    exp_lo -= 1u64
+                }
+                let exp_hi = span_hi
+                while exp_hi < text.len() && is_json_number_byte(text.byte(exp_hi)) {
+                    exp_hi += 1u64
+                }
+                if is_valid_rfc8259_json_number(text, exp_lo, exp_hi) {
+                    span_lo = exp_lo
+                    span_hi = exp_hi
+                    while idx < total_hits {
+                        let next = sorted[idx]
+                        if next.lo < span_hi {
+                            let next_name = rule_slot_name(policy, next.rule_slot)
+                            push_unique_rule(mut matched_rules, mut seen_rules, next_name)
+                            if rule_slot_mode(policy, next.rule_slot) is .Block {
+                                primary_slot = next.rule_slot
+                                primary_name = next_name
+                            }
+                            if next.hi > span_hi {
+                                span_hi = next.hi
+                            }
+                            idx += 1u64
+                        } else {
+                            break
+                        }
+                    }
                 }
             }
         }
 
+        if span_lo > cursor {
+            if quote_unquoted_json {
+                advance_json_string_state(text, cursor, span_lo, mut in_str, mut esc)
+            }
+            out.push_str(text[cursor..span_lo])
+        }
+
+        let primary_mode = rule_slot_mode(policy, primary_slot)
+        if primary_mode is .Block {
+            fail RedactionError.Blocked {
+                stage,
+                rule: primary_name,
+                finding_count,
+            }
+        }
+
+        let matched_slice: view str = text[span_lo..span_hi]
+        let repl = format_replacement_for_slot(policy, primary_slot, matched_slice)
+        if quote_unquoted_json && !in_str {
+            // Bare JSON value outside quotes (e.g., JSON number): emit valid JSON replacement.
+            if primary_mode is .Drop {
+                out.push_str("null")
+            } else {
+                out.push_byte('"')
+                out.push_str(encode_json_string_inner(repl))
+                out.push_byte('"')
+            }
+        } else if escape_replacement_for_json && needs_json_escape(repl) {
+            out.push_str(encode_json_string_inner(repl))
+        } else {
+            out.push_str(repl)
+        }
+
+        if quote_unquoted_json {
+            advance_json_string_state(text, span_lo, span_hi, mut in_str, mut esc)
+        }
         cursor = span_hi
     }
 
@@ -561,8 +1233,38 @@ priv fn apply_redaction(
         modified: true,
         finding_count,
         matched_rules,
-        policy_version: redactor.policy.policy_version,
+        policy_version: policy.policy_version,
     }
+}
+
+priv fn rewrite_text_with_hits(
+    policy: CompiledRedactionPolicy,
+    stage: RedactionStage,
+    text: str,
+    move hits: Vec<SpanHit>,
+    escape_replacement_for_json: bool,
+) -> RedactedPayload fails { RedactionError } {
+    rewrite_text_with_hits_json(
+        policy,
+        stage,
+        text,
+        move hits,
+        escape_replacement_for_json,
+        false,
+        false,
+        false,
+    )?
+}
+
+priv fn apply_redaction_with_prev(
+    redactor: Redactor,
+    stage: RedactionStage,
+    text: str,
+    prev_byte: Option<u8>,
+    prev2_byte: Option<u8>,
+) -> RedactedPayload fails { RedactionError } {
+    let hits = collect_all_hits(redactor.policy, stage, text, prev_byte, prev2_byte)?
+    rewrite_text_with_hits(redactor.policy, stage, text, move hits, false)?
 }
 
 /// Applies all compiled rules unconditionally to `text` and returns a sealed `RedactedPayload`
@@ -571,7 +1273,7 @@ pub fn Redactor.redact_text(
     redactor: Redactor,
     text: str,
 ) -> RedactedPayload fails { RedactionError } {
-    apply_redaction(redactor, .Request, text)?
+    apply_redaction_with_prev(redactor, .Request, text, .None, .None)?
 }
 
 /// Evaluates redaction for a specific `RedactionStage`:
@@ -590,6 +1292,65 @@ pub fn Redactor.redact_for_stage(
             policy_version: redactor.policy.policy_version,
         }
     }
-    let payload = apply_redaction(redactor, stage, text)?
+    let payload = apply_redaction_with_prev(redactor, stage, text, .None, .None)?
     .Redacted { payload }
+}
+
+/// Applies dual-layer raw + JSON-decoded redaction unconditionally to `raw_json` and returns a
+/// sealed `RedactedPayload` tagged with `RedactionStage.Request`.
+pub fn Redactor.redact_json(
+    redactor: Redactor,
+    raw_json: str,
+) -> RedactedPayload fails { RedactionError } {
+    apply_json_dual_redaction(redactor, .Request, raw_json)?
+}
+
+/// Evaluates dual-layer raw + JSON-decoded redaction for `stage`:
+/// - Redacts EVERY decoded JSON string value (decoding `\uXXXX`, UTF-16 surrogate pairs, `\/`,
+///   `\\`, `\"`, `\n`, `\t`, and nested JSON-in-JSON tool arguments) and cleanly re-encodes
+///   modified strings as valid JSON.
+/// - Also runs raw-byte redaction fail-closed so malformed JSON, truncated JSON, and secrets
+///   outside JSON string literals (e.g. unquoted JSON numbers) NEVER evade redaction.
+/// - Returns `StageRedactionResult.StageDisabled` when `stage` is disabled (never minting a
+///   sealed `RedactedPayload` over raw unredacted bytes).
+pub fn Redactor.redact_json_for_stage(
+    redactor: Redactor,
+    stage: RedactionStage,
+    raw_json: str,
+) -> StageRedactionResult fails { RedactionError } {
+    if !redactor.stage_enabled(stage) {
+        return .StageDisabled {
+            stage,
+            policy_version: redactor.policy.policy_version,
+        }
+    }
+    let payload = apply_json_dual_redaction(redactor, stage, raw_json)?
+    .Redacted { payload }
+}
+
+/// Unified dual-layer raw + JSON-decoded redaction entry point for arbitrary HTTP/SSE payloads
+/// (JSON or non-JSON text) at `stage`.
+pub fn Redactor.redact_payload_for_stage(
+    redactor: Redactor,
+    stage: RedactionStage,
+    payload: str,
+) -> StageRedactionResult fails { RedactionError } {
+    redactor.redact_json_for_stage(stage, payload)?
+}
+
+/// Constructs a multi-channel `StreamRedactor` bound to this `Redactor`'s policy version.
+pub fn Redactor.new_stream_redactor(
+    redactor: Redactor,
+    config: StreamRedactorConfig = StreamRedactorConfig {},
+) -> StreamRedactor fails { RedactionError } {
+    new_stream_redactor_bound(redactor.policy_version(), config)?
+}
+
+/// Constructs a single-channel `ChannelStreamRedactor` bound to this `Redactor`'s policy version.
+pub fn Redactor.new_channel_stream_redactor(
+    redactor: Redactor,
+    channel: StreamChannelKey,
+    config: StreamRedactorConfig = StreamRedactorConfig {},
+) -> ChannelStreamRedactor fails { RedactionError } {
+    new_channel_stream_redactor_bound(channel, redactor.policy_version(), config)?
 }
