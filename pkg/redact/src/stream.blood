@@ -196,9 +196,12 @@ priv struct BlockedChannelInfo {
 priv struct ActiveOverlong {
     pub kind: u8
     pub slot: u64
-    /// True when tracking an incomplete `.Block` custom rule (e.g. `\{\{[^}]+\}\}` > 512B) for
-    /// completion without suppressing bytes on its own.
+    /// True when tracking an incomplete `.Block` candidate (custom rule or built-in) for
+    /// completion/overlong threshold without suppressing bytes on its own.
     pub is_pending_block: bool
+    /// Cumulative raw byte length observed while tracking an incomplete built-in `.Block` candidate
+    /// (`is_pending_block = true`, `kind != OVERLONG_CUSTOM`); fails closed once `pending_len >= max_holdback`.
+    pub pending_len: u64
     /// For `OVERLONG_CUSTOM`: fixed prefix (preserving gate literals) + rolling tail.
     pub custom_prefix: str
     pub custom_tail: str
@@ -1552,13 +1555,26 @@ priv fn make_active_overlong_builtin(
     buf: str,
     start_pos: u64,
     max_holdback: u64,
+    is_pending_block: bool,
 ) -> ActiveOverlong {
     if kind == OVERLONG_PEM {
-        let pem_tail = seed_pem_overlong_tail(buf, start_pos, max_holdback)
+        let pem_tail = if is_pending_block {
+            let sub_lo = snap_utf8_boundary_left(buf, start_pos)
+            let tail_cap = pem_overlong_tail_cap(max_holdback)
+            let keep_lo = if buf.len() > sub_lo + tail_cap {
+                snap_utf8_boundary_left(buf, buf.len() - tail_cap)
+            } else {
+                sub_lo
+            }
+            if keep_lo < buf.len() { buf[keep_lo..buf.len()].clone() } else { "" }
+        } else {
+            seed_pem_overlong_tail(buf, start_pos, max_holdback)
+        }
         return ActiveOverlong {
             kind,
             slot,
-            is_pending_block: false,
+            is_pending_block,
+            pending_len: 0u64,
             custom_prefix: "",
             custom_tail: "",
             custom_truncated: false,
@@ -1571,10 +1587,16 @@ priv fn make_active_overlong_builtin(
     let esc_tail = seed_token_overlong_esc_tail(buf)
     let body_end = if buf.len() >= esc_tail.len() { buf.len() - esc_tail.len() } else { 0u64 }
     let (pem_probe_raw, pem_probe_dec) = seed_token_pem_probe(buf, body_end)
+    let pending_len = if is_pending_block && buf.len() > start_pos {
+        buf.len() - start_pos
+    } else {
+        0u64
+    }
     ActiveOverlong {
         kind,
         slot,
-        is_pending_block: false,
+        is_pending_block,
+        pending_len,
         custom_prefix: "",
         custom_tail: "",
         custom_truncated: false,
@@ -1603,6 +1625,7 @@ priv fn make_active_overlong_custom(
         kind: OVERLONG_CUSTOM,
         slot,
         is_pending_block,
+        pending_len: 0u64,
         custom_prefix,
         custom_tail,
         custom_truncated,
@@ -1618,6 +1641,7 @@ priv fn clone_token_scratch(ent: ActiveOverlong) -> ActiveOverlong {
         kind: ent.kind,
         slot: ent.slot,
         is_pending_block: false,
+        pending_len: 0u64,
         custom_prefix: "",
         custom_tail: "",
         custom_truncated: false,
@@ -1759,6 +1783,76 @@ priv fn block_hit_is_confirmed(
     h.hi < n && text.byte(h.hi) != '.'
 }
 
+/// Returns true when `text` starts with a COMPLETE `-----BEGIN ... PRIVATE KEY-----` header
+/// (so incomplete headers like `-----BEGIN CERT` never spuriously block before `PRIVATE KEY-----` completes).
+priv fn pem_header_complete_in_text(text: str) -> bool {
+    let n = text.len()
+    let beg_pfx = pem_begin_prefix()
+    let tail = pem_private_key_label_tail()
+    if !starts_with_at(text, 0u64, beg_pfx) {
+        return false
+    }
+    let label_start = beg_pfx.len()
+    let cur = label_start
+    while cur < n && is_pem_label_byte(text.byte(cur)) && (cur - label_start) <= 48u64 {
+        cur += 1u64
+    }
+    let label_len = cur - label_start
+    label_len >= tail.len()
+        && starts_with_at(text, cur - tail.len(), tail)
+        && starts_with_at(text, cur, "-----")
+}
+
+priv fn pem_header_complete_dual(buf: str, start: u64) -> bool {
+    if start >= buf.len() {
+        return false
+    }
+    let sub = buf[start..buf.len()]
+    if pem_header_complete_in_text(sub) {
+        return true
+    }
+    if std.text.find_byte_in(sub, 0u64, sub.len(), '\\') < sub.len() {
+        let (m1, m2_opt) = decode_stream_escapes_both(sub)
+        if pem_header_complete_in_text(m1.decoded) {
+            return true
+        }
+        if m2_opt is .Some(m2) && pem_header_complete_in_text(m2.decoded) {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns true when `text` is still a valid incomplete prefix of `-----BEGIN ... PRIVATE KEY-----`.
+priv fn pem_header_still_possible_in_text(text: str) -> bool {
+    let n = text.len()
+    let beg_pfx = pem_begin_prefix()
+    if !starts_with_at(text, 0u64, beg_pfx) {
+        return false
+    }
+    let label_start = beg_pfx.len()
+    let cur = label_start
+    while cur < n && is_pem_label_byte(text.byte(cur)) && (cur - label_start) <= 48u64 {
+        cur += 1u64
+    }
+    if cur == n {
+        return (cur - label_start) <= 48u64
+    }
+    if text.byte(cur) != '-' {
+        return false
+    }
+    let tail = pem_private_key_label_tail()
+    let label_len = cur - label_start
+    if label_len < tail.len() || !starts_with_at(text, cur - tail.len(), tail) {
+        return false
+    }
+    let dashes: u64 = 0u64
+    while cur + dashes < n && text.byte(cur + dashes) == '-' && dashes < 5u64 {
+        dashes += 1u64
+    }
+    cur + dashes == n && dashes < 5u64
+}
+
 /// Scans `text` (with its preserved `prev_byte`/`prev2_byte` across front trims so `\b` and
 /// mid-hyphenated `12-4111...` never falsely trigger on trim seams!) against all `.Block` rules.
 /// NEVER pass `is_final = true` except at true stream EOF (`channel_finish_state`)!
@@ -1826,8 +1920,8 @@ priv fn scan_overlong_block_rules(
     }
     // While streaming (`!is_final`), fail closed on genuinely overlong built-in `.Block` candidates
     // (a candidate whose own span already spans `>= max_holdback` bytes — never short prose like
-    // `"the bearer of"` — OR a complete `-----BEGIN ... PRIVATE KEY-----` header).
-    if !is_final && n >= max_holdback {
+    // `"the bearer of"` or `eyJ<40B-no-dots>` — OR a complete `-----BEGIN ... PRIVATE KEY-----` header).
+    if !is_final {
         let (live_list, _) = collect_all_proven_live_builtins_dual(
             policy.builtins,
             text,
@@ -1838,7 +1932,8 @@ priv fn scan_overlong_block_rules(
         for i in 0..live_list.len() {
             let (lpos, live_slot, live_kind) = live_list[i]
             if (rule_slot_mode(policy, live_slot) is .Block)
-                && (live_kind == OVERLONG_PEM || (n - lpos) >= max_holdback)
+                && ((live_kind == OVERLONG_PEM && pem_header_complete_dual(text, lpos))
+                    || (n - lpos) >= max_holdback)
             {
                 fail RedactionError.Blocked {
                     stage,
@@ -2004,16 +2099,30 @@ priv fn scan_overlong_rolling(
                 continue
             }
             if rule_slot_mode(policy, lslot) is .Block {
-                if lkind == OVERLONG_PEM || (rlen - lpos) >= max_holdback {
+                let span_len = rlen - lpos
+                if (lkind == OVERLONG_PEM && pem_header_complete_dual(ov.rolling, lpos))
+                    || span_len >= max_holdback
+                {
                     fail RedactionError.Blocked {
                         stage,
                         rule: rule_slot_name(policy, lslot),
                         finding_count: 1u64,
                     }
                 }
+                if !active_has_slot(ch.pending_block_customs, lkind, lslot) {
+                    let ent = make_active_overlong_builtin(
+                        lkind,
+                        lslot,
+                        ov.rolling,
+                        lpos,
+                        max_holdback,
+                        true,
+                    )
+                    let _ = add_active_overlong_unique(mut ov.active, move ent)
+                }
                 continue
             }
-            let ent = make_active_overlong_builtin(lkind, lslot, ov.rolling, lpos, max_holdback)
+            let ent = make_active_overlong_builtin(lkind, lslot, ov.rolling, lpos, max_holdback, false)
             if add_active_overlong_unique(mut ov.active, move ent) {
                 record_channel_rule(mut ch, rule_slot_name(policy, lslot))
             }
@@ -2143,6 +2252,66 @@ priv fn step_pending_block_custom(
     true
 }
 
+/// Advances ANY `is_pending_block` tracker (custom rule, incomplete PEM header, or live built-in
+/// token like an overlong JWT/Bearer/API-key/email) across `piece`.
+/// Built-in token trackers fail closed once cumulative `pending_len >= max_holdback` while alive,
+/// never falsely blocking short non-matches like `eyJ<40B-no-dots>` or `"the bearer of"`.
+priv fn step_pending_block_entry(
+    policy: CompiledRedactionPolicy,
+    stage: RedactionStage,
+    max_holdback: u64,
+    mut ent: ActiveOverlong,
+    piece: str,
+    is_eof: bool,
+) -> bool fails { RedactionError } {
+    if ent.kind == OVERLONG_CUSTOM {
+        return step_pending_block_custom(policy, stage, max_holdback, mut ent, piece, is_eof)?
+    }
+    if ent.kind == OVERLONG_PEM {
+        if !piece.is_empty() {
+            ent.pem_tail.push(piece)
+        }
+        if pem_header_complete_dual(ent.pem_tail, 0u64) {
+            fail RedactionError.Blocked {
+                stage,
+                rule: rule_slot_name(policy, ent.slot),
+                finding_count: 1u64,
+            }
+        }
+        if is_eof || ent.pem_tail.len() > pem_overlong_tail_cap(max_holdback) {
+            return false
+        }
+        if pem_header_still_possible_in_text(ent.pem_tail) {
+            return true
+        }
+        if std.text.find_byte_in(ent.pem_tail, 0u64, ent.pem_tail.len(), '\\') < ent.pem_tail.len() {
+            let (m1, m2_opt) = decode_stream_escapes_both(ent.pem_tail)
+            if pem_header_still_possible_in_text(m1.decoded) {
+                return true
+            }
+            if m2_opt is .Some(m2) && pem_header_still_possible_in_text(m2.decoded) {
+                return true
+            }
+        }
+        return false
+    }
+    let plen = piece.len()
+    if plen == 0u64 {
+        return !is_eof
+    }
+    let (status, stop_pos, restore) = advance_token_entry_step(mut ent, piece, 0u64, plen)
+    let eff_len = if stop_pos > restore.len() { stop_pos - restore.len() } else { 0u64 }
+    ent.pending_len += eff_len
+    if ent.pending_len >= max_holdback {
+        fail RedactionError.Blocked {
+            stage,
+            rule: rule_slot_name(policy, ent.slot),
+            finding_count: 1u64,
+        }
+    }
+    status == TOK_ALIVE && !is_eof
+}
+
 priv fn advance_pending_block_customs(
     policy: CompiledRedactionPolicy,
     stage: RedactionStage,
@@ -2157,7 +2326,7 @@ priv fn advance_pending_block_customs(
     let idx = pending.len()
     while idx > 0u64 {
         idx -= 1u64
-        let keep = step_pending_block_custom(
+        let keep = step_pending_block_entry(
             policy,
             stage,
             max_holdback,
@@ -2841,7 +3010,7 @@ priv fn consume_overlong_slice(
         for i in 0..old_count {
             if ov.active[i].is_pending_block {
                 if step_end > cur {
-                    let alive = step_pending_block_custom(
+                    let alive = step_pending_block_entry(
                         policy,
                         stage,
                         max_holdback,
@@ -2983,6 +3152,7 @@ priv fn build_overlong_state_from_buf(
     max_holdback: u64,
     json_escape_repl: bool,
     at_start: bool,
+    primary_start: u64,
     primary_slot: u64,
     primary_kind: u8,
     mut ch: ChannelState,
@@ -3009,12 +3179,12 @@ priv fn build_overlong_state_from_buf(
         let prule = policy.custom_rules[primary_slot - CUSTOM_SLOT_BASE]
         let _ = add_active_overlong_unique(
             mut active,
-            make_active_overlong_custom(prule, primary_slot, buf, 0u64, max_holdback, false),
+            make_active_overlong_custom(prule, primary_slot, buf, primary_start, max_holdback, false),
         )
     } else {
         let _ = add_active_overlong_unique(
             mut active,
-            make_active_overlong_builtin(primary_kind, primary_slot, buf, 0u64, max_holdback),
+            make_active_overlong_builtin(primary_kind, primary_slot, buf, primary_start, max_holdback, false),
         )
     }
 
@@ -3031,21 +3201,23 @@ priv fn build_overlong_state_from_buf(
         let (lpos, lslot, lkind) = live_builtins[i]
         let span_len = blen - lpos
         if rule_slot_mode(policy, lslot) is .Block {
-            let block_ready = lkind == OVERLONG_PEM
-                || (lpos == 0u64 && span_len >= max_holdback)
-                || (lkind != OVERLONG_BEARER && span_len >= 32u64)
-                || (lkind == OVERLONG_BEARER && span_len >= std.num.min<u64>(max_holdback, 48u64))
-            if block_ready {
+            if (lkind == OVERLONG_PEM && pem_header_complete_dual(buf, lpos))
+                || span_len >= max_holdback
+            {
                 fail RedactionError.Blocked {
                     stage,
                     rule: rule_slot_name(policy, lslot),
                     finding_count: 1u64,
                 }
             }
+            if lpos == 0u64 || live_builtin_ready_for_rolling_active(lkind, span_len) {
+                let ent = make_active_overlong_builtin(lkind, lslot, buf, lpos, max_holdback, true)
+                let _ = add_active_overlong_unique(mut active, move ent)
+            }
             continue
         }
         if lpos == 0u64 || live_builtin_ready_for_rolling_active(lkind, span_len) {
-            let ent = make_active_overlong_builtin(lkind, lslot, buf, lpos, max_holdback)
+            let ent = make_active_overlong_builtin(lkind, lslot, buf, lpos, max_holdback, false)
             if add_active_overlong_unique(mut active, move ent) {
                 record_channel_rule(mut ch, rule_slot_name(policy, lslot))
             }
@@ -3424,6 +3596,7 @@ priv fn drain_seam_prefix_step(
             config.max_holdback_bytes,
             json_escape_repl,
             false,
+            0u64,
             first_slot,
             first_kind,
             mut ch,
@@ -3817,9 +3990,85 @@ priv fn channel_drain_holdback(
                         cover_end = std.num.min<u64>(cover_end, buf_len)
                     }
 
-                    if live_opt is .Some((live_start, live_slot, live_kind))
-                        && (live_start == 0u64 || live_start < cover_end)
-                    {
+                    let live_customs = collect_all_proven_live_customs_dual(
+                        redactor.policy.custom_rules,
+                        ch.raw_buf,
+                        ch.raw_prev_byte,
+                        ch.at_stream_start,
+                    )
+
+                    // 1. Enforce immediate `.Block` precedence for any confirmed/overlong rule
+                    //    overlapping `[0..cover_end)` (custom rules first, then built-ins).
+                    for ci in 0..live_customs.len() {
+                        let (cpos, cslot) = live_customs[ci]
+                        if cpos == 0u64 || cpos < cover_end {
+                            let crule = redactor.policy.custom_rules[cslot - CUSTOM_SLOT_BASE]
+                            if (crule.mode is .Block)
+                                && ((cpos == 0u64 && buf_len >= config.max_holdback_bytes)
+                                    || custom_block_matches_now(
+                                        crule,
+                                        ch.raw_buf,
+                                        cpos,
+                                        ch.raw_prev_byte,
+                                        false,
+                                    ))
+                            {
+                                fail RedactionError.Blocked {
+                                    stage: config.stage,
+                                    rule: rule_slot_name(redactor.policy, cslot),
+                                    finding_count: 1u64,
+                                }
+                            }
+                        }
+                    }
+                    for bi in 0..live_builtins.len() {
+                        let (lpos, lslot, lkind) = live_builtins[bi]
+                        if (lpos == 0u64 || lpos < cover_end)
+                            && (rule_slot_mode(redactor.policy, lslot) is .Block)
+                            && ((lkind == OVERLONG_PEM && pem_header_complete_dual(ch.raw_buf, lpos))
+                                || (buf_len - lpos) >= config.max_holdback_bytes)
+                        {
+                            fail RedactionError.Blocked {
+                                stage: config.stage,
+                                rule: rule_slot_name(redactor.policy, lslot),
+                                finding_count: 1u64,
+                            }
+                        }
+                    }
+
+                    // 2. Find earliest suppressing (non-`.Block`) live built-in or custom candidate
+                    //    overlapping `[0..cover_end)`.
+                    let ov_overlap: Option<(u64, u64, u8)> = .None
+                    for bi in 0..live_builtins.len() {
+                        let (lpos, lslot, lkind) = live_builtins[bi]
+                        if (lpos == 0u64 || lpos < cover_end)
+                            && !(rule_slot_mode(redactor.policy, lslot) is .Block)
+                        {
+                            let take = match ov_overlap {
+                                .None => true
+                                .Some((bp, bs, _)) => lpos < bp || (lpos == bp && lslot == SLOT_API_KEYS && bs != SLOT_API_KEYS)
+                            }
+                            if take {
+                                ov_overlap = .Some((lpos, lslot, lkind))
+                            }
+                        }
+                    }
+                    for ci in 0..live_customs.len() {
+                        let (cpos, cslot) = live_customs[ci]
+                        if (cpos == 0u64 || cpos < cover_end)
+                            && !(redactor.policy.custom_rules[cslot - CUSTOM_SLOT_BASE].mode is .Block)
+                        {
+                            let take = match ov_overlap {
+                                .None => true
+                                .Some((bp, _, _)) => cpos < bp
+                            }
+                            if take {
+                                ov_overlap = .Some((cpos, cslot, OVERLONG_CUSTOM))
+                            }
+                        }
+                    }
+
+                    if ov_overlap is .Some((live_start, live_slot, live_kind)) {
                         let head = ch.raw_buf.clone()
                         ch.raw_buf = ""
                         let head_hits = collect_dual_raw_hits(
@@ -3854,13 +4103,6 @@ priv fn channel_drain_holdback(
                                 json_escape_repl,
                                 false,
                             )?
-                        }
-                        if rule_slot_mode(redactor.policy, live_slot) is .Block {
-                            fail RedactionError.Blocked {
-                                stage: config.stage,
-                                rule: rule_slot_name(redactor.policy, live_slot),
-                                finding_count: 1u64,
-                            }
                         }
                         let live_covered = for hi in 0..head_hits.len() {
                             let h = head_hits[hi]
@@ -3913,6 +4155,7 @@ priv fn channel_drain_holdback(
                             config.max_holdback_bytes,
                             json_escape_repl,
                             at_s,
+                            live_start,
                             live_slot,
                             live_kind,
                             mut ch,
@@ -3921,6 +4164,43 @@ priv fn channel_drain_holdback(
                         ch.overlong = .Some(ov)
                         record_channel_peak(mut ch)
                         break
+                    }
+
+                    // 3. No suppressing overlap, so `[0..cover_end)` will be committed; preserve
+                    //    any incomplete `.Block` built-in/custom rules starting inside `[0..cover_end)`
+                    //    in `ch.pending_block_customs` so they STILL block when their closing bytes arrive!
+                    for bi in 0..live_builtins.len() {
+                        let (lpos, lslot, lkind) = live_builtins[bi]
+                        if (lpos == 0u64 || lpos < cover_end)
+                            && (rule_slot_mode(redactor.policy, lslot) is .Block)
+                        {
+                            let ent = make_active_overlong_builtin(
+                                lkind,
+                                lslot,
+                                ch.raw_buf,
+                                lpos,
+                                config.max_holdback_bytes,
+                                true,
+                            )
+                            let _ = add_active_overlong_unique(mut ch.pending_block_customs, move ent)
+                        }
+                    }
+                    for ci in 0..live_customs.len() {
+                        let (cpos, cslot) = live_customs[ci]
+                        if cpos == 0u64 || cpos < cover_end {
+                            let crule = redactor.policy.custom_rules[cslot - CUSTOM_SLOT_BASE]
+                            if crule.mode is .Block {
+                                let ent = make_active_overlong_custom(
+                                    crule,
+                                    cslot,
+                                    ch.raw_buf,
+                                    cpos,
+                                    config.max_holdback_bytes,
+                                    true,
+                                )
+                                let _ = add_active_overlong_unique(mut ch.pending_block_customs, move ent)
+                            }
+                        }
                     }
 
                     if cover_end > 0u64 {
@@ -4006,6 +4286,7 @@ priv fn channel_drain_holdback(
                     config.max_holdback_bytes,
                     json_escape_repl,
                     ch.at_stream_start,
+                    0u64,
                     slot,
                     ov_kind,
                     mut ch,
@@ -4348,7 +4629,7 @@ priv fn channel_finish_state(
             }
             for i in 0..ov.active.len() {
                 if ov.active[i].is_pending_block {
-                    let _ = step_pending_block_custom(
+                    let _ = step_pending_block_entry(
                         redactor.policy,
                         config.stage,
                         config.max_holdback_bytes,
