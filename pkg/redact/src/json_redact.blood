@@ -1,0 +1,594 @@
+namespace gw.redact
+
+priv const MAX_JSON_NESTED_DECODE_DEPTH: u64 = 3u64
+
+priv fn hex_nibble(b: u8) -> Option<u32> {
+    if b >= '0' && b <= '9' {
+        .Some((b - '0').to_u32())
+    } else if b >= 'a' && b <= 'f' {
+        .Some((b - 'a' + 10u8).to_u32())
+    } else if b >= 'A' && b <= 'F' {
+        .Some((b - 'A' + 10u8).to_u32())
+    } else {
+        .None
+    }
+}
+
+priv fn parse_hex4_u32(text: str, pos: u64) -> Option<u32> {
+    if pos + 4u64 > text.len() {
+        return .None
+    }
+    let .Some(d0) = hex_nibble(text.byte(pos)) else { return .None }
+    let .Some(d1) = hex_nibble(text.byte(pos + 1u64)) else { return .None }
+    let .Some(d2) = hex_nibble(text.byte(pos + 2u64)) else { return .None }
+    let .Some(d3) = hex_nibble(text.byte(pos + 3u64)) else { return .None }
+    .Some((d0 << 12u32) | (d1 << 8u32) | (d2 << 4u32) | d3)
+}
+
+/// Encodes one valid Unicode scalar into UTF-8 bytes inside `out` and returns the byte count (1..=4).
+priv fn push_utf8_scalar(mut out: std.bytes.Bytes, cp: u32) -> u64 {
+    if cp <= 0x7Fu32 {
+        out.push_byte(cp.to_u8())
+        1u64
+    } else if cp <= 0x7FFu32 {
+        out.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+        2u64
+    } else if cp <= 0xFFFFu32 {
+        out.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+        3u64
+    } else if cp <= 0x10FFFFu32 {
+        out.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+        4u64
+    } else {
+        // Replacement char U+FFFD
+        out.push_byte(0xEFu8)
+        out.push_byte(0xBFu8)
+        out.push_byte(0xBDu8)
+        3u64
+    }
+}
+
+priv fn push_hex_lower_byte(mut out: std.bytes.Bytes, b: u8) {
+    let hi = (b >> 4u8) & 0x0Fu8
+    let lo = b & 0x0Fu8
+    out.push_byte(if hi < 10u8 { '0' + hi } else { 'a' + (hi - 10u8) })
+    out.push_byte(if lo < 10u8 { '0' + lo } else { 'a' + (lo - 10u8) })
+}
+
+/// Returns true when `text` contains any character requiring JSON string escaping (`"`, `\`, or `< 0x20`).
+priv fn needs_json_escape(text: view str) -> bool {
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == '"' || b == '\\' || b < 0x20u8 {
+            return true
+        }
+    }
+    false
+}
+
+/// Escapes `raw` as the interior of a valid RFC 8259 JSON string (without surrounding quotes).
+priv fn encode_json_string_inner(raw: view str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 8u64)
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b == '"' {
+            out.push_str("\\\"")
+        } else if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == 0x08u8 {
+            out.push_str("\\b")
+        } else if b == 0x0Cu8 {
+            out.push_str("\\f")
+        } else if b == '\n' {
+            out.push_str("\\n")
+        } else if b == '\r' {
+            out.push_str("\\r")
+        } else if b == '\t' {
+            out.push_str("\\t")
+        } else if b < 0x20u8 {
+            out.push_str("\\u00")
+            push_hex_lower_byte(mut out, b)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Decodes RFC 8259 JSON string escapes (including `\uXXXX` and UTF-16 surrogate pairs) inside
+/// `raw[lo..hi]`. Returns `.None` if an invalid escape or unescaped control byte is encountered.
+priv fn decode_json_string_content(raw: str, lo: u64, hi: u64) -> Option<str> {
+    let out = std.bytes.Bytes.with_capacity(hi - lo)
+    let i = lo
+    while i < hi {
+        let b = raw.byte(i)
+        if b < 0x20u8 {
+            return .None
+        }
+        if b != '\\' {
+            out.push_byte(b)
+            i += 1u64
+            continue
+        }
+        if i + 1u64 >= hi {
+            return .None
+        }
+        let esc = raw.byte(i + 1u64)
+        if esc == '"' {
+            out.push_byte('"')
+            i += 2u64
+        } else if esc == '\\' {
+            out.push_byte('\\')
+            i += 2u64
+        } else if esc == '/' {
+            out.push_byte('/')
+            i += 2u64
+        } else if esc == 'b' {
+            out.push_byte(0x08u8)
+            i += 2u64
+        } else if esc == 'f' {
+            out.push_byte(0x0Cu8)
+            i += 2u64
+        } else if esc == 'n' {
+            out.push_byte('\n')
+            i += 2u64
+        } else if esc == 'r' {
+            out.push_byte('\r')
+            i += 2u64
+        } else if esc == 't' {
+            out.push_byte('\t')
+            i += 2u64
+        } else if esc == 'u' {
+            let .Some(code) = parse_hex4_u32(raw, i + 2u64) else {
+                return .None
+            }
+            if code >= 0xD800u32 && code <= 0xDBFFu32 {
+                // High surrogate: decode valid trailing `\uDC00..\uDFFF` pair into full scalar.
+                if i + 12u64 <= hi
+                    && raw.byte(i + 6u64) == '\\'
+                    && raw.byte(i + 7u64) == 'u'
+                    && parse_hex4_u32(raw, i + 8u64) is .Some(low)
+                    && low >= 0xDC00u32
+                    && low <= 0xDFFFu32
+                {
+                    let scalar = 0x10000u32
+                        + ((code - 0xD800u32) << 10u32)
+                        + (low - 0xDC00u32)
+                    let _ = push_utf8_scalar(mut out, scalar)
+                    i += 12u64
+                } else {
+                    let _ = push_utf8_scalar(mut out, 0xFFFDu32)
+                    i += 6u64
+                }
+            } else if code >= 0xDC00u32 && code <= 0xDFFFu32 {
+                let _ = push_utf8_scalar(mut out, 0xFFFDu32)
+                i += 6u64
+            } else {
+                let _ = push_utf8_scalar(mut out, code)
+                i += 6u64
+            }
+        } else {
+            return .None
+        }
+    }
+    (try out.to_str()).ok()
+}
+
+/// Decodes a possibly truncated JSON string body (ignoring an incomplete trailing `\` escape
+/// at EOF) so truncated JSON strings containing `\uXXXX` secrets still redact fail-closed.
+priv fn decode_truncated_json_string_content(raw: str, lo: u64, hi: u64) -> Option<str> {
+    let end = hi
+    // Trim a partial trailing `\`, `\u`, `\uX`, `\uXX`, or `\uXXX` at EOF so the decoded prefix
+    // can still be inspected.
+    let back = end
+    while back > lo && (end - back) < 6u64 {
+        back -= 1u64
+        if raw.byte(back) == '\\' {
+            // Check whether this backslash is itself escaped.
+            let bs_count: u64 = 0u64
+            let k = back
+            while true {
+                bs_count += 1u64
+                if k == lo || raw.byte(k - 1u64) != '\\' {
+                    break
+                }
+                k -= 1u64
+            }
+            if (bs_count & 1u64) == 1u64 {
+                let rem = end - back
+                if rem == 1u64 || (rem >= 2u64 && raw.byte(back + 1u64) == 'u' && rem < 6u64) {
+                    end = back
+                }
+            }
+            break
+        }
+    }
+    decode_json_string_content(raw, lo, end)
+}
+
+priv fn merge_matched_rules(
+    mut dst: Vec<str>,
+    mut seen: Map<str, bool>,
+    src: view Vec<str>,
+) {
+    for i in 0..src.len() {
+        push_unique_rule(mut dst, mut seen, src[i])
+    }
+}
+
+/// Redacts a JSON (or arbitrary text) string at both the decoded-JSON-string layer (up to
+/// `MAX_JSON_NESTED_DECODE_DEPTH` levels for JSON-in-JSON tool arguments) and the raw-byte layer.
+priv fn apply_json_dual_redaction_depth(
+    redactor: Redactor,
+    stage: RedactionStage,
+    raw_json: str,
+    depth: u64,
+) -> RedactedPayload fails { RedactionError } {
+    let n = raw_json.len()
+    let has_quote = std.text.find_byte_in(raw_json, 0u64, n, '"') < n
+
+    if !has_quote || depth >= MAX_JSON_NESTED_DECODE_DEPTH {
+        return apply_redaction_with_prev(redactor, stage, raw_json, .None, .None)?
+    }
+
+    let out = std.bytes.Bytes.with_capacity(n)
+    let matched_rules: Vec<str> = []
+    let seen_rules: Map<str, bool> = Map.new()
+    let total_findings: u64 = 0u64
+    let any_modified = false
+
+    let i: u64 = 0u64
+    while i < n {
+        let qpos = std.text.find_byte_in(raw_json, i, n, '"')
+        if qpos >= n {
+            out.push_str(raw_json[i..n])
+            break
+        }
+        // Copy raw prefix before opening `"`.
+        if qpos > i {
+            out.push_str(raw_json[i..qpos])
+        }
+
+        // Scan forward to matching unescaped closing `"`.
+        let j = qpos + 1u64
+        let escaped = false
+        let closed = false
+        while j < n {
+            let b = raw_json.byte(j)
+            if escaped {
+                escaped = false
+                j += 1u64
+                continue
+            }
+            if b == '\\' {
+                escaped = true
+                j += 1u64
+                continue
+            }
+            if b == '"' {
+                closed = true
+                break
+            }
+            j += 1u64
+        }
+
+        let inner_lo = qpos + 1u64
+        let inner_hi = j
+
+        let decoded_opt = if closed {
+            decode_json_string_content(raw_json, inner_lo, inner_hi)
+        } else {
+            decode_truncated_json_string_content(raw_json, inner_lo, inner_hi)
+        }
+
+        match decoded_opt {
+            .None => {
+                // Not a syntactically valid JSON string: preserve raw bytes for the Layer 2 raw pass.
+                if closed {
+                    out.push_str(raw_json[qpos..inner_hi + 1u64])
+                    i = inner_hi + 1u64
+                } else {
+                    out.push_str(raw_json[qpos..n])
+                    i = n
+                }
+            }
+            .Some(decoded) => {
+                // Run decoded content through redaction (recursing when nested JSON strings exist).
+                let decoded_has_inner_quotes = std.text.find_byte_in(decoded, 0u64, decoded.len(), '"') < decoded.len()
+                let decoded_res = if decoded_has_inner_quotes && depth + 1u64 < MAX_JSON_NESTED_DECODE_DEPTH {
+                    apply_json_dual_redaction_depth(redactor, stage, decoded, depth + 1u64)?
+                } else {
+                    apply_redaction_with_prev(redactor, stage, decoded, .None, .None)?
+                }
+
+                if decoded_res.was_modified() {
+                    any_modified = true
+                    total_findings += decoded_res.finding_count()
+                    merge_matched_rules(mut matched_rules, mut seen_rules, decoded_res.matched_rules())
+                    out.push_byte('"')
+                    out.push_str(encode_json_string_inner(decoded_res.as_str()))
+                    if closed {
+                        out.push_byte('"')
+                    }
+                } else {
+                    // Also check raw interior if it differed from decoded (e.g., custom regex on raw escape text).
+                    let raw_inner: str = raw_json[inner_lo..inner_hi].clone()
+                    let raw_inner_mod = false
+                    if raw_inner != decoded {
+                        let raw_inner_res = apply_redaction_with_prev(redactor, stage, raw_inner, .None, .None)?
+                        if raw_inner_res.was_modified() {
+                            raw_inner_mod = true
+                            any_modified = true
+                            total_findings += raw_inner_res.finding_count()
+                            merge_matched_rules(mut matched_rules, mut seen_rules, raw_inner_res.matched_rules())
+                            out.push_byte('"')
+                            out.push_str(encode_json_string_inner(raw_inner_res.as_str()))
+                            if closed {
+                                out.push_byte('"')
+                            }
+                        }
+                    }
+                    if !raw_inner_mod {
+                        if closed {
+                            out.push_str(raw_json[qpos..inner_hi + 1u64])
+                        } else {
+                            out.push_str(raw_json[qpos..n])
+                        }
+                    }
+                }
+
+                i = if closed { inner_hi + 1u64 } else { n }
+            }
+        }
+    }
+
+    let after_strings = if any_modified {
+        out.to_str() ?? ""
+    } else {
+        raw_json.clone()
+    }
+
+    // Layer 2: raw-byte pass over the resulting wire text catches secrets outside JSON strings
+    // (e.g. unquoted JSON numbers, malformed/non-JSON payloads, or cross-token custom rules).
+    let raw_pass = apply_redaction_with_prev(redactor, stage, after_strings, .None, .None)?
+    if raw_pass.was_modified() {
+        any_modified = true
+        total_findings += raw_pass.finding_count()
+        merge_matched_rules(mut matched_rules, mut seen_rules, raw_pass.matched_rules())
+    }
+
+    let final_text = raw_pass.into_str()
+    make_sealed_payload(
+        stage,
+        final_text,
+        any_modified,
+        total_findings,
+        matched_rules,
+        redactor.policy_version(),
+    )
+}
+
+priv fn apply_json_dual_redaction(
+    redactor: Redactor,
+    stage: RedactionStage,
+    raw_json: str,
+) -> RedactedPayload fails { RedactionError } {
+    apply_json_dual_redaction_depth(redactor, stage, raw_json, 0u64)?
+}
+
+// ---------------------------------------------------------------------------
+// Escape-transparent offset-mapped decoder for streaming channels
+// ---------------------------------------------------------------------------
+
+priv struct DecodedOffsetMap {
+    pub decoded: str
+    /// `raw_offsets[j]` is the byte offset in `raw` that produced `decoded[j]`.
+    /// `raw_offsets[decoded.len()]` is the raw byte offset immediately after the decoded prefix.
+    pub raw_offsets: Vec<u64>
+    /// If `raw` ends in an incomplete `\`, `\u...`, or high-surrogate `\uD800..\uDBFF` waiting for
+    /// its low surrogate, holds the starting raw offset of that incomplete escape sequence.
+    pub incomplete_escape_raw: Option<u64>
+}
+
+priv fn is_partial_hex_prefix(raw: str, from: u64, to: u64) -> bool {
+    for k in from..to {
+        if hex_nibble(raw.byte(k)) is .None {
+            return false
+        }
+    }
+    true
+}
+
+/// Decodes JSON escape sequences (`\uXXXX`, UTF-16 surrogate pairs, `\/`, `\\`, `\"`, `\n`, `\r`,
+/// `\t`, `\b`, `\f`) in a single streaming pass while preserving an exact decoded->raw byte offset
+/// table and flagging any trailing incomplete escape sequence for holdback.
+priv fn decode_stream_escapes_once(raw: str) -> DecodedOffsetMap {
+    let n = raw.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let raw_offsets: Vec<u64> = Vec.with_capacity(n + 1u64)
+    let incomplete_escape_raw: Option<u64> = .None
+
+    let i: u64 = 0u64
+    while i < n {
+        let b = raw.byte(i)
+        if b != '\\' {
+            out.push_byte(b)
+            raw_offsets.push(i)
+            i += 1u64
+            continue
+        }
+
+        if i + 1u64 == n {
+            // Dangling trailing `\` — hold back from `i`.
+            incomplete_escape_raw = .Some(i)
+            break
+        }
+
+        let esc = raw.byte(i + 1u64)
+        if esc == 'u' {
+            let rem = n - i
+            if rem < 6u64 {
+                if is_partial_hex_prefix(raw, i + 2u64, n) {
+                    incomplete_escape_raw = .Some(i)
+                    break
+                }
+                // Not a valid `\uXXXX` escape; treat `\` literally.
+                out.push_byte(b)
+                raw_offsets.push(i)
+                i += 1u64
+                continue
+            }
+            match parse_hex4_u32(raw, i + 2u64) {
+                .None => {
+                    out.push_byte(b)
+                    raw_offsets.push(i)
+                    i += 1u64
+                }
+                .Some(code) => {
+                    if code >= 0xD800u32 && code <= 0xDBFFu32 {
+                        // High surrogate: check if trailing bytes could still complete `\uYYYY`.
+                        let after = i + 6u64
+                        let after_rem = n - after
+                        if after_rem == 0u64 {
+                            incomplete_escape_raw = .Some(i)
+                            break
+                        }
+                        if raw.byte(after) == '\\' {
+                            if after_rem == 1u64 {
+                                incomplete_escape_raw = .Some(i)
+                                break
+                            }
+                            if raw.byte(after + 1u64) == 'u' {
+                                if after_rem < 6u64 {
+                                    if is_partial_hex_prefix(raw, after + 2u64, n) {
+                                        incomplete_escape_raw = .Some(i)
+                                        break
+                                    }
+                                } else if parse_hex4_u32(raw, after + 2u64) is .Some(low)
+                                    && low >= 0xDC00u32
+                                    && low <= 0xDFFFu32
+                                {
+                                    let scalar = 0x10000u32
+                                        + ((code - 0xD800u32) << 10u32)
+                                        + (low - 0xDC00u32)
+                                    let w = push_utf8_scalar(mut out, scalar)
+                                    for _k in 0..w {
+                                        raw_offsets.push(i)
+                                    }
+                                    i += 12u64
+                                    continue
+                                }
+                            }
+                        }
+                        let w = push_utf8_scalar(mut out, 0xFFFDu32)
+                        for _k in 0..w {
+                            raw_offsets.push(i)
+                        }
+                        i += 6u64
+                    } else if code >= 0xDC00u32 && code <= 0xDFFFu32 {
+                        let w = push_utf8_scalar(mut out, 0xFFFDu32)
+                        for _k in 0..w {
+                            raw_offsets.push(i)
+                        }
+                        i += 6u64
+                    } else {
+                        let w = push_utf8_scalar(mut out, code)
+                        for _k in 0..w {
+                            raw_offsets.push(i)
+                        }
+                        i += 6u64
+                    }
+                }
+            }
+        } else if esc == '/' {
+            out.push_byte('/')
+            raw_offsets.push(i)
+            i += 2u64
+        } else if esc == '\\' {
+            out.push_byte('\\')
+            raw_offsets.push(i)
+            i += 2u64
+        } else if esc == '"' {
+            out.push_byte('"')
+            raw_offsets.push(i)
+            i += 2u64
+        } else if esc == 'n' {
+            out.push_byte('\n')
+            raw_offsets.push(i)
+            i += 2u64
+        } else if esc == 'r' {
+            out.push_byte('\r')
+            raw_offsets.push(i)
+            i += 2u64
+        } else if esc == 't' {
+            out.push_byte('\t')
+            raw_offsets.push(i)
+            i += 2u64
+        } else if esc == 'b' {
+            out.push_byte(0x08u8)
+            raw_offsets.push(i)
+            i += 2u64
+        } else if esc == 'f' {
+            out.push_byte(0x0Cu8)
+            raw_offsets.push(i)
+            i += 2u64
+        } else {
+            out.push_byte(b)
+            raw_offsets.push(i)
+            i += 1u64
+        }
+    }
+
+    raw_offsets.push(i)
+    DecodedOffsetMap {
+        decoded: out.to_str() ?? "",
+        raw_offsets,
+        incomplete_escape_raw,
+    }
+}
+
+/// Decodes up to 2 layers of JSON escape sequences (catching both direct `\uXXXX` and nested
+/// JSON-in-JSON `\\uXXXX` tool arguments) while maintaining an exact decoded->raw offset map.
+priv fn decode_stream_escapes_mapped(raw: str) -> DecodedOffsetMap {
+    let m1 = decode_stream_escapes_once(raw)
+    if std.text.find_byte_in(m1.decoded, 0u64, m1.decoded.len(), '\\') >= m1.decoded.len() {
+        return m1
+    }
+
+    let m2 = decode_stream_escapes_once(m1.decoded)
+    let composed_offsets: Vec<u64> = Vec.with_capacity(m2.raw_offsets.len())
+    for k in 0..m2.raw_offsets.len() {
+        let idx1 = m2.raw_offsets[k]
+        let raw_pos = if idx1 < m1.raw_offsets.len() {
+            m1.raw_offsets[idx1]
+        } else {
+            raw.len()
+        }
+        composed_offsets.push(raw_pos)
+    }
+
+    let inc: Option<u64> = match (m1.incomplete_escape_raw, m2.incomplete_escape_raw) {
+        (.Some(a), .Some(b2)) => {
+            let b = if b2 < m1.raw_offsets.len() { m1.raw_offsets[b2] } else { raw.len() }
+            .Some(std.num.min<u64>(a, b))
+        }
+        (.Some(a), .None) => .Some(a)
+        (.None, .Some(b2)) => {
+            let b = if b2 < m1.raw_offsets.len() { m1.raw_offsets[b2] } else { raw.len() }
+            .Some(b)
+        }
+        (.None, .None) => .None
+    }
+
+    DecodedOffsetMap {
+        decoded: m2.decoded,
+        raw_offsets: composed_offsets,
+        incomplete_escape_raw: inc,
+    }
+}

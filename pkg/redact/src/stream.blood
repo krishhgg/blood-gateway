@@ -1,0 +1,1386 @@
+namespace gw.redact
+
+/// Default per-channel streaming holdback cap (512 bytes).
+pub const DEFAULT_MAX_HOLDBACK_BYTES: u64 = 512u64
+
+/// Minimum permitted `max_holdback_bytes` floor (64 bytes) so detector prefixes and JSON escapes
+/// are never prematurely truncated.
+pub const MIN_MAX_HOLDBACK_BYTES: u64 = 64u64
+
+/// Rolling footer-detection tail size kept in `OverlongState.Pem` (strictly O(1) memory).
+priv const PEM_OVERLONG_TAIL_BYTES: u64 = 64u64
+
+/// Logical stream content channel kind within a streaming response or SSE wire feed.
+@derive(Copy, Eq, Hash, Show)
+pub enum StreamChannelKind {
+    Text
+    Reasoning
+    ToolCallArguments
+    RawWireBytes
+}
+
+/// Returns the canonical lowercase identifier for `kind`.
+pub fn StreamChannelKind.name(kind: StreamChannelKind) -> str {
+    match kind {
+        .Text => "text"
+        .Reasoning => "reasoning"
+        .ToolCallArguments => "tool_call_arguments"
+        .RawWireBytes => "raw_wire_bytes"
+    }
+}
+
+/// Identifies one isolated streaming redaction channel by `(choice_index, block_index, kind)`.
+@derive(Copy, Eq, Hash, Show)
+pub struct StreamChannelKey {
+    pub choice_index: u32 = 0u32
+    pub block_index: u32 = 0u32
+    pub kind: StreamChannelKind = .Text
+}
+
+/// Constructs a `StreamChannelKey`.
+pub fn StreamChannelKey.new(
+    choice_index: u32,
+    block_index: u32,
+    kind: StreamChannelKind,
+) -> StreamChannelKey {
+    StreamChannelKey {
+        choice_index,
+        block_index,
+        kind,
+    }
+}
+
+/// Configuration for `StreamRedactor` and `ChannelStreamRedactor`.
+@derive(Copy, Eq, Show)
+pub struct StreamRedactorConfig {
+    pub max_holdback_bytes: u64 = DEFAULT_MAX_HOLDBACK_BYTES
+    pub stage: RedactionStage = .Streaming
+}
+
+/// Outcome returned by `push_chunk`, `push_bytes`, `finish_channel`, and `ChannelStreamRedactor.finish`.
+/// Never mints a sealed `RedactedPayload` when the configured stage is disabled.
+@derive(Eq, Show)
+pub enum StreamChunkEmission {
+    Redacted {
+        channel: StreamChannelKey
+        payload: RedactedPayload
+        pending_holdback_bytes: u64
+        in_overlong_match: bool
+    }
+    StageDisabled {
+        channel: StreamChannelKey
+        stage: RedactionStage
+        policy_version: u64
+    }
+}
+
+/// Returns true when streaming redaction ran and minted a sealed `RedactedPayload`.
+pub fn StreamChunkEmission.is_redacted(e: StreamChunkEmission) -> bool {
+    e is .Redacted { .. }
+}
+
+/// Returns true when the configured stage was disabled and no `RedactedPayload` was minted.
+pub fn StreamChunkEmission.is_stage_disabled(e: StreamChunkEmission) -> bool {
+    e is .StageDisabled { .. }
+}
+
+/// Returns the newly emitted redacted text, or `""` when `StageDisabled`.
+pub fn StreamChunkEmission.emitted_str(e: StreamChunkEmission) -> str {
+    match e {
+        .Redacted { payload, .. } => payload.as_str().to_owned()
+        .StageDisabled { .. } => ""
+    }
+}
+
+/// Returns true when this chunk emission modified or redacted any text.
+pub fn StreamChunkEmission.was_modified(e: StreamChunkEmission) -> bool {
+    match e {
+        .Redacted { payload, .. } => payload.was_modified()
+        .StageDisabled { .. } => false
+    }
+}
+
+/// Returns the number of bytes still held back on this channel after processing the chunk.
+pub fn StreamChunkEmission.pending_holdback_bytes(e: StreamChunkEmission) -> u64 {
+    match e {
+        .Redacted { pending_holdback_bytes, .. } => pending_holdback_bytes
+        .StageDisabled { .. } => 0u64
+    }
+}
+
+/// Returns true when the channel is currently suppressing an overlong candidate match.
+pub fn StreamChunkEmission.in_overlong_match(e: StreamChunkEmission) -> bool {
+    match e {
+        .Redacted { in_overlong_match, .. } => in_overlong_match
+        .StageDisabled { .. } => false
+    }
+}
+
+/// Extracts the sealed `RedactedPayload` when `Redacted`, or `.None` when `StageDisabled`.
+pub fn StreamChunkEmission.into_payload(move e: StreamChunkEmission) -> Option<RedactedPayload> {
+    match e {
+        .Redacted { payload, .. } => .Some(payload)
+        .StageDisabled { .. } => .None
+    }
+}
+
+/// Aggregate result returned by `StreamRedactor.finish_all`.
+@derive(Eq, Show)
+pub enum StreamFinishResult {
+    Redacted {
+        emissions: Vec<StreamChunkEmission>
+        summary: RedactedPayload
+    }
+    StageDisabled {
+        stage: RedactionStage
+        policy_version: u64
+    }
+}
+
+/// Returns true when streaming redaction ran and produced a sealed aggregate `RedactedPayload`.
+pub fn StreamFinishResult.is_redacted(res: StreamFinishResult) -> bool {
+    res is .Redacted { .. }
+}
+
+/// Returns true when the configured stage was disabled and no `RedactedPayload` was minted.
+pub fn StreamFinishResult.is_stage_disabled(res: StreamFinishResult) -> bool {
+    res is .StageDisabled { .. }
+}
+
+/// Extracts the sealed aggregate `RedactedPayload` when `Redacted`, or `.None` when `StageDisabled`.
+pub fn StreamFinishResult.into_summary(move res: StreamFinishResult) -> Option<RedactedPayload> {
+    match res {
+        .Redacted { summary, .. } => .Some(summary)
+        .StageDisabled { .. } => .None
+    }
+}
+
+priv struct OverlongState {
+    pub kind: u8
+    pub pem_tail: str
+    pub esc_tail: str
+}
+
+priv struct ChannelState {
+    pub key: StreamChannelKey
+    pub raw_buf: str
+    pub utf8_tail: Vec<u8>
+    pub prev_byte: Option<u8>
+    pub prev2_byte: Option<u8>
+    pub overlong: Option<OverlongState>
+    pub peak_holdback: u64
+    pub modified: bool
+    pub finding_count: u64
+    pub matched_rules: Vec<str>
+    pub seen_rules: Map<str, bool>
+    pub finished: bool
+}
+
+priv fn new_channel_state(key: StreamChannelKey) -> ChannelState {
+    ChannelState {
+        key,
+        raw_buf: "",
+        utf8_tail: [],
+        prev_byte: .None,
+        prev2_byte: .None,
+        overlong: .None,
+        peak_holdback: 0u64,
+        modified: false,
+        finding_count: 0u64,
+        matched_rules: [],
+        seen_rules: Map.new(),
+        finished: false,
+    }
+}
+
+priv fn validate_stream_config(config: StreamRedactorConfig) fails { RedactionError } {
+    if config.max_holdback_bytes < MIN_MAX_HOLDBACK_BYTES {
+        fail RedactionError.InvalidStreamConfig {
+            message: "max_holdback_bytes must be at least $MIN_MAX_HOLDBACK_BYTES bytes",
+        }
+    }
+}
+
+priv fn snap_utf8_boundary_left(text: str, pos: u64) -> u64 {
+    let p = if pos > text.len() { text.len() } else { pos }
+    while p > 0u64 && p < text.len() && (text.byte(p) & 0xC0u8) == 0x80u8 {
+        p -= 1u64
+    }
+    p
+}
+
+priv fn channel_current_holdback(ch: ChannelState) -> u64 {
+    let ov_bytes: u64 = match ch.overlong {
+        .Some(ov) => ov.pem_tail.len() + ov.esc_tail.len()
+        .None => 0u64
+    }
+    ch.raw_buf.len() + ch.utf8_tail.len() + ov_bytes
+}
+
+priv fn record_channel_peak(mut ch: ChannelState) {
+    let cur = channel_current_holdback(ch)
+    if cur > ch.peak_holdback {
+        ch.peak_holdback = cur
+    }
+}
+
+priv fn update_prev_bytes_from_str(mut ch: ChannelState, committed: view str) {
+    let n = committed.len()
+    if n >= 2u64 {
+        ch.prev2_byte = .Some(committed.byte(n - 2u64))
+        ch.prev_byte = .Some(committed.byte(n - 1u64))
+    } else if n == 1u64 {
+        ch.prev2_byte = ch.prev_byte
+        ch.prev_byte = .Some(committed.byte(0u64))
+    }
+}
+
+priv fn earliest_candidate_all_rules(
+    policy: CompiledRedactionPolicy,
+    buf: str,
+    prev_byte: Option<u8>,
+    prev2_byte: Option<u8>,
+) -> u64 {
+    let best = builtin_earliest_candidate_start(policy.builtins, buf, prev_byte, prev2_byte)
+    for i in 0..policy.custom_rules.len() {
+        let c = custom_rule_earliest_candidate_start(policy.custom_rules[i], buf)
+        if c < best {
+            best = c
+        }
+    }
+    best
+}
+
+/// Pulls `safe_end` left across any match span in `hits` that straddles `safe_end`
+/// (`lo < safe_end && hi > safe_end`) so overlapping multi-rule spans are never split mid-match.
+priv fn pullback_across_straddling_hits(safe_end_in: u64, hits: Vec<SpanHit>) -> u64 {
+    let safe_end = safe_end_in
+    let changed = true
+    while changed && safe_end > 0u64 {
+        changed = false
+        for i in 0..hits.len() {
+            let h = hits[i]
+            if h.lo < safe_end && h.hi > safe_end {
+                safe_end = h.lo
+                changed = true
+            }
+        }
+    }
+    safe_end
+}
+
+/// Collects raw-space hits over `raw_slice` combining BOTH raw-byte matches and JSON-escape-decoded
+/// matches (mapped back to exact raw byte offsets in `raw_slice`), enforcing `.Block` precedence.
+priv fn collect_dual_raw_hits(
+    policy: CompiledRedactionPolicy,
+    stage: RedactionStage,
+    raw_slice: str,
+    prev_byte: Option<u8>,
+    prev2_byte: Option<u8>,
+) -> Vec<SpanHit> fails { RedactionError } {
+    let raw_hits = collect_all_hits(policy, stage, raw_slice, prev_byte, prev2_byte)?
+    if std.text.find_byte_in(raw_slice, 0u64, raw_slice.len(), '\\') >= raw_slice.len() {
+        return raw_hits
+    }
+
+    let dmap = decode_stream_escapes_mapped(raw_slice)
+    if dmap.decoded == raw_slice {
+        return raw_hits
+    }
+
+    let dec_hits = collect_all_hits(policy, stage, dmap.decoded, prev_byte, prev2_byte)?
+    if dec_hits.is_empty() {
+        return raw_hits
+    }
+
+    // Map decoded spans back onto exact raw byte offsets in `raw_slice`, deduplicating identical
+    // `(raw_lo, raw_hi, rule_slot)` entries that already matched on the raw pass.
+    let n_off = dmap.raw_offsets.len()
+    for i in 0..dec_hits.len() {
+        let dh = dec_hits[i]
+        let raw_lo = if dh.lo < n_off { dmap.raw_offsets[dh.lo] } else { raw_slice.len() }
+        let raw_hi = if dh.hi < n_off { dmap.raw_offsets[dh.hi] } else { raw_slice.len() }
+        if raw_hi <= raw_lo || raw_hi > raw_slice.len() {
+            continue
+        }
+        let dup = for j in 0..raw_hits.len() {
+            let rh = raw_hits[j]
+            if rh.rule_slot == dh.rule_slot && rh.lo <= raw_lo && rh.hi >= raw_hi {
+                break true
+            }
+        } else {
+            false
+        }
+        if !dup {
+            raw_hits.push(SpanHit {
+                lo: raw_lo,
+                hi: raw_hi,
+                rule_slot: dh.rule_slot,
+            })
+        }
+    }
+    raw_hits
+}
+
+/// Computes the largest byte offset `safe_raw_end` in `raw_buf` that can be safely committed and
+/// redacted right now without splitting any live candidate, incomplete escape, UTF-8 scalar, or
+/// straddling match.
+priv fn compute_safe_raw_end(
+    policy: CompiledRedactionPolicy,
+    stage: RedactionStage,
+    raw_buf: str,
+    prev_byte: Option<u8>,
+    prev2_byte: Option<u8>,
+) -> u64 fails { RedactionError } {
+    let n = raw_buf.len()
+    if n == 0u64 {
+        return 0u64
+    }
+
+    let has_bs = std.text.find_byte_in(raw_buf, 0u64, n, '\\') < n
+    let cand = earliest_candidate_all_rules(policy, raw_buf, prev_byte, prev2_byte)
+
+    if has_bs {
+        let dmap = decode_stream_escapes_mapped(raw_buf)
+        let dec_cand = earliest_candidate_all_rules(policy, dmap.decoded, prev_byte, prev2_byte)
+        let dec_cand_raw = if dec_cand < dmap.raw_offsets.len() {
+            dmap.raw_offsets[dec_cand]
+        } else {
+            n
+        }
+        if dec_cand_raw < cand {
+            cand = dec_cand_raw
+        }
+        if dmap.incomplete_escape_raw is .Some(inc_pos) && inc_pos < cand {
+            cand = inc_pos
+        }
+        // Align `cand` so it never cuts inside a multi-byte escape sequence.
+        if cand > 0u64 && cand < n {
+            for k in 0..dmap.raw_offsets.len() {
+                let ro = dmap.raw_offsets[k]
+                if ro == cand {
+                    break
+                }
+                if ro > cand {
+                    if k > 0u64 {
+                        cand = dmap.raw_offsets[k - 1u64]
+                    } else {
+                        cand = 0u64
+                    }
+                    break
+                }
+            }
+        }
+    }
+
+    // Pull back across any complete match straddling `cand` so overlapping rules merge atomically.
+    if cand > 0u64 && cand < n {
+        let probe_hits = collect_dual_raw_hits(policy, stage, raw_buf, prev_byte, prev2_byte)?
+        cand = pullback_across_straddling_hits(cand, probe_hits)
+    }
+
+    snap_utf8_boundary_left(raw_buf, cand)
+}
+
+/// Identifies the owning rule slot and overlong suppression kind for a candidate starting at 0
+/// that has exceeded `max_holdback_bytes`. Prefers any active `.Block` rule so `.Block` always wins.
+priv fn classify_overlong_candidate(
+    policy: CompiledRedactionPolicy,
+    raw_buf: str,
+    prev_byte: Option<u8>,
+) -> (u64, u8) {
+    let has_bs = std.text.find_byte_in(raw_buf, 0u64, raw_buf.len(), '\\') < raw_buf.len()
+    let dec_buf = if has_bs {
+        decode_stream_escapes_mapped(raw_buf).decoded
+    } else {
+        raw_buf.clone()
+    }
+
+    // Check custom `.Block` rules first so custom `.Block` always wins over built-in `.Mask`/`.Hash`.
+    for i in 0..policy.custom_rules.len() {
+        let rule = policy.custom_rules[i]
+        if rule.mode is .Block {
+            if custom_rule_earliest_candidate_start(rule, raw_buf) == 0u64
+                || (has_bs && custom_rule_earliest_candidate_start(rule, dec_buf) == 0u64)
+            {
+                return (CUSTOM_SLOT_BASE + i, OVERLONG_CUSTOM)
+            }
+        }
+    }
+
+    if classify_overlong_builtin(policy.builtins, raw_buf, prev_byte) is .Some((slot, kind)) {
+        return (slot, kind)
+    }
+    if has_bs {
+        if classify_overlong_builtin(policy.builtins, dec_buf, prev_byte) is .Some((slot, kind)) {
+            return (slot, kind)
+        }
+    }
+
+    for i in 0..policy.custom_rules.len() {
+        let rule = policy.custom_rules[i]
+        if custom_rule_earliest_candidate_start(rule, raw_buf) == 0u64
+            || (has_bs && custom_rule_earliest_candidate_start(rule, dec_buf) == 0u64)
+        {
+            return (CUSTOM_SLOT_BASE + i, OVERLONG_CUSTOM)
+        }
+    }
+
+    // Defensive fail-closed fallback: classify as `api_keys` if enabled, else first custom rule or email.
+    if policy.builtins.api_keys_enabled {
+        (SLOT_API_KEYS, OVERLONG_API_KEY)
+    } else if !policy.custom_rules.is_empty() {
+        (CUSTOM_SLOT_BASE, OVERLONG_CUSTOM)
+    } else {
+        (SLOT_EMAIL, OVERLONG_EMAIL)
+    }
+}
+
+priv fn overlong_token_continues(kind: u8, b: u8) -> bool {
+    if kind == OVERLONG_JWT {
+        is_jwt_part_byte(b) || b == '.'
+    } else if kind == OVERLONG_BEARER {
+        is_bearer_token_byte(b)
+    } else if kind == OVERLONG_API_KEY {
+        is_ascii_alnum(b) || b == '_' || b == '-'
+    } else if kind == OVERLONG_EMAIL {
+        is_email_local_byte(b) || b == '@'
+    } else {
+        // OVERLONG_CUSTOM: consume until standard whitespace/JSON/structural delimiter.
+        b != ' '
+            && b != '\t'
+            && b != '\r'
+            && b != '\n'
+            && b != '"'
+            && b != '\''
+            && b != ','
+            && b != '}'
+            && b != ']'
+            && b != ')'
+            && b != ';'
+            && b != '>'
+            && b != '<'
+    }
+}
+
+priv fn seed_pem_overlong_tail(raw_buf: str) -> str {
+    // Advance past the opening `-----BEGIN ... PRIVATE KEY-----` header so it cannot confuse
+    // footer matching, then keep at most `PEM_OVERLONG_TAIL_BYTES` trailing bytes so a footer
+    // split directly across the holdback trigger boundary is still detected.
+    let n = raw_buf.len()
+    let beg_pfx = pem_begin_prefix()
+    let body_start: u64 = 0u64
+    if starts_with_at(raw_buf, 0u64, beg_pfx) {
+        let cur = beg_pfx.len()
+        while cur < n && is_pem_label_byte(raw_buf.byte(cur)) {
+            cur += 1u64
+        }
+        if starts_with_at(raw_buf, cur, "-----") {
+            body_start = cur + 5u64
+        }
+    }
+    let tail_lo = if n > body_start + PEM_OVERLONG_TAIL_BYTES {
+        n - PEM_OVERLONG_TAIL_BYTES
+    } else {
+        body_start
+    }
+    tail_lo = snap_utf8_boundary_left(raw_buf, tail_lo)
+    if tail_lo < n {
+        raw_buf[tail_lo..n].clone()
+    } else {
+        ""
+    }
+}
+
+priv fn record_channel_rule(mut ch: ChannelState, name: str) {
+    if !ch.seen_rules.contains_str(name) {
+        ch.seen_rules.insert(name.clone(), true)
+        ch.matched_rules.push(name.clone())
+    }
+}
+
+priv fn record_channel_rules(mut ch: ChannelState, rules: view Vec<str>) {
+    for i in 0..rules.len() {
+        record_channel_rule(mut ch, rules[i])
+    }
+}
+
+/// Consumes bytes from `slice[pos..]` while `ch.overlong` is active, returning the new `pos`
+/// (`pos == slice.len()` if still suppressing; `pos < slice.len()` if overlong ended and normal
+/// streaming should resume at `slice[pos..]`).
+priv fn consume_overlong_slice(mut ch: ChannelState, slice: str, pos_in: u64) -> u64 {
+    let .Some(ov) = std.mem.take(mut ch.overlong) else {
+        return pos_in
+    }
+    let n = slice.len()
+    let pos = pos_in
+
+    if ov.kind == OVERLONG_PEM {
+        let prev_len = ov.pem_tail.len()
+        let combined = "${ov.pem_tail}${slice[pos..n]}"
+        match find_pem_end_after(combined, 0u64) {
+            .Some(end_in_combined) => {
+                let consumed_from_slice = if end_in_combined > prev_len {
+                    end_in_combined - prev_len
+                } else {
+                    0u64
+                }
+                ch.overlong = .None
+                ch.prev2_byte = .Some('-')
+                ch.prev_byte = .Some('-')
+                return pos + consumed_from_slice
+            }
+            .None => {
+                let clen = combined.len()
+                let keep_lo = if clen > PEM_OVERLONG_TAIL_BYTES {
+                    snap_utf8_boundary_left(combined, clen - PEM_OVERLONG_TAIL_BYTES)
+                } else {
+                    0u64
+                }
+                ov.pem_tail = combined[keep_lo..clen].clone()
+                ch.overlong = .Some(ov)
+                record_channel_peak(mut ch)
+                return n
+            }
+        }
+    }
+
+    // Token / JWT / Bearer / API key / Email / Custom overlong suppression (with `\uXXXX` awareness).
+    let cur = pos
+    while cur < n {
+        // Handle any buffered partial `\u...` escape from the previous chunk.
+        if !ov.esc_tail.is_empty() {
+            if slice.byte(cur) >= 128u8 {
+                let restore = ov.esc_tail.clone()
+                ch.overlong = .None
+                ch.raw_buf.push(restore)
+                return cur
+            }
+            ov.esc_tail.push(slice[cur..cur + 1u64])
+            cur += 1u64
+            let elen = ov.esc_tail.len()
+            if elen == 2u64 {
+                if ov.esc_tail.byte(1u64) == 'u' {
+                    continue
+                }
+                // Non-`\u` escape (e.g. `\"`, `\n`, `\/`).
+                if ov.esc_tail.byte(1u64) == '/' && overlong_token_continues(ov.kind, '/') {
+                    ov.esc_tail = ""
+                    continue
+                }
+                // Escape terminates the overlong token; hand the buffered escape to normal streaming.
+                let restore = ov.esc_tail.clone()
+                ch.overlong = .None
+                ch.raw_buf.push(restore)
+                return cur
+            }
+            if elen < 6u64 {
+                if hex_nibble(ov.esc_tail.byte(elen - 1u64)) is .Some(_) {
+                    continue
+                }
+                let restore = ov.esc_tail.clone()
+                ch.overlong = .None
+                ch.raw_buf.push(restore)
+                return cur
+            }
+            // Complete 6-byte `\uXXXX`.
+            match parse_hex4_u32(ov.esc_tail, 2u64) {
+                .Some(cp) => {
+                    if cp < 128u32 && overlong_token_continues(ov.kind, cp.to_u8()) {
+                        ov.esc_tail = ""
+                        continue
+                    }
+                    let restore = ov.esc_tail.clone()
+                    ch.overlong = .None
+                    ch.raw_buf.push(restore)
+                    return cur
+                }
+                .None => {
+                    let restore = ov.esc_tail.clone()
+                    ch.overlong = .None
+                    ch.raw_buf.push(restore)
+                    return cur
+                }
+            }
+        }
+
+        let b = slice.byte(cur)
+        if b == '\\' {
+            ov.esc_tail = "\\"
+            cur += 1u64
+            continue
+        }
+        if overlong_token_continues(ov.kind, b) {
+            cur += 1u64
+            continue
+        }
+        // Natural delimiter reached: exit overlong suppression and resume normal streaming at `cur`.
+        ch.overlong = .None
+        ch.prev2_byte = .None
+        ch.prev_byte = .None
+        return cur
+    }
+
+    ch.overlong = .Some(ov)
+    record_channel_peak(mut ch)
+    n
+}
+
+priv fn channel_drain_holdback(
+    redactor: Redactor,
+    config: StreamRedactorConfig,
+    mut ch: ChannelState,
+    is_eof: bool,
+    mut emitted: std.bytes.Bytes,
+    mut step_findings: u64,
+    mut step_modified: bool,
+    mut step_rules: Vec<str>,
+    mut step_seen: Map<str, bool>,
+) fails { RedactionError } {
+    let json_escape_repl = (ch.key.kind is .ToolCallArguments) || (ch.key.kind is .RawWireBytes)
+
+    while !ch.raw_buf.is_empty() {
+        if is_eof {
+            let tail = ch.raw_buf.clone()
+            ch.raw_buf = ""
+            let hits = collect_dual_raw_hits(
+                redactor.policy,
+                config.stage,
+                tail,
+                ch.prev_byte,
+                ch.prev2_byte,
+            )?
+            let res = rewrite_text_with_hits(
+                redactor.policy,
+                config.stage,
+                tail,
+                move hits,
+                json_escape_repl,
+            )?
+            update_prev_bytes_from_str(mut ch, tail)
+            emitted.push_str(res.as_str())
+            if res.was_modified() {
+                step_modified = true
+                ch.modified = true
+                step_findings += res.finding_count()
+                ch.finding_count += res.finding_count()
+                merge_matched_rules(mut step_rules, mut step_seen, res.matched_rules())
+                record_channel_rules(mut ch, res.matched_rules())
+            }
+            break
+        }
+
+        let safe_end = compute_safe_raw_end(
+            redactor.policy,
+            config.stage,
+            ch.raw_buf,
+            ch.prev_byte,
+            ch.prev2_byte,
+        )?
+
+        if safe_end > 0u64 {
+            let prefix = ch.raw_buf[0..safe_end].clone()
+            let remainder = if safe_end < ch.raw_buf.len() {
+                ch.raw_buf[safe_end..ch.raw_buf.len()].clone()
+            } else {
+                ""
+            }
+            ch.raw_buf = remainder
+
+            let hits = collect_dual_raw_hits(
+                redactor.policy,
+                config.stage,
+                prefix,
+                ch.prev_byte,
+                ch.prev2_byte,
+            )?
+            let res = rewrite_text_with_hits(
+                redactor.policy,
+                config.stage,
+                prefix,
+                move hits,
+                json_escape_repl,
+            )?
+            update_prev_bytes_from_str(mut ch, prefix)
+            emitted.push_str(res.as_str())
+            if res.was_modified() {
+                step_modified = true
+                ch.modified = true
+                step_findings += res.finding_count()
+                ch.finding_count += res.finding_count()
+                merge_matched_rules(mut step_rules, mut step_seen, res.matched_rules())
+                record_channel_rules(mut ch, res.matched_rules())
+            }
+            continue
+        }
+
+        // `safe_end == 0`: an active candidate starting at byte 0 spans the entire `raw_buf`.
+        record_channel_peak(mut ch)
+        if ch.raw_buf.len() < config.max_holdback_bytes {
+            break
+        }
+
+        // Overlong candidate exceeded `max_holdback_bytes` without terminating: FAIL CLOSED!
+        let (slot, ov_kind) = classify_overlong_candidate(redactor.policy, ch.raw_buf, ch.prev_byte)
+        let rule_name = rule_slot_name(redactor.policy, slot)
+        if rule_slot_mode(redactor.policy, slot) is .Block {
+            fail RedactionError.Blocked {
+                stage: config.stage,
+                rule: rule_name,
+                finding_count: 1u64,
+            }
+        }
+
+        let hash_input = "overlong:${ch.raw_buf}"
+        let repl = format_replacement_for_slot(redactor.policy, slot, hash_input)
+        if json_escape_repl && needs_json_escape(repl) {
+            emitted.push_str(encode_json_string_inner(repl))
+        } else {
+            emitted.push_str(repl)
+        }
+
+        step_modified = true
+        ch.modified = true
+        step_findings += 1u64
+        ch.finding_count += 1u64
+        push_unique_rule(mut step_rules, mut step_seen, rule_name)
+        record_channel_rule(mut ch, rule_name)
+
+        let pem_tail = if ov_kind == OVERLONG_PEM {
+            seed_pem_overlong_tail(ch.raw_buf).clone()
+        } else {
+            ""
+        }
+        ch.raw_buf = ""
+        ch.overlong = .Some(OverlongState {
+            kind: ov_kind,
+            pem_tail,
+            esc_tail: "",
+        })
+        record_channel_peak(mut ch)
+        break
+    }
+}
+
+priv fn channel_push_str(
+    redactor: Redactor,
+    config: StreamRedactorConfig,
+    mut ch: ChannelState,
+    chunk: str,
+) -> StreamChunkEmission fails { RedactionError } {
+    if !redactor.stage_enabled(config.stage) {
+        return .StageDisabled {
+            channel: ch.key,
+            stage: config.stage,
+            policy_version: redactor.policy_version(),
+        }
+    }
+    if ch.finished {
+        fail RedactionError.StreamAlreadyFinished { channel: ch.key }
+    }
+
+    let emitted = std.bytes.Bytes.with_capacity(chunk.len())
+    let step_findings: u64 = 0u64
+    let step_modified = false
+    let step_rules: Vec<str> = []
+    let step_seen: Map<str, bool> = Map.new()
+
+    // Feed `chunk` in UTF-8-aligned slices bounded by remaining holdback headroom so peak memory
+    // stays strictly `O(max_holdback_bytes)` even when a single chunk contains a multi-KB secret.
+    let n = chunk.len()
+    let offset: u64 = 0u64
+    while offset < n {
+        let step_cap = if ch.overlong is .None && ch.raw_buf.len() < config.max_holdback_bytes {
+            config.max_holdback_bytes - ch.raw_buf.len()
+        } else {
+            config.max_holdback_bytes
+        }
+        let target_end = std.num.min<u64>(offset + step_cap, n)
+        let slice_end = if target_end < n {
+            let snapped = snap_utf8_boundary_left(chunk, target_end)
+            if snapped <= offset {
+                // Single UTF-8 scalar wider than slice step; advance by 1 full scalar.
+                let w = std.text.scalar_len(chunk.byte(offset))
+                std.num.min<u64>(offset + w, n)
+            } else {
+                snapped
+            }
+        } else {
+            n
+        }
+
+        let slice = chunk[offset..slice_end]
+        offset = slice_end
+
+        let pos: u64 = 0u64
+        while pos < slice.len() {
+            if ch.overlong is .Some(_) {
+                pos = consume_overlong_slice(mut ch, slice, pos)
+                // If overlong exited and restored an escape sequence into `ch.raw_buf`, drain it.
+                if ch.overlong is .None && !ch.raw_buf.is_empty() && pos == slice.len() {
+                    channel_drain_holdback(
+                        redactor,
+                        config,
+                        mut ch,
+                        false,
+                        mut emitted,
+                        mut step_findings,
+                        mut step_modified,
+                        mut step_rules,
+                        mut step_seen,
+                    )?
+                }
+            } else {
+                ch.raw_buf.push(slice[pos..slice.len()])
+                pos = slice.len()
+                channel_drain_holdback(
+                    redactor,
+                    config,
+                    mut ch,
+                    false,
+                    mut emitted,
+                    mut step_findings,
+                    mut step_modified,
+                    mut step_rules,
+                    mut step_seen,
+                )?
+            }
+        }
+    }
+
+    record_channel_peak(mut ch)
+    let emitted_text = emitted.to_str() ?? ""
+    let payload = make_sealed_payload(
+        config.stage,
+        emitted_text,
+        step_modified,
+        step_findings,
+        step_rules,
+        redactor.policy_version(),
+    )
+    .Redacted {
+        channel: ch.key,
+        payload,
+        pending_holdback_bytes: channel_current_holdback(ch),
+        in_overlong_match: ch.overlong is .Some(_),
+    }
+}
+
+/// Checks how many trailing bytes (`0..=3`) of `buf` form an incomplete but still-valid UTF-8
+/// scalar prefix that should wait for the next `push_bytes` call.
+priv fn trailing_incomplete_utf8_len(buf: [u8]) -> u64 {
+    let n = buf.len()
+    if n == 0u64 {
+        return 0u64
+    }
+    let back: u64 = 1u64
+    while back <= 3u64 && back <= n {
+        let start = n - back
+        let lead = buf[start]
+        if (lead & 0xC0u8) != 0x80u8 {
+            if lead < 0x80u8 {
+                return 0u64
+            }
+            let expected = std.text.scalar_len(lead)
+            if expected > back && expected <= 4u64 {
+                // Confirm bytes after lead are continuation bytes (`10xxxxxx`).
+                let ok = for k in start + 1u64..n {
+                    if (buf[k] & 0xC0u8) != 0x80u8 {
+                        break false
+                    }
+                } else {
+                    true
+                }
+                if ok {
+                    return back
+                }
+            }
+            return 0u64
+        }
+        back += 1u64
+    }
+    0u64
+}
+
+priv fn channel_push_raw_bytes(
+    redactor: Redactor,
+    config: StreamRedactorConfig,
+    mut ch: ChannelState,
+    chunk: [u8],
+) -> StreamChunkEmission fails { RedactionError } {
+    if !redactor.stage_enabled(config.stage) {
+        return .StageDisabled {
+            channel: ch.key,
+            stage: config.stage,
+            policy_version: redactor.policy_version(),
+        }
+    }
+    if ch.finished {
+        fail RedactionError.StreamAlreadyFinished { channel: ch.key }
+    }
+
+    let combined = std.bytes.Bytes.with_capacity(ch.utf8_tail.len() + chunk.len())
+    for i in 0..ch.utf8_tail.len() {
+        combined.push_byte(ch.utf8_tail[i])
+    }
+    ch.utf8_tail = []
+    for i in 0..chunk.len() {
+        combined.push_byte(chunk[i])
+    }
+
+    let raw = combined.view_of()
+    let incomplete = trailing_incomplete_utf8_len(raw)
+    let ready_len = raw.len() - incomplete
+    for i in ready_len..raw.len() {
+        ch.utf8_tail.push(raw[i])
+    }
+
+    let ready = std.bytes.Bytes.with_capacity(ready_len)
+    for i in 0..ready_len {
+        ready.push_byte(raw[i])
+    }
+    let ready_str = ready.into_str_lossy()
+    channel_push_str(redactor, config, mut ch, ready_str)?
+}
+
+priv fn channel_finish_state(
+    redactor: Redactor,
+    config: StreamRedactorConfig,
+    mut ch: ChannelState,
+) -> StreamChunkEmission fails { RedactionError } {
+    if !redactor.stage_enabled(config.stage) {
+        ch.finished = true
+        return .StageDisabled {
+            channel: ch.key,
+            stage: config.stage,
+            policy_version: redactor.policy_version(),
+        }
+    }
+
+    if ch.finished {
+        let empty = make_sealed_payload(
+            config.stage,
+            "",
+            false,
+            0u64,
+            [],
+            redactor.policy_version(),
+        )
+        return .Redacted {
+            channel: ch.key,
+            payload: empty,
+            pending_holdback_bytes: 0u64,
+            in_overlong_match: false,
+        }
+    }
+
+    let emitted = std.bytes.Bytes.with_capacity(ch.raw_buf.len())
+    let step_findings: u64 = 0u64
+    let step_modified = false
+    let step_rules: Vec<str> = []
+    let step_seen: Map<str, bool> = Map.new()
+
+    // If any trailing incomplete UTF-8 bytes remained at EOF, flush them lossily (unless inside
+    // active overlong suppression, where EOF silently ends the suppressed candidate).
+    if !ch.utf8_tail.is_empty() {
+        if ch.overlong is .None {
+            let tail_bytes = std.bytes.Bytes.with_capacity(ch.utf8_tail.len())
+            for i in 0..ch.utf8_tail.len() {
+                tail_bytes.push_byte(ch.utf8_tail[i])
+            }
+            ch.raw_buf.push(tail_bytes.into_str_lossy())
+        }
+        ch.utf8_tail = []
+    }
+
+    // If EOF arrives while still suppressing an overlong candidate, drop remaining suppressed bytes
+    // cleanly without releasing any raw secret bytes.
+    ch.overlong = .None
+
+    if !ch.raw_buf.is_empty() {
+        channel_drain_holdback(
+            redactor,
+            config,
+            mut ch,
+            true,
+            mut emitted,
+            mut step_findings,
+            mut step_modified,
+            mut step_rules,
+            mut step_seen,
+        )?
+    }
+
+    ch.finished = true
+    let final_text = emitted.to_str() ?? ""
+    let payload = make_sealed_payload(
+        config.stage,
+        final_text,
+        step_modified,
+        step_findings,
+        step_rules,
+        redactor.policy_version(),
+    )
+    .Redacted {
+        channel: ch.key,
+        payload,
+        pending_holdback_bytes: 0u64,
+        in_overlong_match: false,
+    }
+}
+
+/// Isolated single-channel minimal-holdback streaming redactor.
+pub struct ChannelStreamRedactor {
+    priv config: StreamRedactorConfig
+    priv bound_policy_version: Option<u64>
+    priv state: ChannelState
+}
+
+/// Constructs a standalone `ChannelStreamRedactor` for `channel`.
+/// Fails closed with `RedactionError.InvalidStreamConfig` if `config.max_holdback_bytes < 64`.
+pub fn ChannelStreamRedactor.new(
+    channel: StreamChannelKey,
+    config: StreamRedactorConfig = StreamRedactorConfig {},
+) -> ChannelStreamRedactor fails { RedactionError } {
+    validate_stream_config(config)?
+    ChannelStreamRedactor {
+        config,
+        bound_policy_version: .None,
+        state: new_channel_state(channel),
+    }
+}
+
+priv fn new_channel_stream_redactor_bound(
+    channel: StreamChannelKey,
+    policy_version: u64,
+    config: StreamRedactorConfig,
+) -> ChannelStreamRedactor fails { RedactionError } {
+    validate_stream_config(config)?
+    ChannelStreamRedactor {
+        config,
+        bound_policy_version: .Some(policy_version),
+        state: new_channel_state(channel),
+    }
+}
+
+priv fn check_bound_policy(bound: Option<u64>, actual: u64) fails { RedactionError } {
+    if bound is .Some(expected) && expected != actual {
+        fail RedactionError.PolicyVersionMismatch { expected, actual }
+    }
+}
+
+/// Feeds UTF-8 text `chunk` into this channel and emits all newly safe/redacted bytes immediately.
+pub fn ChannelStreamRedactor.push_chunk(
+    mut ch: ChannelStreamRedactor,
+    redactor: Redactor,
+    chunk: str,
+) -> StreamChunkEmission fails { RedactionError } {
+    check_bound_policy(ch.bound_policy_version, redactor.policy_version())?
+    ch.bound_policy_version = .Some(redactor.policy_version())
+    channel_push_str(redactor, ch.config, mut ch.state, chunk)?
+}
+
+/// Feeds raw bytes `chunk` (tolerating split multi-byte UTF-8 scalars across boundaries) into this channel.
+pub fn ChannelStreamRedactor.push_bytes(
+    mut ch: ChannelStreamRedactor,
+    redactor: Redactor,
+    chunk: [u8],
+) -> StreamChunkEmission fails { RedactionError } {
+    check_bound_policy(ch.bound_policy_version, redactor.policy_version())?
+    ch.bound_policy_version = .Some(redactor.policy_version())
+    channel_push_raw_bytes(redactor, ch.config, mut ch.state, chunk)?
+}
+
+/// Flushes and redacts any remaining buffered tail on this channel at EOF.
+pub fn ChannelStreamRedactor.finish(
+    mut ch: ChannelStreamRedactor,
+    redactor: Redactor,
+) -> StreamChunkEmission fails { RedactionError } {
+    check_bound_policy(ch.bound_policy_version, redactor.policy_version())?
+    ch.bound_policy_version = .Some(redactor.policy_version())
+    channel_finish_state(redactor, ch.config, mut ch.state)?
+}
+
+/// Returns the channel key owned by this redactor.
+pub fn ChannelStreamRedactor.channel(ch: ChannelStreamRedactor) -> StreamChannelKey {
+    ch.state.key
+}
+
+/// Returns the current number of bytes held back waiting for candidate resolution.
+pub fn ChannelStreamRedactor.pending_holdback_bytes(ch: ChannelStreamRedactor) -> u64 {
+    channel_current_holdback(ch.state)
+}
+
+/// Returns the peak holdback bytes observed on this channel over its lifetime.
+pub fn ChannelStreamRedactor.peak_holdback_bytes(ch: ChannelStreamRedactor) -> u64 {
+    ch.state.peak_holdback
+}
+
+/// Returns true when this channel is currently suppressing an overlong candidate match.
+pub fn ChannelStreamRedactor.in_overlong_match(ch: ChannelStreamRedactor) -> bool {
+    ch.state.overlong is .Some(_)
+}
+
+/// Returns true when any chunk on this channel was modified by redaction.
+pub fn ChannelStreamRedactor.was_modified(ch: ChannelStreamRedactor) -> bool {
+    ch.state.modified
+}
+
+/// Returns the total finding count recorded on this channel.
+pub fn ChannelStreamRedactor.finding_count(ch: ChannelStreamRedactor) -> u64 {
+    ch.state.finding_count
+}
+
+/// Borrows the deduplicated matched rule names recorded on this channel.
+pub fn ChannelStreamRedactor.matched_rules(ch: ChannelStreamRedactor) -> view Vec<str> {
+    ch.state.matched_rules
+}
+
+/// Per-channel minimal-holdback streaming redactor managing independent `(choice_index, block_index,
+/// StreamChannelKind)` channels with zero cross-channel contamination and fail-closed overlong
+/// candidate suppression.
+pub struct StreamRedactor {
+    priv config: StreamRedactorConfig
+    priv bound_policy_version: Option<u64>
+    priv channel_index: Map<StreamChannelKey, u64>
+    priv channels: Vec<ChannelState>
+}
+
+/// Constructs a multi-channel `StreamRedactor`.
+/// Fails closed with `RedactionError.InvalidStreamConfig` if `config.max_holdback_bytes < 64`.
+pub fn StreamRedactor.new(
+    config: StreamRedactorConfig = StreamRedactorConfig {},
+) -> StreamRedactor fails { RedactionError } {
+    validate_stream_config(config)?
+    StreamRedactor {
+        config,
+        bound_policy_version: .None,
+        channel_index: Map.new(),
+        channels: [],
+    }
+}
+
+priv fn new_stream_redactor_bound(
+    policy_version: u64,
+    config: StreamRedactorConfig,
+) -> StreamRedactor fails { RedactionError } {
+    validate_stream_config(config)?
+    StreamRedactor {
+        config,
+        bound_policy_version: .Some(policy_version),
+        channel_index: Map.new(),
+        channels: [],
+    }
+}
+
+priv fn stream_ensure_channel_idx(
+    mut sr: StreamRedactor,
+    key: StreamChannelKey,
+) -> u64 {
+    match (try sr.channel_index.get(key)).ok() {
+        .Some(idx) => idx
+        .None => {
+            let idx = sr.channels.len()
+            sr.channels.push(new_channel_state(key))
+            sr.channel_index.insert(key, idx)
+            idx
+        }
+    }
+}
+
+/// Feeds UTF-8 text `chunk` into channel `key` and emits all newly safe/redacted bytes immediately.
+pub fn StreamRedactor.push_chunk(
+    mut sr: StreamRedactor,
+    redactor: Redactor,
+    key: StreamChannelKey,
+    chunk: str,
+) -> StreamChunkEmission fails { RedactionError } {
+    check_bound_policy(sr.bound_policy_version, redactor.policy_version())?
+    sr.bound_policy_version = .Some(redactor.policy_version())
+    if !redactor.stage_enabled(sr.config.stage) {
+        return .StageDisabled {
+            channel: key,
+            stage: sr.config.stage,
+            policy_version: redactor.policy_version(),
+        }
+    }
+    let idx = stream_ensure_channel_idx(mut sr, key)
+    channel_push_str(redactor, sr.config, mut sr.channels[idx], chunk)?
+}
+
+/// Feeds raw bytes `chunk` into channel `key` (safely handling split UTF-8 scalars across chunks).
+pub fn StreamRedactor.push_bytes(
+    mut sr: StreamRedactor,
+    redactor: Redactor,
+    key: StreamChannelKey,
+    chunk: [u8],
+) -> StreamChunkEmission fails { RedactionError } {
+    check_bound_policy(sr.bound_policy_version, redactor.policy_version())?
+    sr.bound_policy_version = .Some(redactor.policy_version())
+    if !redactor.stage_enabled(sr.config.stage) {
+        return .StageDisabled {
+            channel: key,
+            stage: sr.config.stage,
+            policy_version: redactor.policy_version(),
+        }
+    }
+    let idx = stream_ensure_channel_idx(mut sr, key)
+    channel_push_raw_bytes(redactor, sr.config, mut sr.channels[idx], chunk)?
+}
+
+/// Flushes and redacts any remaining buffered tail on channel `key`.
+pub fn StreamRedactor.finish_channel(
+    mut sr: StreamRedactor,
+    redactor: Redactor,
+    key: StreamChannelKey,
+) -> StreamChunkEmission fails { RedactionError } {
+    check_bound_policy(sr.bound_policy_version, redactor.policy_version())?
+    sr.bound_policy_version = .Some(redactor.policy_version())
+    if !redactor.stage_enabled(sr.config.stage) {
+        return .StageDisabled {
+            channel: key,
+            stage: sr.config.stage,
+            policy_version: redactor.policy_version(),
+        }
+    }
+    let idx = stream_ensure_channel_idx(mut sr, key)
+    channel_finish_state(redactor, sr.config, mut sr.channels[idx])?
+}
+
+/// Flushes and redacts all unfinished channels in deterministic creation order and returns both
+/// per-channel final tail emissions and a sealed aggregate `RedactedPayload` summarizing stream
+/// modification, finding counts, and matched rules.
+pub fn StreamRedactor.finish_all(
+    mut sr: StreamRedactor,
+    redactor: Redactor,
+) -> StreamFinishResult fails { RedactionError } {
+    check_bound_policy(sr.bound_policy_version, redactor.policy_version())?
+    sr.bound_policy_version = .Some(redactor.policy_version())
+    if !redactor.stage_enabled(sr.config.stage) {
+        return .StageDisabled {
+            stage: sr.config.stage,
+            policy_version: redactor.policy_version(),
+        }
+    }
+
+    let emissions: Vec<StreamChunkEmission> = []
+    let combined_tails = std.bytes.Bytes.new()
+
+    for idx in 0..sr.channels.len() {
+        if !sr.channels[idx].finished {
+            let em = channel_finish_state(redactor, sr.config, mut sr.channels[idx])?
+            combined_tails.push_str(em.emitted_str())
+            emissions.push(em)
+        }
+    }
+
+    let any_mod = false
+    let total_findings: u64 = 0u64
+    let all_rules: Vec<str> = []
+    let seen_rules: Map<str, bool> = Map.new()
+    for idx in 0..sr.channels.len() {
+        if sr.channels[idx].modified {
+            any_mod = true
+        }
+        total_findings += sr.channels[idx].finding_count
+        merge_matched_rules(mut all_rules, mut seen_rules, sr.channels[idx].matched_rules)
+    }
+
+    let summary = make_sealed_payload(
+        sr.config.stage,
+        combined_tails.to_str() ?? "",
+        any_mod,
+        total_findings,
+        all_rules,
+        redactor.policy_version(),
+    )
+    .Redacted {
+        emissions,
+        summary,
+    }
+}
+
+/// Returns the current pending holdback byte count for channel `key` (`0` if unseen).
+pub fn StreamRedactor.pending_holdback_bytes(sr: StreamRedactor, key: StreamChannelKey) -> u64 {
+    match (try sr.channel_index.get(key)).ok() {
+        .Some(idx) => channel_current_holdback(sr.channels[idx])
+        .None => 0u64
+    }
+}
+
+/// Returns the sum of pending holdback bytes across all channels.
+pub fn StreamRedactor.total_pending_holdback_bytes(sr: StreamRedactor) -> u64 {
+    let total: u64 = 0u64
+    for idx in 0..sr.channels.len() {
+        total += channel_current_holdback(sr.channels[idx])
+    }
+    total
+}
+
+/// Returns the peak holdback bytes observed on channel `key` (`0` if unseen).
+pub fn StreamRedactor.peak_holdback_bytes(sr: StreamRedactor, key: StreamChannelKey) -> u64 {
+    match (try sr.channel_index.get(key)).ok() {
+        .Some(idx) => sr.channels[idx].peak_holdback
+        .None => 0u64
+    }
+}
+
+/// Returns true when channel `key` is currently suppressing an overlong candidate match.
+pub fn StreamRedactor.in_overlong_match(sr: StreamRedactor, key: StreamChannelKey) -> bool {
+    match (try sr.channel_index.get(key)).ok() {
+        .Some(idx) => sr.channels[idx].overlong is .Some(_)
+        .None => false
+    }
+}
+
+/// Returns true when channel `key` has been modified by redaction.
+pub fn StreamRedactor.channel_was_modified(sr: StreamRedactor, key: StreamChannelKey) -> bool {
+    match (try sr.channel_index.get(key)).ok() {
+        .Some(idx) => sr.channels[idx].modified
+        .None => false
+    }
+}
+
+/// Returns true when ANY channel in this stream was modified by redaction.
+pub fn StreamRedactor.any_modified(sr: StreamRedactor) -> bool {
+    for idx in 0..sr.channels.len() {
+        if sr.channels[idx].modified {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns the total finding count across all channels in this stream.
+pub fn StreamRedactor.total_finding_count(sr: StreamRedactor) -> u64 {
+    let total: u64 = 0u64
+    for idx in 0..sr.channels.len() {
+        total += sr.channels[idx].finding_count
+    }
+    total
+}
+
+/// Returns the deduplicated list of matched rule names across all channels in this stream.
+pub fn StreamRedactor.matched_rules(sr: StreamRedactor) -> Vec<str> {
+    let all_rules: Vec<str> = []
+    let seen: Map<str, bool> = Map.new()
+    for idx in 0..sr.channels.len() {
+        merge_matched_rules(mut all_rules, mut seen, sr.channels[idx].matched_rules)
+    }
+    all_rules
+}
+
+/// Returns the number of channels tracked by this stream redactor.
+pub fn StreamRedactor.channel_count(sr: StreamRedactor) -> u64 {
+    sr.channels.len()
+}
+
+/// Returns the `RedactionStage` enforced by this stream redactor.
+pub fn StreamRedactor.stage(sr: StreamRedactor) -> RedactionStage {
+    sr.config.stage
+}
+
+/// Returns the configured per-channel `max_holdback_bytes` ceiling.
+pub fn StreamRedactor.max_holdback_bytes(sr: StreamRedactor) -> u64 {
+    sr.config.max_holdback_bytes
+}
