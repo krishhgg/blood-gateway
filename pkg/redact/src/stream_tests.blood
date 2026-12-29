@@ -3762,3 +3762,286 @@ test "R8 Should-fixes 1-5: Right-edge Block safety, split escape preservation, v
     let (osb, msb, _) = stream_in_fixed_chunks(tok300_block, .Text, "p tok:${short50} SAFE_TAIL", 7u64, DEFAULT_MAX_HOLDBACK_BYTES)?
     assert !msb && osb == "p tok:${short50} SAFE_TAIL"
 }
+
+priv fn make_alnum_len(len: u64) -> str {
+    let alnum = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+    let buf = std.bytes.Bytes.with_capacity(len)
+    for i in 0..len {
+        buf.push_byte(alnum.byte((i * 13u64 + 7u64) % alnum.len()))
+    }
+    buf.to_str() ?? ""
+}
+
+test "R9-B1: Symmetric custom delimiters never flip parity in seam_prefix across subsequent secrets" {
+    let body700 = make_alnum_len(700u64)
+    let channels: Vec<StreamChannelKind> = [.Text, .Reasoning, .ToolCallArguments, .RawWireBytes]
+    let holdbacks: Vec<u64> = [DEFAULT_MAX_HOLDBACK_BYTES, 64u64]
+
+    // 1. Default detectors + `'[^']+'` on sequential & adjacent quoted secrets
+    let sq_r = Redactor.compile(gw.config.RedactionConfig {
+        mode: .Mask,
+        custom_regex_rules: [gw.config.CustomRegexRule { name: "sq", pattern: "'[^']+'" }],
+    }, 260u64)?
+    let sq_inp = "x '${body700}' a 'SECRET-one-1' b 'SECRET-two-2' c 'SECRET-three-3' z"
+    let sq_exp = "x [REDACTED:sq] a [REDACTED:sq] b [REDACTED:sq] c [REDACTED:sq] z"
+    let sq_steps: Vec<u64> = [1u64, 64u64, sq_inp.len()]
+    for hi in 0..holdbacks.len() {
+        for ki in 0..channels.len() {
+            for si in 0..sq_steps.len() {
+                let (o, m, _) = stream_in_fixed_chunks(sq_r, channels[ki], sq_inp, sq_steps[si], holdbacks[hi])?
+                assert m && o == sq_exp
+            }
+        }
+    }
+
+    // Adjacent quoted secrets with zero bytes between closing `'` and next opening `'`
+    let adj_inp = "x '${body700}''SECRET-adj-1' z"
+    let adj_exp = "x [REDACTED:sq][REDACTED:sq] z"
+    let adj_steps: Vec<u64> = [1u64, 64u64, adj_inp.len()]
+    for si in 0..adj_steps.len() {
+        let (oa, ma, _) = stream_in_fixed_chunks(sq_r, .Text, adj_inp, adj_steps[si], DEFAULT_MAX_HOLDBACK_BYTES)?
+        assert ma && oa == adj_exp
+    }
+
+    // Tool-call JSON with single-quoted args (`curl -H '<700B>' -d 'hunter2...'`)
+    let curl_inp = "{\"cmd\":\"curl -H '${body700}' -d 'hunter2_secret_payload' https://x.test\",\"ok\":true}"
+    let curl_exp = "{\"cmd\":\"curl -H [REDACTED:sq] -d [REDACTED:sq] https://x.test\",\"ok\":true}"
+    let curl_steps: Vec<u64> = [1u64, 64u64, curl_inp.len()]
+    for si in 0..curl_steps.len() {
+        let (ot, mt, _) = stream_in_fixed_chunks(sq_r, .ToolCallArguments, curl_inp, curl_steps[si], DEFAULT_MAX_HOLDBACK_BYTES)?
+        assert mt && ot == curl_exp
+        let _ = std.json.Doc.parse(ot)?
+        let (or_, mr, _) = stream_in_fixed_chunks(sq_r, .RawWireBytes, curl_inp, curl_steps[si], DEFAULT_MAX_HOLDBACK_BYTES)?
+        assert mr && or_ == curl_exp
+        let _ = std.json.Doc.parse(or_)?
+    }
+
+    // 2. Default detectors + `"[^"]+"` and `\|[^|]+\|`
+    let dq_r = Redactor.compile(gw.config.RedactionConfig {
+        mode: .Mask,
+        custom_regex_rules: [gw.config.CustomRegexRule { name: "dq", pattern: "\"[^\"]+\"" }],
+    }, 261u64)?
+    let dq_inp = "x \"${body700}\" a \"SECRET-one-1\" b \"SECRET-two-2\" z"
+    let dq_exp = "x [REDACTED:dq] a [REDACTED:dq] b [REDACTED:dq] z"
+    let dq_steps: Vec<u64> = [1u64, 64u64, dq_inp.len()]
+    for si in 0..dq_steps.len() {
+        let (o, m, _) = stream_in_fixed_chunks(dq_r, .Text, dq_inp, dq_steps[si], DEFAULT_MAX_HOLDBACK_BYTES)?
+        assert m && o == dq_exp
+        let (o64, m64, _) = stream_in_fixed_chunks(dq_r, .Text, dq_inp, dq_steps[si], 64u64)?
+        assert m64 && o64 == dq_exp
+    }
+
+    let pipe_r = Redactor.compile(gw.config.RedactionConfig {
+        mode: .Mask,
+        custom_regex_rules: [gw.config.CustomRegexRule { name: "pp", pattern: "\\|[^|]+\\|" }],
+    }, 262u64)?
+    let pipe_inp = "x |${body700}| a |SECRET-one-1| b |SECRET-two-2| z"
+    let pipe_exp = "x [REDACTED:pp] a [REDACTED:pp] b [REDACTED:pp] z"
+    let pipe_steps: Vec<u64> = [1u64, 64u64, pipe_inp.len()]
+    for si in 0..pipe_steps.len() {
+        let (o, m, _) = stream_in_fixed_chunks(pipe_r, .Text, pipe_inp, pipe_steps[si], DEFAULT_MAX_HOLDBACK_BYTES)?
+        assert m && o == pipe_exp
+    }
+}
+
+test "R9-B2: JSON escapes inside overlong custom matches do not terminate suppression early" {
+    let b200 = make_alnum_len(200u64)
+    let b350 = make_alnum_len(350u64)
+    let b400 = make_alnum_len(400u64)
+
+    // 1. `API_SECRET=[A-Za-z0-9+/=]{20,}` with `\/` in 600B and 1200B base64 secrets
+    let api_mask = Redactor.compile(gw.config.RedactionConfig {
+        mode: .Mask,
+        custom_regex_rules: [gw.config.CustomRegexRule { name: "apisec", pattern: "API_SECRET=[A-Za-z0-9+/=]{20,}" }],
+    }, 263u64)?
+    let api_drop = Redactor.compile(gw.config.RedactionConfig {
+        mode: .Drop,
+        custom_regex_rules: [gw.config.CustomRegexRule { name: "apisec", pattern: "API_SECRET=[A-Za-z0-9+/=]{20,}" }],
+    }, 264u64)?
+    let api_block = Redactor.compile(gw.config.RedactionConfig {
+        mode: .Block,
+        custom_regex_rules: [gw.config.CustomRegexRule { name: "apisec", pattern: "API_SECRET=[A-Za-z0-9+/=]{20,}" }],
+    }, 265u64)?
+
+    let sec600_tail = "${b200}Z9"
+    let api600 = "{\"k\":\"API_SECRET=${b200}\\/${b200}\\/${sec600_tail}\",\"ok\":true}"
+    let api1200 = "{\"k\":\"API_SECRET=${b400}\\/${b400}\\/${b350}END99\",\"ok\":true}"
+    let api_inputs: Vec<str> = [api600, api1200]
+    let api_tails: Vec<str> = [sec600_tail, b350]
+    let json_chans: Vec<StreamChannelKind> = [.ToolCallArguments, .RawWireBytes]
+
+    for ii in 0..api_inputs.len() {
+        let inp = api_inputs[ii]
+        let tail_check = api_tails[ii]
+        let steps: Vec<u64> = [1u64, 7u64, 64u64, inp.len()]
+        for ki in 0..json_chans.len() {
+            for si in 0..steps.len() {
+                let (om, mm, _) = stream_in_fixed_chunks(api_mask, json_chans[ki], inp, steps[si], DEFAULT_MAX_HOLDBACK_BYTES)?
+                assert mm && om == "{\"k\":\"[REDACTED:apisec]\",\"ok\":true}"
+                assert_no_16b_window_leaks(om, tail_check)
+                let _ = std.json.Doc.parse(om)?
+
+                let (od, md, _) = stream_in_fixed_chunks(api_drop, json_chans[ki], inp, steps[si], DEFAULT_MAX_HOLDBACK_BYTES)?
+                assert md && od == "{\"k\":\"\",\"ok\":true}"
+                assert_no_16b_window_leaks(od, tail_check)
+                let _ = std.json.Doc.parse(od)?
+
+                let blk = (try stream_in_fixed_chunks(api_block, json_chans[ki], inp, steps[si], DEFAULT_MAX_HOLDBACK_BYTES)).err()
+                assert blk is .Some(RedactionError.Blocked { stage: .Streaming, rule: "apisec", .. })
+            }
+        }
+    }
+
+    // 2. 700B URL with `\u0026`, `\/`, and `\\u0026` swept across offsets 350..680
+    let url_r = Redactor.compile(gw.config.RedactionConfig {
+        mode: .Mask,
+        custom_regex_rules: [gw.config.CustomRegexRule { name: "u", pattern: "https?://[A-Za-z0-9/?&=._%:-]+" }],
+    }, 266u64)?
+    let offsets: Vec<u64> = [350u64, 366u64, 420u64, 505u64, 510u64, 512u64, 580u64, 650u64, 679u64]
+    let escapes: Vec<str> = ["\\u0026", "\\/", "\\\\u0026"]
+    let pfx = "https://b.example/"
+    for ei in 0..escapes.len() {
+        let esc = escapes[ei]
+        for oi in 0..offsets.len() {
+            let pre_len = offsets[oi] - pfx.len()
+            let post_len = 700u64 - offsets[oi]
+            let pre_s = make_alnum_len(pre_len)
+            let post_s = make_alnum_len(post_len)
+            let inp = "{\"u\":\"${pfx}${pre_s}${esc}${post_s}\",\"zz\":\"keep\"}"
+            let steps: Vec<u64> = [1u64, 64u64, inp.len()]
+            for ki in 0..json_chans.len() {
+                for si in 0..steps.len() {
+                    let (o, m, _) = stream_in_fixed_chunks(url_r, json_chans[ki], inp, steps[si], DEFAULT_MAX_HOLDBACK_BYTES)?
+                    assert m && o == "{\"u\":\"[REDACTED:u]\",\"zz\":\"keep\"}"
+                    let _ = std.json.Doc.parse(o)?
+                }
+            }
+        }
+    }
+}
+
+test "R9-B3: JSON escapes straddling custom_prefix/custom_tail window boundaries preserve trailing stream" {
+    let url_r = Redactor.compile(gw.config.RedactionConfig {
+        mode: .Mask,
+        custom_regex_rules: [gw.config.CustomRegexRule { name: "u", pattern: "https?://[A-Za-z0-9/?&=._%:-]+" }],
+    }, 267u64)?
+    let json_chans: Vec<StreamChannelKind> = [.ToolCallArguments, .RawWireBytes]
+    let pfx = "https://b.example/"
+
+    // 1. Sweep `\u0026` across raw offsets 120..136 of the match at holdback 512 (boundary at 128)
+    for off in 120u64..137u64 {
+        let pre_s = make_alnum_len(off - pfx.len())
+        let post_s = make_alnum_len(600u64)
+        let inp = "{\"cmd\":\"${pfx}${pre_s}\\u0026${post_s}\",\"to\":\"bob\",\"zz\":\"keep\"}"
+        let steps: Vec<u64> = [1u64, 7u64, 64u64, inp.len()]
+        for ki in 0..json_chans.len() {
+            for si in 0..steps.len() {
+                let (o, m, _) = stream_in_fixed_chunks(url_r, json_chans[ki], inp, steps[si], DEFAULT_MAX_HOLDBACK_BYTES)?
+                assert m && o == "{\"cmd\":\"[REDACTED:u]\",\"to\":\"bob\",\"zz\":\"keep\"}"
+                let _ = std.json.Doc.parse(o)?
+            }
+        }
+    }
+
+    // 2. Sweep `\u0026` across raw offsets 24..40 of the match at holdback 64 (boundary at 32)
+    for off in 24u64..41u64 {
+        let pre_s = make_alnum_len(off - pfx.len())
+        let post_s = make_alnum_len(120u64)
+        let inp = "{\"cmd\":\"${pfx}${pre_s}\\u0026${post_s}\",\"to\":\"bob\",\"zz\":\"keep\"}"
+        let steps: Vec<u64> = [1u64, 7u64, 64u64, inp.len()]
+        for ki in 0..json_chans.len() {
+            for si in 0..steps.len() {
+                let (o, m, _) = stream_in_fixed_chunks(url_r, json_chans[ki], inp, steps[si], 64u64)?
+                assert m && o == "{\"cmd\":\"[REDACTED:u]\",\"to\":\"bob\",\"zz\":\"keep\"}"
+                let _ = std.json.Doc.parse(o)?
+            }
+        }
+    }
+
+    // 3. Double-escaped `\\u0026` straddling byte 128 at holdback 512
+    for off in 122u64..132u64 {
+        let pre_s = make_alnum_len(off - pfx.len())
+        let post_s = make_alnum_len(600u64)
+        let inp = "{\"cmd\":\"${pfx}${pre_s}\\\\u0026${post_s}\",\"to\":\"bob\",\"zz\":\"keep\"}"
+        let (o1, m1, _) = stream_in_fixed_chunks(url_r, .ToolCallArguments, inp, 1u64, DEFAULT_MAX_HOLDBACK_BYTES)?
+        assert m1 && o1 == "{\"cmd\":\"[REDACTED:u]\",\"to\":\"bob\",\"zz\":\"keep\"}"
+        let _ = std.json.Doc.parse(o1)?
+        let (o64, m64, _) = stream_in_fixed_chunks(url_r, .ToolCallArguments, inp, 64u64, DEFAULT_MAX_HOLDBACK_BYTES)?
+        assert m64 && o64 == "{\"cmd\":\"[REDACTED:u]\",\"to\":\"bob\",\"zz\":\"keep\"}"
+        let _ = std.json.Doc.parse(o64)?
+    }
+}
+
+test "R9-SF1: Pending Block custom rules with {M,} enforce exact minimum length instead of blocking early" {
+    let p600 = make_alnum_len(600u64)
+    let p100 = make_alnum_len(100u64)
+    let channels: Vec<StreamChannelKind> = [.Text, .Reasoning, .ToolCallArguments, .RawWireBytes]
+
+    // 1. Holdback 512: `.Block` `tok:[a-zA-Z0-9]{300,}` inside masked `note: .+`
+    let r300 = Redactor.compile(gw.config.RedactionConfig {
+        mode: .Mask,
+        detectors: disabled_builtin_detectors(),
+        custom_regex_rules: [
+            gw.config.CustomRegexRule { name: "note", pattern: "note: .+", mode: .Some(.Mask) },
+            gw.config.CustomRegexRule { name: "tok300", pattern: "tok:[a-zA-Z0-9]{300,}", mode: .Some(.Block) },
+        ],
+    }, 268u64)?
+    let short_lens_300: Vec<u64> = [200u64, 250u64, 299u64]
+    for li in 0..short_lens_300.len() {
+        let v = make_alnum_len(short_lens_300[li])
+        let inp = "note: ${p600} tok:${v} done\nTAIL"
+        let steps: Vec<u64> = [1u64, 7u64, 64u64, inp.len()]
+        for ki in 0..channels.len() {
+            for si in 0..steps.len() {
+                let (o, m, _) = stream_in_fixed_chunks(r300, channels[ki], inp, steps[si], DEFAULT_MAX_HOLDBACK_BYTES)?
+                assert m && o == "[REDACTED:note]\nTAIL"
+            }
+        }
+    }
+    let long_lens_300: Vec<u64> = [300u64, 350u64]
+    for li in 0..long_lens_300.len() {
+        let v = make_alnum_len(long_lens_300[li])
+        let inp = "note: ${p600} tok:${v} done\nTAIL"
+        let steps: Vec<u64> = [1u64, 7u64, 64u64, inp.len()]
+        for ki in 0..channels.len() {
+            for si in 0..steps.len() {
+                let blk = (try stream_in_fixed_chunks(r300, channels[ki], inp, steps[si], DEFAULT_MAX_HOLDBACK_BYTES)).err()
+                assert blk is .Some(RedactionError.Blocked { stage: .Streaming, rule: "tok300", .. })
+            }
+        }
+    }
+
+    // 2. Holdback 64: `.Block` `tok:[a-zA-Z0-9]{64,}` inside masked `note: .+`
+    let r64 = Redactor.compile(gw.config.RedactionConfig {
+        mode: .Mask,
+        detectors: disabled_builtin_detectors(),
+        custom_regex_rules: [
+            gw.config.CustomRegexRule { name: "note", pattern: "note: .+", mode: .Some(.Mask) },
+            gw.config.CustomRegexRule { name: "tok64", pattern: "tok:[a-zA-Z0-9]{64,}", mode: .Some(.Block) },
+        ],
+    }, 269u64)?
+    let short_lens_64: Vec<u64> = [50u64, 63u64]
+    for li in 0..short_lens_64.len() {
+        let v = make_alnum_len(short_lens_64[li])
+        let inp = "note: ${p100} tok:${v} done\nTAIL"
+        let steps: Vec<u64> = [1u64, 7u64, 64u64, inp.len()]
+        for ki in 0..channels.len() {
+            for si in 0..steps.len() {
+                let (o, m, _) = stream_in_fixed_chunks(r64, channels[ki], inp, steps[si], 64u64)?
+                assert m && o == "[REDACTED:note]\nTAIL"
+            }
+        }
+    }
+    let long_lens_64: Vec<u64> = [64u64, 80u64]
+    for li in 0..long_lens_64.len() {
+        let v = make_alnum_len(long_lens_64[li])
+        let inp = "note: ${p100} tok:${v} done\nTAIL"
+        let steps: Vec<u64> = [1u64, 7u64, 64u64, inp.len()]
+        for ki in 0..channels.len() {
+            for si in 0..steps.len() {
+                let blk = (try stream_in_fixed_chunks(r64, channels[ki], inp, steps[si], 64u64)).err()
+                assert blk is .Some(RedactionError.Blocked { stage: .Streaming, rule: "tok64", .. })
+            }
+        }
+    }
+}

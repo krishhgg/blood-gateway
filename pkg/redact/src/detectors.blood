@@ -2367,15 +2367,28 @@ priv fn earliest_live_scanned_custom_in_text(
     best
 }
 
+/// Looks up the minimum allowed match start offset for `slot` inside a seam/rolling buffer.
+priv fn min_start_for_slot(min_starts: view Vec<(u64, u64)>, slot: u64) -> u64 {
+    for i in 0..min_starts.len() {
+        let (s, ms) = min_starts[i]
+        if s == slot {
+            return ms
+        }
+    }
+    0u64
+}
+
 /// Collects EVERY proven live custom rule running to `buf.len()` as `(start_pos, custom_slot)`,
 /// finding the earliest proven start offset `p < buf.len()` per rule slot (at most 1 entry per
 /// configured custom rule so active-set size stays strictly bounded), preserving `prev_byte`
-/// left context so `\b` rules never spuriously match mid-word.
+/// left context so `\b` rules never spuriously match mid-word, and honoring `custom_min_starts`
+/// so a completed symmetric custom rule never re-opens on its own closing delimiter.
 priv fn collect_all_proven_live_customs_in_text(
     custom_rules: view Vec<CompiledCustomRule>,
     buf: str,
     prev_byte: Option<u8>,
     at_start: bool,
+    custom_min_starts: view Vec<(u64, u64)>,
     mut out: Vec<(u64, u64)>,
 ) {
     let n = buf.len()
@@ -2384,12 +2397,21 @@ priv fn collect_all_proven_live_customs_in_text(
     }
     for i in 0..custom_rules.len() {
         let rule = custom_rules[i]
-        if rule.requires_stream_start && !at_start {
+        let cslot = CUSTOM_SLOT_BASE + i
+        let ms = min_start_for_slot(custom_min_starts, cslot)
+        if ms >= n {
             continue
         }
-        let c = custom_rule_earliest_candidate_start(rule, buf, at_start)
+        let eff_at_start = if ms > 0u64 { false } else { at_start }
+        if rule.requires_stream_start && !eff_at_start {
+            continue
+        }
+        let c = if ms == 0u64 {
+            custom_rule_earliest_candidate_start(rule, buf, eff_at_start)
+        } else {
+            ms + custom_rule_earliest_candidate_start(rule, buf[ms..n], false)
+        }
         if c < n && custom_rule_proven_candidate_at(rule, buf, c, prev_byte) {
-            let cslot = CUSTOM_SLOT_BASE + i
             let updated = for oi in 0..out.len() {
                 let (ep, es) = out[oi]
                 if es == cslot {
@@ -3305,6 +3327,244 @@ priv fn relax_large_unbounded_repeats(pattern: str) -> str {
         i += 1u64
     }
     out.to_str() ?? pattern.clone()
+}
+
+/// Parses a quantifier starting at `pos` inside `pattern[..hi]`, returning `(end_pos, min_repeats)`.
+priv fn parse_quantifier_min_at(pattern: str, pos: u64, hi: u64) -> (u64, u64) {
+    if pos >= hi {
+        return (pos, 1u64)
+    }
+    let c = pattern.byte(pos)
+    if c == '?' || c == '*' {
+        let e = if pos + 1u64 < hi && (pattern.byte(pos + 1u64) == '?' || pattern.byte(pos + 1u64) == '+') {
+            pos + 2u64
+        } else {
+            pos + 1u64
+        }
+        return (e, 0u64)
+    }
+    if c == '+' {
+        let e = if pos + 1u64 < hi && (pattern.byte(pos + 1u64) == '?' || pattern.byte(pos + 1u64) == '+') {
+            pos + 2u64
+        } else {
+            pos + 1u64
+        }
+        return (e, 1u64)
+    }
+    if c == '{' {
+        let k = pos + 1u64
+        let min_val: u64 = 0u64
+        let has_min = false
+        while k < hi && is_ascii_digit(pattern.byte(k)) {
+            has_min = true
+            if min_val < 1_000_000u64 {
+                min_val = min_val * 10u64 + (pattern.byte(k) - '0').to_u64()
+            }
+            k += 1u64
+        }
+        if has_min && k < hi && pattern.byte(k) == ',' {
+            k += 1u64
+            while k < hi && is_ascii_digit(pattern.byte(k)) {
+                k += 1u64
+            }
+        }
+        if has_min && k < hi && pattern.byte(k) == '}' {
+            let e = k + 1u64
+            if e < hi && (pattern.byte(e) == '?' || pattern.byte(e) == '+') {
+                e += 1u64
+            }
+            return (e, min_val)
+        }
+    }
+    (pos, 1u64)
+}
+
+/// Computes a sound lower bound on the byte length of any match of `pattern[lo..hi]` (exact for
+/// ASCII `{M,}` rules like `tok:[a-zA-Z0-9]{300,}` -> 304) so relaxed overlong `.Block` tracking
+/// never fires early on values shorter than the configured `{M,}` minimum.
+priv fn pattern_min_bytes_range(pattern: str, lo: u64, hi: u64) -> u64 {
+    let best_branch: Option<u64> = .None
+    let cur_branch: u64 = 0u64
+    let i = lo
+    while i < hi {
+        let b = pattern.byte(i)
+        if b == '|' {
+            best_branch = match best_branch {
+                .None => .Some(cur_branch)
+                .Some(prev) => .Some(std.num.min<u64>(prev, cur_branch))
+            }
+            cur_branch = 0u64
+            i += 1u64
+            continue
+        }
+        if b == '^' || b == '$' {
+            i += 1u64
+            continue
+        }
+        let atom_min: u64 = 1u64
+        let atom_end = i + 1u64
+        if b == '(' {
+            // Find matching `)` respecting escapes and `[...]`.
+            let depth: u64 = 1u64
+            let j = i + 1u64
+            let in_c = false
+            let cs: u64 = 0u64
+            while j < hi && depth > 0u64 {
+                let gb = pattern.byte(j)
+                if gb == '\\' && j + 1u64 < hi {
+                    j += 2u64
+                    continue
+                }
+                if in_c {
+                    if gb == ']' && j > cs {
+                        in_c = false
+                    }
+                    j += 1u64
+                    continue
+                }
+                if gb == '[' {
+                    in_c = true
+                    cs = j + 1u64
+                    if cs < hi && pattern.byte(cs) == '^' {
+                        cs += 1u64
+                    }
+                } else if gb == '(' {
+                    depth += 1u64
+                } else if gb == ')' {
+                    depth -= 1u64
+                }
+                j += 1u64
+            }
+            let close_idx = if depth == 0u64 && j > i + 1u64 { j - 1u64 } else { hi }
+            atom_end = j
+            let inner_lo = i + 1u64
+            let is_flag_only = false
+            if inner_lo < close_idx && pattern.byte(inner_lo) == '?' {
+                let k = inner_lo + 1u64
+                if k < close_idx && pattern.byte(k) == ':' {
+                    inner_lo = k + 1u64
+                } else if k < close_idx && pattern.byte(k) == 'P' && k + 1u64 < close_idx && pattern.byte(k + 1u64) == '<' {
+                    let gt = std.text.find_byte_in(pattern, k + 2u64, close_idx, '>')
+                    if gt < close_idx {
+                        inner_lo = gt + 1u64
+                    }
+                } else {
+                    // Inline flags `(?i)` or scoped flags `(?i:...)`.
+                    while k < close_idx {
+                        let fc = pattern.byte(k)
+                        if fc == ':' {
+                            inner_lo = k + 1u64
+                            break
+                        }
+                        if fc != 'i' && fc != 'm' && fc != 's' && fc != 'u' && fc != 'U' && fc != 'x' && fc != 'R' && fc != '-' {
+                            break
+                        }
+                        k += 1u64
+                    }
+                    if k == close_idx {
+                        is_flag_only = true
+                    }
+                }
+            }
+            if is_flag_only {
+                atom_min = 0u64
+            } else {
+                atom_min = pattern_min_bytes_range(pattern, inner_lo, close_idx)
+            }
+        } else if b == '[' {
+            let c_start = i + 1u64
+            if c_start < hi && pattern.byte(c_start) == '^' {
+                c_start += 1u64
+            }
+            let j = c_start
+            while j < hi {
+                let cb = pattern.byte(j)
+                if cb == '\\' && j + 1u64 < hi {
+                    j += 2u64
+                    continue
+                }
+                if cb == '[' && j + 1u64 < hi && pattern.byte(j + 1u64) == ':' {
+                    let c_opt: Option<u64> = loop (p: u64 = j + 2u64) {
+                        if p + 1u64 >= hi { break .None }
+                        if pattern.byte(p) == ':' && pattern.byte(p + 1u64) == ']' {
+                            break .Some(p + 2u64)
+                        }
+                        continue(p + 1u64)
+                    }
+                    if c_opt is .Some(ce) {
+                        j = ce
+                        continue
+                    }
+                }
+                if cb == ']' && j > c_start {
+                    j += 1u64
+                    break
+                }
+                j += 1u64
+            }
+            atom_end = j
+            atom_min = 1u64
+        } else if b == '\\' && i + 1u64 < hi {
+            let esc = pattern.byte(i + 1u64)
+            atom_end = i + 2u64
+            if esc == 'b' || esc == 'B' || esc == 'A' || esc == 'z' || esc == 'Z' {
+                atom_min = 0u64
+            } else if (esc == 'p' || esc == 'P') && i + 2u64 < hi && pattern.byte(i + 2u64) == '{' {
+                let cb = std.text.find_byte_in(pattern, i + 3u64, hi, '}')
+                if cb < hi {
+                    atom_end = cb + 1u64
+                }
+                atom_min = 1u64
+            } else if esc == 'x' {
+                if i + 2u64 < hi && pattern.byte(i + 2u64) == '{' {
+                    let cb = std.text.find_byte_in(pattern, i + 3u64, hi, '}')
+                    if cb < hi { atom_end = cb + 1u64 }
+                } else if i + 4u64 <= hi {
+                    atom_end = i + 4u64
+                }
+                atom_min = 1u64
+            } else if esc == 'u' {
+                if i + 2u64 < hi && pattern.byte(i + 2u64) == '{' {
+                    let cb = std.text.find_byte_in(pattern, i + 3u64, hi, '}')
+                    if cb < hi { atom_end = cb + 1u64 }
+                } else if i + 6u64 <= hi {
+                    atom_end = i + 6u64
+                }
+                atom_min = 1u64
+            } else {
+                atom_min = 1u64
+            }
+        } else {
+            let w = std.text.scalar_len(b)
+            atom_end = std.num.min<u64>(i + w, hi)
+            atom_min = atom_end - i
+        }
+
+        let (q_end, min_rep) = if atom_min == 0u64 {
+            (atom_end, 0u64)
+        } else {
+            parse_quantifier_min_at(pattern, atom_end, hi)
+        }
+        let add = if atom_min > 0u64 && min_rep > 0u64 {
+            if min_rep > 1_000_000u64 / atom_min { 1_000_000u64 } else { atom_min * min_rep }
+        } else {
+            0u64
+        }
+        if cur_branch + add > 1_000_000u64 {
+            cur_branch = 1_000_000u64
+        } else {
+            cur_branch += add
+        }
+        i = q_end
+    }
+    match best_branch {
+        .None => cur_branch
+        .Some(prev) => std.num.min<u64>(prev, cur_branch)
+    }
+}
+
+priv fn pattern_min_match_bytes(pattern: str) -> u64 {
+    pattern_min_bytes_range(pattern, 0u64, pattern.len())
 }
 
 /// Returns true when `pattern` enables inline ASCII/Unicode case folding (`(?i)` / `(?i:...)`).
