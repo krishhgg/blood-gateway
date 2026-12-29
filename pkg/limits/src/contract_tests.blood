@@ -78,14 +78,16 @@ test "Phase 2.0e frozen cross-package consumer gate exercises every frozen contr
     let prov_anth = gw.core.ProviderId.from_str("anthropic")?
     let route_id = gw.core.RouteId.from_str("route-chat")?
 
-    // 1. AuthContext + InboundAuthRequest boundary
+    // 1. AuthContext + InboundAuthRequest boundary (including redacted query_params)
     let inbound_auth = gw.core.InboundAuthRequest {
         headers: [gw.core.InboundAuthHeader { name: "Authorization", value: "Bearer hidden_consumer_token" }],
+        query_params: [gw.core.InboundAuthQueryParam { name: "key", value: "hidden_query_key" }],
         remote_is_loopback: true,
         proxy_headers_present: false,
         now_ms: 1_000,
     }
     assert !"$inbound_auth".contains("hidden_consumer_token")
+    assert !"$inbound_auth".contains("hidden_query_key")
 
     let auth = gw.core.AuthContext {
         tenant: gw.core.TenantContext.virtual_key(org_id, .None, .None, key_id, .None),
@@ -100,7 +102,7 @@ test "Phase 2.0e frozen cross-package consumer gate exercises every frozen contr
     assert auth.is_active_at(1_000)
     auth.authorize_request(prov_oai, "GPT-4O", route_id, 1_000)?
 
-    // 2. Typed AttemptPipelineState lifecycle ordering
+    // 2. Sealed, non-Copy AttemptPipelineState lifecycle ordering (including ConnectFailedBeforeSend)
     let pipe = gw.core.AttemptPipelineState.new()
         .on_authenticated()?
         .on_routed()?
@@ -112,14 +114,24 @@ test "Phase 2.0e frozen cross-package consumer gate exercises every frozen contr
         .on_committed()?
         .on_settled()?
         .on_released()?
-    assert pipe.stage == .Released && pipe.is_released() && pipe.is_billed()
+    assert pipe.stage() == .Released && pipe.is_released() && pipe.is_billed()
+
+    let conn_failed = gw.core.AttemptPipelineState.new()
+        .on_authenticated()?
+        .on_routed()?
+        .on_rate_limited()?
+        .on_permit_acquired()?
+        .on_encoded()?
+        .on_reserved()?
+        .on_connect_failed_before_send()?
+    assert conn_failed.is_released() && !conn_failed.dispatched() && !conn_failed.reservation_held()
 
     let aborted = gw.core.AttemptPipelineState.new()
         .on_authenticated()?
         .on_aborted_before_dispatch()?
-    assert aborted.is_released() && !aborted.dispatched
+    assert aborted.is_released() && !aborted.dispatched()
 
-    // 3. Frozen upstream error cost table + resolve_settlement_action
+    // 3. Frozen upstream error cost table + resolve_settlement_action (with N3 guards)
     let est_max = gw.core.NanoUsd.from_cents(20)?
     let act_cost = gw.core.NanoUsd.from_cents(4)?
     assert gw.core.resolve_settlement_action(.ConnectFailedBeforeSend, est_max, .None)? == .ReleaseHold
@@ -129,6 +141,16 @@ test "Phase 2.0e frozen cross-package consumer gate exercises every frozen contr
         .None,
     )? == .Settle { amount: gw.core.NanoUsd.zero(), conservative_charge: false }
     assert gw.core.resolve_settlement_action(
+        .CodecRecognizedZeroOutputError { http_status: 502u16 },
+        est_max,
+        .None,
+    )? == .Settle { amount: est_max, conservative_charge: true }
+    assert gw.core.resolve_settlement_action(
+        .UnrecognizedHttpError { http_status: 418u16 },
+        est_max,
+        .None,
+    )? == .Settle { amount: est_max, conservative_charge: true }
+    assert gw.core.resolve_settlement_action(
         .SucceededWithFinalUsage { usage: gw.core.TokenUsage { prompt_tokens: 100, completion_tokens: 50 } },
         est_max,
         .Some(act_cost),
@@ -136,14 +158,23 @@ test "Phase 2.0e frozen cross-package consumer gate exercises every frozen contr
     assert gw.core.resolve_settlement_action(.StreamMissingFinalUsage, est_max, .None)?
         == .Settle { amount: est_max, conservative_charge: true }
 
-    // 4. Per-target DispatchTarget + credential stripping + cross-provider passthrough isolation
+    // 4. Per-target DispatchTarget + header/query credential stripping + mandatory pinned passthrough isolation
     let raw_headers: Vec<gw.core.DispatchHeader> = [
         gw.core.DispatchHeader.new("Content-Type", "application/json"),
         gw.core.DispatchHeader.new("Authorization", "Bearer inbound_caller_secret"),
+        gw.core.DispatchHeader.new("api-key", "inbound_azure_secret"),
         gw.core.DispatchHeader.new("x-api-key", "inbound_key_secret"),
     ]
     let stripped = gw.core.strip_inbound_credential_headers(raw_headers.view_of())
     assert stripped.len() == 1 && stripped[0].name == "Content-Type"
+
+    let raw_qparams: Vec<gw.core.DispatchQueryParam> = [
+        gw.core.DispatchQueryParam.new("alt", "sse"),
+        gw.core.DispatchQueryParam.new("key", "inbound_gemini_secret"),
+    ]
+    assert !"$raw_qparams".contains("inbound_gemini_secret")
+    let stripped_q = gw.core.strip_inbound_credential_query_params(raw_qparams.view_of())
+    assert stripped_q.len() == 1 && stripped_q[0].name == "alt"
 
     let (binding, cred_hdr) = gw.core.resolve_target_credential_header(
         auth,
@@ -152,7 +183,7 @@ test "Phase 2.0e frozen cross-package consumer gate exercises every frozen contr
         "Authorization",
         "Bearer ",
         .Some("configured_provider_key"),
-        .Some(gw.core.PassthroughCredential.new(.OpenAi, "never_forwarded_in_vk_mode")),
+        .Some(gw.core.PassthroughCredential.new(.OpenAi, prov_oai, "never_forwarded_in_vk_mode")),
     )?
     assert binding == .ProviderConfigured { provider_id: prov_oai.clone() }
     let .Some(auth_hdr) = cred_hdr else { assert false; return }
@@ -179,7 +210,7 @@ test "Phase 2.0e frozen cross-package consumer gate exercises every frozen contr
     }
     assert !"$target".contains("configured_provider_key")
 
-    // Cross-provider passthrough fallback fails closed when no fallback key exists
+    // Cross-provider passthrough fallback and missing passthrough credential fail closed (never spend operator key)
     let pt_auth = gw.core.AuthContext {
         tenant: gw.core.TenantContext.passthrough(.Some(org_id), .None, .None, .None),
         role: .Developer,
@@ -191,13 +222,25 @@ test "Phase 2.0e frozen cross-package consumer gate exercises every frozen contr
         .Anthropic,
         "x-api-key",
         "",
-        .None,
-        .Some(gw.core.PassthroughCredential.new(.OpenAi, "caller_openai_secret")),
+        .Some("operator_fallback_must_not_be_spent"),
+        .Some(gw.core.PassthroughCredential.new(.OpenAi, prov_oai, "caller_openai_secret")),
     )).err() is .Some(.Forbidden { .. })
 
-    // 5. Sealed gw.redact.RedactedPayload via gw.redact.Redactor (read-only accessors only)
+    assert (try gw.core.resolve_target_credential_header(
+        pt_auth,
+        prov_oai,
+        .OpenAi,
+        "Authorization",
+        "Bearer ",
+        .Some("operator_key_must_not_be_spent"),
+        .None,
+    )).err() is .Some(.MissingPassthroughCredential { .. })
+
+    // 5. Sealed gw.redact.RedactedPayload via gw.redact.Redactor (with stage tagging and StageDisabled)
     let redact_cfg = gw.config.RedactionConfig {
+        logs: false,
         mode: .Mask,
+        detectors: gw.redact.disabled_builtin_detectors(),
         custom_regex_rules: [
             gw.config.CustomRegexRule {
                 name: "consumer_secret",
@@ -207,7 +250,12 @@ test "Phase 2.0e frozen cross-package consumer gate exercises every frozen contr
     }
     let policy = gw.redact.CompiledRedactionPolicy.compile(redact_cfg, 4u64)?
     let redactor = gw.redact.Redactor.from_policy(move policy)
-    let sealed: gw.redact.RedactedPayload = redactor.redact_for_stage(.Request, "token=sec_Ab12Cd")?
+    let disabled_res = redactor.redact_for_stage(.Logs, "token=sec_Ab12Cd")?
+    assert disabled_res.is_stage_disabled() && disabled_res.into_payload() is .None
+
+    let stage_res = redactor.redact_for_stage(.Request, "token=sec_Ab12Cd")?
+    let .Some(sealed) = stage_res.into_payload() else { assert false; return }
+    assert sealed.stage() == .Request
     assert sealed.was_modified()
     assert sealed.finding_count() == 1u64
     assert sealed.policy_version() == 4u64
@@ -215,7 +263,7 @@ test "Phase 2.0e frozen cross-package consumer gate exercises every frozen contr
     assert sealed.as_str() == "token=[REDACTED:consumer_secret]"
     let sealed_text = sealed.into_str()
 
-    // 6. Versioned TelemetryEventV1 + W3cTraceContext + Phase 4.1 CapturedStreamChunk & ReplayCaptureMetadata
+    // 6. Versioned TelemetryEventV1 + W3cTraceContext (including v01 forward-compat) + redacted Show
     let w3c = gw.core.W3cTraceContext {
         trace_id: trace_id.clone(),
         span_id: span_id.clone(),
@@ -224,6 +272,10 @@ test "Phase 2.0e frozen cross-package consumer gate exercises every frozen contr
     let tp = w3c.format_traceparent()
     let (parsed_tid, parsed_sid, parsed_flags) = gw.core.parse_w3c_traceparent(tp)?
     assert parsed_tid == trace_id && parsed_sid == span_id && parsed_flags == 1u8
+    let (v1_tid, v1_sid, v1_flags) = gw.core.parse_w3c_traceparent(
+        "01-${trace_id.value()}-${span_id.value()}-01-future",
+    )?
+    assert v1_tid == trace_id && v1_sid == span_id && v1_flags == 1u8
 
     let replay_meta = gw.core.ReplayCaptureMetadata {
         request_id: req_id.clone(),
@@ -252,6 +304,7 @@ test "Phase 2.0e frozen cross-package consumer gate exercises every frozen contr
         monotonic_ns: 1_234_567u64,
         payload: .StreamChunk { attempt_id: att_id.clone(), chunk },
     }
+    assert !"$ev_chunk".contains("consumer_secret")
     ev_chunk.validate()?
 
     let ev_budget = gw.core.TelemetryEventV1 {

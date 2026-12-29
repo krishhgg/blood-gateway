@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Verifies that gw.redact.RedactedPayload is sealed against external construction and field
-# tampering while the exact same probe setup compiles cleanly when using gw.redact.Redactor.
+# Verifies that gw.redact.RedactedPayload and gw.core.AttemptPipelineState are sealed against
+# external construction and field tampering while the exact same probe setup compiles cleanly
+# when using public constructors and accessors.
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cf_dir="${repo_root}/tests/compile_fail"
 
@@ -42,7 +43,29 @@ run_probe() {
     )
 }
 
-echo "=== 1. Positive control (external consumer via gw.redact.Redactor) ==="
+assert_compile_fail() {
+    local label="$1"
+    local fixture="$2"
+    local expected_diag="$3"
+    echo "=== ${label} ==="
+    set +e
+    local out
+    out="$(run_probe "$fixture")"
+    local rc=$?
+    set -e
+    printf '%s\n' "$out"
+    if [ "$rc" -eq 0 ]; then
+        echo "FAIL: ${label} unexpectedly compiled!" >&2
+        exit 1
+    fi
+    if ! printf '%s\n' "$out" | grep -Fq "$expected_diag" \
+        || ! printf '%s\n' "$out" | grep -Fq "sealed to its own package and namespace"; then
+        echo "FAIL: ${label} failed, but NOT due to expected private sealing (${expected_diag})!" >&2
+        exit 1
+    fi
+}
+
+echo "=== 1. Positive control (external consumer via gw.redact.Redactor + AttemptPipelineState.new) ==="
 set +e
 pos_out="$(run_probe redacted_payload_positive.blood)"
 pos_rc=$?
@@ -53,36 +76,24 @@ if [ "$pos_rc" -ne 0 ]; then
     exit "$pos_rc"
 fi
 
-echo "=== 2. Negative compile-fail (external struct literal construction of RedactedPayload) ==="
-set +e
-neg1_out="$(run_probe redacted_payload_external_construct.blood)"
-neg1_rc=$?
-set -e
-printf '%s\n' "$neg1_out"
-if [ "$neg1_rc" -eq 0 ]; then
-    echo "FAIL: external struct literal construction of RedactedPayload unexpectedly compiled!" >&2
-    exit 1
-fi
-if ! printf '%s\n' "$neg1_out" | grep -Fq "rejected privacy_violation" \
-    || ! printf '%s\n' "$neg1_out" | grep -Fq "sealed to its own package and namespace"; then
-    echo "FAIL: external construction failed, but NOT due to private struct literal sealing!" >&2
-    exit 1
-fi
+assert_compile_fail \
+    "2. Negative compile-fail (external struct literal construction of RedactedPayload)" \
+    redacted_payload_external_construct.blood \
+    "rejected privacy_violation"
 
-echo "=== 3. Negative compile-fail (external field mutation of RedactedPayload.text) ==="
-set +e
-neg2_out="$(run_probe redacted_payload_field_access.blood)"
-neg2_rc=$?
-set -e
-printf '%s\n' "$neg2_out"
-if [ "$neg2_rc" -eq 0 ]; then
-    echo "FAIL: external mutation of RedactedPayload.text unexpectedly compiled!" >&2
-    exit 1
-fi
-if ! printf '%s\n' "$neg2_out" | grep -Fq "rejected sealed_field_write" \
-    || ! printf '%s\n' "$neg2_out" | grep -Fq "sealed to its own package and namespace"; then
-    echo "FAIL: external mutation failed, but NOT due to private field sealing!" >&2
-    exit 1
-fi
+assert_compile_fail \
+    "3. Negative compile-fail (external field mutation of RedactedPayload.text)" \
+    redacted_payload_field_access.blood \
+    "rejected sealed_field_write"
 
-echo "PASS: RedactedPayload seal verified (positive control compiled; both bypass attempts rejected on private field visibility)."
+assert_compile_fail \
+    "4. Negative compile-fail (external field mutation of RedactedPayload.stage)" \
+    redacted_payload_stage_mutate.blood \
+    "rejected sealed_field_write"
+
+assert_compile_fail \
+    "5. Negative compile-fail (external struct literal construction of AttemptPipelineState)" \
+    attempt_pipeline_external_construct.blood \
+    "rejected privacy_violation"
+
+echo "PASS: RedactedPayload and AttemptPipelineState seals verified (positive control compiled; all 4 bypass attempts rejected on private sealing)."
