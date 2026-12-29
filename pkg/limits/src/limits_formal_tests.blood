@@ -706,7 +706,7 @@ priv fn rebuild_scope_entry(snap: KeySlotSnap) -> ScopeEntry {
     }
     if snap.tpm_used > FORMAL_RATE_BURST {
         let debt = (snap.tpm_used - FORMAL_RATE_BURST).to_u64()
-        let _ = scope_entry_debit_current_policy_tpm(mut entry, debt, FORMAL_RATE_BASE_NS, snap.rank.to_u64())
+        let _ = scope_entry_debit_current_policy_tpm(mut entry, debt, FORMAL_RATE_BASE_NS, snap.rank.to_u64(), true)
     }
     entry.inflight_receipts = if snap.pinned { 1u64 } else { 0u64 }
     entry.last_touch_seq = snap.rank.to_u64()
@@ -721,14 +721,18 @@ priv fn rebuild_evict_pin_state(m: RateEvictPinModel, s: RateEvictPinState) -> R
         let _ = st.entries.put(m.key0.clone(), rebuild_scope_entry(s.k0))
         if s.k0.rank.to_u64() > max_rank { max_rank = s.k0.rank.to_u64() }
         if s.k0.pinned {
-            let _ = st.live_receipts.put(1u64, [m.key0.clone()])
+            let _ = st.live_receipts.put(1u64, [
+                ReceiptScopePin { key: m.key0.clone(), tpm_active_at_admission: true },
+            ])
         }
     }
     if s.k1.present {
         let _ = st.entries.put(m.key1.clone(), rebuild_scope_entry(s.k1))
         if s.k1.rank.to_u64() > max_rank { max_rank = s.k1.rank.to_u64() }
         if s.k1.pinned {
-            let _ = st.live_receipts.put(2u64, [m.key1.clone()])
+            let _ = st.live_receipts.put(2u64, [
+                ReceiptScopePin { key: m.key1.clone(), tpm_active_at_admission: true },
+            ])
         }
     }
     if s.k2.present {
@@ -1175,6 +1179,7 @@ priv struct RateHierReloadState {
     pub reload_debt_violation: bool
     pub retry_after_mismatch: bool
     pub stale_policy_overwrote: bool
+    pub rpm_only_ghost_debt: bool
 }
 
 @derive(Copy, Eq, Hash, Show)
@@ -1185,6 +1190,9 @@ priv enum RateHierReloadAction {
     /// authority (stored policy & `policy_version` NEVER overwritten on admit OR deny, and 429
     /// `retry_after_ms` matches the exact timestamp when the stored policy admits!).
     AdmitOrgWithDifferingPolicy
+    /// Admits `[Org(Disabled0 / RPM-only)]` and settles with `delta = 5` completion tokens —
+    /// proves RPM-only scopes accrue `0` ghost debt (`debited_tokens == 0`) and stay evictable!
+    AdmitAndPostDebitDisabledOrg
     /// Admits `[Org(current mode), Key(rpm_burst=1)]` (exercises 2-scope commit AND 429 rollback in both directions!).
     AdmitOrgAndKey
     /// Submits `[Org(clamping burst=1), Key(rpm_burst=1)]` — tests zero policy/bucket mutation on 429!
@@ -1332,7 +1340,7 @@ priv fn rebuild_hier_reload_state(m: RateHierReloadModel, s: RateHierReloadState
         }
         if s.org_tpm_used > FORMAL_RATE_BURST {
             let debt = (s.org_tpm_used - FORMAL_RATE_BURST).to_u64()
-            let _ = scope_entry_debit_current_policy_tpm(mut e, debt, FORMAL_RATE_BASE_NS, 1u64)
+            let _ = scope_entry_debit_current_policy_tpm(mut e, debt, FORMAL_RATE_BASE_NS, 1u64, true)
         }
         if s.org_mode is .Disabled0 {
             scope_entry_sync_policy(mut e, pol, FORMAL_RATE_BASE_NS)
@@ -1460,6 +1468,7 @@ impl verify.Named<RateHierReloadAction> for RateHierReloadModel {
         match a {
             .AdmitOrgOnly => "admit_org_only"
             .AdmitOrgWithDifferingPolicy => "admit_org_with_differing_policy"
+            .AdmitAndPostDebitDisabledOrg => "admit_and_post_debit_disabled_org"
             .AdmitOrgAndKey => "admit_org_and_key"
             .TryClampingOrgWithKey => "try_clamping_org_with_exhausted_key"
             .Reject400OrgAndKey => "reject_400_org_and_key"
@@ -1487,6 +1496,7 @@ impl verify.Model<RateHierReloadState, RateHierReloadAction> for RateHierReloadM
             reload_debt_violation: false,
             retry_after_mismatch: false,
             stale_policy_overwrote: false,
+            rpm_only_ghost_debt: false,
         })
     }
 
@@ -1494,6 +1504,9 @@ impl verify.Model<RateHierReloadState, RateHierReloadAction> for RateHierReloadM
         out.push(.AdmitOrgOnly)
         if s.org_present {
             out.push(.AdmitOrgWithDifferingPolicy)
+        }
+        if s.org_present && (s.org_mode is .Disabled0) {
+            out.push(.AdmitAndPostDebitDisabledOrg)
         }
         out.push(.AdmitOrgAndKey)
         if s.org_present && s.key_present && s.key_rpm_used >= 1u8 {
@@ -1559,6 +1572,77 @@ impl verify.Model<RateHierReloadState, RateHierReloadAction> for RateHierReloadM
                     reload_debt_violation: s.reload_debt_violation,
                     retry_after_mismatch: s.retry_after_mismatch,
                     stale_policy_overwrote: s.stale_policy_overwrote,
+                    rpm_only_ghost_debt: s.rpm_only_ghost_debt,
+                })
+            }
+            .AdmitAndPostDebitDisabledOrg => {
+                // Org is currently Disabled0 (tpm == 0 / RPM-only): admitting and completing with
+                // delta = 5 MUST record debited_tokens == 0, NEVER add ghost debt, and remain
+                // evictable once RPM refills when before_org_debt == 0!
+                let res = try rate_limiter_state_check_and_reserve(
+                    mut real_st,
+                    m.h_org_only_disabled,
+                    0u64,
+                    FORMAL_RATE_BASE_NS,
+                )
+                let ghost_bad: bool = match res {
+                    .Ok((rid, _)) => {
+                        let rep = rate_limiter_state_settle_receipt(
+                            mut real_st,
+                            rid,
+                            5u64,
+                            FORMAL_RATE_BASE_NS,
+                        )
+                        let evict_ok: bool = if before_org_debt == 0u8 {
+                            match real_st.entries.index_of_opt(m.org_key) {
+                                .Some(idx) => scope_entry_is_idle_and_settled(
+                                    real_st.entries.values_view()[idx],
+                                    FORMAL_RATE_BASE_NS + 2 * ratelimit.NS_PER_SEC,
+                                )
+                                .None => false
+                            }
+                        } else {
+                            true
+                        }
+                        let direct_probe = real_st.clone()
+                        let direct_ok = match try rate_limiter_state_debit_post_response(
+                            mut direct_probe,
+                            m.h_org_only_disabled,
+                            5u64,
+                            FORMAL_RATE_BASE_NS,
+                        ) {
+                            .Ok(drep) => drep.debited_tokens == 0u64
+                                && drep.max_debt_tokens == before_org_debt.to_u64()
+                            .Err(_) => false
+                        }
+                        rep.debited_tokens != 0u64
+                            || rep.max_debt_tokens != before_org_debt.to_u64()
+                            || !evict_ok
+                            || !direct_ok
+                    }
+                    .Err(_) => false
+                }
+                let (op, om, orpm, otpm, kp, krpm, ktpm) = extract_hier_reload_snapshot(
+                    real_st,
+                    m.org_key,
+                    m.key_key,
+                    FORMAL_RATE_BASE_NS,
+                )
+                let after_debt = if otpm > FORMAL_RATE_BURST { otpm - FORMAL_RATE_BURST } else { 0u8 }
+                .Some(RateHierReloadState {
+                    org_present: op,
+                    org_mode: om,
+                    org_rpm_used: orpm,
+                    org_tpm_used: otpm,
+                    key_present: kp,
+                    key_rpm_used: krpm,
+                    key_tpm_used: ktpm,
+                    deny_429_mutated: s.deny_429_mutated,
+                    deny_400_mutated: s.deny_400_mutated,
+                    reload_debt_violation: s.reload_debt_violation,
+                    retry_after_mismatch: s.retry_after_mismatch,
+                    stale_policy_overwrote: s.stale_policy_overwrote,
+                    rpm_only_ghost_debt: s.rpm_only_ghost_debt || ghost_bad || after_debt != before_org_debt,
                 })
             }
             .AdmitOrgWithDifferingPolicy => {
@@ -1645,6 +1729,7 @@ impl verify.Model<RateHierReloadState, RateHierReloadAction> for RateHierReloadM
                     reload_debt_violation: s.reload_debt_violation,
                     retry_after_mismatch: s.retry_after_mismatch || retry_bad,
                     stale_policy_overwrote: s.stale_policy_overwrote || !policy_preserved,
+                    rpm_only_ghost_debt: s.rpm_only_ghost_debt,
                 })
             }
             .TryClampingOrgWithKey => {
@@ -1760,6 +1845,7 @@ impl verify.Model<RateHierReloadState, RateHierReloadAction> for RateHierReloadM
                     reload_debt_violation: s.reload_debt_violation,
                     retry_after_mismatch: s.retry_after_mismatch || !retry_ok,
                     stale_policy_overwrote: s.stale_policy_overwrote,
+                    rpm_only_ghost_debt: s.rpm_only_ghost_debt,
                 })
             }
             .ReloadOrgSlow60 | .ReloadOrgFast120 | .ReloadOrgDisableTpm => {
@@ -1797,6 +1883,7 @@ impl verify.Model<RateHierReloadState, RateHierReloadAction> for RateHierReloadM
                     reload_debt_violation: s.reload_debt_violation || debt_bad,
                     retry_after_mismatch: s.retry_after_mismatch || !retry_ok,
                     stale_policy_overwrote: s.stale_policy_overwrote,
+                    rpm_only_ghost_debt: s.rpm_only_ghost_debt,
                 })
             }
             .Tick1s => {
@@ -1828,6 +1915,7 @@ impl verify.Model<RateHierReloadState, RateHierReloadAction> for RateHierReloadM
                     reload_debt_violation: s.reload_debt_violation || decay_bad,
                     retry_after_mismatch: s.retry_after_mismatch,
                     stale_policy_overwrote: s.stale_policy_overwrote,
+                    rpm_only_ghost_debt: s.rpm_only_ghost_debt,
                 })
             }
         }
@@ -1848,6 +1936,9 @@ impl verify.Model<RateHierReloadState, RateHierReloadAction> for RateHierReloadM
         }
         if s.stale_policy_overwrote {
             broken.push(verify.FailureId.invariant("policy_authority", .Custom("admission_overwrote_stored_policy")))
+        }
+        if s.rpm_only_ghost_debt {
+            broken.push(verify.FailureId.invariant("rpm_only_eviction", .Custom("rpm_only_post_debit_created_ghost_debt")))
         }
     }
 }
@@ -1886,6 +1977,7 @@ impl verify.Sut<RateHierReloadState, RateHierReloadAction> for RealHierReloadSut
             reload_debt_violation: false,
             retry_after_mismatch: false,
             stale_policy_overwrote: false,
+            rpm_only_ghost_debt: false,
         }
     }
 
@@ -1901,6 +1993,11 @@ impl verify.Sut<RateHierReloadState, RateHierReloadAction> for RealHierReloadSut
                 let h = differing_org_hier_for_mode(sut.m, sut.mode)
                 if (try rate_limiter_state_check_and_reserve(mut sut.st, h, 1u64, sut.now_ns)) is .Ok((rid, _)) {
                     let _ = rate_limiter_state_settle_receipt(mut sut.st, rid, 0u64, sut.now_ns)
+                }
+            }
+            .AdmitAndPostDebitDisabledOrg => {
+                if (try rate_limiter_state_check_and_reserve(mut sut.st, sut.m.h_org_only_disabled, 0u64, sut.now_ns)) is .Ok((rid, _)) {
+                    let _ = rate_limiter_state_settle_receipt(mut sut.st, rid, 5u64, sut.now_ns)
                 }
             }
             .AdmitOrgAndKey => {
