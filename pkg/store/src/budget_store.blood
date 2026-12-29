@@ -775,13 +775,13 @@ priv fn verify_idempotent_reservation(
     move existing
 }
 
-priv fn reserve_strict_body(
+priv fn reserve_strict_body_with_status(
     req: StrictReserveRequest,
     sorted: Vec<NormalizedScopeTarget>,
     scope_keys_csv: str,
     primary_org: str,
     primary_period: str,
-) -> StoredBudgetReservation needs { sql.Db } fails { Error } {
+) -> StrictReserveOutcome needs { sql.Db } fails { Error } {
     let res_id_str = req.reservation_id.value().to_owned()
     let req_id_str = req.request_id.value().to_owned()
     let attempt_id_opt: Option<str> = match req.attempt_id {
@@ -803,7 +803,11 @@ priv fn reserve_strict_body(
     }
     if existing_opt is .Some(row) {
         let decoded = decode_reservation_row(row)?
-        return verify_idempotent_reservation(move decoded, req, sorted, scope_keys_csv)?
+        let verified = verify_idempotent_reservation(move decoded, req, sorted, scope_keys_csv)?
+        return StrictReserveOutcome {
+            reservation: verified,
+            already_existed: true,
+        }
     }
 
     // Update every target in deterministic Org -> Project -> User order, enforcing strict_tx mode.
@@ -890,20 +894,23 @@ priv fn reserve_strict_body(
         """.query_one<BudgetReservationRow>() catch {
         err => fail map_sql_error(err, "reserve_strict reload")
     }
-    decode_reservation_row(row)?
+    StrictReserveOutcome {
+        reservation: decode_reservation_row(row)?,
+        already_existed: false,
+    }
 }
 
-priv fn reserve_strict_tx(
+priv fn reserve_strict_tx_with_status(
     req: StrictReserveRequest,
     sorted: Vec<NormalizedScopeTarget>,
     scope_keys_csv: str,
     primary_org: str,
     primary_period: str,
-) -> StoredBudgetReservation needs { sql.Db } fails { Error } {
+) -> StrictReserveOutcome needs { sql.Db } fails { Error } {
     let tx = begin_state_write_tx("reserve_strict")?
     defer WriteTx.finish(move tx)
     let out = provide { sql.InTx(tx.id()) } {
-        reserve_strict_body(req, sorted, scope_keys_csv, primary_org, primary_period)?
+        reserve_strict_body_with_status(req, sorted, scope_keys_csv, primary_org, primary_period)?
     }
     tx.commit()?
     out
@@ -921,70 +928,7 @@ priv fn reserve_strict_tx(
 pub fn reserve_strict(
     req: StrictReserveRequest,
 ) -> StoredBudgetReservation needs { sql.Db } fails { Error } {
-    if req.amount.amount < 0i64 {
-        fail Error.InvalidAmount {
-            amount: req.amount.amount,
-            message: "reservation amount must be non-negative",
-        }
-    }
-    if req.expires_at_ms < req.created_at_ms {
-        fail Error.InvalidData {
-            field: "expires_at_ms",
-            message: "expires_at_ms must be >= created_at_ms",
-        }
-    }
-    let sorted = normalize_and_sort_targets(req.targets)?
-    let scope_keys_csv = join_scope_keys(sorted)
-    let primary_org = sorted[0u64].org_id.clone()
-    let primary_period = sorted[0u64].period_key.clone()
-
-    reserve_strict_tx(req, sorted, scope_keys_csv, primary_org, primary_period) catch {
-        Error.Sql { error: sql.Error.UniqueViolation, .. } => {
-            // Concurrent idempotent retry raced on reservation_id OR a distinct reservation_id
-            // attempted to reuse an already-bound attempt_id.
-            let maybe = get_budget_reservation(req.reservation_id)?
-            match move maybe {
-                .Some(existing) => {
-                    verify_idempotent_reservation(move existing, req, sorted, scope_keys_csv)?
-                }
-                .None => {
-                    if req.attempt_id is .Some(att) {
-                        let att_str = att.value().to_owned()
-                        let dup_att = sql"""
-                            SELECT 1
-                            FROM budget_reservations
-                            WHERE attempt_id = $att_str
-                            """.scalar_opt<i64>() catch {
-                            err => fail map_sql_error(err, "reserve_strict check duplicate attempt_id")
-                        }
-                        if dup_att is .Some(_) {
-                            fail Error.BudgetConflict {
-                                message: "attempt_id '$att_str' is already bound to another reservation",
-                            }
-                        }
-                    }
-                    fail map_sql_error(sql.Error.UniqueViolation, "reserve_strict")
-                }
-            }
-        }
-        Error.BudgetExceeded { scope_key, period_key, requested_nano } => {
-            // Under PostgreSQL READ COMMITTED, a concurrent identical retry can block on
-            // budget_accounts, unblock after the winner commits, and fail the cap check.
-            // Re-read committed budget_reservations after rollback before failing BudgetExceeded.
-            let maybe = get_budget_reservation(req.reservation_id)?
-            match move maybe {
-                .Some(existing) => {
-                    verify_idempotent_reservation(move existing, req, sorted, scope_keys_csv)?
-                }
-                .None => fail Error.BudgetExceeded {
-                    scope_key: scope_key.clone(),
-                    period_key: period_key.clone(),
-                    requested_nano,
-                }
-            }
-        }
-        err => fail err
-    }
+    reserve_strict_with_status(req)?.reservation
 }
 
 /// Reads a single budget reservation by `reservation_id`.
@@ -2234,4 +2178,821 @@ pub fn settle_expired_lease_conservatively(
     }
     tx.commit()?
     out
+}
+
+// --- Additive batch/savepoint and sweeper query helpers (Phase 2.3b) ---
+
+/// Persisted scope target linked to a budget reservation in deterministic lock order.
+@derive(Eq, Show)
+pub struct StoredReservationScope {
+    pub scope_key: str
+    pub period_key: str
+}
+
+/// Single operation executed inside a shared `execute_budget_strict_batch` transaction
+/// with per-item `SAVEPOINT` isolation.
+@derive(Eq, Show)
+pub enum StrictBatchOp {
+    Reserve {
+        req: StrictReserveRequest
+        ensure_accounts: Vec<gw.core.BudgetAccount> = []
+    }
+    Settle {
+        req: StrictSettleRequest
+    }
+    Release {
+        reservation_id: gw.core.ReservationId
+        released_at_ms: i64
+    }
+    EnsureAccount {
+        account: gw.core.BudgetAccount
+        now_ms: i64
+    }
+}
+
+/// Outcome returned by `reserve_strict_with_status`, distinguishing a newly committed
+/// reservation (`already_existed == false`) from an idempotent DB recovery of an already-committed
+/// reservation (`already_existed == true`).
+@derive(Eq, Show)
+pub struct StrictReserveOutcome {
+    pub reservation: StoredBudgetReservation
+    pub already_existed: bool
+}
+
+/// Additive status-bearing variant of `reserve_strict`: returns `already_existed == true` when
+/// the reservation was recovered idempotently from an already-committed row.
+pub fn reserve_strict_with_status(
+    req: StrictReserveRequest,
+) -> StrictReserveOutcome needs { sql.Db } fails { Error } {
+    if req.amount.amount < 0i64 {
+        fail Error.InvalidAmount {
+            amount: req.amount.amount,
+            message: "reservation amount must be non-negative",
+        }
+    }
+    if req.expires_at_ms < req.created_at_ms {
+        fail Error.InvalidData {
+            field: "expires_at_ms",
+            message: "expires_at_ms must be >= created_at_ms",
+        }
+    }
+    let sorted = normalize_and_sort_targets(req.targets)?
+    let scope_keys_csv = join_scope_keys(sorted)
+    let primary_org = sorted[0u64].org_id.clone()
+    let primary_period = sorted[0u64].period_key.clone()
+
+    reserve_strict_tx_with_status(req, sorted, scope_keys_csv, primary_org, primary_period) catch {
+        Error.Sql { error: sql.Error.UniqueViolation, .. } => {
+            let maybe = get_budget_reservation(req.reservation_id)?
+            match move maybe {
+                .Some(existing) => {
+                    let verified = verify_idempotent_reservation(move existing, req, sorted, scope_keys_csv)?
+                    StrictReserveOutcome {
+                        reservation: verified,
+                        already_existed: true,
+                    }
+                }
+                .None => {
+                    if req.attempt_id is .Some(att) {
+                        let att_str = att.value().to_owned()
+                        let dup_att = sql"""
+                            SELECT 1
+                            FROM budget_reservations
+                            WHERE attempt_id = $att_str
+                            """.scalar_opt<i64>() catch {
+                            err => fail map_sql_error(err, "reserve_strict check duplicate attempt_id")
+                        }
+                        if dup_att is .Some(_) {
+                            fail Error.BudgetConflict {
+                                message: "attempt_id '$att_str' is already bound to another reservation",
+                            }
+                        }
+                    }
+                    fail map_sql_error(sql.Error.UniqueViolation, "reserve_strict")
+                }
+            }
+        }
+        Error.BudgetExceeded { scope_key, period_key, requested_nano } => {
+            let maybe = get_budget_reservation(req.reservation_id)?
+            match move maybe {
+                .Some(existing) => {
+                    let verified = verify_idempotent_reservation(move existing, req, sorted, scope_keys_csv)?
+                    StrictReserveOutcome {
+                        reservation: verified,
+                        already_existed: true,
+                    }
+                }
+                .None => fail Error.BudgetExceeded {
+                    scope_key: scope_key.clone(),
+                    period_key: period_key.clone(),
+                    requested_nano,
+                }
+            }
+        }
+        err => fail err
+    }
+}
+
+/// Per-item outcome returned by `execute_budget_strict_batch` strictly AFTER `tx.commit()`.
+@derive(Eq, Show)
+pub enum StrictBatchItemResult {
+    Reserved { reservation: StoredBudgetReservation, already_existed: bool = false }
+    Settled { settlement: StoredBudgetSettlement }
+    Released { reservation: StoredBudgetReservation }
+    AccountEnsured { account: StoredBudgetAccount }
+    Failed { error: Error }
+}
+
+priv fn insert_budget_account_if_absent_no_reload(
+    account: gw.core.BudgetAccount,
+    now_ms: i64,
+) needs { sql.Db } fails { Error } {
+    let scope_key = account.scope.canonical_key()
+    let scope_kind = account.scope.kind_name()
+    let (org_id, project_id, user_id) = scope_parts(account.scope)
+    let window_str = budget_window_to_str(account.window)
+    let mode_str = budget_mode_to_str(account.mode)
+    let soft_cap: Option<i64> = match account.soft_limit {
+        .Some(s) => .Some(s.amount)
+        .None => .None
+    }
+    let hard_cap = account.hard_limit.amount
+    let spent = account.spent.amount
+    let reserved = account.reserved.amount
+    let period_key = account.period_key.clone()
+
+    let _ = sql"""
+        INSERT INTO budget_accounts (
+            scope_key, period_key, org_id, project_id, user_id, scope_kind,
+            budget_window, budget_mode, hard_cap_nano, soft_cap_nano,
+            spent_nano, reserved_nano, created_at_ms, updated_at_ms
+        ) VALUES (
+            $scope_key, $period_key, $org_id, $project_id, $user_id, $scope_kind,
+            $window_str, $mode_str, $hard_cap, $soft_cap,
+            $spent, $reserved, $now_ms, $now_ms
+        )
+        ON CONFLICT (scope_key, period_key) DO NOTHING
+        """.exec() catch {
+        err => fail map_sql_error(err, "ensure_budget_account_if_absent insert")
+    }
+}
+
+priv fn ensure_budget_account_if_absent_body(
+    account: gw.core.BudgetAccount,
+    now_ms: i64,
+) -> StoredBudgetAccount needs { sql.Db } fails { Error } {
+    account.validate() catch {
+        gw.core.InvalidPolicyError { field, message } => {
+            fail Error.InvalidData { field, message }
+        }
+        gw.core.NegativeAmount { amount } => {
+            fail Error.InvalidAmount { amount, message: "amount must be non-negative" }
+        }
+    }
+    insert_budget_account_if_absent_no_reload(account, now_ms)?
+    let scope_key = account.scope.canonical_key()
+    let period_key = account.period_key.clone()
+
+    let row = sql"""
+        SELECT
+            scope_key, period_key, org_id, project_id, user_id, scope_kind,
+            budget_window, budget_mode, hard_cap_nano, soft_cap_nano,
+            spent_nano, reserved_nano, created_at_ms, updated_at_ms
+        FROM budget_accounts
+        WHERE scope_key = $scope_key AND period_key = $period_key
+        """.query_one<BudgetAccountRow>() catch {
+        err => fail map_sql_error(err, "ensure_budget_account_if_absent reload")
+    }
+    decode_account_row(row)?
+}
+
+/// Atomically initializes a budget account for `(account.scope, account.period_key)` if it does
+/// not already exist, never overwriting existing balances, caps, or mode on conflict.
+/// Designed for idempotent period rollover across concurrent workers.
+pub fn ensure_budget_account_if_absent(
+    account: gw.core.BudgetAccount,
+    now_ms: i64,
+) -> StoredBudgetAccount needs { sql.Db } fails { Error } {
+    let tx = begin_state_write_tx("ensure_budget_account_if_absent")?
+    defer WriteTx.finish(move tx)
+    let out = provide { sql.InTx(tx.id()) } {
+        ensure_budget_account_if_absent_body(account, now_ms)?
+    }
+    tx.commit()?
+    out
+}
+
+priv fn scope_key_hierarchy_rank(scope_key: str) -> u8 {
+    if std.text.starts_with(scope_key, "org/") {
+        1u8
+    } else if std.text.starts_with(scope_key, "project/") {
+        2u8
+    } else {
+        3u8
+    }
+}
+
+priv fn budget_account_is_valid(account: gw.core.BudgetAccount) -> bool {
+    account.validate() catch {
+        gw.core.InvalidPolicyError { .. } => return false
+        gw.core.NegativeAmount { .. } => return false
+    }
+    true
+}
+
+priv struct PendingEnsureAccount {
+    priv target: NormalizedScopeTarget
+    priv account: gw.core.BudgetAccount
+    priv now_ms: i64
+}
+
+/// Acquires PostgreSQL row locks in a single global total order across ALL operations in `ops`
+/// so concurrent batches and standalone calls never invert lock order (`40P01` deadlock):
+/// 1. Level 1 (`budget_reservations`): lock all `Settle`/`Release` reservation rows in ascending
+///    `reservation_id` order and load their immutable linked `budget_reservation_scopes`.
+/// 2. Level 2 (`budget_accounts`): union all account keys touched by `Reserve`, `Settle`,
+///    `Release`, `EnsureAccount`, and valid rollover `ensure_accounts`; sort canonically by
+///    `target_comes_before` (`Org -> Project -> User`, `scope_key`, `period_key`); and in ONE
+///    sorted pass create any missing rollover rows (`ON CONFLICT DO NOTHING`) and lock each row
+///    `FOR UPDATE`.
+priv fn prelock_batch_targets_postgres(
+    ops: [StrictBatchOp],
+) needs { sql.Db } fails { Error } {
+    if !(sql.Db.dialect() is .Postgres) {
+        return
+    }
+
+    // Level 1: collect and sort all reservation IDs referenced by Settle / Release operations.
+    let res_ids: Vec<str> = []
+    for i in 0u64..ops.len() {
+        match ops[i] {
+            .Settle { req } => res_ids.push(req.reservation_id.value().to_owned())
+            .Release { reservation_id, .. } => res_ids.push(reservation_id.value().to_owned())
+            _ => ()
+        }
+    }
+    let rn = res_ids.len()
+    for i in 1u64..rn {
+        let j = i
+        while j > 0u64 && res_ids[j] < res_ids[j - 1u64] {
+            let tmp = res_ids[j].clone()
+            res_ids[j] = res_ids[j - 1u64].clone()
+            res_ids[j - 1u64] = tmp
+            j -= 1u64
+        }
+    }
+
+    let targets: Vec<NormalizedScopeTarget> = []
+    for i in 0u64..rn {
+        if i > 0u64 && res_ids[i] == res_ids[i - 1u64] {
+            continue
+        }
+        let rid = res_ids[i].clone()
+        let _ = sql"""
+            SELECT 1
+            FROM budget_reservations
+            WHERE reservation_id = $rid
+            FOR UPDATE
+            """.scalar_opt<i64>() catch {
+            err => fail map_sql_error(err, "execute_budget_strict_batch pg prelock reservation")
+        }
+        let rscopes = sql"""
+            SELECT scope_key, period_key
+            FROM budget_reservation_scopes
+            WHERE reservation_id = $rid
+            ORDER BY sort_order ASC
+            """.query_as<ReservationScopeRow>() catch {
+            err => fail map_sql_error(err, "execute_budget_strict_batch pg prelock reservation scopes")
+        }
+        for k in 0u64..rscopes.len() {
+            let sk = rscopes[k].scope_key.clone()
+            let pk = rscopes[k].period_key.clone()
+            targets.push(NormalizedScopeTarget {
+                rank: scope_key_hierarchy_rank(sk),
+                scope_key: sk,
+                period_key: pk,
+                org_id: "",
+            })
+        }
+    }
+
+    // Level 2: collect all account targets and valid rollover ensure-accounts across all ops.
+    let pending_ensures: Vec<PendingEnsureAccount> = []
+    for i in 0u64..ops.len() {
+        match ops[i] {
+            .Reserve { req, ensure_accounts } => {
+                for j in 0u64..req.targets.len() {
+                    let t = req.targets[j]
+                    if !t.period_key.is_empty() {
+                        targets.push(NormalizedScopeTarget {
+                            rank: scope_hierarchy_rank(t.scope),
+                            scope_key: t.scope.canonical_key(),
+                            period_key: t.period_key.clone(),
+                            org_id: "",
+                        })
+                    }
+                }
+                let req_structurally_ok = req.amount.amount >= 0i64
+                    && req.expires_at_ms >= req.created_at_ms
+                    && (try normalize_and_sort_targets(req.targets)).is_ok()
+                if req_structurally_ok {
+                    for j in 0u64..ensure_accounts.len() {
+                        let acct = ensure_accounts[j]
+                        if budget_account_is_valid(acct) {
+                            let nt = NormalizedScopeTarget {
+                                rank: scope_hierarchy_rank(acct.scope),
+                                scope_key: acct.scope.canonical_key(),
+                                period_key: acct.period_key.clone(),
+                                org_id: "",
+                            }
+                            targets.push(nt.clone())
+                            pending_ensures.push(PendingEnsureAccount {
+                                target: nt,
+                                account: acct.clone(),
+                                now_ms: req.created_at_ms,
+                            })
+                        }
+                    }
+                }
+            }
+            .EnsureAccount { account, now_ms } => {
+                if budget_account_is_valid(account) {
+                    let nt = NormalizedScopeTarget {
+                        rank: scope_hierarchy_rank(account.scope),
+                        scope_key: account.scope.canonical_key(),
+                        period_key: account.period_key.clone(),
+                        org_id: "",
+                    }
+                    targets.push(nt.clone())
+                    pending_ensures.push(PendingEnsureAccount {
+                        target: nt,
+                        account: account.clone(),
+                        now_ms,
+                    })
+                }
+            }
+            _ => ()
+        }
+    }
+
+    let en = pending_ensures.len()
+    for i in 1u64..en {
+        let j = i
+        while j > 0u64 && target_comes_before(pending_ensures[j].target, pending_ensures[j - 1u64].target) {
+            let tmp = pending_ensures[j].clone()
+            pending_ensures[j] = pending_ensures[j - 1u64].clone()
+            pending_ensures[j - 1u64] = tmp
+            j -= 1u64
+        }
+    }
+
+    let n = targets.len()
+    if n == 0u64 {
+        return
+    }
+    for i in 1u64..n {
+        let j = i
+        while j > 0u64 && target_comes_before(targets[j], targets[j - 1u64]) {
+            let tmp = targets[j].clone()
+            targets[j] = targets[j - 1u64].clone()
+            targets[j - 1u64] = tmp
+            j -= 1u64
+        }
+    }
+
+    let ei: u64 = 0u64
+    for i in 0u64..n {
+        if i > 0u64
+            && targets[i].scope_key == targets[i - 1u64].scope_key
+            && targets[i].period_key == targets[i - 1u64].period_key
+        {
+            continue
+        }
+        let sk = targets[i].scope_key.clone()
+        let pk = targets[i].period_key.clone()
+        while ei < en && target_comes_before(pending_ensures[ei].target, targets[i]) {
+            ei += 1u64
+        }
+        if ei < en
+            && pending_ensures[ei].target.scope_key == sk
+            && pending_ensures[ei].target.period_key == pk
+        {
+            insert_budget_account_if_absent_no_reload(pending_ensures[ei].account, pending_ensures[ei].now_ms)?
+            while ei < en
+                && pending_ensures[ei].target.scope_key == sk
+                && pending_ensures[ei].target.period_key == pk
+            {
+                ei += 1u64
+            }
+        }
+        let _ = sql"""
+            SELECT 1
+            FROM budget_accounts
+            WHERE scope_key = $sk AND period_key = $pk
+            FOR UPDATE
+            """.scalar_opt<i64>() catch {
+            err => fail map_sql_error(err, "execute_budget_strict_batch pg prelock account")
+        }
+    }
+}
+
+priv fn execute_batch_op_once(
+    op: StrictBatchOp,
+) -> StrictBatchItemResult needs { sql.Db } fails { Error } {
+    match op {
+        .Reserve { req, ensure_accounts } => {
+            if req.amount.amount < 0i64 {
+                fail Error.InvalidAmount {
+                    amount: req.amount.amount,
+                    message: "reservation amount must be non-negative",
+                }
+            }
+            if req.expires_at_ms < req.created_at_ms {
+                fail Error.InvalidData {
+                    field: "expires_at_ms",
+                    message: "expires_at_ms must be >= created_at_ms",
+                }
+            }
+            let sorted = normalize_and_sort_targets(req.targets)?
+            let scope_keys_csv = join_scope_keys(sorted)
+            let primary_org = sorted[0u64].org_id.clone()
+            let primary_period = sorted[0u64].period_key.clone()
+            for j in 0u64..ensure_accounts.len() {
+                let _ = ensure_budget_account_if_absent_body(ensure_accounts[j], req.created_at_ms)?
+            }
+            let outcome = reserve_strict_body_with_status(
+                req,
+                sorted,
+                scope_keys_csv,
+                primary_org,
+                primary_period,
+            )?
+            StrictBatchItemResult.Reserved {
+                reservation: outcome.reservation,
+                already_existed: outcome.already_existed,
+            }
+        }
+        .Settle { req } => {
+            if req.actual.amount < 0i64 {
+                fail Error.InvalidAmount {
+                    amount: req.actual.amount,
+                    message: "settlement actual amount must be non-negative",
+                }
+            }
+            let settlement = settle_strict_body(req)?
+            StrictBatchItemResult.Settled { settlement }
+        }
+        .Release { reservation_id, released_at_ms } => {
+            let reservation = release_reservation_body(reservation_id, released_at_ms)?
+            StrictBatchItemResult.Released { reservation }
+        }
+        .EnsureAccount { account, now_ms } => {
+            let stored = ensure_budget_account_if_absent_body(account, now_ms)?
+            StrictBatchItemResult.AccountEnsured { account: stored }
+        }
+    }
+}
+
+priv fn recover_batch_item_after_rollback(
+    op: StrictBatchOp,
+    item_err: Error,
+) -> StrictBatchItemResult needs { sql.Db } fails { Error } {
+    match op {
+        .Reserve { req, .. } => {
+            let is_uniq = item_err is Error.Sql { error: sql.Error.UniqueViolation, .. }
+            let is_exceeded = item_err is Error.BudgetExceeded { .. }
+            if !is_uniq && !is_exceeded {
+                return StrictBatchItemResult.Failed { error: item_err.clone() }
+            }
+            let sorted_res = try normalize_and_sort_targets(req.targets)
+            let .Ok(sorted) = sorted_res else {
+                return StrictBatchItemResult.Failed { error: item_err.clone() }
+            }
+            let scope_keys_csv = join_scope_keys(sorted)
+            let maybe = get_budget_reservation(req.reservation_id)?
+            match move maybe {
+                .Some(existing) => {
+                    match (try verify_idempotent_reservation(move existing, req, sorted, scope_keys_csv)) {
+                        .Ok(reservation) => StrictBatchItemResult.Reserved {
+                            reservation,
+                            already_existed: true,
+                        }
+                        .Err(conflict_err) => StrictBatchItemResult.Failed { error: conflict_err }
+                    }
+                }
+                .None => {
+                    if is_uniq {
+                        if req.attempt_id is .Some(att) {
+                            let att_str = att.value().to_owned()
+                            let dup_att = sql"""
+                                SELECT 1
+                                FROM budget_reservations
+                                WHERE attempt_id = $att_str
+                                """.scalar_opt<i64>() catch {
+                                err => fail map_sql_error(err, "strict_batch check duplicate attempt_id")
+                            }
+                            if dup_att is .Some(_) {
+                                return StrictBatchItemResult.Failed {
+                                    error: Error.BudgetConflict {
+                                        message: "attempt_id '$att_str' is already bound to another reservation",
+                                    },
+                                }
+                            }
+                        }
+                    }
+                    StrictBatchItemResult.Failed { error: item_err.clone() }
+                }
+            }
+        }
+        .Settle { req } => {
+            let is_uniq = item_err is Error.Sql { error: sql.Error.UniqueViolation, .. }
+            let is_settled = item_err is Error.ReservationAlreadySettled { .. }
+            if !is_uniq && !is_settled {
+                return StrictBatchItemResult.Failed { error: item_err.clone() }
+            }
+            let maybe = get_budget_settlement(req.settlement_id)?
+            match move maybe {
+                .Some(existing) => {
+                    match (try verify_idempotent_settlement(move existing, req)) {
+                        .Ok(settlement) => StrictBatchItemResult.Settled { settlement }
+                        .Err(conflict_err) => StrictBatchItemResult.Failed { error: conflict_err }
+                    }
+                }
+                .None => {
+                    if is_uniq {
+                        let res_id_str = req.reservation_id.value().to_owned()
+                        let dup_res = sql"""
+                            SELECT 1
+                            FROM budget_settlements
+                            WHERE reservation_id = $res_id_str
+                            """.scalar_opt<i64>() catch {
+                            err => fail map_sql_error(err, "strict_batch check reservation settlement")
+                        }
+                        if dup_res is .Some(_) {
+                            return StrictBatchItemResult.Failed {
+                                error: Error.ReservationAlreadySettled { reservation_id: res_id_str },
+                            }
+                        }
+                    }
+                    StrictBatchItemResult.Failed { error: item_err.clone() }
+                }
+            }
+        }
+        _ => StrictBatchItemResult.Failed { error: item_err.clone() }
+    }
+}
+
+priv const STRICT_BATCH_MAX_BUSY_RETRIES: u64 = 12u64
+priv const STRICT_BATCH_BACKOFF_BASE_NS: u64 = 2_000_000u64
+priv const STRICT_BATCH_BACKOFF_MAX_NS: u64 = 50_000_000u64
+
+priv fn batch_busy_backoff(attempt: u64) {
+    let shift = if attempt > 5u64 { 5u64 } else { attempt }
+    let raw = STRICT_BATCH_BACKOFF_BASE_NS << shift
+    let ns = if raw > STRICT_BATCH_BACKOFF_MAX_NS { STRICT_BATCH_BACKOFF_MAX_NS } else { raw }
+    let flag = std.sync.WaitFlag.new()
+    let _ = flag.wait_timeout(ns)
+    std.sync.WaitFlag.close(move flag)
+}
+
+priv fn run_strict_batch_in_tx(
+    ops: [StrictBatchOp],
+) -> Vec<StrictBatchItemResult> needs { sql.Db } fails { Error } {
+    prelock_batch_targets_postgres(ops)?
+    let results: Vec<StrictBatchItemResult> = Vec.with_capacity<StrictBatchItemResult>(ops.len())
+    for i in 0u64..ops.len() {
+        let sp_id = sql.Db.begin(sql.TxMode.Deferred) catch {
+            err => fail map_sql_error(err, "execute_budget_strict_batch savepoint begin")
+        }
+        match (try execute_batch_op_once(ops[i])) {
+            .Ok(item_res) => {
+                sql.Db.commit(sp_id) catch {
+                    err => fail map_sql_error(err, "execute_budget_strict_batch savepoint release")
+                }
+                results.push(item_res)
+            }
+            .Err(item_err) => {
+                // Transaction-wide failures (transport disconnect, poisoned tx, deadlock/busy,
+                // timeout, internal driver fault) MUST abort the entire batch rather than being
+                // disguised as an isolated per-item domain failure.
+                let is_fatal_tx = item_err is Error.Sql {
+                    error: sql.Error.Connection
+                        | sql.Error.Transaction
+                        | sql.Error.Busy
+                        | sql.Error.Timeout
+                        | sql.Error.Internal,
+                    ..
+                }
+                if is_fatal_tx {
+                    let _ = (try sql.Db.rollback(sp_id)).ok()
+                    fail item_err.clone()
+                }
+                // Roll back the failed item's savepoint first so partial updates undo cleanly on
+                // SQLite and PostgreSQL exits TxStatus.Failed before any recovery query.
+                sql.Db.rollback(sp_id) catch {
+                    err => fail map_sql_error(err, "execute_budget_strict_batch savepoint rollback")
+                }
+                let recovered = recover_batch_item_after_rollback(ops[i], item_err)?
+                results.push(recovered)
+            }
+        }
+    }
+    results
+}
+
+priv fn execute_budget_strict_batch_once(
+    ops: [StrictBatchOp],
+) -> Vec<StrictBatchItemResult> needs { sql.Db } fails { Error } {
+    let tx = begin_state_write_tx("execute_budget_strict_batch")?
+    defer WriteTx.finish(move tx)
+    let out = provide { sql.InTx(tx.id()) } {
+        run_strict_batch_in_tx(ops)?
+    }
+    tx.commit()?
+    out
+}
+
+/// Executes a batch of strict budget operations inside ONE shared write transaction
+/// (`BEGIN IMMEDIATE` + `synchronous = FULL` on SQLite, `READ COMMITTED` + unified canonical
+/// lock ordering on PostgreSQL 16) using a per-item `SAVEPOINT`.
+///
+/// - Each valid item releases its savepoint and participates in the single shared commit.
+/// - Each failing domain item (`BudgetExceeded`, `BudgetModeMismatch`, `BudgetConflict`, etc.)
+///   rolls back ONLY its own savepoint without disturbing sibling valid items.
+/// - Transient transaction-wide contention (`sql.Error.Busy`, including PostgreSQL `40P01` /
+///   `40001` or SQLite `SQLITE_BUSY`) aborts and retries the entire batch with bounded backoff.
+/// - Transport / driver failures (`Connection`, `Transaction`, `Timeout`, `Internal`) fail the
+///   entire batch cleanly with zero partial commits.
+/// - Returns results ONLY AFTER `tx.commit()` succeeds; if commit fails, the entire batch fails
+///   and zero items are acknowledged.
+pub fn execute_budget_strict_batch(
+    ops: [StrictBatchOp],
+) -> Vec<StrictBatchItemResult> needs { sql.Db } fails { Error } {
+    if ops.len() == 0u64 {
+        return []
+    }
+    let attempt: u64 = 0u64
+    loop {
+        match (try execute_budget_strict_batch_once(ops)) {
+            .Ok(out) => return out
+            .Err(Error.Sql { error: sql.Error.Busy, context }) => {
+                if attempt >= STRICT_BATCH_MAX_BUSY_RETRIES {
+                    fail Error.Sql { error: sql.Error.Busy, context }
+                }
+                batch_busy_backoff(attempt)
+                attempt += 1u64
+            }
+            .Err(err) => fail err
+        }
+    }
+}
+
+/// Lists expired active budget reservations (`state = 'reserved' AND expires_at_ms <= now_ms`)
+/// strictly AFTER the keyset cursor `(after_expires_at_ms, after_reservation_id)` when provided,
+/// ordered deterministically by `(expires_at_ms ASC, reservation_id ASC)` up to `limit` rows.
+pub fn list_expired_budget_reservations_after(
+    now_ms: i64,
+    after_expires_at_ms: Option<i64> = .None,
+    after_reservation_id: Option<gw.core.ReservationId> = .None,
+    limit: u64 = 100u64,
+) -> Vec<StoredBudgetReservation> needs { sql.Db } fails { Error } {
+    if limit == 0u64 {
+        return []
+    }
+    let clamped_limit: i64 = if limit > std.i64.MAX.to_u64() {
+        std.i64.MAX
+    } else {
+        limit.to_i64()
+    }
+    let rows: Vec<BudgetReservationRow> = match (after_expires_at_ms, after_reservation_id) {
+        (.Some(after_exp), .Some(after_rid)) => {
+            let after_rid_str = after_rid.value().to_owned()
+            sql"""
+                SELECT
+                    reservation_id, request_id, org_id, scope_keys, period_key,
+                    reserved_nano, state, created_at_ms, expires_at_ms, settled_at_ms,
+                    attempt_id, owner_instance_id
+                FROM budget_reservations
+                WHERE state = 'reserved'
+                  AND expires_at_ms <= $now_ms
+                  AND (
+                      expires_at_ms > $after_exp
+                      OR (expires_at_ms = $after_exp AND reservation_id > $after_rid_str)
+                  )
+                ORDER BY expires_at_ms ASC, reservation_id ASC
+                LIMIT $clamped_limit
+                """.query_as<BudgetReservationRow>() catch {
+                err => fail map_sql_error(err, "list_expired_budget_reservations_after")
+            }
+        }
+        (.None, .None) => {
+            sql"""
+                SELECT
+                    reservation_id, request_id, org_id, scope_keys, period_key,
+                    reserved_nano, state, created_at_ms, expires_at_ms, settled_at_ms,
+                    attempt_id, owner_instance_id
+                FROM budget_reservations
+                WHERE state = 'reserved' AND expires_at_ms <= $now_ms
+                ORDER BY expires_at_ms ASC, reservation_id ASC
+                LIMIT $clamped_limit
+                """.query_as<BudgetReservationRow>() catch {
+                err => fail map_sql_error(err, "list_expired_budget_reservations_after")
+            }
+        }
+        _ => {
+            fail Error.InvalidData {
+                field: "cursor",
+                message: "after_expires_at_ms and after_reservation_id must both be Some or both None",
+            }
+        }
+    }
+    let out: Vec<StoredBudgetReservation> = Vec.with_capacity<StoredBudgetReservation>(rows.len())
+    for row in rows {
+        out.push(decode_reservation_row(row)?)
+    }
+    out
+}
+
+/// Lists expired active budget reservations (`state = 'reserved' AND expires_at_ms <= now_ms`)
+/// ordered deterministically by `(expires_at_ms ASC, reservation_id ASC)` up to `limit` rows.
+pub fn list_expired_budget_reservations(
+    now_ms: i64,
+    limit: u64 = 100u64,
+) -> Vec<StoredBudgetReservation> needs { sql.Db } fails { Error } {
+    list_expired_budget_reservations_after(now_ms, .None, .None, limit)?
+}
+
+/// Lists all currently active (`state = 'reserved'`) budget reservations, optionally filtered
+/// by organization, ordered deterministically by `reservation_id ASC`.
+pub fn list_active_budget_reservations(
+    org_id: Option<gw.core.OrgId> = .None,
+) -> Vec<StoredBudgetReservation> needs { sql.Db } fails { Error } {
+    let org_opt: Option<str> = match org_id {
+        .Some(o) => .Some(o.value().to_owned())
+        .None => .None
+    }
+    let filter = sql.where_all([
+        sql.eq(sql.ident("state"), "reserved"),
+        sql.opt(org_opt, |ov| sql.eq(sql.ident("org_id"), ov)),
+    ])
+    let rows = sql"""
+        SELECT
+            reservation_id, request_id, org_id, scope_keys, period_key,
+            reserved_nano, state, created_at_ms, expires_at_ms, settled_at_ms,
+            attempt_id, owner_instance_id
+        FROM budget_reservations
+        $filter
+        ORDER BY reservation_id ASC
+        """.query_as<BudgetReservationRow>() catch {
+        err => fail map_sql_error(err, "list_active_budget_reservations")
+    }
+    let out: Vec<StoredBudgetReservation> = Vec.with_capacity<StoredBudgetReservation>(rows.len())
+    for row in rows {
+        out.push(decode_reservation_row(row)?)
+    }
+    out
+}
+
+/// Lists the normalized `(scope_key, period_key)` targets linked to `reservation_id`
+/// in deterministic `sort_order ASC` order.
+pub fn list_budget_reservation_scopes(
+    reservation_id: gw.core.ReservationId,
+) -> Vec<StoredReservationScope> needs { sql.Db } fails { Error } {
+    let res_id_str = reservation_id.value().to_owned()
+    let rows = sql"""
+        SELECT scope_key, period_key
+        FROM budget_reservation_scopes
+        WHERE reservation_id = $res_id_str
+        ORDER BY sort_order ASC
+        """.query_as<ReservationScopeRow>() catch {
+        err => fail map_sql_error(err, "list_budget_reservation_scopes")
+    }
+    let out: Vec<StoredReservationScope> = Vec.with_capacity<StoredReservationScope>(rows.len())
+    for row in rows {
+        out.push(StoredReservationScope {
+            scope_key: row.scope_key.clone(),
+            period_key: row.period_key.clone(),
+        })
+    }
+    out
+}
+
+/// Reads the immutable settlement recorded for `reservation_id` (unique per reservation), if any.
+pub fn get_budget_settlement_by_reservation(
+    reservation_id: gw.core.ReservationId,
+) -> Option<StoredBudgetSettlement> needs { sql.Db } fails { Error } {
+    let res_id_str = reservation_id.value().to_owned()
+    let maybe = sql"""
+        SELECT
+            settlement_id, reservation_id, actual_nano, reserved_nano,
+            overrun_nano, conservative_charge, created_at_ms
+        FROM budget_settlements
+        WHERE reservation_id = $res_id_str
+        """.query_opt<BudgetSettlementRow>() catch {
+        err => fail map_sql_error(err, "get_budget_settlement_by_reservation")
+    }
+    match maybe {
+        .Some(row) => .Some(decode_settlement_row(row)?)
+        .None => .None
+    }
 }

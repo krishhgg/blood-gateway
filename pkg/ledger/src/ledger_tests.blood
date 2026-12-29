@@ -1,0 +1,2456 @@
+/// Comprehensive unit, period-rollover, crash-kill, lost-ack, group-commit, sweeper,
+/// and SQLite `synchronous = FULL` throughput integration tests for `gw.ledger`.
+namespace gw.ledger
+
+// --- Fault-injection `sql.Db` wrapper layers (delegate to REAL SQLite or PostgreSQL 16!) ---
+
+/// Wraps any real `sql.Db` and simulates a crash/disconnect right BEFORE `COMMIT` succeeds:
+/// `commit(tx_id)` fails with `sql.Error.Connection` so `WriteTx.finish` rolls back the real DB
+/// transaction cleanly and ZERO callers receive an admitted hold.
+priv layer FailOnCommitDb: sql.Db needs { sql.Db } {
+    fn dialect() -> sql.Dialect { sql.Db.dialect() }
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        sql.Db.run(tx, kind, s, params, stmt_id)?
+    }
+    fn run_batch(tx: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } {
+        sql.Db.run_batch(tx, ops)?
+    }
+    fn exec_script(s: str) fails { sql.Error } {
+        sql.Db.exec_script(s)?
+    }
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } {
+        sql.Db.begin(mode)?
+    }
+    fn commit(_tx_id: u64) fails { sql.Error } {
+        fail sql.Error.Connection
+    }
+    fn rollback(tx_id: u64) fails { sql.Error } {
+        sql.Db.rollback(tx_id)?
+    }
+    fn run_savepoint(tx_id: u64, op: sql.SavepointOp, seq: u64) fails { sql.Error } {
+        sql.Db.run_savepoint(tx_id, op, seq)?
+    }
+}
+
+/// Wraps any real `sql.Db` and simulates a lost commit ack / crash right AFTER `COMMIT` succeeds:
+/// really commits the transaction on SQLite/PostgreSQL, and THEN fails with `sql.Error.Connection`
+/// before returning to the caller.
+priv layer DropAckAfterCommitDb: sql.Db needs { sql.Db } {
+    fn dialect() -> sql.Dialect { sql.Db.dialect() }
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        sql.Db.run(tx, kind, s, params, stmt_id)?
+    }
+    fn run_batch(tx: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } {
+        sql.Db.run_batch(tx, ops)?
+    }
+    fn exec_script(s: str) fails { sql.Error } {
+        sql.Db.exec_script(s)?
+    }
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } {
+        sql.Db.begin(mode)?
+    }
+    fn commit(tx_id: u64) fails { sql.Error } {
+        sql.Db.commit(tx_id)?
+        fail sql.Error.Connection
+    }
+    fn rollback(tx_id: u64) fails { sql.Error } {
+        sql.Db.rollback(tx_id)?
+    }
+    fn run_savepoint(tx_id: u64, op: sql.SavepointOp, seq: u64) fails { sql.Error } {
+        sql.Db.run_savepoint(tx_id, op, seq)?
+    }
+}
+
+/// Wraps any real `sql.Db` and injects `sql.Error.Connection` on the `target_insert`-th
+/// `INSERT INTO budget_reservations` statement while keeping `rollback(sp_id)` functional
+/// (directly verifying that mid-batch transport errors abort the ENTIRE batch — killing `m25`).
+priv layer FailMidBatchInsertConnectionDb(
+    move insert_counter: std.sync.Shared<std.sync.Mutex<u64>>,
+    target_insert: u64,
+): sql.Db needs { sql.Db } {
+    fn dialect() -> sql.Dialect { sql.Db.dialect() }
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        if std.text.contains(s, "INSERT INTO budget_reservations") {
+            let n = insert_counter.with_mutex { mut c =>
+                c += 1u64
+                c
+            }
+            if n == target_insert {
+                fail sql.Error.Connection
+            }
+        }
+        sql.Db.run(tx, kind, s, params, stmt_id)?
+    }
+    fn run_batch(tx: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } {
+        sql.Db.run_batch(tx, ops)?
+    }
+    fn exec_script(s: str) fails { sql.Error } {
+        sql.Db.exec_script(s)?
+    }
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } {
+        sql.Db.begin(mode)?
+    }
+    fn commit(tx_id: u64) fails { sql.Error } {
+        sql.Db.commit(tx_id)?
+    }
+    fn rollback(tx_id: u64) fails { sql.Error } {
+        sql.Db.rollback(tx_id)?
+    }
+    fn run_savepoint(tx_id: u64, op: sql.SavepointOp, seq: u64) fails { sql.Error } {
+        sql.Db.run_savepoint(tx_id, op, seq)?
+    }
+}
+
+/// Wraps any real `sql.Db` and injects `sql.Error.Busy` ONCE on the `target_insert`-th
+/// `INSERT INTO budget_reservations` statement, then succeeds on retry (directly verifying
+/// whole-batch `.Busy` retry in `execute_budget_strict_batch` on both SQLite and PG16).
+priv layer FailOnceMidBatchBusyDb(
+    move insert_counter: std.sync.Shared<std.sync.Mutex<u64>>,
+    target_insert: u64,
+): sql.Db needs { sql.Db } {
+    fn dialect() -> sql.Dialect { sql.Db.dialect() }
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        if std.text.contains(s, "INSERT INTO budget_reservations") {
+            let n = insert_counter.with_mutex { mut c =>
+                c += 1u64
+                c
+            }
+            if n == target_insert {
+                fail sql.Error.Busy
+            }
+        }
+        sql.Db.run(tx, kind, s, params, stmt_id)?
+    }
+    fn run_batch(tx: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } {
+        sql.Db.run_batch(tx, ops)?
+    }
+    fn exec_script(s: str) fails { sql.Error } {
+        sql.Db.exec_script(s)?
+    }
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } {
+        sql.Db.begin(mode)?
+    }
+    fn commit(tx_id: u64) fails { sql.Error } {
+        sql.Db.commit(tx_id)?
+    }
+    fn rollback(tx_id: u64) fails { sql.Error } {
+        sql.Db.rollback(tx_id)?
+    }
+    fn run_savepoint(tx_id: u64, op: sql.SavepointOp, seq: u64) fails { sql.Error } {
+        sql.Db.run_savepoint(tx_id, op, seq)?
+    }
+}
+
+// --- Shared test fixture constructors ---
+
+priv fn lt_org(s: str) -> gw.core.OrgId fails { Error } {
+    gw.core.OrgId.from_str(s) catch {
+        err => fail Error.PolicyViolation { field: "org_id", message: "${err.reason}" }
+    }
+}
+
+priv fn lt_proj(s: str) -> gw.core.ProjectId fails { Error } {
+    gw.core.ProjectId.from_str(s) catch {
+        err => fail Error.PolicyViolation { field: "project_id", message: "${err.reason}" }
+    }
+}
+
+priv fn lt_user(s: str) -> gw.core.UserId fails { Error } {
+    gw.core.UserId.from_str(s) catch {
+        err => fail Error.PolicyViolation { field: "user_id", message: "${err.reason}" }
+    }
+}
+
+priv fn lt_req(s: str) -> gw.core.RequestId fails { Error } {
+    gw.core.RequestId.from_str(s) catch {
+        err => fail Error.PolicyViolation { field: "request_id", message: "${err.reason}" }
+    }
+}
+
+priv fn lt_res(s: str) -> gw.core.ReservationId fails { Error } {
+    gw.core.ReservationId.from_str(s) catch {
+        err => fail Error.PolicyViolation { field: "reservation_id", message: "${err.reason}" }
+    }
+}
+
+priv fn lt_att(s: str) -> gw.core.AttemptId fails { Error } {
+    gw.core.AttemptId.from_str(s) catch {
+        err => fail Error.PolicyViolation { field: "attempt_id", message: "${err.reason}" }
+    }
+}
+
+priv fn lt_settle(s: str) -> gw.core.SettlementId fails { Error } {
+    gw.core.SettlementId.from_str(s) catch {
+        err => fail Error.PolicyViolation { field: "settlement_id", message: "${err.reason}" }
+    }
+}
+
+priv fn lt_sample_ps2_snapshot() -> gw.core.PricingSnapshot fails { Error } {
+    // $2.00/1M input, $10.00/1M output, $0.20/1M cached, $2.50/1M cache-write-short, $4.00/1M cache-write-long
+    let rev = gw.core.PricingRevision {
+        revision_id: "ledger-test-ps2",
+        provider: "anthropic",
+        model: "claude-3-7-sonnet",
+        effective_from_ms: 0i64,
+        price_variant: "standard",
+        input_per_million: gw.core.NanoUsd.from_nanos(2_000_000_000i64),
+        output_per_million: gw.core.NanoUsd.from_nanos(10_000_000_000i64),
+        cached_input_per_million: gw.core.NanoUsd.from_nanos(200_000_000i64),
+        cache_write_short_per_million: gw.core.NanoUsd.from_nanos(2_500_000_000i64),
+        cache_write_long_per_million: gw.core.NanoUsd.from_nanos(4_000_000_000i64),
+    }
+    gw.core.PricingSnapshot.new(rev, .Standard) catch {
+        gw.core.InvalidPricingError { field } => fail Error.InvalidPricing { field }
+        gw.core.NegativeAmount { amount } => fail Error.NegativeAmount { amount }
+    }
+}
+
+priv fn lt_sample_ps1_snapshot() -> gw.core.PricingSnapshot fails { Error } {
+    // Legacy v1 (ps1_) snapshot: input = $2.50/1M, output = $10.00/1M, audio_in = $40.00/1M,
+    // and stored v2 columns are 0. billing_revision() MUST map cache_write_* -> input ($2.50/1M)
+    // and cached_audio_in -> audio_in ($40.00/1M) so extended usage never silently bills $0!
+    let rev = gw.core.PricingRevision {
+        revision_id: "ledger-test-ps1",
+        provider: "openai",
+        model: "gpt-4o",
+        effective_from_ms: 0i64,
+        price_variant: "standard",
+        input_per_million: gw.core.NanoUsd.from_nanos(2_500_000_000i64),
+        output_per_million: gw.core.NanoUsd.from_nanos(10_000_000_000i64),
+        cached_input_per_million: gw.core.NanoUsd.from_nanos(1_250_000_000i64),
+        audio_in_per_million: gw.core.NanoUsd.from_nanos(40_000_000_000i64),
+    }
+    gw.core.PricingSnapshot.new_v1(rev, .Standard) catch {
+        gw.core.InvalidPricingError { field } => fail Error.InvalidPricing { field }
+        gw.core.NegativeAmount { amount } => fail Error.NegativeAmount { amount }
+    }
+}
+
+priv fn lt_default_ledger_config(owner: str) -> StrictLedgerConfig {
+    StrictLedgerConfig {
+        owner_instance_id: owner.clone(),
+        budget_defaults: gw.config.BudgetDefaults {
+            mode: .StrictTx,
+            crash_recovery: .ConservativeCharge,
+            reservation_ttl_ms: 330_000u64,
+            reservation_grace_ms: 30_000u64,
+        },
+        has_hard_cap: true,
+    }
+}
+
+// --- Pure unit tests: UTC period keys, config guards, ps1_/ps2_ pricing & TTL fail-closed ---
+
+test "utc period keys handle hourly, daily, monthly, lifetime, iso-week, leap year, and year rollover" {
+    // 1970-01-01T00:00:00.000Z
+    assert period_key_for_window(.Hourly, 0i64) == "1970-01-01T00"
+    assert period_key_for_window(.Daily, 0i64) == "1970-01-01"
+    assert period_key_for_window(.Monthly, 0i64) == "1970-01"
+    assert period_key_for_window(.Lifetime, 0i64) == "lifetime"
+    assert period_key_iso_week(0i64) == "1970-W01"
+
+    // 2024-02-29T23:59:59.999Z (leap day -> 2024-03-01T00:00:00.000Z)
+    // Days from 1970-01-01 to 2024-02-29 = 19782
+    let leap_end_ms = 19_782i64 * MS_PER_DAY + 23i64 * MS_PER_HOUR + 3_599_999i64
+    let mar1_start_ms = 19_783i64 * MS_PER_DAY
+    assert period_key_for_window(.Hourly, leap_end_ms) == "2024-02-29T23"
+    assert period_key_for_window(.Daily, leap_end_ms) == "2024-02-29"
+    assert period_key_for_window(.Monthly, leap_end_ms) == "2024-02"
+    assert period_key_for_window(.Hourly, mar1_start_ms) == "2024-03-01T00"
+    assert period_key_for_window(.Daily, mar1_start_ms) == "2024-03-01"
+    assert period_key_for_window(.Monthly, mar1_start_ms) == "2024-03"
+
+    // 2026-12-31T23:59:59.999Z -> 2027-01-01T00:00:00.000Z (year boundary!)
+    // Days from 1970-01-01 to 2026-12-31 = 20818
+    let dec31_end = 20_818i64 * MS_PER_DAY + MS_PER_DAY - 1i64
+    let jan1_start = 20_819i64 * MS_PER_DAY
+    assert period_key_for_window(.Hourly, dec31_end) == "2026-12-31T23"
+    assert period_key_for_window(.Daily, dec31_end) == "2026-12-31"
+    assert period_key_for_window(.Monthly, dec31_end) == "2026-12"
+    assert period_key_iso_week(dec31_end) == "2026-W53"
+    assert period_key_for_window(.Hourly, jan1_start) == "2027-01-01T00"
+    assert period_key_for_window(.Daily, jan1_start) == "2027-01-01"
+    assert period_key_for_window(.Monthly, jan1_start) == "2027-01"
+    assert period_key_iso_week(jan1_start) == "2026-W53"
+
+    // Period window bounds
+    let .Some((h_s, h_e)) = period_window_bounds_ms(.Hourly, leap_end_ms) else { assert false }
+    assert h_e - h_s == MS_PER_HOUR && h_s <= leap_end_ms && leap_end_ms < h_e
+    let .Some((d_s, d_e)) = period_window_bounds_ms(.Daily, leap_end_ms) else { assert false }
+    assert d_e - d_s == MS_PER_DAY && d_s <= leap_end_ms && leap_end_ms < d_e
+    let .Some((m_s, m_e)) = period_window_bounds_ms(.Monthly, leap_end_ms) else { assert false }
+    assert (m_e - m_s) / MS_PER_DAY == 29i64 && m_e == mar1_start_ms
+    assert period_window_bounds_ms(.Lifetime, leap_end_ms) is .None
+}
+
+test "fail-closed validation rejects ShardedLease, ReleaseUnsettled under hard cap, zero TTL/grace, and unpriced variants" {
+    // 1. ShardedLease rejected in Phase 2
+    let sharded_cfg = StrictLedgerConfig {
+        owner_instance_id: "gw-node-1",
+        budget_defaults: gw.config.BudgetDefaults { mode: .ShardedLease },
+        has_hard_cap: true,
+    }
+    match move (try StrictLedger.new(sharded_cfg)) {
+        .Err(Error.UnsupportedMode { mode: .ShardedLease, .. }) => ()
+        .Ok(l) => {
+            StrictLedger.close(move l)
+            assert false
+        }
+        .Err(_) => assert false
+    }
+
+    // 2. ReleaseUnsettled rejected under hard cap on both StrictLedger and ReservationSweeper
+    let unsafe_cfg = StrictLedgerConfig {
+        owner_instance_id: "gw-node-1",
+        budget_defaults: gw.config.BudgetDefaults {
+            mode: .StrictTx,
+            crash_recovery: .ReleaseUnsettled,
+        },
+        has_hard_cap: true,
+    }
+    match move (try StrictLedger.new(unsafe_cfg)) {
+        .Err(Error.UnsafeCrashRecovery { policy: .ReleaseUnsettled, .. }) => ()
+        .Ok(l) => {
+            StrictLedger.close(move l)
+            assert false
+        }
+        .Err(_) => assert false
+    }
+
+    let unsafe_sweeper = SweeperConfig {
+        owner_instance_id: "gw-node-1",
+        crash_recovery: .ReleaseUnsettled,
+        has_hard_cap: true,
+    }
+    assert (try ReservationSweeper.new(unsafe_sweeper)) is .Err(Error.UnsafeCrashRecovery { policy: .ReleaseUnsettled, .. })
+
+    // 3. Zero effective_attempt_deadline_ms or zero reservation_grace_ms fails closed
+    let defaults_ok = gw.config.BudgetDefaults { reservation_grace_ms: 30_000u64 }
+    assert (try compute_reservation_expires_at_ms(1_000i64, 0u64, defaults_ok)) is .Err(Error.PolicyViolation { field: "effective_attempt_deadline_ms", .. })
+    let defaults_zero_grace = gw.config.BudgetDefaults { reservation_grace_ms: 0u64 }
+    assert (try compute_reservation_expires_at_ms(1_000i64, 5_000u64, defaults_zero_grace)) is .Err(Error.PolicyViolation { field: "reservation_grace_ms", .. })
+    assert compute_reservation_expires_at_ms(10_000i64, 20_000u64, defaults_ok)? == 60_000i64
+
+    // 4. Unpriced model/variant fails closed
+    let bounds = gw.core.ReservationBounds {
+        max_input_tokens: .Some(1_000u64),
+        max_output_tokens: .Some(500u64),
+    }
+    assert (try compute_reservation_ceiling(.None, bounds, "openai", "gpt-unknown", "priority")) is .Err(Error.UnpricedModel { .. })
+    let catalog = gw.config.PricingCatalog.default()
+    assert (try compute_reservation_ceiling_from_catalog(catalog, "openai", "gpt-4o", 1_000i64, "priority-unpriced", bounds)) is .Err(Error.UnpricedModel { .. })
+
+    // 5. ps1_ snapshot uses billing_revision() (never raw snapshot.revision() which has 0 v2 rates!)
+    let ps1 = lt_sample_ps1_snapshot()?
+    assert ps1.version() == .V1
+    assert ps1.revision().cache_write_short_per_million.is_zero()
+    assert ps1.revision().cached_audio_in_per_million.is_zero()
+    let ext_usage = gw.core.TokenUsage {
+        prompt_tokens: 1_000_000u64,
+        cache_write_short_input_tokens: 1_000_000u64,
+        audio_input_tokens: 1_000_000u64,
+        cached_audio_input_tokens: 1_000_000u64,
+    }
+    let ps1_cost = ps1.calculate_cost(ext_usage) catch { _ => { assert false; return } }
+    // $2.50 (cache_write mapped to input) + $40.00 (cached_audio mapped to audio_in) = $42.50!
+    assert ps1_cost.total_cost.amount == 42_500_000_000i64
+}
+
+// --- Shared Dual-DB Suite (runs identically on SQLite WAL FULL AND PostgreSQL 16!) ---
+
+priv fn lt_drain_reserve_tickets(move tks: Vec<PendingReserveTicket>) {
+    for tk in move tks {
+        match move (try tk.wait()) {
+            .Ok(active) => { let _ = active_reservation_into_snapshot(move active) }
+            .Err(_) => ()
+        }
+    }
+}
+
+priv fn lt_drain_settle_tickets(move stks: Vec<PendingSettleTicket>) {
+    for stk in move stks {
+        let _ = (try stk.wait()).ok()
+    }
+}
+
+/// Executes the full `gw.ledger` integration, period-rollover, group-commit `SAVEPOINT`,
+/// hot-account contention, crash-kill, lost-ack, clock-jump sweeper, and multi-fiber concurrency
+/// suite against whatever real `sql.Db` (SQLite `FULL` or PostgreSQL 16) is currently provided.
+priv fn run_shared_lifecycle_and_crash_suite(
+    tag: str,
+) needs { sql.Db, std.tasks.Tasks } fails { Error } {
+    let ps2 = lt_sample_ps2_snapshot()?
+    let ps1 = lt_sample_ps1_snapshot()?
+    let ledger = StrictLedger.new(lt_default_ledger_config("gw-node-${tag}-a"))?
+    defer StrictLedger.close(move ledger)
+    let sweeper = ReservationSweeper.for_ledger(ledger)?
+
+    let org_id = lt_org("org-ldg-${tag}")?
+    let proj_id = lt_proj("proj-ldg-${tag}")?
+    let user_id = lt_user("user-ldg-${tag}")?
+    let org_scope = gw.core.BudgetScope.Org { org_id: org_id.clone() }
+    let proj_scope = gw.core.BudgetScope.Project { org_id: org_id.clone(), project_id: proj_id.clone() }
+    let user_scope = gw.core.BudgetScope.User {
+        org_id: org_id.clone(),
+        project_id: .Some(proj_id.clone()),
+        user_id: user_id.clone(),
+    }
+
+    // -----------------------------------------------------------------------
+    // 1. Hierarchical period rollover (Org Monthly + Project Daily + User Hourly + Lifetime)
+    // -----------------------------------------------------------------------
+    let t_hour_23 = 20_817i64 * MS_PER_DAY + 23i64 * MS_PER_HOUR + 1_000i64 // 2026-12-30T23:00:01Z
+    let t_next_day = 20_818i64 * MS_PER_DAY + 1_000i64                     // 2026-12-31T00:00:01Z
+    let t_next_month = 20_819i64 * MS_PER_DAY + 1_000i64                   // 2027-01-01T00:00:01Z
+
+    let rollover_defaults = gw.config.BudgetDefaults {
+        mode: .StrictTx,
+        crash_recovery: .ConservativeCharge,
+        reservation_ttl_ms: 330_000u64,
+        reservation_grace_ms: 30_000u64,
+        org_default: .Some(gw.config.BudgetTierDefault {
+            window: .Monthly,
+            hard_limit: gw.core.NanoUsd.from_nanos(50_000_000i64),
+        }),
+        project_default: .Some(gw.config.BudgetTierDefault {
+            window: .Daily,
+            hard_limit: gw.core.NanoUsd.from_nanos(20_000_000i64),
+        }),
+        user_default: .Some(gw.config.BudgetTierDefault {
+            window: .Hourly,
+            hard_limit: gw.core.NanoUsd.from_nanos(10_000_000i64),
+        }),
+    }
+    let hier_targets = targets_from_budget_defaults(
+        TenantBudgetHierarchy {
+            org_id: org_id.clone(),
+            project_id: .Some(proj_id.clone()),
+            user_id: .Some(user_id.clone()),
+        },
+        rollover_defaults,
+    )
+    assert hier_targets.len() == 3u64
+
+    // Reserve $0.009 (9_000_000 nanoUSD) in 2026-12-30T23 -> auto-initializes all 3 periods.
+    // Using ps2: input=2B/1M, cache_write_long=4B/1M (worst_input=4B/1M), output=10B/1M.
+    // max_input=1000 => 4_000_000; max_output=500 => 5_000_000; total ceiling = 9_000_000 nanoUSD.
+    let bounds_9m = gw.core.ReservationBounds {
+        max_input_tokens: .Some(1_000u64),
+        max_output_tokens: .Some(500u64),
+    }
+    let res_roll1_id = lt_res("res-roll1-${tag}")?
+    let res_roll_over_id = lt_res("res-roll-over-${tag}")?
+    let req_roll_over_id = lt_req("req-roll-over-${tag}")?
+    let att_roll_over_id = lt_att("att-roll-over-${tag}")?
+    let set_roll1_id = lt_settle("set-roll1-${tag}")?
+
+    let r_roll_1 = ledger.reserve(ReserveInput {
+        reservation_id: res_roll1_id.clone(),
+        request_id: lt_req("req-roll1-${tag}")?,
+        attempt_id: .Some(lt_att("att-roll1-${tag}")?),
+        targets: hier_targets.clone(),
+        pricing: .Some(ps2.clone()),
+        bounds: bounds_9m.clone(),
+        effective_attempt_deadline_ms: 10_000u64,
+        now_ms: t_hour_23,
+    })?
+    assert r_roll_1.reserved().amount == 9_000_000i64
+    assert r_roll_1.expires_at_ms() == t_hour_23 + 40_000i64
+    assert r_roll_1.owner_instance_id() == "gw-node-${tag}-a"
+    assert ledger.live_registry().contains(res_roll1_id)
+
+    // Second request in same hour exceeds User's 10M hourly cap!
+    let r_roll_over = try ledger.reserve(ReserveInput {
+        reservation_id: res_roll_over_id,
+        request_id: req_roll_over_id,
+        attempt_id: .Some(att_roll_over_id),
+        targets: hier_targets.clone(),
+        pricing: .Some(ps2.clone()),
+        bounds: bounds_9m.clone(),
+        effective_attempt_deadline_ms: 10_000u64,
+        now_ms: t_hour_23 + 500i64,
+    })
+    match move r_roll_over {
+        .Err(Error.BudgetExceeded { .. }) => ()
+        .Ok(u) => {
+            let _ = active_reservation_into_snapshot(move u)
+            assert false
+        }
+        .Err(_) => assert false
+    }
+
+    // Settle r_roll_1 with SucceededWithFinalUsage (actual = 1000 uncached input * 2000 + 200 output * 10000 = 4_000_000 nanoUSD).
+    r_roll_1.mark_dispatched()
+    let disp_1 = ledger.settle_outcome(
+        move r_roll_1,
+        set_roll1_id,
+        gw.core.UpstreamOutcomeClass.SucceededWithFinalUsage {
+            usage: gw.core.TokenUsage {
+                prompt_tokens: 1_000u64,
+                completion_tokens: 200u64,
+            },
+        },
+        .Some(ps2.clone()),
+        t_hour_23 + 2_000i64,
+    )?
+    match disp_1 {
+        .Settled { settlement } => {
+            assert settlement.actual.amount == 4_000_000i64
+            assert !settlement.conservative_charge
+            assert settlement.overrun.is_zero()
+        }
+        _ => assert false
+    }
+    assert !ledger.live_registry().contains(res_roll1_id)
+
+    // Advance across midnight UTC (2026-12-31T00:00:01Z): Project Daily and User Hourly roll over
+    // with ZERO spend carried over, while Org Monthly ("2026-12") still holds 4_000_000 spent!
+    let set_roll2_id = lt_settle("set-roll2-${tag}")?
+    let r_roll_2 = ledger.reserve(ReserveInput {
+        reservation_id: lt_res("res-roll2-${tag}")?,
+        request_id: lt_req("req-roll2-${tag}")?,
+        attempt_id: .Some(lt_att("att-roll2-${tag}")?),
+        targets: hier_targets.clone(),
+        pricing: .Some(ps2.clone()),
+        bounds: bounds_9m.clone(),
+        effective_attempt_deadline_ms: 10_000u64,
+        now_ms: t_next_day,
+    })?
+    let _ = ledger.settle_actual(
+        move r_roll_2,
+        set_roll2_id,
+        gw.core.NanoUsd.from_nanos(3_000_000i64),
+        t_next_day + 1_000i64,
+    )?
+    let .Some(org_dec) = (gw.store.get_budget_account(org_scope, "2026-12") catch { e => fail map_store_error(e) }) else { assert false }
+    let .Some(proj_dec30) = (gw.store.get_budget_account(proj_scope, "2026-12-30") catch { e => fail map_store_error(e) }) else { assert false }
+    let .Some(proj_dec31) = (gw.store.get_budget_account(proj_scope, "2026-12-31") catch { e => fail map_store_error(e) }) else { assert false }
+    let .Some(user_h23) = (gw.store.get_budget_account(user_scope, "2026-12-30T23") catch { e => fail map_store_error(e) }) else { assert false }
+    let .Some(user_h00) = (gw.store.get_budget_account(user_scope, "2026-12-31T00") catch { e => fail map_store_error(e) }) else { assert false }
+    assert org_dec.account.spent.amount == 7_000_000i64 && org_dec.account.reserved.is_zero()
+    assert proj_dec30.account.spent.amount == 4_000_000i64
+    assert proj_dec31.account.spent.amount == 3_000_000i64
+    assert user_h23.account.spent.amount == 4_000_000i64
+    assert user_h00.account.spent.amount == 3_000_000i64
+
+    // Advance across month/year boundary (2027-01-01T00:00:01Z): Org Monthly rolls over cleanly to "2027-01" at 0!
+    let set_roll3_id = lt_settle("set-roll3-${tag}")?
+    let r_roll_3 = ledger.reserve(ReserveInput {
+        reservation_id: lt_res("res-roll3-${tag}")?,
+        request_id: lt_req("req-roll3-${tag}")?,
+        attempt_id: .Some(lt_att("att-roll3-${tag}")?),
+        targets: hier_targets,
+        pricing: .Some(ps2.clone()),
+        bounds: bounds_9m.clone(),
+        effective_attempt_deadline_ms: 10_000u64,
+        now_ms: t_next_month,
+    })?
+    let _ = ledger.settle_actual(
+        move r_roll_3,
+        set_roll3_id,
+        gw.core.NanoUsd.from_nanos(2_000_000i64),
+        t_next_month + 1_000i64,
+    )?
+    let .Some(org_jan) = (gw.store.get_budget_account(org_scope, "2027-01") catch { e => fail map_store_error(e) }) else { assert false }
+    assert org_jan.account.spent.amount == 2_000_000i64 && org_jan.account.reserved.is_zero()
+
+    // Lifetime window retains cumulative spend across months without resetting!
+    let life_policy = ScopeBudgetPolicy {
+        scope: org_scope.clone(),
+        window: .Lifetime,
+        hard_limit: gw.core.NanoUsd.from_nanos(100_000_000i64),
+    }
+    let life_target: Vec<ScopeTarget> = [ScopeTarget.with_rollover(life_policy)]
+    let set_life1_id = lt_settle("set-life1-${tag}")?
+    let r_life_1 = ledger.reserve_with_amount(ReserveAmountInput {
+        reservation_id: lt_res("res-life1-${tag}")?,
+        request_id: lt_req("req-life1-${tag}")?,
+        targets: life_target.clone(),
+        amount: gw.core.NanoUsd.from_nanos(5_000_000i64),
+        effective_attempt_deadline_ms: 10_000u64,
+        now_ms: t_hour_23,
+    })?
+    let _ = ledger.settle_actual(move r_life_1, set_life1_id, gw.core.NanoUsd.from_nanos(5_000_000i64), t_hour_23 + 100i64)?
+    let set_life2_id = lt_settle("set-life2-${tag}")?
+    let r_life_2 = ledger.reserve_with_amount(ReserveAmountInput {
+        reservation_id: lt_res("res-life2-${tag}")?,
+        request_id: lt_req("req-life2-${tag}")?,
+        targets: life_target,
+        amount: gw.core.NanoUsd.from_nanos(6_000_000i64),
+        effective_attempt_deadline_ms: 10_000u64,
+        now_ms: t_next_month,
+    })?
+    let _ = ledger.settle_actual(move r_life_2, set_life2_id, gw.core.NanoUsd.from_nanos(6_000_000i64), t_next_month + 100i64)?
+    let .Some(life_acct) = (gw.store.get_budget_account(org_scope, "lifetime") catch { e => fail map_store_error(e) }) else { assert false }
+    assert life_acct.account.spent.amount == 11_000_000i64 && life_acct.account.reserved.is_zero()
+
+    // -----------------------------------------------------------------------
+    // 2. UpstreamOutcomeClass exhaustive matrix + post-dispatch release guard + ps1_ settlement
+    // -----------------------------------------------------------------------
+    let oc_org = lt_org("org-oc-${tag}")?
+    let oc_scope = gw.core.BudgetScope.Org { org_id: oc_org }
+    let oc_period = "2026-12-oc-${tag}"
+    let _ = gw.store.upsert_budget_account(
+        gw.core.BudgetAccount {
+            scope: oc_scope.clone(),
+            window: .Daily,
+            mode: .StrictTx,
+            period_key: oc_period.clone(),
+            hard_limit: gw.core.NanoUsd.from_nanos(500_000_000i64),
+        },
+        1_000i64,
+    ) catch { e => fail map_store_error(e) }
+    let oc_target: Vec<ScopeTarget> = [ScopeTarget {
+        scope: oc_scope.clone(),
+        window: .Daily,
+        period_key_override: .Some(oc_period.clone()),
+    }]
+
+    // 2a. ConnectFailedBeforeSend before dispatch -> ReleaseHold ($0 spent, state=Released)
+    let set_oc_cf_id = lt_settle("set-oc-cf-${tag}")?
+    let r_cf = ledger.reserve_with_amount(ReserveAmountInput {
+        reservation_id: lt_res("res-oc-cf-${tag}")?,
+        request_id: lt_req("req-oc-cf-${tag}")?,
+        targets: oc_target.clone(),
+        amount: gw.core.NanoUsd.from_nanos(5_000i64),
+        effective_attempt_deadline_ms: 5_000u64,
+        now_ms: 2_000i64,
+    })?
+    let d_cf = ledger.settle_outcome(
+        move r_cf,
+        set_oc_cf_id,
+        gw.core.UpstreamOutcomeClass.ConnectFailedBeforeSend,
+        .Some(ps2.clone()),
+        2_100i64,
+    )?
+    assert d_cf.is_released()
+
+    // 2b. Release AFTER mark_dispatched is FORBIDDEN!
+    let r_disp_forbid = ledger.reserve_with_amount(ReserveAmountInput {
+        reservation_id: lt_res("res-oc-forbid-${tag}")?,
+        request_id: lt_req("req-oc-forbid-${tag}")?,
+        targets: oc_target.clone(),
+        amount: gw.core.NanoUsd.from_nanos(4_000i64),
+        effective_attempt_deadline_ms: 5_000u64,
+        now_ms: 2_200i64,
+    })?
+    let r_disp_forbid = r_disp_forbid.on_dispatched()
+    assert r_disp_forbid.is_dispatched()
+    let forbid_res = try ledger.release_pre_dispatch(move r_disp_forbid, 2_300i64)
+    assert forbid_res is .Err(Error.PostDispatchReleaseForbidden { .. })
+    // Unregistered on consume; settle it conservatively via sweeper at expiry (never leaked!)
+    let _ = sweeper.sweep_once(ledger.live_registry(), 2_200i64 + 35_000i64)?
+
+    // 2c. CodecRecognizedZeroOutputError: 400 -> $0 non-conservative; 504 -> full conservative charge!
+    let set_z400_id = lt_settle("set-oc-z400-${tag}")?
+    let r_z400 = ledger.reserve_with_amount(ReserveAmountInput {
+        reservation_id: lt_res("res-oc-z400-${tag}")?,
+        request_id: lt_req("req-oc-z400-${tag}")?,
+        targets: oc_target.clone(),
+        amount: gw.core.NanoUsd.from_nanos(3_000i64),
+        effective_attempt_deadline_ms: 5_000u64,
+        now_ms: 3_000i64,
+    })?
+    r_z400.mark_dispatched()
+    let d_z400 = ledger.settle_outcome(
+        move r_z400,
+        set_z400_id,
+        gw.core.UpstreamOutcomeClass.CodecRecognizedZeroOutputError { http_status: 400u16 },
+        .Some(ps2.clone()),
+        3_100i64,
+    )?
+    match d_z400 {
+        .Settled { settlement } => assert settlement.actual.is_zero() && !settlement.conservative_charge
+        _ => assert false
+    }
+
+    let set_z504_id = lt_settle("set-oc-z504-${tag}")?
+    let r_z504 = ledger.reserve_with_amount(ReserveAmountInput {
+        reservation_id: lt_res("res-oc-z504-${tag}")?,
+        request_id: lt_req("req-oc-z504-${tag}")?,
+        targets: oc_target.clone(),
+        amount: gw.core.NanoUsd.from_nanos(3_000i64),
+        effective_attempt_deadline_ms: 5_000u64,
+        now_ms: 3_200i64,
+    })?
+    r_z504.mark_dispatched()
+    let d_z504 = ledger.settle_outcome(
+        move r_z504,
+        set_z504_id,
+        gw.core.UpstreamOutcomeClass.CodecRecognizedZeroOutputError { http_status: 504u16 },
+        .Some(ps2.clone()),
+        3_300i64,
+    )?
+    assert d_z504.is_conservative_charge()
+
+    // 2d. TimedOut, TransportResetAfterSend, Unrecognized5xx, CancelledAfterSend, StreamMissingFinalUsage
+    let ambig_outcomes: Vec<gw.core.UpstreamOutcomeClass> = [
+        .TimedOut,
+        .TransportResetAfterSend,
+        .Unrecognized5xx { http_status: 503u16 },
+        .UnrecognizedHttpError { http_status: 418u16 },
+        .CancelledAfterSend,
+        .StreamMissingFinalUsage,
+    ]
+    for i in 0u64..ambig_outcomes.len() {
+        let set_amb_id = lt_settle("set-oc-amb-${i}-${tag}")?
+        let r_a = ledger.reserve_with_amount(ReserveAmountInput {
+            reservation_id: lt_res("res-oc-amb-${i}-${tag}")?,
+            request_id: lt_req("req-oc-amb-${i}-${tag}")?,
+            targets: oc_target.clone(),
+            amount: gw.core.NanoUsd.from_nanos(1_000i64),
+            effective_attempt_deadline_ms: 5_000u64,
+            now_ms: 4_000i64 + i.to_i64(),
+        })?
+        r_a.mark_dispatched()
+        let d_a = ledger.settle_outcome(
+            move r_a,
+            set_amb_id,
+            ambig_outcomes[i],
+            .Some(ps2.clone()),
+            4_100i64 + i.to_i64(),
+        )?
+        match d_a {
+            .Settled { settlement } => {
+                assert settlement.actual.amount == 1_000i64 && settlement.conservative_charge
+            }
+            _ => assert false
+        }
+    }
+
+    // 2e. ps1_ end-to-end reserve + settle using billing_revision() (extended cache_write tokens!)
+    let set_ps1_id = lt_settle("set-oc-ps1-${tag}")?
+    let r_ps1 = ledger.reserve(ReserveInput {
+        reservation_id: lt_res("res-oc-ps1-${tag}")?,
+        request_id: lt_req("req-oc-ps1-${tag}")?,
+        targets: oc_target.clone(),
+        pricing: .Some(ps1.clone()),
+        bounds: gw.core.ReservationBounds {
+            max_input_tokens: .Some(2_000u64),
+            max_output_tokens: .Some(1_000u64),
+            max_audio_input_tokens: .Some(0u64),
+        },
+        effective_attempt_deadline_ms: 5_000u64,
+        now_ms: 5_000i64,
+    })?
+    // input=2.5B/1M * 2000 = 5_000_000; output=10B/1M * 1000 = 10_000_000 => 15_000_000 nanoUSD
+    assert r_ps1.reserved().amount == 15_000_000i64
+    r_ps1.mark_dispatched()
+    let d_ps1 = ledger.settle_outcome(
+        move r_ps1,
+        set_ps1_id,
+        gw.core.UpstreamOutcomeClass.SucceededWithFinalUsage {
+            usage: gw.core.TokenUsage {
+                prompt_tokens: 1_000u64,
+                cache_write_short_input_tokens: 1_000u64,
+                completion_tokens: 500u64,
+            },
+        },
+        .Some(ps1.clone()),
+        5_100i64,
+    )?
+    match d_ps1 {
+        .Settled { settlement } => {
+            // 1000 * 2500 + 500 * 10000 = 7_500_000 nanoUSD (NOT 5_000_000 from raw zeroed v1!)
+            assert settlement.actual.amount == 7_500_000i64 && !settlement.conservative_charge
+        }
+        _ => assert false
+    }
+
+    // 2f. Missing pricing on SucceededWithFinalUsage MUST settle conservatively at full ceiling,
+    //     NOT $0 (kills mutant `m16`)!
+    let set_noprice_id = lt_settle("set-oc-noprice-${tag}")?
+    let r_noprice = ledger.reserve_with_amount(ReserveAmountInput {
+        reservation_id: lt_res("res-oc-noprice-${tag}")?,
+        request_id: lt_req("req-oc-noprice-${tag}")?,
+        targets: oc_target.clone(),
+        amount: gw.core.NanoUsd.from_nanos(5_000i64),
+        effective_attempt_deadline_ms: 5_000u64,
+        now_ms: 5_200i64,
+    })?
+    r_noprice.mark_dispatched()
+    let d_noprice = ledger.settle_outcome(
+        move r_noprice,
+        set_noprice_id,
+        gw.core.UpstreamOutcomeClass.SucceededWithFinalUsage {
+            usage: gw.core.TokenUsage {
+                prompt_tokens: 100u64,
+                completion_tokens: 50u64,
+            },
+        },
+        .None,
+        5_300i64,
+    )?
+    match d_noprice {
+        .Settled { settlement } => {
+            assert settlement.actual.amount == 5_000i64
+            assert settlement.conservative_charge
+        }
+        _ => assert false
+    }
+    let .Some(persisted_noprice) = (gw.store.get_budget_settlement(set_noprice_id) catch { e => fail map_store_error(e) }) else {
+        assert false
+    }
+    assert persisted_noprice.actual.amount == 5_000i64 && persisted_noprice.conservative_charge
+
+    // Verify exact conservation on oc_scope: 4_000 + 0 + 3_000 + 6*1_000 + 7_500_000 + 5_000 = 7_518_000, reserved == 0!
+    let .Some(oc_acct) = (gw.store.get_budget_account(oc_scope, oc_period) catch { e => fail map_store_error(e) }) else { assert false }
+    assert oc_acct.account.spent.amount == 7_518_000i64
+    assert oc_acct.account.reserved.is_zero()
+
+    // -----------------------------------------------------------------------
+    // 3. Group-Commit Mixed-Batch: 20 items targeting 1 hot org with hard cap allowing 12!
+    // -----------------------------------------------------------------------
+    let hot_org = lt_org("org-hot-${tag}")?
+    let hot_scope = gw.core.BudgetScope.Org { org_id: hot_org }
+    let hot_period = "2026-12-hot-${tag}"
+    let _ = gw.store.upsert_budget_account(
+        gw.core.BudgetAccount {
+            scope: hot_scope.clone(),
+            window: .Daily,
+            mode: .StrictTx,
+            period_key: hot_period.clone(),
+            hard_limit: gw.core.NanoUsd.from_nanos(12_000i64),
+        },
+        10_000i64,
+    ) catch { e => fail map_store_error(e) }
+
+    let hot_target: Vec<ScopeTarget> = [ScopeTarget {
+        scope: hot_scope.clone(),
+        window: .Daily,
+        period_key_override: .Some(hot_period.clone()),
+    }]
+    let hot_inputs: Vec<ReserveAmountInput> = []
+    let hot_settle_ids: Vec<gw.core.SettlementId> = []
+    for i in 0u64..20u64 {
+        hot_inputs.push(ReserveAmountInput {
+            reservation_id: lt_res("res-hot-${i}-${tag}")?,
+            request_id: lt_req("req-hot-${i}-${tag}")?,
+            attempt_id: .Some(lt_att("att-hot-${i}-${tag}")?),
+            targets: hot_target.clone(),
+            amount: gw.core.NanoUsd.from_nanos(1_000i64),
+            effective_attempt_deadline_ms: 10_000u64,
+            now_ms: 10_100i64,
+        })
+        hot_settle_ids.push(lt_settle("set-hot-${i}-${tag}")?)
+    }
+
+    let batcher = GroupCommitBatcher.new(
+        lt_default_ledger_config("gw-batch-${tag}"),
+        GroupCommitConfig { max_batch_size: 32u64, max_linger_ms: 2u64, queue_capacity: 128u64 },
+    )?
+    defer { let _ = GroupCommitBatcher.close_and_discard(move batcher) }
+
+    let tickets: Vec<PendingReserveTicket> = Vec.new_linear<PendingReserveTicket>()
+    for i in 0u64..20u64 {
+        match move (try batcher.enqueue_reserve_amount(hot_inputs[i])) {
+            .Ok(tk) => tickets.push_linear(move tk)
+            .Err(err) => {
+                batcher.close()
+                lt_drain_reserve_tickets(move tickets)
+                fail err
+            }
+        }
+    }
+
+    // Flush ALL 20 items inside ONE single committed transaction with per-item SAVEPOINTs!
+    let flush_rep = match (try batcher.flush_next_batch()) {
+        .Ok(rep) => rep
+        .Err(err) => {
+            batcher.close()
+            lt_drain_reserve_tickets(move tickets)
+            fail err
+        }
+    }
+    assert flush_rep.committed
+    assert flush_rep.batch_size == 20u64
+    assert flush_rep.succeeded == 12u64
+    assert flush_rep.failed_isolated == 8u64
+    assert batcher.stats().batches_committed == 1u64
+
+    let admitted_count: u64 = 0u64
+    let exceeded_count: u64 = 0u64
+    let settle_tickets: Vec<PendingSettleTicket> = Vec.new_linear<PendingSettleTicket>()
+    let settle_idx: u64 = 0u64
+    let first_err: Option<Error> = .None
+    for tk in move tickets {
+        match move (try tk.wait()) {
+            .Ok(active) => {
+                admitted_count += 1u64
+                let sid = hot_settle_ids[settle_idx]
+                settle_idx += 1u64
+                match move (try batcher.enqueue_settle_actual(
+                    move active,
+                    sid,
+                    gw.core.NanoUsd.from_nanos(750i64),
+                    10_200i64,
+                )) {
+                    .Ok(st) => settle_tickets.push_linear(move st)
+                    .Err(err) => {
+                        if first_err is .None { first_err = .Some(err) }
+                    }
+                }
+            }
+            .Err(Error.BudgetExceeded { .. }) => {
+                exceeded_count += 1u64
+            }
+            .Err(other) => {
+                if first_err is .None { first_err = .Some(other) }
+            }
+        }
+    }
+    if first_err is .Some(err) {
+        batcher.close()
+        lt_drain_settle_tickets(move settle_tickets)
+        fail err
+    }
+    assert admitted_count == 12u64
+    assert exceeded_count == 8u64
+    let hot_mid_res = try gw.store.get_budget_account(hot_scope, hot_period)
+    match hot_mid_res {
+        .Ok(.Some(hot_mid)) => {
+            assert hot_mid.account.reserved.amount == 12_000i64
+            assert hot_mid.account.spent.is_zero()
+        }
+        .Ok(.None) => {
+            batcher.close()
+            lt_drain_settle_tickets(move settle_tickets)
+            assert false
+        }
+        .Err(e) => {
+            batcher.close()
+            lt_drain_settle_tickets(move settle_tickets)
+            fail map_store_error(e)
+        }
+    }
+    assert batcher.live_registry().len() == 12u64
+
+    // Flush all 12 settlements in ONE shared transaction -> exact conservation!
+    let settle_flush = match (try batcher.flush_next_batch()) {
+        .Ok(rep) => rep
+        .Err(err) => {
+            batcher.close()
+            lt_drain_settle_tickets(move settle_tickets)
+            fail err
+        }
+    }
+    assert settle_flush.committed && settle_flush.succeeded == 12u64 && settle_flush.failed_isolated == 0u64
+    let settle_err: Option<Error> = .None
+    let settled_list: Vec<gw.store.StoredBudgetSettlement> = []
+    for st in move settle_tickets {
+        match (try st.wait()) {
+            .Ok(s) => settled_list.push(s)
+            .Err(err) => {
+                if settle_err is .None { settle_err = .Some(err) }
+            }
+        }
+    }
+    if settle_err is .Some(err) {
+        fail err
+    }
+    assert settled_list.len() == 12u64
+    for i in 0u64..settled_list.len() {
+        let s = settled_list[i]
+        // Directly verifies GroupCommitBatcher.settle_actual writes conservative_charge = false (kills `m22`)!
+        assert s.actual.amount == 750i64 && !s.conservative_charge
+        let .Some(persisted_s) = (gw.store.get_budget_settlement(s.settlement_id) catch { e => fail map_store_error(e) }) else {
+            assert false
+        }
+        assert persisted_s.actual.amount == 750i64 && !persisted_s.conservative_charge
+    }
+    let .Some(hot_end) = (gw.store.get_budget_account(hot_scope, hot_period) catch { e => fail map_store_error(e) }) else { assert false }
+    assert hot_end.account.reserved.is_zero()
+    assert hot_end.account.spent.amount == 9_000i64
+    assert batcher.live_registry().len() == 0u64
+
+    // -----------------------------------------------------------------------
+    // 4. Crash-Kill & Lost-Ack Simulation at EVERY Step + Clock-Jump Sweeper Protection
+    // -----------------------------------------------------------------------
+    let cr_org = lt_org("org-crash-${tag}")?
+    let cr_scope = gw.core.BudgetScope.Org { org_id: cr_org }
+    let cr_period = "2026-12-cr-${tag}"
+    let _ = gw.store.upsert_budget_account(
+        gw.core.BudgetAccount {
+            scope: cr_scope.clone(),
+            window: .Daily,
+            mode: .StrictTx,
+            period_key: cr_period.clone(),
+            hard_limit: gw.core.NanoUsd.from_nanos(50_000i64),
+        },
+        20_000i64,
+    ) catch { e => fail map_store_error(e) }
+    let cr_target: Vec<ScopeTarget> = [ScopeTarget {
+        scope: cr_scope.clone(),
+        window: .Daily,
+        period_key_override: .Some(cr_period.clone()),
+    }]
+
+    // 4a. Crash BEFORE tx.commit() on a GroupCommit batch -> ZERO phantom holds, ZERO callers acked!
+    let precommit_inputs: Vec<ReserveAmountInput> = []
+    for i in 0u64..5u64 {
+        precommit_inputs.push(ReserveAmountInput {
+            reservation_id: lt_res("res-precommit-${i}-${tag}")?,
+            request_id: lt_req("req-precommit-${i}-${tag}")?,
+            attempt_id: .Some(lt_att("att-precommit-${i}-${tag}")?),
+            targets: cr_target.clone(),
+            amount: gw.core.NanoUsd.from_nanos(2_000i64),
+            effective_attempt_deadline_ms: 10_000u64,
+            now_ms: 20_100i64,
+        })
+    }
+    let crash_batcher = GroupCommitBatcher.new(
+        lt_default_ledger_config("gw-crash-${tag}"),
+        GroupCommitConfig { max_batch_size: 8u64, max_linger_ms: 1u64, queue_capacity: 32u64 },
+    )?
+    defer { let _ = GroupCommitBatcher.close_and_discard(move crash_batcher) }
+    let cr_tks: Vec<PendingReserveTicket> = Vec.new_linear<PendingReserveTicket>()
+    for i in 0u64..5u64 {
+        match move (try crash_batcher.enqueue_reserve_amount(precommit_inputs[i])) {
+            .Ok(ctk) => cr_tks.push_linear(move ctk)
+            .Err(err) => {
+                crash_batcher.close()
+                lt_drain_reserve_tickets(move cr_tks)
+                fail err
+            }
+        }
+    }
+    let precommit_flush = provide { FailOnCommitDb } {
+        try crash_batcher.flush_next_batch()
+    }
+    assert precommit_flush is .Err(Error.BatchCommitFailed { .. })
+    for tk in move cr_tks {
+        match move (try tk.wait()) {
+            .Err(Error.BatchCommitFailed { .. }) => ()
+            .Ok(u) => {
+                let _ = active_reservation_into_snapshot(move u)
+                assert false
+            }
+            .Err(_) => assert false
+        }
+    }
+    assert crash_batcher.live_registry().len() == 0u64
+    let .Some(cr_acct_0) = (gw.store.get_budget_account(cr_scope, cr_period) catch { e => fail map_store_error(e) }) else { assert false }
+    assert cr_acct_0.account.reserved.is_zero() && cr_acct_0.account.spent.is_zero()
+    let pre0_id = lt_res("res-precommit-0-${tag}")?
+    assert (gw.store.get_budget_reservation(pre0_id) catch { e => fail map_store_error(e) }) is .None
+
+    // 4b. Crash right AFTER tx.commit() before caller sees ack (Lost Ack on Write 1):
+    //     Case A: caller retries exact same reservation_id -> idempotently recovers hold (zero double reserve!)
+    let lost_ack_res_id = lt_res("res-lostack-retry-${tag}")?
+    let lost_settle_id = lt_settle("set-lostack-${tag}")?
+    let lost_ack_req = ReserveAmountInput {
+        reservation_id: lost_ack_res_id.clone(),
+        request_id: lt_req("req-lostack-retry-${tag}")?,
+        attempt_id: .Some(lt_att("att-lostack-retry-${tag}")?),
+        targets: cr_target.clone(),
+        amount: gw.core.NanoUsd.from_nanos(5_000i64),
+        effective_attempt_deadline_ms: 10_000u64,
+        now_ms: 21_000i64,
+    }
+    let lost_ack_err = provide { DropAckAfterCommitDb } {
+        try ledger.reserve_with_amount(lost_ack_req)
+    }
+    match move lost_ack_err {
+        .Err(Error.Store { error: gw.store.Error.Sql { error: sql.Error.Connection, .. } }) => ()
+        .Ok(u) => {
+            let _ = active_reservation_into_snapshot(move u)
+            assert false
+        }
+        .Err(_) => assert false
+    }
+    assert !ledger.live_registry().contains(lost_ack_res_id)
+    let .Some(cr_acct_1) = (gw.store.get_budget_account(cr_scope, cr_period) catch { e => fail map_store_error(e) }) else { assert false }
+    assert cr_acct_1.account.reserved.amount == 5_000i64
+
+    // Exact idempotent retry recovers ActiveReservation WITHOUT double-reserving,
+    // marked chargeable-only (`is_dispatched() == true`) for cross-restart safety!
+    let recovered = ledger.reserve_with_amount(lost_ack_req)?
+    assert recovered.reserved().amount == 5_000i64
+    assert recovered.is_dispatched()
+    assert ledger.live_registry().contains(lost_ack_res_id)
+    let cr_acct_2_res = try gw.store.get_budget_account(cr_scope, cr_period)
+    match cr_acct_2_res {
+        .Ok(.Some(cr_acct_2)) => assert cr_acct_2.account.reserved.amount == 5_000i64
+        .Ok(.None) => {
+            let _ = abandon_for_simulated_crash(ledger, move recovered)
+            assert false
+        }
+        .Err(e) => {
+            let _ = abandon_for_simulated_crash(ledger, move recovered)
+            fail map_store_error(e)
+        }
+    }
+
+    // 4c. Crash right AFTER settlement commit before caller sees ack (Lost Ack on Write 2):
+    //     Duplicate settlement retry is 100% idempotent with ZERO double-charge!
+    let lost_res_id: gw.core.ReservationId = recovered.reservation_id().to_owned()
+    let lost_settle_err = provide { DropAckAfterCommitDb } {
+        try ledger.settle_actual(
+            move recovered,
+            lost_settle_id,
+            gw.core.NanoUsd.from_nanos(3_500i64),
+            21_500i64,
+        )
+    }
+    assert lost_settle_err is .Err(Error.Store { error: gw.store.Error.Sql { error: sql.Error.Connection, .. } })
+    let retry_s = ledger.retry_settle_idempotent(gw.store.StrictSettleRequest {
+        settlement_id: lost_settle_id,
+        reservation_id: lost_res_id,
+        actual: gw.core.NanoUsd.from_nanos(3_500i64),
+        conservative_charge: false,
+        settled_at_ms: 21_600i64,
+    })?
+    assert retry_s.actual.amount == 3_500i64
+    let .Some(cr_acct_3) = (gw.store.get_budget_account(cr_scope, cr_period) catch { e => fail map_store_error(e) }) else { assert false }
+    assert cr_acct_3.account.spent.amount == 3_500i64 && cr_acct_3.account.reserved.is_zero()
+
+    // 4d. Lost-Ack where caller NEVER retries + Crash mid-upstream-dispatch -> Sweeper conservatively charges!
+    let dead_caller_req = ReserveAmountInput {
+        reservation_id: lt_res("res-lostack-dead-${tag}")?,
+        request_id: lt_req("req-lostack-dead-${tag}")?,
+        attempt_id: .Some(lt_att("att-lostack-dead-${tag}")?),
+        targets: cr_target.clone(),
+        amount: gw.core.NanoUsd.from_nanos(4_000i64),
+        effective_attempt_deadline_ms: 10_000u64,
+        now_ms: 22_000i64,
+    }
+    match move (provide { DropAckAfterCommitDb } {
+        try ledger.reserve_with_amount(dead_caller_req)
+    }) {
+        .Err(_) => ()
+        .Ok(u) => {
+            let _ = active_reservation_into_snapshot(move u)
+            assert false
+        }
+    }
+
+    // Reserve a second request, dispatch it, and simulate abrupt process crash!
+    let r_mid_crash = ledger.reserve_with_amount(ReserveAmountInput {
+        reservation_id: lt_res("res-midcrash-${tag}")?,
+        request_id: lt_req("req-midcrash-${tag}")?,
+        attempt_id: .Some(lt_att("att-midcrash-${tag}")?),
+        targets: cr_target.clone(),
+        amount: gw.core.NanoUsd.from_nanos(6_000i64),
+        effective_attempt_deadline_ms: 10_000u64,
+        now_ms: 22_000i64,
+    })?
+    r_mid_crash.mark_dispatched()
+    let _ = abandon_for_simulated_crash(ledger, move r_mid_crash)
+
+    // Reserve a third request that STAYS LIVE in-process on THIS owner_instance_id!
+    let live_ntp_res_id = lt_res("res-live-ntp-${tag}")?
+    let live_ntp_set_id = lt_settle("set-live-ntp-${tag}")?
+    let r_still_live_init = ledger.reserve_with_amount(ReserveAmountInput {
+        reservation_id: live_ntp_res_id.clone(),
+        request_id: lt_req("req-live-ntp-${tag}")?,
+        attempt_id: .Some(lt_att("att-live-ntp-${tag}")?),
+        targets: cr_target,
+        amount: gw.core.NanoUsd.from_nanos(7_000i64),
+        effective_attempt_deadline_ms: 10_000u64,
+        now_ms: 22_000i64,
+    })?
+    r_still_live_init.mark_dispatched()
+    let live_ntp_slot: Option<ActiveReservation> = .Some(move r_still_live_init)
+    defer {
+        if move live_ntp_slot is .Some(h) {
+            let _ = abandon_for_simulated_crash(ledger, move h)
+        }
+    }
+    assert ledger.live_registry().contains(live_ntp_res_id)
+
+    // 4e. HUGE forward wall-clock jump (+10 hours = +36_000_000 ms!):
+    //     Sweeper on THIS owner_instance_id MUST:
+    //     - SKIP `res-live-ntp` (still live in `live_registry` for same `owner_instance_id`!),
+    //     - CONSERVATIVELY CHARGE both `res-lostack-dead` (4_000) and `res-midcrash` (6_000)!
+    let jump_now_ms = 22_000i64 + 36_000_000i64
+    let sw_rep = sweeper.sweep_once(ledger.live_registry(), jump_now_ms)?
+    assert sw_rep.skipped_live == 1u64
+    assert sw_rep.conservatively_charged == 2u64
+    assert sw_rep.released_unsettled == 0u64
+    assert sw_rep.total_charged.amount == 10_000i64
+
+    // Re-running sweeper immediately is 100% idempotent (0 swept, still skips the 1 live hold!).
+    let sw_rep_2 = sweeper.sweep_once(ledger.live_registry(), jump_now_ms + 1_000i64)?
+    assert sw_rep_2.skipped_live == 1u64
+    assert sw_rep_2.conservatively_charged == 0u64
+    assert sw_rep_2.total_charged.is_zero()
+
+    // Now the live request finishes after the NTP jump and settles cleanly for actual $2_500!
+    let taken_live = std.mem.replace<Option<ActiveReservation>>(mut live_ntp_slot, .None)
+    match move taken_live {
+        .Some(r_still_live) => {
+            let s_live = ledger.settle_actual(
+                move r_still_live,
+                live_ntp_set_id,
+                gw.core.NanoUsd.from_nanos(2_500i64),
+                jump_now_ms + 2_000i64,
+            )?
+            assert s_live.actual.amount == 2_500i64 && !s_live.conservative_charge
+        }
+        .None => assert false
+    }
+
+    // Exact final conservation on cr_scope:
+    // spent = 3_500 (lostack-retry) + 4_000 (lostack-dead) + 6_000 (midcrash) + 2_500 (live-ntp) = 16_000, reserved = 0!
+    let .Some(cr_acct_final) = (gw.store.get_budget_account(cr_scope, cr_period) catch { e => fail map_store_error(e) }) else { assert false }
+    assert cr_acct_final.account.spent.amount == 16_000i64
+    assert cr_acct_final.account.reserved.is_zero()
+    assert cr_acct_final.account.spent.amount + cr_acct_final.account.reserved.amount <= cr_acct_final.account.hard_limit.amount
+
+    // 4f. Restarted peer instance (NEW owner_instance_id) sweeping a dead peer's expired hold!
+    let peer_ledger = StrictLedger.new(lt_default_ledger_config("gw-node-${tag}-peer-dead"))?
+    defer StrictLedger.close(move peer_ledger)
+    let r_peer = peer_ledger.reserve_with_amount(ReserveAmountInput {
+        reservation_id: lt_res("res-peer-dead-${tag}")?,
+        request_id: lt_req("req-peer-dead-${tag}")?,
+        attempt_id: .Some(lt_att("att-peer-dead-${tag}")?),
+        targets: [ScopeTarget {
+            scope: cr_scope.clone(),
+            window: .Daily,
+            period_key_override: .Some(cr_period.clone()),
+        }],
+        amount: gw.core.NanoUsd.from_nanos(4_500i64),
+        effective_attempt_deadline_ms: 5_000u64,
+        now_ms: 25_000i64,
+    })?
+    let _ = abandon_for_simulated_crash(peer_ledger, move r_peer)
+    let sw_peer = sweeper.sweep_once(ledger.live_registry(), 25_000i64 + 40_000i64)?
+    assert sw_peer.conservatively_charged == 1u64
+    assert sw_peer.total_charged.amount == 4_500i64
+    let .Some(cr_acct_peer) = (gw.store.get_budget_account(cr_scope, cr_period) catch { e => fail map_store_error(e) }) else { assert false }
+    assert cr_acct_peer.account.spent.amount == 20_500i64 && cr_acct_peer.account.reserved.is_zero()
+
+    // -----------------------------------------------------------------------
+    // 5. Multi-fiber deterministic GroupCommitBatcher.run_worker() test (B4 / PRRT_kwDOWjDG7s7KApof)
+    // -----------------------------------------------------------------------
+    // Phase 1 completes ALL 8 concurrent admission attempts BEFORE any settlement runs so the
+    // 5-admitted / 3-exceeded split against cap 10_000 is 100% deterministic under any scheduler!
+    let conc_org = lt_org("org-conc-${tag}")?
+    let conc_scope = gw.core.BudgetScope.Org { org_id: conc_org }
+    let conc_period = "2026-12-conc-${tag}"
+    let _ = gw.store.upsert_budget_account(
+        gw.core.BudgetAccount {
+            scope: conc_scope.clone(),
+            window: .Daily,
+            mode: .StrictTx,
+            period_key: conc_period.clone(),
+            hard_limit: gw.core.NanoUsd.from_nanos(10_000i64),
+        },
+        30_000i64,
+    ) catch { e => fail map_store_error(e) }
+    let conc_target: Vec<ScopeTarget> = [ScopeTarget {
+        scope: conc_scope.clone(),
+        window: .Daily,
+        period_key_override: .Some(conc_period.clone()),
+    }]
+
+    let conc_settle_ids: Vec<gw.core.SettlementId> = []
+    for ci in 0u64..8u64 {
+        conc_settle_ids.push(lt_settle("set-conc-${ci}-${tag}")?)
+    }
+
+    let conc_batcher = GroupCommitBatcher.new(
+        lt_default_ledger_config("gw-conc-${tag}"),
+        GroupCommitConfig { max_batch_size: 16u64, max_linger_ms: 2u64, queue_capacity: 64u64 },
+    )?
+    defer { let _ = GroupCommitBatcher.close_and_discard(move conc_batcher) }
+    let admitted_ctr = std.sync.Atomic.new<u64>(0u64)
+    let exceeded_ctr = std.sync.Atomic.new<u64>(0u64)
+    let settled_ctr = std.sync.Atomic.new<u64>(0u64)
+    let admitted_ch = std.sync.Channel.new<ActiveReservation>(8u64)
+    let phase2_err: Option<Error> = .None
+
+    scope {
+        let worker = fork { conc_batcher.run_worker() }
+        // Phase 1: 8 concurrent callers each attempt to reserve 2_000 against cap 10_000.
+        let _phase1 = scope {
+            let t0 = fork {
+                run_conc_admit(conc_batcher, conc_target, tag, 0u64, admitted_ch, admitted_ctr, exceeded_ctr)
+            }
+            let t1 = fork {
+                run_conc_admit(conc_batcher, conc_target, tag, 1u64, admitted_ch, admitted_ctr, exceeded_ctr)
+            }
+            let t2 = fork {
+                run_conc_admit(conc_batcher, conc_target, tag, 2u64, admitted_ch, admitted_ctr, exceeded_ctr)
+            }
+            let t3 = fork {
+                run_conc_admit(conc_batcher, conc_target, tag, 3u64, admitted_ch, admitted_ctr, exceeded_ctr)
+            }
+            let t4 = fork {
+                run_conc_admit(conc_batcher, conc_target, tag, 4u64, admitted_ch, admitted_ctr, exceeded_ctr)
+            }
+            let t5 = fork {
+                run_conc_admit(conc_batcher, conc_target, tag, 5u64, admitted_ch, admitted_ctr, exceeded_ctr)
+            }
+            let t6 = fork {
+                run_conc_admit(conc_batcher, conc_target, tag, 6u64, admitted_ch, admitted_ctr, exceeded_ctr)
+            }
+            let t7 = fork {
+                run_conc_admit(conc_batcher, conc_target, tag, 7u64, admitted_ch, admitted_ctr, exceeded_ctr)
+            }
+            assert std.tasks.Task.join<bool, std.tasks.NoError>(move t0) is .Ok(true)
+            assert std.tasks.Task.join<bool, std.tasks.NoError>(move t1) is .Ok(true)
+            assert std.tasks.Task.join<bool, std.tasks.NoError>(move t2) is .Ok(true)
+            assert std.tasks.Task.join<bool, std.tasks.NoError>(move t3) is .Ok(true)
+            assert std.tasks.Task.join<bool, std.tasks.NoError>(move t4) is .Ok(true)
+            assert std.tasks.Task.join<bool, std.tasks.NoError>(move t5) is .Ok(true)
+            assert std.tasks.Task.join<bool, std.tasks.NoError>(move t6) is .Ok(true)
+            assert std.tasks.Task.join<bool, std.tasks.NoError>(move t7) is .Ok(true)
+            true
+        }
+
+        // All 8 admissions are finished and ZERO settlements have occurred yet -> 5 admitted, 3 exceeded!
+        assert std.sync.Atomic.load(admitted_ctr, .Acquire) == 5u64
+        assert std.sync.Atomic.load(exceeded_ctr, .Acquire) == 3u64
+        assert conc_batcher.live_registry().len() == 5u64
+
+        // Phase 2: settle every admitted handle cleanly through the running group-commit worker.
+        std.sync.Channel.close<ActiveReservation>(admitted_ch)
+        let collected = std.sync.Channel.into_vec<ActiveReservation>(move admitted_ch)
+        let settle_i: u64 = 0u64
+        for active in move collected {
+            let sid = conc_settle_ids[settle_i]
+            settle_i += 1u64
+            match (try conc_batcher.settle_actual(
+                move active,
+                sid,
+                gw.core.NanoUsd.from_nanos(1_500i64),
+                30_200i64,
+            )) {
+                .Ok(settled) => {
+                    assert settled.actual.amount == 1_500i64 && !settled.conservative_charge
+                    let _ = std.sync.Atomic.fetch_add(settled_ctr, 1u64, .AcqRel)
+                }
+                .Err(err) => {
+                    if phase2_err is .None { phase2_err = .Some(err) }
+                }
+            }
+        }
+        conc_batcher.close()
+        let _wstats = std.tasks.Task.join<GroupCommitStats, std.tasks.NoError>(move worker)
+    }
+    if phase2_err is .Some(err) {
+        fail err
+    }
+
+    assert std.sync.Atomic.load(admitted_ctr, .Acquire) == 5u64
+    assert std.sync.Atomic.load(exceeded_ctr, .Acquire) == 3u64
+    assert std.sync.Atomic.load(settled_ctr, .Acquire) == 5u64
+    let .Some(conc_final) = (gw.store.get_budget_account(conc_scope, conc_period) catch { e => fail map_store_error(e) }) else { assert false }
+    assert conc_final.account.reserved.is_zero()
+    assert conc_final.account.spent.amount == 7_500i64 // 5 * 1_500
+
+    // -----------------------------------------------------------------------
+    // 6. Round 1 & Round 2 Regression Suites: B1, B3, N2, R2-1, R2-3, and mutant kills
+    // -----------------------------------------------------------------------
+    run_round1_regression_suite(tag, ledger, sweeper)?
+    run_round2_regression_suite(tag, ledger, sweeper, ps2)?
+}
+
+priv fn run_conc_admit(
+    batcher: GroupCommitBatcher,
+    target: Vec<ScopeTarget>,
+    tag: str,
+    idx: u64,
+    admitted_ch: std.sync.Channel<ActiveReservation>,
+    admitted: std.sync.Atomic<u64>,
+    exceeded: std.sync.Atomic<u64>,
+) -> bool {
+    let .Ok(res_id) = (try lt_res("res-conc-${idx}-${tag}")) else { return false }
+    let .Ok(req_id) = (try lt_req("req-conc-${idx}-${tag}")) else { return false }
+    let .Ok(att_id) = (try lt_att("att-conc-${idx}-${tag}")) else { return false }
+    match move (try batcher.reserve_amount(ReserveAmountInput {
+        reservation_id: res_id,
+        request_id: req_id,
+        attempt_id: .Some(att_id),
+        targets: target.clone(),
+        amount: gw.core.NanoUsd.from_nanos(2_000i64),
+        effective_attempt_deadline_ms: 10_000u64,
+        now_ms: 30_100i64,
+    })) {
+        .Ok(active) => {
+            let _ = std.sync.Atomic.fetch_add(admitted, 1u64, .AcqRel)
+            match move std.sync.Channel.try_send<ActiveReservation>(admitted_ch, move active) {
+                .Ok(()) => true
+                .Err(.Full { item }) | .Err(.Closed { item }) => {
+                    let _ = active_reservation_into_snapshot(move item)
+                    false
+                }
+            }
+        }
+        .Err(Error.BudgetExceeded { .. }) => {
+            let _ = std.sync.Atomic.fetch_add(exceeded, 1u64, .AcqRel)
+            true
+        }
+        .Err(_) => false
+    }
+}
+
+priv fn lt_release_reserve_tickets_nonblocking(move tks: Vec<PendingReserveTicket>) {
+    for tk in move tks {
+        let PendingReserveTicket { ch } = move tk
+        std.sync.Channel.close<BatchCommitReply>(ch)
+        std.sync.Channel.release<BatchCommitReply>(move ch)
+    }
+}
+
+priv fn lt_release_settle_tickets_nonblocking(move stks: Vec<PendingSettleTicket>) {
+    for stk in move stks {
+        let PendingSettleTicket { ch } = move stk
+        std.sync.Channel.close<BatchCommitReply>(ch)
+        std.sync.Channel.release<BatchCommitReply>(move ch)
+    }
+}
+
+priv fn lt_release_active_slot(ledger: StrictLedger, move slot: Option<ActiveReservation>) {
+    if move slot is .Some(h) {
+        let _ = abandon_for_simulated_crash(ledger, move h)
+    }
+}
+
+priv fn run_round1_regression_suite(
+    tag: str,
+    ledger: StrictLedger,
+    sweeper: ReservationSweeper,
+) needs { sql.Db } fails { Error } {
+    let r1_org = lt_org("org-r1-${tag}")?
+    let r1_scope = gw.core.BudgetScope.Org { org_id: r1_org }
+    let r1_period = "2026-12-r1-${tag}"
+    let _ = gw.store.upsert_budget_account(
+        gw.core.BudgetAccount {
+            scope: r1_scope.clone(),
+            window: .Daily,
+            mode: .StrictTx,
+            period_key: r1_period.clone(),
+            hard_limit: gw.core.NanoUsd.from_nanos(100_000i64),
+        },
+        40_000i64,
+    ) catch { e => fail map_store_error(e) }
+    let r1_target: Vec<ScopeTarget> = [ScopeTarget {
+        scope: r1_scope.clone(),
+        window: .Daily,
+        period_key_override: .Some(r1_period.clone()),
+    }]
+
+    // Pre-build all IDs up front so linear handles/tickets never cross fallible ID parsing.
+    let set_b1_live_id = lt_settle("set-b1-live-${tag}")?
+    let dup_set_ids: Vec<gw.core.SettlementId> = [
+        lt_settle("set-b1-dup-0-${tag}")?,
+        lt_settle("set-b1-dup-1-${tag}")?,
+    ]
+    let n2_res_id = lt_res("res-n2-shared-${tag}")?
+    let n2_set_id = lt_settle("set-n2-shared-${tag}")?
+    let m04_id1 = lt_res("res-m04-a-${tag}")?
+    let m04_id2 = lt_res("res-m04-b-${tag}")?
+    let m04_set_b_id = lt_settle("set-m04-b-${tag}")?
+    let b3_set_1 = lt_settle("set-b3-01-${tag}")?
+    let b3_set_2 = lt_settle("set-b3-02-${tag}")?
+    let m25_res0 = lt_res("res-m25-0-${tag}")?
+    let m25_res1 = lt_res("res-m25-1-${tag}")?
+    let busy_set_ids: Vec<gw.core.SettlementId> = [
+        lt_settle("set-busy-0-${tag}")?,
+        lt_settle("set-busy-1-${tag}")?,
+    ]
+
+    // Construct a GroupCommitBatcher sharing `ledger`'s LiveReservationRegistry (N2)!
+    let shared_batcher = GroupCommitBatcher.for_ledger(
+        ledger,
+        GroupCommitConfig { max_batch_size: 16u64, max_linger_ms: 0u64, queue_capacity: 64u64 },
+    )?
+    defer { let _ = GroupCommitBatcher.close_and_discard(move shared_batcher) }
+
+    // 6a. B1 Reproducer on StrictLedger: reserve 700 as A -> mark_dispatched -> re-reserve MUST
+    //     fail with BudgetConflict (cannot obtain undispatched B or release A!), then A settles 700!
+    let b1_req = ReserveAmountInput {
+        reservation_id: lt_res("res-b1-live-${tag}")?,
+        request_id: lt_req("req-b1-live-${tag}")?,
+        attempt_id: .Some(lt_att("att-b1-live-${tag}")?),
+        targets: r1_target.clone(),
+        amount: gw.core.NanoUsd.from_nanos(700i64),
+        effective_attempt_deadline_ms: 10_000u64,
+        now_ms: 40_100i64,
+    }
+    let h_a_init = ledger.reserve_with_amount(b1_req)?
+    h_a_init.mark_dispatched()
+    let h_a_slot: Option<ActiveReservation> = .Some(move h_a_init)
+    defer lt_release_active_slot(ledger, move h_a_slot)
+    let dup_strict = try ledger.reserve_with_amount(b1_req)
+    match move dup_strict {
+        .Err(Error.BudgetConflict { .. }) => ()
+        .Ok(bad_b) => {
+            let _ = abandon_for_simulated_crash(ledger, move bad_b)
+            assert false
+        }
+        .Err(_) => assert false
+    }
+    // Cross-component B1 via shared registry (N2): batcher MUST also reject live reservation!
+    match move (try shared_batcher.enqueue_reserve_amount(b1_req)) {
+        .Err(Error.BudgetConflict { .. }) => ()
+        .Ok(tk) => {
+            let PendingReserveTicket { ch } = move tk
+            std.sync.Channel.close<BatchCommitReply>(ch)
+            std.sync.Channel.release<BatchCommitReply>(move ch)
+            assert false
+        }
+        .Err(_) => assert false
+    }
+    let taken_ha = std.mem.replace<Option<ActiveReservation>>(mut h_a_slot, .None)
+    match move taken_ha {
+        .Some(h_a) => {
+            let s_b1 = ledger.settle_actual(
+                move h_a,
+                set_b1_live_id,
+                gw.core.NanoUsd.from_nanos(700i64),
+                40_200i64,
+            )?
+            assert s_b1.actual.amount == 700i64 && !s_b1.conservative_charge
+        }
+        .None => assert false
+    }
+
+    // 6b. B1 Same-Batch Duplicate Reserves: two identical reservation_ids AND two distinct
+    //     reservation_ids sharing one attempt_id in the SAME batch MUST each issue at most 1 handle!
+    let dup_batch_req = ReserveAmountInput {
+        reservation_id: lt_res("res-b1-samebatch-${tag}")?,
+        request_id: lt_req("req-b1-samebatch-${tag}")?,
+        attempt_id: .Some(lt_att("att-b1-samebatch-${tag}")?),
+        targets: r1_target.clone(),
+        amount: gw.core.NanoUsd.from_nanos(700i64),
+        effective_attempt_deadline_ms: 10_000u64,
+        now_ms: 40_300i64,
+    }
+    let dup_att_req1 = ReserveAmountInput {
+        reservation_id: lt_res("res-b1-att1-${tag}")?,
+        request_id: lt_req("req-b1-att1-${tag}")?,
+        attempt_id: .Some(lt_att("att-b1-shared-${tag}")?),
+        targets: r1_target.clone(),
+        amount: gw.core.NanoUsd.from_nanos(700i64),
+        effective_attempt_deadline_ms: 10_000u64,
+        now_ms: 40_300i64,
+    }
+    let dup_att_req2 = ReserveAmountInput {
+        reservation_id: lt_res("res-b1-att2-${tag}")?,
+        request_id: lt_req("req-b1-att2-${tag}")?,
+        attempt_id: .Some(lt_att("att-b1-shared-${tag}")?),
+        targets: r1_target.clone(),
+        amount: gw.core.NanoUsd.from_nanos(700i64),
+        effective_attempt_deadline_ms: 10_000u64,
+        now_ms: 40_300i64,
+    }
+    let b1_tks: Vec<PendingReserveTicket> = Vec.new_linear<PendingReserveTicket>()
+    defer lt_release_reserve_tickets_nonblocking(move b1_tks)
+    b1_tks.push_linear(shared_batcher.enqueue_reserve_amount(dup_batch_req)?)
+    b1_tks.push_linear(shared_batcher.enqueue_reserve_amount(dup_batch_req)?)
+    b1_tks.push_linear(shared_batcher.enqueue_reserve_amount(dup_att_req1)?)
+    b1_tks.push_linear(shared_batcher.enqueue_reserve_amount(dup_att_req2)?)
+    let dup_flush = shared_batcher.flush_next_batch()?
+    assert dup_flush.committed && dup_flush.batch_size == 4u64
+    assert dup_flush.succeeded == 2u64 && dup_flush.failed_isolated == 2u64
+
+    let dup_ok: u64 = 0u64
+    let dup_conflict: u64 = 0u64
+    let dup_settle_tks: Vec<PendingSettleTicket> = Vec.new_linear<PendingSettleTicket>()
+    defer lt_release_settle_tickets_nonblocking(move dup_settle_tks)
+    let dup_s_idx: u64 = 0u64
+    let dup_err: Option<Error> = .None
+    let b1_tks_taken = std.mem.replace<Vec<PendingReserveTicket>>(mut b1_tks, Vec.new_linear<PendingReserveTicket>())
+    for tk in move b1_tks_taken {
+        match move (try tk.wait()) {
+            .Ok(h) => {
+                dup_ok += 1u64
+                let sid = dup_set_ids[dup_s_idx]
+                dup_s_idx += 1u64
+                match move (try shared_batcher.enqueue_settle_actual(
+                    move h,
+                    sid,
+                    gw.core.NanoUsd.from_nanos(700i64),
+                    40_400i64,
+                )) {
+                    .Ok(stk) => dup_settle_tks.push_linear(move stk)
+                    .Err(err) => { if dup_err is .None { dup_err = .Some(err) } }
+                }
+            }
+            .Err(Error.BudgetConflict { .. }) => dup_conflict += 1u64
+            .Err(other) => { if dup_err is .None { dup_err = .Some(other) } }
+        }
+    }
+    if dup_err is .Some(err) { fail err }
+    assert dup_ok == 2u64 && dup_conflict == 2u64
+    let _ = shared_batcher.flush_next_batch()?
+    let dup_stks_taken = std.mem.replace<Vec<PendingSettleTicket>>(mut dup_settle_tks, Vec.new_linear<PendingSettleTicket>())
+    let dup_serr: Option<Error> = .None
+    for stk in move dup_stks_taken {
+        match (try stk.wait()) {
+            .Ok(s) => assert s.actual.amount == 700i64 && !s.conservative_charge
+            .Err(err) => { if dup_serr is .None { dup_serr = .Some(err) } }
+        }
+    }
+    if dup_serr is .Some(err) { fail err }
+
+    // 6c. N2 Shared LiveReservationRegistry: hold acquired via `GroupCommitBatcher.for_ledger`
+    //     is NEVER swept by a sibling `ReservationSweeper.for_ledger` even after a +10h clock jump!
+    let n2_tks: Vec<PendingReserveTicket> = Vec.new_linear<PendingReserveTicket>()
+    defer lt_release_reserve_tickets_nonblocking(move n2_tks)
+    n2_tks.push_linear(shared_batcher.enqueue_reserve_amount(ReserveAmountInput {
+        reservation_id: n2_res_id.clone(),
+        request_id: lt_req("req-n2-shared-${tag}")?,
+        attempt_id: .Some(lt_att("att-n2-shared-${tag}")?),
+        targets: r1_target.clone(),
+        amount: gw.core.NanoUsd.from_nanos(900i64),
+        effective_attempt_deadline_ms: 5_000u64,
+        now_ms: 41_000i64,
+    })?)
+    let _ = shared_batcher.flush_next_batch()?
+    let n2_taken = std.mem.replace<Vec<PendingReserveTicket>>(mut n2_tks, Vec.new_linear<PendingReserveTicket>())
+    let h_n2_slot: Option<ActiveReservation> = .None
+    defer lt_release_active_slot(ledger, move h_n2_slot)
+    let n2_werr: Option<Error> = .None
+    for tk in move n2_taken {
+        match move (try tk.wait()) {
+            .Ok(h) => {
+                let prev = std.mem.replace<Option<ActiveReservation>>(mut h_n2_slot, .Some(move h))
+                lt_release_active_slot(ledger, move prev)
+            }
+            .Err(err) => { if n2_werr is .None { n2_werr = .Some(err) } }
+        }
+    }
+    if n2_werr is .Some(err) { fail err }
+    assert ledger.live_registry().contains(n2_res_id)
+    let sw_n2 = sweeper.sweep_once(ledger.live_registry(), 41_000i64 + 36_000_000i64)?
+    assert sw_n2.skipped_live == 1u64 && sw_n2.conservatively_charged == 0u64
+    let taken_hn2 = std.mem.replace<Option<ActiveReservation>>(mut h_n2_slot, .None)
+    let n2_stks: Vec<PendingSettleTicket> = Vec.new_linear<PendingSettleTicket>()
+    defer lt_release_settle_tickets_nonblocking(move n2_stks)
+    match move taken_hn2 {
+        .Some(h_n2) => {
+            n2_stks.push_linear(shared_batcher.enqueue_settle_actual(
+                move h_n2,
+                n2_set_id,
+                gw.core.NanoUsd.from_nanos(900i64),
+                41_500i64,
+            )?)
+        }
+        .None => assert false
+    }
+    let _ = shared_batcher.flush_next_batch()?
+    let n2_stks_taken = std.mem.replace<Vec<PendingSettleTicket>>(mut n2_stks, Vec.new_linear<PendingSettleTicket>())
+    let n2_serr: Option<Error> = .None
+    for stk in move n2_stks_taken {
+        match (try stk.wait()) {
+            .Ok(s_n2) => assert s_n2.actual.amount == 900i64 && !s_n2.conservative_charge
+            .Err(err) => { if n2_serr is .None { n2_serr = .Some(err) } }
+        }
+    }
+    if n2_serr is .Some(err) { fail err }
+
+    // 6d. Kill `m04`: GroupCommitBatcher MUST reject releasing a dispatched handle via BOTH
+    //     `enqueue_release_pre_dispatch` AND `enqueue_settle_outcome(.ConnectFailedBeforeSend)`,
+    //     leaving DB holds intact until conservatively swept!
+    let m04_tks: Vec<PendingReserveTicket> = Vec.new_linear<PendingReserveTicket>()
+    defer lt_release_reserve_tickets_nonblocking(move m04_tks)
+    m04_tks.push_linear(shared_batcher.enqueue_reserve_amount(ReserveAmountInput {
+        reservation_id: m04_id1.clone(),
+        request_id: lt_req("req-m04-a-${tag}")?,
+        targets: r1_target.clone(),
+        amount: gw.core.NanoUsd.from_nanos(800i64),
+        effective_attempt_deadline_ms: 5_000u64,
+        now_ms: 42_000i64,
+    })?)
+    m04_tks.push_linear(shared_batcher.enqueue_reserve_amount(ReserveAmountInput {
+        reservation_id: m04_id2.clone(),
+        request_id: lt_req("req-m04-b-${tag}")?,
+        targets: r1_target.clone(),
+        amount: gw.core.NanoUsd.from_nanos(800i64),
+        effective_attempt_deadline_ms: 5_000u64,
+        now_ms: 42_000i64,
+    })?)
+    let _ = shared_batcher.flush_next_batch()?
+    let m04_taken = std.mem.replace<Vec<PendingReserveTicket>>(mut m04_tks, Vec.new_linear<PendingReserveTicket>())
+    let m04_idx: u64 = 0u64
+    let m04_err: Option<Error> = .None
+    for tk in move m04_taken {
+        let idx = m04_idx
+        m04_idx += 1u64
+        match move (try tk.wait()) {
+            .Ok(h) => {
+                h.mark_dispatched()
+                if idx == 0u64 {
+                    match move (try shared_batcher.enqueue_release_pre_dispatch(move h, 42_100i64)) {
+                        .Err(Error.PostDispatchReleaseForbidden { .. }) => ()
+                        .Ok(rtk) => {
+                            let PendingReleaseTicket { ch } = move rtk
+                            std.sync.Channel.close<BatchCommitReply>(ch)
+                            std.sync.Channel.release<BatchCommitReply>(move ch)
+                            if m04_err is .None { m04_err = .Some(Error.BudgetConflict { message: "m04 release was not rejected" }) }
+                        }
+                        .Err(other) => { if m04_err is .None { m04_err = .Some(other) } }
+                    }
+                } else {
+                    match move (try shared_batcher.enqueue_settle_outcome(
+                        move h,
+                        m04_set_b_id,
+                        gw.core.UpstreamOutcomeClass.ConnectFailedBeforeSend,
+                        .None,
+                        42_100i64,
+                    )) {
+                        .Err(Error.PostDispatchReleaseForbidden { .. }) => ()
+                        .Ok(dtk) => {
+                            let PendingDispositionTicket { ch } = move dtk
+                            std.sync.Channel.close<BatchCommitReply>(ch)
+                            std.sync.Channel.release<BatchCommitReply>(move ch)
+                            if m04_err is .None { m04_err = .Some(Error.BudgetConflict { message: "m04 outcome release was not rejected" }) }
+                        }
+                        .Err(other) => { if m04_err is .None { m04_err = .Some(other) } }
+                    }
+                }
+            }
+            .Err(err) => { if m04_err is .None { m04_err = .Some(err) } }
+        }
+    }
+    if m04_err is .Some(err) { fail err }
+    let .Some(m04_row1) = (gw.store.get_budget_reservation(m04_id1) catch { e => fail map_store_error(e) }) else { assert false }
+    let .Some(m04_row2) = (gw.store.get_budget_reservation(m04_id2) catch { e => fail map_store_error(e) }) else { assert false }
+    assert (m04_row1.state is .Reserved) && (m04_row2.state is .Reserved)
+    let sw_m04 = sweeper.sweep_once(ledger.live_registry(), 42_000i64 + 40_000i64)?
+    assert sw_m04.conservatively_charged == 2u64 && sw_m04.total_charged.amount == 1_600i64
+
+    // 6e. B3 Keyset-Paginated Sweeper: `batch_limit = 2`, 2 live holds + crashed foreign holds
+    //     behind them -> MUST advance past skipped live holds and charge every crashed hold!
+    let live_b3_1_slot: Option<ActiveReservation> = .Some(ledger.reserve_with_amount(ReserveAmountInput {
+        reservation_id: lt_res("res-b3-01-live-${tag}")?,
+        request_id: lt_req("req-b3-01-${tag}")?,
+        targets: r1_target.clone(),
+        amount: gw.core.NanoUsd.from_nanos(500i64),
+        effective_attempt_deadline_ms: 5_000u64,
+        now_ms: 50_000i64,
+    })?)
+    defer lt_release_active_slot(ledger, move live_b3_1_slot)
+    let live_b3_2_slot: Option<ActiveReservation> = .Some(ledger.reserve_with_amount(ReserveAmountInput {
+        reservation_id: lt_res("res-b3-02-live-${tag}")?,
+        request_id: lt_req("req-b3-02-${tag}")?,
+        targets: r1_target.clone(),
+        amount: gw.core.NanoUsd.from_nanos(500i64),
+        effective_attempt_deadline_ms: 5_000u64,
+        now_ms: 50_000i64,
+    })?)
+    defer lt_release_active_slot(ledger, move live_b3_2_slot)
+    let b3_peer = StrictLedger.new(lt_default_ledger_config("gw-b3-peer-${tag}"))?
+    defer StrictLedger.close(move b3_peer)
+    let foreign_b3_1 = b3_peer.reserve_with_amount(ReserveAmountInput {
+        reservation_id: lt_res("res-b3-03-foreign-${tag}")?,
+        request_id: lt_req("req-b3-03-${tag}")?,
+        targets: r1_target.clone(),
+        amount: gw.core.NanoUsd.from_nanos(1_100i64),
+        effective_attempt_deadline_ms: 5_000u64,
+        now_ms: 51_000i64,
+    })?
+    let _ = abandon_for_simulated_crash(b3_peer, move foreign_b3_1)
+
+    let small_sweeper = ReservationSweeper.for_ledger(ledger, 2u64)?
+    let b3_rep1 = small_sweeper.sweep_once(ledger.live_registry(), 200_000i64)?
+    assert b3_rep1.skipped_live == 2u64
+    assert b3_rep1.conservatively_charged == 1u64
+    assert b3_rep1.total_charged.amount == 1_100i64
+
+    // Multi-round keyset pagination (`sweep_all` with 3 more crashed holds behind the 2 live holds!)
+    for fi in 0u64..3u64 {
+        let fh = b3_peer.reserve_with_amount(ReserveAmountInput {
+            reservation_id: lt_res("res-b3-04-foreign-${fi}-${tag}")?,
+            request_id: lt_req("req-b3-04-${fi}-${tag}")?,
+            targets: r1_target.clone(),
+            amount: gw.core.NanoUsd.from_nanos(400i64),
+            effective_attempt_deadline_ms: 5_000u64,
+            now_ms: 52_000i64 + fi.to_i64(),
+        })?
+        let _ = abandon_for_simulated_crash(b3_peer, move fh)
+    }
+    let b3_rep_all = small_sweeper.sweep_all(ledger.live_registry(), 200_000i64)?
+    assert b3_rep_all.skipped_live == 2u64
+    assert b3_rep_all.conservatively_charged == 3u64
+    assert b3_rep_all.total_charged.amount == 1_200i64
+
+    // Settle the 2 live holds that were safely skipped throughout both sweeps!
+    let taken_b3_1 = std.mem.replace<Option<ActiveReservation>>(mut live_b3_1_slot, .None)
+    match move taken_b3_1 {
+        .Some(live_b3_1) => {
+            let _ = ledger.settle_actual(move live_b3_1, b3_set_1, gw.core.NanoUsd.from_nanos(200i64), 200_100i64)?
+        }
+        .None => assert false
+    }
+    let taken_b3_2 = std.mem.replace<Option<ActiveReservation>>(mut live_b3_2_slot, .None)
+    match move taken_b3_2 {
+        .Some(live_b3_2) => {
+            let _ = ledger.settle_actual(move live_b3_2, b3_set_2, gw.core.NanoUsd.from_nanos(200i64), 200_100i64)?
+        }
+        .None => assert false
+    }
+
+    // 6f. Kill `m25` (mid-batch Connection error fails ENTIRE batch, rolling back item #1 too!)
+    //     AND verify whole-batch `.Busy` retry succeeds atomically on retry!
+    let m25_tks: Vec<PendingReserveTicket> = Vec.new_linear<PendingReserveTicket>()
+    defer lt_release_reserve_tickets_nonblocking(move m25_tks)
+    m25_tks.push_linear(shared_batcher.enqueue_reserve_amount(ReserveAmountInput {
+        reservation_id: m25_res0.clone(),
+        request_id: lt_req("req-m25-0-${tag}")?,
+        targets: r1_target.clone(),
+        amount: gw.core.NanoUsd.from_nanos(600i64),
+        effective_attempt_deadline_ms: 10_000u64,
+        now_ms: 60_000i64,
+    })?)
+    m25_tks.push_linear(shared_batcher.enqueue_reserve_amount(ReserveAmountInput {
+        reservation_id: m25_res1.clone(),
+        request_id: lt_req("req-m25-1-${tag}")?,
+        targets: r1_target.clone(),
+        amount: gw.core.NanoUsd.from_nanos(600i64),
+        effective_attempt_deadline_ms: 10_000u64,
+        now_ms: 60_000i64,
+    })?)
+    let m25_counter = std.sync.Shared.new_mutex(0u64)
+    defer std.sync.Shared.release_mutex(move m25_counter)
+    let m25_counter_layer = m25_counter.share()
+    let m25_flush = provide { FailMidBatchInsertConnectionDb(move m25_counter_layer, 2u64) } {
+        try shared_batcher.flush_next_batch()
+    }
+    assert m25_flush is .Err(Error.BatchCommitFailed { .. })
+    let m25_taken = std.mem.replace<Vec<PendingReserveTicket>>(mut m25_tks, Vec.new_linear<PendingReserveTicket>())
+    for tk in move m25_taken {
+        match move (try tk.wait()) {
+            .Err(Error.BatchCommitFailed { .. }) => ()
+            .Ok(u) => {
+                let _ = abandon_for_simulated_crash(ledger, move u)
+                assert false
+            }
+            .Err(_) => assert false
+        }
+    }
+    assert (gw.store.get_budget_reservation(m25_res0) catch { e => fail map_store_error(e) }) is .None
+    assert (gw.store.get_budget_reservation(m25_res1) catch { e => fail map_store_error(e) }) is .None
+    assert !ledger.live_registry().contains(m25_res0) && !ledger.live_registry().contains(m25_res1)
+
+    // Whole-batch `.Busy` retry: inject Busy on item #2 of attempt 1 -> automatic retry succeeds!
+    let busy_tks: Vec<PendingReserveTicket> = Vec.new_linear<PendingReserveTicket>()
+    defer lt_release_reserve_tickets_nonblocking(move busy_tks)
+    busy_tks.push_linear(shared_batcher.enqueue_reserve_amount(ReserveAmountInput {
+        reservation_id: lt_res("res-busy-0-${tag}")?,
+        request_id: lt_req("req-busy-0-${tag}")?,
+        targets: r1_target.clone(),
+        amount: gw.core.NanoUsd.from_nanos(500i64),
+        effective_attempt_deadline_ms: 10_000u64,
+        now_ms: 61_000i64,
+    })?)
+    busy_tks.push_linear(shared_batcher.enqueue_reserve_amount(ReserveAmountInput {
+        reservation_id: lt_res("res-busy-1-${tag}")?,
+        request_id: lt_req("req-busy-1-${tag}")?,
+        targets: r1_target,
+        amount: gw.core.NanoUsd.from_nanos(500i64),
+        effective_attempt_deadline_ms: 10_000u64,
+        now_ms: 61_000i64,
+    })?)
+    let busy_counter = std.sync.Shared.new_mutex(0u64)
+    defer std.sync.Shared.release_mutex(move busy_counter)
+    let busy_counter_layer = busy_counter.share()
+    let busy_flush = provide { FailOnceMidBatchBusyDb(move busy_counter_layer, 2u64) } {
+        try shared_batcher.flush_next_batch()
+    }
+    let busy_rep = busy_flush?
+    assert busy_rep.committed && busy_rep.succeeded == 2u64 && busy_rep.failed_isolated == 0u64
+    // Attempt 1 hit insert #1 & #2 (Busy), retry hit insert #3 & #4 (committed)!
+    let busy_inserts = busy_counter.with_mutex { mut c => c }
+    assert busy_inserts == 4u64
+    let busy_taken = std.mem.replace<Vec<PendingReserveTicket>>(mut busy_tks, Vec.new_linear<PendingReserveTicket>())
+    let busy_s_idx: u64 = 0u64
+    let busy_err: Option<Error> = .None
+    for tk in move busy_taken {
+        let sid = busy_set_ids[busy_s_idx]
+        busy_s_idx += 1u64
+        match move (try tk.wait()) {
+            .Ok(h) => {
+                if (try ledger.settle_actual(move h, sid, gw.core.NanoUsd.from_nanos(250i64), 61_100i64)) is .Err(err) {
+                    if busy_err is .None { busy_err = .Some(err) }
+                }
+            }
+            .Err(err) => { if busy_err is .None { busy_err = .Some(err) } }
+        }
+    }
+    if busy_err is .Some(err) { fail err }
+
+    // Exact final conservation on r1_scope:
+    // 700 (6a) + 1_400 (6b) + 900 (6c) + 1_600 (6d) + 1_100 + 1_200 + 400 (6e) + 500 (6f) = 7_800, reserved == 0!
+    let .Some(r1_final) = (gw.store.get_budget_account(r1_scope, r1_period) catch { e => fail map_store_error(e) }) else { assert false }
+    assert r1_final.account.reserved.is_zero()
+    assert r1_final.account.spent.amount == 7_800i64
+}
+
+priv fn run_round2_regression_suite(
+    tag: str,
+    ledger: StrictLedger,
+    sweeper: ReservationSweeper,
+    ps2: gw.core.PricingSnapshot,
+) needs { sql.Db } fails { Error } {
+    let r2_org = lt_org("org-r2-${tag}")?
+    let r2_scope = gw.core.BudgetScope.Org { org_id: r2_org }
+    let r2_period = "2026-12-r2-${tag}"
+    let _ = gw.store.upsert_budget_account(
+        gw.core.BudgetAccount {
+            scope: r2_scope.clone(),
+            window: .Daily,
+            mode: .StrictTx,
+            period_key: r2_period.clone(),
+            hard_limit: gw.core.NanoUsd.from_nanos(100_000_000i64),
+        },
+        70_000i64,
+    ) catch { e => fail map_store_error(e) }
+    let r2_target: Vec<ScopeTarget> = [ScopeTarget {
+        scope: r2_scope.clone(),
+        window: .Daily,
+        period_key_override: .Some(r2_period.clone()),
+    }]
+
+    // Pre-build all IDs before acquiring linear handles/tickets.
+    let r2_1a_id = lt_res("res-r2-1a-${tag}")?
+    let r2_1b_id = lt_res("res-r2-1b-${tag}")?
+    let set_r2_1b = lt_settle("set-r2-1b-${tag}")?
+    let r2_1c1_id = lt_res("res-r2-1c1-${tag}")?
+    let r2_1c2_id = lt_res("res-r2-1c2-${tag}")?
+    let set_n01b = lt_settle("set-r2-n01b-${tag}")?
+    let set_n02 = lt_settle("set-r2-n02-${tag}")?
+    let dup_n04_id = lt_res("res-r2-n04-live-${tag}")?
+    let other_n04_id = lt_res("res-r2-n04-other-${tag}")?
+    let set_n04 = lt_settle("set-r2-n04-${tag}")?
+    let set_p1 = lt_settle("set-r2-p1-${tag}")?
+
+    let r2_batcher = GroupCommitBatcher.for_ledger(
+        ledger,
+        GroupCommitConfig { max_batch_size: 16u64, max_linger_ms: 0u64, queue_capacity: 64u64 },
+    )?
+    defer { let _ = GroupCommitBatcher.close_and_discard(move r2_batcher) }
+
+    // 7a. R2-1a: mark_dispatched -> rejected release_pre_dispatch -> re-reserve MUST fail
+    //     BudgetConflict (both StrictLedger and GroupCommitBatcher), and sweeper still charges!
+    let r2_1a_req = ReserveAmountInput {
+        reservation_id: r2_1a_id,
+        request_id: lt_req("req-r2-1a-${tag}")?,
+        attempt_id: .Some(lt_att("att-r2-1a-${tag}")?),
+        targets: r2_target.clone(),
+        amount: gw.core.NanoUsd.from_nanos(1_000i64),
+        effective_attempt_deadline_ms: 5_000u64,
+        now_ms: 70_000i64,
+    }
+    let h_1a = ledger.reserve_with_amount(r2_1a_req)?
+    h_1a.mark_dispatched()
+    assert (try ledger.release_pre_dispatch(move h_1a, 70_100i64)) is .Err(Error.PostDispatchReleaseForbidden { .. })
+    match move (try ledger.reserve_with_amount(r2_1a_req)) {
+        .Err(Error.BudgetConflict { .. }) => ()
+        .Ok(bad) => {
+            let _ = abandon_for_simulated_crash(ledger, move bad)
+            assert false
+        }
+        .Err(_) => assert false
+    }
+    match move (try r2_batcher.enqueue_reserve_amount(r2_1a_req)) {
+        .Err(Error.BudgetConflict { .. }) => ()
+        .Ok(tk) => {
+            let PendingReserveTicket { ch } = move tk
+            std.sync.Channel.close<BatchCommitReply>(ch)
+            std.sync.Channel.release<BatchCommitReply>(move ch)
+            assert false
+        }
+        .Err(_) => assert false
+    }
+    let sw_1a = sweeper.sweep_once(ledger.live_registry(), 70_000i64 + 100_000i64)?
+    assert sw_1a.conservatively_charged == 1u64 && sw_1a.total_charged.amount == 1_000i64
+
+    // 7b. R2-1b: mark_dispatched -> failed settle_actual commit -> re-reserve MUST fail
+    //     BudgetConflict (both StrictLedger and GroupCommitBatcher), then idempotent settle wins!
+    let r2_1b_req = ReserveAmountInput {
+        reservation_id: r2_1b_id.clone(),
+        request_id: lt_req("req-r2-1b-${tag}")?,
+        attempt_id: .Some(lt_att("att-r2-1b-${tag}")?),
+        targets: r2_target.clone(),
+        amount: gw.core.NanoUsd.from_nanos(1_000i64),
+        effective_attempt_deadline_ms: 5_000u64,
+        now_ms: 71_000i64,
+    }
+    let h_1b = ledger.reserve_with_amount(r2_1b_req)?
+    h_1b.mark_dispatched()
+    let fail_set_1b = provide { FailOnCommitDb } {
+        try ledger.settle_actual(move h_1b, set_r2_1b, gw.core.NanoUsd.from_nanos(600i64), 71_100i64)
+    }
+    assert fail_set_1b is .Err(Error.Store { error: gw.store.Error.Sql { error: sql.Error.Connection, .. } })
+    match move (try ledger.reserve_with_amount(r2_1b_req)) {
+        .Err(Error.BudgetConflict { .. }) => ()
+        .Ok(bad) => {
+            let _ = abandon_for_simulated_crash(ledger, move bad)
+            assert false
+        }
+        .Err(_) => assert false
+    }
+    match move (try r2_batcher.enqueue_reserve_amount(r2_1b_req)) {
+        .Err(Error.BudgetConflict { .. }) => ()
+        .Ok(tk) => {
+            let PendingReserveTicket { ch } = move tk
+            std.sync.Channel.close<BatchCommitReply>(ch)
+            std.sync.Channel.release<BatchCommitReply>(move ch)
+            assert false
+        }
+        .Err(_) => assert false
+    }
+    let s_1b = ledger.retry_settle_idempotent(gw.store.StrictSettleRequest {
+        settlement_id: set_r2_1b,
+        reservation_id: r2_1b_id,
+        actual: gw.core.NanoUsd.from_nanos(600i64),
+        conservative_charge: false,
+        settled_at_ms: 71_200i64,
+    })?
+    assert s_1b.actual.amount == 600i64 && !s_1b.conservative_charge
+
+    // 7c. R2-1c: Cross-restart defense in depth (fresh registry after simulated process restart):
+    //     recovered handles from BOTH StrictLedger AND GroupCommitBatcher MUST have
+    //     `is_dispatched() == true` and reject `release_pre_dispatch`!
+    let r2_1c1_req = ReserveAmountInput {
+        reservation_id: r2_1c1_id.clone(),
+        request_id: lt_req("req-r2-1c1-${tag}")?,
+        attempt_id: .Some(lt_att("att-r2-1c1-${tag}")?),
+        targets: r2_target.clone(),
+        amount: gw.core.NanoUsd.from_nanos(1_000i64),
+        effective_attempt_deadline_ms: 5_000u64,
+        now_ms: 72_000i64,
+    }
+    let r2_1c2_req = ReserveAmountInput {
+        reservation_id: r2_1c2_id.clone(),
+        request_id: lt_req("req-r2-1c2-${tag}")?,
+        attempt_id: .Some(lt_att("att-r2-1c2-${tag}")?),
+        targets: r2_target.clone(),
+        amount: gw.core.NanoUsd.from_nanos(1_000i64),
+        effective_attempt_deadline_ms: 5_000u64,
+        now_ms: 72_000i64,
+    }
+    let h_1c1 = ledger.reserve_with_amount(r2_1c1_req)?
+    h_1c1.mark_dispatched()
+    let _ = abandon_for_simulated_crash(ledger, move h_1c1)
+    let h_1c2 = ledger.reserve_with_amount(r2_1c2_req)?
+    h_1c2.mark_dispatched()
+    let _ = abandon_for_simulated_crash(ledger, move h_1c2)
+
+    let restarted_ledger = StrictLedger.new(ledger.config())?
+    defer StrictLedger.close(move restarted_ledger)
+    let restarted_batcher = GroupCommitBatcher.for_ledger(
+        restarted_ledger,
+        GroupCommitConfig { max_batch_size: 8u64, max_linger_ms: 0u64, queue_capacity: 16u64 },
+    )?
+    defer { let _ = GroupCommitBatcher.close_and_discard(move restarted_batcher) }
+
+    // Recover via StrictLedger -> must be chargeable-only (dispatched == true)!
+    let rec_1c1 = restarted_ledger.reserve_with_amount(r2_1c1_req)?
+    assert rec_1c1.is_dispatched()
+    assert (try restarted_ledger.release_pre_dispatch(move rec_1c1, 72_200i64)) is .Err(Error.PostDispatchReleaseForbidden { .. })
+
+    // Recover via GroupCommitBatcher -> must ALSO be chargeable-only (dispatched == true)!
+    let rec_tks: Vec<PendingReserveTicket> = Vec.new_linear<PendingReserveTicket>()
+    defer lt_release_reserve_tickets_nonblocking(move rec_tks)
+    rec_tks.push_linear(restarted_batcher.enqueue_reserve_amount(r2_1c2_req)?)
+    let _ = restarted_batcher.flush_next_batch()?
+    let rec_taken = std.mem.replace<Vec<PendingReserveTicket>>(mut rec_tks, Vec.new_linear<PendingReserveTicket>())
+    let rec_err: Option<Error> = .None
+    for tk in move rec_taken {
+        match move (try tk.wait()) {
+            .Ok(rec_1c2) => {
+                assert rec_1c2.is_dispatched()
+                match move (try restarted_batcher.enqueue_release_pre_dispatch(move rec_1c2, 72_200i64)) {
+                    .Err(Error.PostDispatchReleaseForbidden { .. }) => ()
+                    .Ok(rtk) => {
+                        let PendingReleaseTicket { ch } = move rtk
+                        std.sync.Channel.close<BatchCommitReply>(ch)
+                        std.sync.Channel.release<BatchCommitReply>(move ch)
+                        if rec_err is .None { rec_err = .Some(Error.BudgetConflict { message: "recovered batch hold was released" }) }
+                    }
+                    .Err(other) => { if rec_err is .None { rec_err = .Some(other) } }
+                }
+            }
+            .Err(err) => { if rec_err is .None { rec_err = .Some(err) } }
+        }
+    }
+    if rec_err is .Some(err) { fail err }
+    let .Some(row_1c1) = (gw.store.get_budget_reservation(r2_1c1_id) catch { e => fail map_store_error(e) }) else { assert false }
+    let .Some(row_1c2) = (gw.store.get_budget_reservation(r2_1c2_id) catch { e => fail map_store_error(e) }) else { assert false }
+    assert (row_1c1.state is .Reserved) && (row_1c2.state is .Reserved)
+    let sw_1c = sweeper.sweep_once(restarted_ledger.live_registry(), 72_000i64 + 100_000i64)?
+    assert sw_1c.conservatively_charged == 2u64 && sw_1c.total_charged.amount == 2_000i64
+
+    // 7d. Kill `n01b`: priced `StrictLedger.reserve(...)` rejects duplicate live acquisition!
+    let priced_req = ReserveInput {
+        reservation_id: lt_res("res-r2-n01b-${tag}")?,
+        request_id: lt_req("req-r2-n01b-${tag}")?,
+        attempt_id: .Some(lt_att("att-r2-n01b-${tag}")?),
+        targets: r2_target.clone(),
+        pricing: .Some(ps2.clone()),
+        bounds: gw.core.ReservationBounds {
+            max_input_tokens: .Some(1_000u64),
+            max_output_tokens: .Some(500u64),
+        },
+        effective_attempt_deadline_ms: 5_000u64,
+        now_ms: 73_000i64,
+    }
+    let h_n01b_slot: Option<ActiveReservation> = .Some(ledger.reserve(priced_req)?)
+    defer lt_release_active_slot(ledger, move h_n01b_slot)
+    match move (try ledger.reserve(priced_req)) {
+        .Err(Error.BudgetConflict { .. }) => ()
+        .Ok(bad) => {
+            let _ = abandon_for_simulated_crash(ledger, move bad)
+            assert false
+        }
+        .Err(_) => assert false
+    }
+    let taken_n01b = std.mem.replace<Option<ActiveReservation>>(mut h_n01b_slot, .None)
+    match move taken_n01b {
+        .Some(h) => {
+            let _ = ledger.settle_actual(move h, set_n01b, gw.core.NanoUsd.from_nanos(2_000i64), 73_100i64)?
+        }
+        .None => assert false
+    }
+
+    // 7e. Kill `n02`: same-batch duplicate `reservation_id` with `attempt_id: .None`!
+    let n02_req = ReserveAmountInput {
+        reservation_id: lt_res("res-r2-n02-${tag}")?,
+        request_id: lt_req("req-r2-n02-${tag}")?,
+        attempt_id: .None,
+        targets: r2_target.clone(),
+        amount: gw.core.NanoUsd.from_nanos(700i64),
+        effective_attempt_deadline_ms: 5_000u64,
+        now_ms: 74_000i64,
+    }
+    let n02_tks: Vec<PendingReserveTicket> = Vec.new_linear<PendingReserveTicket>()
+    defer lt_release_reserve_tickets_nonblocking(move n02_tks)
+    n02_tks.push_linear(r2_batcher.enqueue_reserve_amount(n02_req)?)
+    n02_tks.push_linear(r2_batcher.enqueue_reserve_amount(n02_req)?)
+    let n02_flush = r2_batcher.flush_next_batch()?
+    assert n02_flush.committed && n02_flush.batch_size == 2u64
+    assert n02_flush.succeeded == 1u64 && n02_flush.failed_isolated == 1u64
+    let n02_taken = std.mem.replace<Vec<PendingReserveTicket>>(mut n02_tks, Vec.new_linear<PendingReserveTicket>())
+    let n02_ok: u64 = 0u64
+    let n02_conflict: u64 = 0u64
+    let n02_err: Option<Error> = .None
+    for tk in move n02_taken {
+        match move (try tk.wait()) {
+            .Ok(h) => {
+                n02_ok += 1u64
+                if (try ledger.settle_actual(move h, set_n02, gw.core.NanoUsd.from_nanos(700i64), 74_100i64)) is .Err(err) {
+                    if n02_err is .None { n02_err = .Some(err) }
+                }
+            }
+            .Err(Error.BudgetConflict { .. }) => n02_conflict += 1u64
+            .Err(other) => { if n02_err is .None { n02_err = .Some(other) } }
+        }
+    }
+    if n02_err is .Some(err) { fail err }
+    assert n02_ok == 1u64 && n02_conflict == 1u64
+
+    // 7f. Kill `n04`: rolling back a failed batch containing a pre-rejected duplicate MUST NOT
+    //     unregister another caller's already-live `reservation_id` from `LiveReservationRegistry`!
+    let dup_n04_req = ReserveAmountInput {
+        reservation_id: dup_n04_id.clone(),
+        request_id: lt_req("req-r2-n04-live-${tag}")?,
+        attempt_id: .None,
+        targets: r2_target.clone(),
+        amount: gw.core.NanoUsd.from_nanos(500i64),
+        effective_attempt_deadline_ms: 5_000u64,
+        now_ms: 75_000i64,
+    }
+    let other_n04_req = ReserveAmountInput {
+        reservation_id: other_n04_id.clone(),
+        request_id: lt_req("req-r2-n04-other-${tag}")?,
+        attempt_id: .None,
+        targets: r2_target.clone(),
+        amount: gw.core.NanoUsd.from_nanos(500i64),
+        effective_attempt_deadline_ms: 5_000u64,
+        now_ms: 75_000i64,
+    }
+    let n04_tks: Vec<PendingReserveTicket> = Vec.new_linear<PendingReserveTicket>()
+    defer lt_release_reserve_tickets_nonblocking(move n04_tks)
+    // Enqueue BEFORE `dup_n04_id` becomes live so entry 0 enters `commit_and_ack_entries` and
+    // hits the pre-reject path right beside `other_n04_id` when the batch commit fails!
+    n04_tks.push_linear(r2_batcher.enqueue_reserve_amount(dup_n04_req)?)
+    n04_tks.push_linear(r2_batcher.enqueue_reserve_amount(other_n04_req)?)
+    let h_n04_slot: Option<ActiveReservation> = .Some(ledger.reserve_with_amount(dup_n04_req)?)
+    defer lt_release_active_slot(ledger, move h_n04_slot)
+    assert ledger.live_registry().contains(dup_n04_id)
+
+    let n04_flush = provide { FailOnCommitDb } {
+        try r2_batcher.flush_next_batch()
+    }
+    assert n04_flush is .Err(Error.BatchCommitFailed { .. })
+    let n04_taken = std.mem.replace<Vec<PendingReserveTicket>>(mut n04_tks, Vec.new_linear<PendingReserveTicket>())
+    let n04_i: u64 = 0u64
+    for tk in move n04_taken {
+        let idx = n04_i
+        n04_i += 1u64
+        match move (try tk.wait()) {
+            .Err(Error.BudgetConflict { .. }) => assert idx == 0u64
+            .Err(Error.BatchCommitFailed { .. }) => assert idx == 1u64
+            .Ok(u) => {
+                let _ = abandon_for_simulated_crash(ledger, move u)
+                assert false
+            }
+            .Err(_) => assert false
+        }
+    }
+    // CRITICAL `n04` ASSERTION: `dup_n04_id` MUST remain live and skipped by sweeper!
+    assert ledger.live_registry().contains(dup_n04_id)
+    assert !ledger.live_registry().contains(other_n04_id)
+    let sw_n04 = sweeper.sweep_once(ledger.live_registry(), 75_000i64 + 36_000_000i64)?
+    assert sw_n04.skipped_live == 1u64 && sw_n04.conservatively_charged == 0u64
+    let taken_n04 = std.mem.replace<Option<ActiveReservation>>(mut h_n04_slot, .None)
+    match move taken_n04 {
+        .Some(h) => {
+            let _ = ledger.settle_actual(move h, set_n04, gw.core.NanoUsd.from_nanos(500i64), 75_200i64)?
+        }
+        .None => assert false
+    }
+
+    // 7g. Polish #1: Pricing/usage calculation error on dispatched `settle_outcome` (with
+    //     `.Some(ps2)` and invalid TokenUsage subset `cached > prompt`) MUST fall back to
+    //     conservative ceiling charge (`actual == reserved`, `conservative_charge == true`), NOT $0!
+    let h_p1 = ledger.reserve_with_amount(ReserveAmountInput {
+        reservation_id: lt_res("res-r2-p1-${tag}")?,
+        request_id: lt_req("req-r2-p1-${tag}")?,
+        targets: r2_target,
+        amount: gw.core.NanoUsd.from_nanos(3_000i64),
+        effective_attempt_deadline_ms: 5_000u64,
+        now_ms: 76_000i64,
+    })?
+    h_p1.mark_dispatched()
+    let disp_p1 = ledger.settle_outcome(
+        move h_p1,
+        set_p1,
+        gw.core.UpstreamOutcomeClass.SucceededWithFinalUsage {
+            usage: gw.core.TokenUsage {
+                prompt_tokens: 10u64,
+                cached_prompt_tokens: 500u64,
+            },
+        },
+        .Some(ps2.clone()),
+        76_100i64,
+    )?
+    match disp_p1 {
+        .Settled { settlement } => {
+            assert settlement.actual.amount == 3_000i64 && settlement.conservative_charge
+        }
+        _ => assert false
+    }
+    let .Some(persisted_p1) = (gw.store.get_budget_settlement(set_p1) catch { e => fail map_store_error(e) }) else {
+        assert false
+    }
+    assert persisted_p1.actual.amount == 3_000i64 && persisted_p1.conservative_charge
+
+    // Exact final conservation on r2_scope:
+    // 1_000 (7a) + 600 (7b) + 2_000 (7c) + 2_000 (7d) + 700 (7e) + 500 (7f) + 3_000 (7g) = 9_800, reserved == 0!
+    let .Some(r2_final) = (gw.store.get_budget_account(r2_scope, r2_period) catch { e => fail map_store_error(e) }) else { assert false }
+    assert r2_final.account.reserved.is_zero()
+    assert r2_final.account.spent.amount == 9_800i64
+}
+
+// --- Real File-Backed SQLite (`WAL + synchronous = FULL`) Integration Suite ---
+
+test "sqlite WAL synchronous=FULL runs full ledger lifecycle, rollover, group-commit, crash-kill, and sweeper suite" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("gw-ledger-sqlite")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.r#test.TempDir.path(tmp)
+
+        let cfg = gw.store.SqliteStoreConfig {
+            state_path: std.path.join(root, "gateway-state.db"),
+            telemetry_path: std.path.join(root, "gateway-telemetry.db"),
+            state_readers: 0u64,
+            telemetry_readers: 1u64,
+        }
+        provide {
+            gw.store.TrackSqliteFile(cfg.state_path),
+            gw.store.SqliteFileFs,
+            sql.sqlite.Open(cfg.state_path, cfg.state_open_options()),
+        } {
+            provide { gw.store.StateSqliteGuard(cfg.clone(), gw.store.SqliteOpenPolicy {}) } {
+                let dur = gw.store.SqliteDurability.report()
+                assert dur.synchronous == gw.store.SQLITE_SYNC_FULL
+                assert dur.foreign_keys == 1i64
+                assert std.text.eq_ignore_ascii_case(dur.journal_mode, "wal")
+
+                run_shared_lifecycle_and_crash_suite("sqfull")?
+            }
+        }
+    }
+}
+
+// --- SQLite `synchronous = FULL` Group-Commit Throughput & Latency Smoke Check ---
+
+test "sqlite synchronous=FULL group-commit 500 reserve+settle cycles conservation and latency smoke check" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("gw-ledger-bench")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.r#test.TempDir.path(tmp)
+
+        let cfg = gw.store.SqliteStoreConfig {
+            state_path: std.path.join(root, "bench-state.db"),
+            telemetry_path: std.path.join(root, "bench-telemetry.db"),
+            state_readers: 0u64,
+            telemetry_readers: 1u64,
+        }
+        provide {
+            gw.store.TrackSqliteFile(cfg.state_path),
+            gw.store.SqliteFileFs,
+            sql.sqlite.Open(cfg.state_path, cfg.state_open_options()),
+        } {
+            provide { gw.store.StateSqliteGuard(cfg.clone(), gw.store.SqliteOpenPolicy {}) } {
+                let dur = gw.store.SqliteDurability.report()
+                assert dur.synchronous == gw.store.SQLITE_SYNC_FULL
+
+                let bench_org = lt_org("org-bench-sq")?
+                let bench_scope = gw.core.BudgetScope.Org { org_id: bench_org }
+                let bench_period = "2026-12-bench"
+                let _ = gw.store.upsert_budget_account(
+                    gw.core.BudgetAccount {
+                        scope: bench_scope.clone(),
+                        window: .Monthly,
+                        mode: .StrictTx,
+                        period_key: bench_period.clone(),
+                        hard_limit: gw.core.NanoUsd.from_nanos(10_000_000_000i64),
+                    },
+                    1_000i64,
+                ) catch { e => fail map_store_error(e) }
+                let bench_target: Vec<ScopeTarget> = [ScopeTarget {
+                    scope: bench_scope.clone(),
+                    window: .Monthly,
+                    period_key_override: .Some(bench_period.clone()),
+                }]
+
+                let total_cycles: u64 = 500u64
+                let batch_sz: u64 = 25u64
+                let num_batches: u64 = total_cycles / batch_sz
+                let bench_inputs: Vec<ReserveAmountInput> = Vec.with_capacity<ReserveAmountInput>(total_cycles)
+                let bench_settle_ids: Vec<gw.core.SettlementId> = Vec.with_capacity<gw.core.SettlementId>(total_cycles)
+                for idx in 0u64..total_cycles {
+                    bench_inputs.push(ReserveAmountInput {
+                        reservation_id: lt_res("res-b-${idx}")?,
+                        request_id: lt_req("req-b-${idx}")?,
+                        attempt_id: .Some(lt_att("att-b-${idx}")?),
+                        targets: bench_target.clone(),
+                        amount: gw.core.NanoUsd.from_nanos(1_000i64),
+                        effective_attempt_deadline_ms: 10_000u64,
+                        now_ms: 10_000i64 + idx.to_i64(),
+                    })
+                    bench_settle_ids.push(lt_settle("set-b-${idx}")?)
+                }
+
+                let batcher = GroupCommitBatcher.new(
+                    lt_default_ledger_config("gw-bench-sq"),
+                    GroupCommitConfig { max_batch_size: batch_sz, max_linger_ms: 0u64, queue_capacity: 128u64 },
+                )?
+                defer { let _ = GroupCommitBatcher.close_and_discard(move batcher) }
+
+                let reserve_lat_us: Vec<u64> = Vec.with_capacity<u64>(num_batches)
+                let start_ns = std.perf.now_ns()
+
+                for b in 0u64..num_batches {
+                    let tks: Vec<PendingReserveTicket> = Vec.new_linear<PendingReserveTicket>()
+                    for j in 0u64..batch_sz {
+                        let idx = b * batch_sz + j
+                        match move (try batcher.enqueue_reserve_amount(bench_inputs[idx])) {
+                            .Ok(tk) => tks.push_linear(move tk)
+                            .Err(err) => {
+                                batcher.close()
+                                lt_drain_reserve_tickets(move tks)
+                                fail err
+                            }
+                        }
+                    }
+                    let r_t0 = std.perf.now_ns()
+                    let r_rep = match (try batcher.flush_next_batch()) {
+                        .Ok(rep) => rep
+                        .Err(err) => {
+                            batcher.close()
+                            lt_drain_reserve_tickets(move tks)
+                            fail err
+                        }
+                    }
+                    let r_dt = std.perf.now_ns() - r_t0
+                    assert r_rep.committed && r_rep.succeeded == batch_sz && r_rep.failed_isolated == 0u64
+                    reserve_lat_us.push(r_dt / 1_000u64)
+
+                    let stks: Vec<PendingSettleTicket> = Vec.new_linear<PendingSettleTicket>()
+                    let s_j: u64 = 0u64
+                    let r_err: Option<Error> = .None
+                    for tk in move tks {
+                        let s_idx = b * batch_sz + s_j
+                        s_j += 1u64
+                        match move (try tk.wait()) {
+                            .Ok(active) => {
+                                match move (try batcher.enqueue_settle_actual(
+                                    move active,
+                                    bench_settle_ids[s_idx],
+                                    gw.core.NanoUsd.from_nanos(600i64),
+                                    20_000i64 + s_idx.to_i64(),
+                                )) {
+                                    .Ok(stk) => stks.push_linear(move stk)
+                                    .Err(err) => {
+                                        if r_err is .None { r_err = .Some(err) }
+                                    }
+                                }
+                            }
+                            .Err(err) => {
+                                if r_err is .None { r_err = .Some(err) }
+                            }
+                        }
+                    }
+                    if r_err is .Some(err) {
+                        batcher.close()
+                        lt_drain_settle_tickets(move stks)
+                        fail err
+                    }
+                    let s_rep = match (try batcher.flush_next_batch()) {
+                        .Ok(rep) => rep
+                        .Err(err) => {
+                            batcher.close()
+                            lt_drain_settle_tickets(move stks)
+                            fail err
+                        }
+                    }
+                    assert s_rep.committed && s_rep.succeeded == batch_sz && s_rep.failed_isolated == 0u64
+                    let s_err: Option<Error> = .None
+                    for stk in move stks {
+                        if (try stk.wait()) is .Err(err) {
+                            if s_err is .None { s_err = .Some(err) }
+                        }
+                    }
+                    if s_err is .Some(err) {
+                        fail err
+                    }
+                }
+
+                let elapsed_ns = std.perf.now_ns() - start_ns
+                let elapsed_ms = if elapsed_ns >= 1_000_000u64 { elapsed_ns / 1_000_000u64 } else { 1u64 }
+                let cycles_per_sec = (total_cycles * 1_000u64) / elapsed_ms
+                reserve_lat_us.sort()
+                let p50_us = reserve_lat_us[reserve_lat_us.len() / 2u64]
+                let p99_idx = if reserve_lat_us.len() > 1u64 {
+                    (reserve_lat_us.len() * 99u64) / 100u64
+                } else {
+                    0u64
+                }
+                let p99_us = reserve_lat_us[p99_idx]
+
+                let final_stats = batcher.stats()
+                assert final_stats.batches_committed == num_batches * 2u64
+                assert final_stats.items_succeeded == total_cycles * 2u64
+                assert final_stats.items_failed_isolated == 0u64
+                assert batcher.live_registry().len() == 0u64
+
+                let .Some(acct) = (gw.store.get_budget_account(bench_scope, bench_period) catch { e => fail map_store_error(e) }) else { assert false }
+                assert acct.account.spent.amount == 300_000i64 // 500 * 600
+                assert acct.account.reserved.is_zero()
+
+                std.sys.Stdio.write_out(
+                    "gw.ledger: sqlite WAL synchronous=FULL group-commit smoke (cycles=${total_cycles}, batch=${batch_sz}, commits=${final_stats.batches_committed}, elapsed_ms=${elapsed_ms}, cycles_per_sec=${cycles_per_sec}, reserve_batch_p50_us=${p50_us}, reserve_batch_p99_us=${p99_us}, spent=${acct.account.spent.amount}, reserved=0)\n",
+                )?
+            }
+        }
+    }
+}

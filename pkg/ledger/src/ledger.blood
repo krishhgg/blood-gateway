@@ -1,0 +1,1190 @@
+/// Authoritative `StrictTx` hierarchical budget ledger implementing Option B's 2-write
+/// request lifecycle (Pre-dispatch Reserve -> Post-response Settle / Release) with a sealed
+/// linear `ActiveReservation` handle and process-local `owner_instance_id` liveness tracking.
+namespace gw.ledger
+
+/// Structured error returned across all `gw.ledger` operations.
+@derive(Eq, Show)
+pub enum Error {
+    Store { error: gw.store.Error }
+    PolicyViolation { field: str, message: str }
+    UnsupportedMode { mode: gw.core.BudgetMode, message: str }
+    UnsafeCrashRecovery { policy: gw.config.CrashRecoveryPolicy, message: str }
+    UnpricedModel { provider: str, model: str, price_variant: str }
+    MissingUpperBound { field: str }
+    InvalidPricing { field: str }
+    InvalidUsage { message: str }
+    ArithmeticOverflow { operation: str }
+    NegativeAmount { amount: i64 }
+    BudgetExceeded { scope_key: str, period_key: str, requested_nano: i64 }
+    BudgetConflict { message: str }
+    PostDispatchReleaseForbidden { reservation_id: str }
+    AlreadySettled { reservation_id: str }
+    BatchCommitFailed { message: str }
+    WorkerClosed
+}
+
+/// Converts a `Error` into the canonical `gw.core.GatewayError` HTTP/API error taxonomy.
+pub fn Error.to_gateway_error(err: Error) -> gw.core.GatewayError {
+    match err {
+        .Store { error } => error.to_gateway_error()
+        .BudgetExceeded { scope_key, period_key, requested_nano } => {
+            gw.core.GatewayError.BudgetExceeded {
+                message: "request ceiling of $requested_nano nanoUSD exceeds hard cap for period '$period_key'",
+                scope: scope_key.clone(),
+            }
+        }
+        .MissingUpperBound { field } => {
+            gw.core.GatewayError.InvalidRequest {
+                message: "hard-cap reservation requires explicit upper bound for '$field'",
+                param: .Some(field.clone()),
+            }
+        }
+        .UnpricedModel { provider, model, price_variant } => {
+            gw.core.GatewayError.InvalidRequest {
+                message: "cannot admit hard-cap request for unpriced schedule '$provider/$model' (variant '$price_variant')",
+                param: .Some("model"),
+            }
+        }
+        .InvalidUsage { message } => {
+            gw.core.GatewayError.InvalidRequest {
+                message: "invalid token usage: $message",
+                param: .None,
+            }
+        }
+        .NegativeAmount { amount } => {
+            gw.core.GatewayError.InvalidRequest {
+                message: "negative monetary amount ($amount) is forbidden",
+                param: .None,
+            }
+        }
+        .PolicyViolation { field, message } => {
+            gw.core.GatewayError.InvalidRequest {
+                message: "budget policy violation for '$field': $message",
+                param: .Some(field.clone()),
+            }
+        }
+        .UnsupportedMode { message, .. } => {
+            gw.core.GatewayError.InternalError { message: message.clone() }
+        }
+        .UnsafeCrashRecovery { message, .. } => {
+            gw.core.GatewayError.InternalError { message: message.clone() }
+        }
+        .InvalidPricing { field } => {
+            gw.core.GatewayError.InternalError {
+                message: "invalid pricing snapshot field '$field'",
+            }
+        }
+        .ArithmeticOverflow { operation } => {
+            gw.core.GatewayError.InternalError {
+                message: "monetary arithmetic overflow during $operation",
+            }
+        }
+        .BudgetConflict { message } => {
+            gw.core.GatewayError.InternalError { message: message.clone() }
+        }
+        .PostDispatchReleaseForbidden { reservation_id } => {
+            gw.core.GatewayError.InternalError {
+                message: "cannot release budget reservation '$reservation_id' after upstream dispatch; must settle or conservatively charge",
+            }
+        }
+        .AlreadySettled { reservation_id } => {
+            gw.core.GatewayError.InternalError {
+                message: "budget reservation '$reservation_id' is already settled",
+            }
+        }
+        .BatchCommitFailed { message } => {
+            gw.core.GatewayError.StorageError { message: message.clone() }
+        }
+        .WorkerClosed => {
+            gw.core.GatewayError.StorageError {
+                message: "group-commit ledger worker is closed",
+            }
+        }
+    }
+}
+
+/// Maps a `gw.store.Error` into the corresponding `Error` variant.
+pub fn map_store_error(err: gw.store.Error) -> Error {
+    match err {
+        .BudgetExceeded { scope_key, period_key, requested_nano } => {
+            Error.BudgetExceeded {
+                scope_key: scope_key.clone(),
+                period_key: period_key.clone(),
+                requested_nano,
+            }
+        }
+        .BudgetConflict { message } => Error.BudgetConflict { message: message.clone() }
+        .ReservationAlreadySettled { reservation_id } => {
+            Error.AlreadySettled { reservation_id: reservation_id.clone() }
+        }
+        .InvalidAmount { amount, .. } => Error.NegativeAmount { amount }
+        .ArithmeticOverflow { operation, .. } => {
+            Error.ArithmeticOverflow { operation: operation.clone() }
+        }
+        other => Error.Store { error: other.clone() }
+    }
+}
+
+priv struct LiveRegistryState {
+    priv live: Set<gw.core.ReservationId>
+    priv dispatched_unsettled: Set<gw.core.ReservationId>
+}
+
+/// Thread-safe process-local registry of currently live in-process `ActiveReservation` IDs
+/// and dispatched-but-unsettled reservation IDs owned by a single gateway instance
+/// (`owner_instance_id`).
+///
+/// Safety properties:
+/// 1. The crash-recovery sweeper consults `contains(id)` (`live` set only) so a live in-process
+///    reservation owned by THIS `owner_instance_id` is NEVER swept or prematurely charged — even
+///    under large forward wall-clock / NTP jumps.
+/// 2. Reservations that were dispatched and consumed without a successful settlement (e.g.
+///    rejected pre-dispatch release, failed settlement commit, or simulated post-dispatch crash)
+///    move from `live` into `dispatched_unsettled`: `ReservationSweeper` IS allowed to sweep and
+///    conservatively charge them at expiry, while `register(id)` rejects re-acquisition with
+///    `Error.BudgetConflict` so dispatched work can NEVER be re-acquired as an undispatched hold
+///    and released at `$0`!
+pub struct LiveReservationRegistry {
+    priv owner_instance_id: str
+    priv state: std.sync.Shared<std.sync.Mutex<LiveRegistryState>>
+}
+
+/// Creates a fresh empty `LiveReservationRegistry` bound to `owner_instance_id`.
+pub fn LiveReservationRegistry.new(
+    owner_instance_id: str,
+) -> LiveReservationRegistry fails { Error } {
+    gw.core.validate_id("owner_instance_id", owner_instance_id) catch {
+        err => fail Error.PolicyViolation {
+            field: "owner_instance_id",
+            message: "invalid owner_instance_id (${err.reason})",
+        }
+    }
+    LiveReservationRegistry {
+        owner_instance_id: owner_instance_id.clone(),
+        state: std.sync.Shared.new_mutex(LiveRegistryState {
+            live: Set.new(),
+            dispatched_unsettled: Set.new(),
+        }),
+    }
+}
+
+/// Returns a new handle sharing the EXACT SAME underlying process-local live-reservation state
+/// so `StrictLedger`, `GroupCommitBatcher`, and `ReservationSweeper` for the same
+/// `owner_instance_id` always observe one unified live registry by construction.
+pub fn LiveReservationRegistry.share(reg: LiveReservationRegistry) -> LiveReservationRegistry {
+    LiveReservationRegistry {
+        owner_instance_id: reg.owner_instance_id.clone(),
+        state: reg.state.share(),
+    }
+}
+
+/// Returns the owning gateway instance identifier for this registry.
+pub fn LiveReservationRegistry.owner_instance_id(reg: LiveReservationRegistry) -> view str {
+    reg.owner_instance_id
+}
+
+/// Records `reservation_id` as live in this process.
+/// Returns `true` if newly inserted, or `false` if `reservation_id` is already live OR awaits
+/// post-dispatch settlement (`dispatched_unsettled`) in this process.
+pub fn LiveReservationRegistry.register(
+    reg: LiveReservationRegistry,
+    reservation_id: gw.core.ReservationId,
+) -> bool {
+    reg.state.with_mutex { mut st =>
+        if st.live.contains(reservation_id) || st.dispatched_unsettled.contains(reservation_id) {
+            false
+        } else {
+            st.live.insert(reservation_id.clone())
+        }
+    }
+}
+
+/// Returns `true` when `reservation_id` is currently tracked as live in this process.
+pub fn LiveReservationRegistry.contains(
+    reg: LiveReservationRegistry,
+    reservation_id: gw.core.ReservationId,
+) -> bool {
+    reg.state.with_mutex { mut st =>
+        st.live.contains(reservation_id)
+    }
+}
+
+/// Returns the current number of live in-process reservations owned by this instance.
+pub fn LiveReservationRegistry.len(reg: LiveReservationRegistry) -> u64 {
+    reg.state.with_mutex { mut st => st.live.len() }
+}
+
+/// Explicitly consumes and releases this `LiveReservationRegistry` handle's shared reference.
+pub fn LiveReservationRegistry.close(move reg: LiveReservationRegistry) {
+    let LiveReservationRegistry { state, .. } = move reg
+    std.sync.Shared.release_mutex<LiveRegistryState>(move state)
+}
+
+/// Package-private guard check: returns `true` when `reservation_id` is either live in-process
+/// or awaiting post-dispatch settlement (`dispatched_unsettled`).
+priv fn registry_is_blocked_for_reserve(
+    reg: LiveReservationRegistry,
+    reservation_id: gw.core.ReservationId,
+) -> bool {
+    reg.state.with_mutex { mut st =>
+        st.live.contains(reservation_id) || st.dispatched_unsettled.contains(reservation_id)
+    }
+}
+
+/// Package-private mutator (sealed from external packages): removes `reservation_id` from the
+/// live in-process set without touching `dispatched_unsettled`.
+priv fn registry_unregister(
+    reg: LiveReservationRegistry,
+    reservation_id: gw.core.ReservationId,
+) -> bool {
+    reg.state.with_mutex { mut st =>
+        st.live.remove(reservation_id)
+    }
+}
+
+/// Package-private mutator (sealed from external packages): moves a dispatched reservation out of
+/// `live` (so the sweeper can conservatively charge it at expiry) and into `dispatched_unsettled`
+/// (so re-reserving the same ID in-process fails closed and can never produce an undispatched hold).
+priv fn registry_mark_dispatched_unsettled(
+    reg: LiveReservationRegistry,
+    reservation_id: gw.core.ReservationId,
+) {
+    reg.state.with_mutex { mut st =>
+        let _ = st.live.remove(reservation_id)
+        let _ = st.dispatched_unsettled.insert(reservation_id.clone())
+    }
+}
+
+/// Package-private mutator (sealed from external packages): removes `reservation_id` from both
+/// `live` and `dispatched_unsettled` after terminal DB settlement/release so memory stays bounded.
+priv fn registry_clear_settled(
+    reg: LiveReservationRegistry,
+    reservation_id: gw.core.ReservationId,
+) {
+    reg.state.with_mutex { mut st =>
+        let _ = st.live.remove(reservation_id)
+        let _ = st.dispatched_unsettled.remove(reservation_id)
+    }
+}
+
+/// Package-private test reset helper (sealed from external packages): clears all process-local
+/// registry sets to simulate process restart / test DB reset.
+priv fn registry_clear(reg: LiveReservationRegistry) {
+    reg.state.with_mutex { mut st =>
+        st.live.clear()
+        st.dispatched_unsettled.clear()
+    }
+}
+
+/// Read-only value snapshot of an `ActiveReservation`'s metadata (for logging/diagnostics without
+/// copying or weakening the linear handle).
+@derive(Eq, Show)
+pub struct ActiveReservationSnapshot {
+    pub reservation_id: gw.core.ReservationId
+    pub request_id: gw.core.RequestId
+    pub attempt_id: Option<gw.core.AttemptId>
+    pub owner_instance_id: str
+    pub org_id: gw.core.OrgId
+    pub scope_keys: Vec<str>
+    pub period_key: str
+    pub reserved: gw.core.NanoUsd
+    pub created_at_ms: i64
+    pub expires_at_ms: i64
+    pub dispatched: bool
+}
+
+/// Sealed linear proof of a committed, active `StrictTx` budget reservation (Write 1 of Option B).
+///
+/// All fields are `priv` and the struct is `linear`:
+/// - External packages CANNOT construct literals, mutate fields, copy, `.clone()`, or silently
+///   drop an `ActiveReservation`.
+/// - Every `ActiveReservation` MUST be explicitly consumed via `StrictLedger.settle_outcome`,
+///   `StrictLedger.settle_actual`, `StrictLedger.settle_conservative`,
+///   `StrictLedger.release_pre_dispatch`, or a `GroupCommitBatcher` settlement/release call.
+/// - Once `mark_dispatched` / `on_dispatched` is called, pre-dispatch release is permanently
+///   forbidden so wire bytes sent to an upstream can never escape unbilled.
+pub linear struct ActiveReservation {
+    priv reservation_id: gw.core.ReservationId
+    priv request_id: gw.core.RequestId
+    priv attempt_id: Option<gw.core.AttemptId>
+    priv owner_instance_id: str
+    priv org_id: gw.core.OrgId
+    priv scope_keys: Vec<str>
+    priv period_key: str
+    priv reserved: gw.core.NanoUsd
+    priv created_at_ms: i64
+    priv expires_at_ms: i64
+    priv dispatched: bool
+}
+
+priv fn active_reservation_from_stored(
+    stored: gw.store.StoredBudgetReservation,
+    already_existed: bool,
+) -> ActiveReservation {
+    ActiveReservation {
+        reservation_id: stored.reservation_id.clone(),
+        request_id: stored.request_id.clone(),
+        attempt_id: stored.attempt_id.clone(),
+        owner_instance_id: stored.owner_instance_id.clone(),
+        org_id: stored.org_id.clone(),
+        scope_keys: stored.scope_keys.clone(),
+        period_key: stored.period_key.clone(),
+        reserved: stored.reserved,
+        created_at_ms: stored.created_at_ms,
+        expires_at_ms: stored.expires_at_ms,
+        // Cross-restart defense in depth: any idempotently recovered already-committed hold
+        // is chargeable-only (`dispatched: true`) because a prior incarnation may have sent
+        // upstream bytes before crashing; it may still settle (including $0 on recognized
+        // zero-output errors) but can NEVER be released pre-dispatch at $0.
+        dispatched: already_existed,
+    }
+}
+
+priv fn active_reservation_into_snapshot(move res: ActiveReservation) -> ActiveReservationSnapshot {
+    let ActiveReservation {
+        reservation_id,
+        request_id,
+        attempt_id,
+        owner_instance_id,
+        org_id,
+        scope_keys,
+        period_key,
+        reserved,
+        created_at_ms,
+        expires_at_ms,
+        dispatched,
+    } = move res
+    ActiveReservationSnapshot {
+        reservation_id,
+        request_id,
+        attempt_id,
+        owner_instance_id,
+        org_id,
+        scope_keys,
+        period_key,
+        reserved,
+        created_at_ms,
+        expires_at_ms,
+        dispatched,
+    }
+}
+
+/// Borrows the unique `ReservationId`.
+pub fn ActiveReservation.reservation_id(res: ActiveReservation) -> view gw.core.ReservationId {
+    res.reservation_id
+}
+
+/// Borrows the originating `RequestId`.
+pub fn ActiveReservation.request_id(res: ActiveReservation) -> view gw.core.RequestId {
+    res.request_id
+}
+
+/// Borrows the bound `AttemptId`, if any.
+pub fn ActiveReservation.attempt_id(res: ActiveReservation) -> view Option<gw.core.AttemptId> {
+    res.attempt_id
+}
+
+/// Borrows the `owner_instance_id` stamped onto this reservation.
+pub fn ActiveReservation.owner_instance_id(res: ActiveReservation) -> view str {
+    res.owner_instance_id
+}
+
+/// Borrows the owning `OrgId`.
+pub fn ActiveReservation.org_id(res: ActiveReservation) -> view gw.core.OrgId {
+    res.org_id
+}
+
+/// Returns a copy of the canonical scope keys covered by this reservation in lock order.
+pub fn ActiveReservation.scope_keys(res: ActiveReservation) -> Vec<str> {
+    res.scope_keys.clone()
+}
+
+/// Borrows the primary period key stored on the reservation header.
+pub fn ActiveReservation.period_key(res: ActiveReservation) -> view str {
+    res.period_key
+}
+
+/// Returns the exact worst-case reserved ceiling in `NanoUsd`.
+pub fn ActiveReservation.reserved(res: ActiveReservation) -> gw.core.NanoUsd {
+    res.reserved
+}
+
+/// Returns the reservation creation timestamp in Unix epoch milliseconds.
+pub fn ActiveReservation.created_at_ms(res: ActiveReservation) -> i64 {
+    res.created_at_ms
+}
+
+/// Returns the reservation hold expiry timestamp in Unix epoch milliseconds.
+pub fn ActiveReservation.expires_at_ms(res: ActiveReservation) -> i64 {
+    res.expires_at_ms
+}
+
+/// Returns `true` once upstream wire dispatch has begun (forbidding pre-dispatch release).
+pub fn ActiveReservation.is_dispatched(res: ActiveReservation) -> bool {
+    res.dispatched
+}
+
+/// Captures an immutable metadata snapshot without consuming or cloning the linear handle.
+pub fn ActiveReservation.snapshot(res: ActiveReservation) -> ActiveReservationSnapshot {
+    ActiveReservationSnapshot {
+        reservation_id: res.reservation_id.clone(),
+        request_id: res.request_id.clone(),
+        attempt_id: res.attempt_id.clone(),
+        owner_instance_id: res.owner_instance_id.clone(),
+        org_id: res.org_id.clone(),
+        scope_keys: res.scope_keys.clone(),
+        period_key: res.period_key.clone(),
+        reserved: res.reserved,
+        created_at_ms: res.created_at_ms,
+        expires_at_ms: res.expires_at_ms,
+        dispatched: res.dispatched,
+    }
+}
+
+/// Marks `res` as dispatched in place; once set, `release_pre_dispatch` and pre-send outcome
+/// releases are permanently rejected with `Error.PostDispatchReleaseForbidden`.
+pub fn ActiveReservation.mark_dispatched(mut res: ActiveReservation) {
+    res.dispatched = true
+}
+
+/// Consuming pipeline variant of `mark_dispatched` transitioning `res` into the dispatched state.
+pub fn ActiveReservation.on_dispatched(move res: ActiveReservation) -> ActiveReservation {
+    let snap = active_reservation_into_snapshot(move res)
+    ActiveReservation {
+        reservation_id: snap.reservation_id,
+        request_id: snap.request_id,
+        attempt_id: snap.attempt_id,
+        owner_instance_id: snap.owner_instance_id,
+        org_id: snap.org_id,
+        scope_keys: snap.scope_keys,
+        period_key: snap.period_key,
+        reserved: snap.reserved,
+        created_at_ms: snap.created_at_ms,
+        expires_at_ms: snap.expires_at_ms,
+        dispatched: true,
+    }
+}
+
+/// Configuration for `StrictLedger`.
+@derive(Eq, Show)
+pub struct StrictLedgerConfig {
+    pub owner_instance_id: str
+    pub budget_defaults: gw.config.BudgetDefaults = gw.config.BudgetDefaults {}
+    /// True whenever any hard budget cap is enforced (default `true`).
+    /// Forbids `CrashRecoveryPolicy.ReleaseUnsettled` per Phase 2.0c fail-closed rules.
+    pub has_hard_cap: bool = true
+}
+
+/// Validates `StrictLedgerConfig`, failing closed on:
+/// - empty or invalid `owner_instance_id`,
+/// - `BudgetMode.ShardedLease` (disabled in Phase 2),
+/// - `CrashRecoveryPolicy.ReleaseUnsettled` while `has_hard_cap == true`,
+/// - zero `reservation_ttl_ms` or zero `reservation_grace_ms`.
+pub fn StrictLedgerConfig.validate(config: StrictLedgerConfig) fails { Error } {
+    gw.core.validate_id("owner_instance_id", config.owner_instance_id) catch {
+        err => fail Error.PolicyViolation {
+            field: "owner_instance_id",
+            message: "invalid owner_instance_id (${err.reason})",
+        }
+    }
+    let b = config.budget_defaults
+    if b.mode is .ShardedLease {
+        fail Error.UnsupportedMode {
+            mode: b.mode,
+            message: "sharded_lease budget mode is disabled in Phase 2; use strict_tx",
+        }
+    }
+    if b.reservation_ttl_ms == 0u64 {
+        fail Error.PolicyViolation {
+            field: "reservation_ttl_ms",
+            message: "reservation_ttl_ms must be positive",
+        }
+    }
+    if b.reservation_grace_ms == 0u64 {
+        fail Error.PolicyViolation {
+            field: "reservation_grace_ms",
+            message: "reservation_grace_ms must be positive",
+        }
+    }
+    if gw.config.validate_crash_recovery_for_hard_cap(b.crash_recovery, config.has_hard_cap) is .Some(err) {
+        fail Error.UnsafeCrashRecovery {
+            policy: b.crash_recovery,
+            message: err.message,
+        }
+    }
+}
+
+/// Computes the conservative worst-case reservation ceiling in `NanoUsd` from an optional
+/// `gw.core.PricingSnapshot` and `gw.core.ReservationBounds`.
+///
+/// - Fails closed with `Error.UnpricedModel` when `pricing` is `.None` (unpriced schedule
+///   under hard cap).
+/// - Always computes via `PricingSnapshot.estimate_max_reservation_for` (which uses
+///   `PricingSnapshot.billing_revision()`, NEVER raw `snapshot.revision()` for `ps1_` snapshots!).
+pub fn compute_reservation_ceiling(
+    pricing: Option<gw.core.PricingSnapshot>,
+    bounds: gw.core.ReservationBounds,
+    provider: str = "",
+    model: str = "",
+    price_variant: str = "standard",
+) -> gw.core.NanoUsd fails { Error } {
+    let .Some(snapshot) = pricing else {
+        fail Error.UnpricedModel {
+            provider: provider.clone(),
+            model: model.clone(),
+            price_variant: price_variant.clone(),
+        }
+    }
+    snapshot.estimate_max_reservation_for(bounds) catch {
+        gw.core.MissingUpperBoundError { field } => fail Error.MissingUpperBound { field }
+        gw.core.MoneyOverflow => fail Error.ArithmeticOverflow { operation: "compute_reservation_ceiling" }
+        gw.core.NegativeAmount { amount } => fail Error.NegativeAmount { amount }
+    }
+}
+
+/// Computes the worst-case reservation ceiling across ALL reachable prompt tiers from a
+/// `gw.config.PricingCatalog`, failing closed on unpriced models/variants or missing upper bounds.
+pub fn compute_reservation_ceiling_from_catalog(
+    catalog: gw.config.PricingCatalog,
+    provider: str,
+    model: str,
+    at_ms: i64,
+    price_variant: str,
+    bounds: gw.core.ReservationBounds,
+) -> gw.core.NanoUsd fails { Error } {
+    catalog.estimate_max_reservation_for(provider, model, at_ms, price_variant, bounds) catch {
+        gw.config.UnpricedScheduleError { provider: p, model: m, price_variant: v } => {
+            fail Error.UnpricedModel { provider: p, model: m, price_variant: v }
+        }
+        gw.core.MissingUpperBoundError { field } => fail Error.MissingUpperBound { field }
+        gw.core.MoneyOverflow => fail Error.ArithmeticOverflow { operation: "compute_reservation_ceiling_from_catalog" }
+        gw.core.NegativeAmount { amount } => fail Error.NegativeAmount { amount }
+        gw.core.InvalidPricingError { field } => fail Error.InvalidPricing { field }
+    }
+}
+
+/// Computes `expires_at_ms = created_at_ms + compute_budget_hold_ttl_ms(effective_attempt_deadline_ms, defaults)`.
+/// Fails closed if `effective_attempt_deadline_ms == 0`, `reservation_grace_ms == 0`, or on
+/// `u64` / `i64` overflow.
+pub fn compute_reservation_expires_at_ms(
+    created_at_ms: i64,
+    effective_attempt_deadline_ms: u64,
+    defaults: gw.config.BudgetDefaults,
+) -> i64 fails { Error } {
+    let ttl_ms = gw.config.compute_budget_hold_ttl_ms(effective_attempt_deadline_ms, defaults) catch {
+        gw.core.InvalidPolicyError { field, message } => {
+            fail Error.PolicyViolation { field, message }
+        }
+    }
+    if ttl_ms > std.i64.MAX.to_u64() {
+        fail Error.ArithmeticOverflow { operation: "reservation expires_at_ms" }
+    }
+    std.i64.checked_add(created_at_ms, ttl_ms.to_i64()) catch {
+        std.Overflow => fail Error.ArithmeticOverflow { operation: "reservation expires_at_ms" }
+    }
+}
+
+/// Input for Write 1 (Pre-dispatch Reserve) through `StrictLedger.reserve`.
+@derive(Eq, Show)
+pub struct ReserveInput {
+    pub reservation_id: gw.core.ReservationId
+    pub request_id: gw.core.RequestId
+    pub attempt_id: Option<gw.core.AttemptId> = .None
+    pub targets: Vec<ScopeTarget>
+    pub pricing: Option<gw.core.PricingSnapshot>
+    pub provider: str = ""
+    pub model: str = ""
+    pub price_variant: str = "standard"
+    pub bounds: gw.core.ReservationBounds
+    pub effective_attempt_deadline_ms: u64
+    pub now_ms: i64
+}
+
+/// Input for Write 1 when the caller has already computed a conservative ceiling `amount`
+/// (for example via `compute_reservation_ceiling_from_catalog`).
+@derive(Eq, Show)
+pub struct ReserveAmountInput {
+    pub reservation_id: gw.core.ReservationId
+    pub request_id: gw.core.RequestId
+    pub attempt_id: Option<gw.core.AttemptId> = .None
+    pub targets: Vec<ScopeTarget>
+    pub amount: gw.core.NanoUsd
+    pub effective_attempt_deadline_ms: u64
+    pub now_ms: i64
+}
+
+/// Terminal Write 2 outcome produced by `StrictLedger.settle_outcome`.
+@derive(Eq, Show)
+pub enum SettlementDisposition {
+    Released { reservation: gw.store.StoredBudgetReservation }
+    Settled { settlement: gw.store.StoredBudgetSettlement }
+}
+
+/// Returns `true` when the disposition released the reservation hold pre-dispatch with `$0` spend.
+pub fn SettlementDisposition.is_released(d: SettlementDisposition) -> bool {
+    d is .Released { .. }
+}
+
+/// Returns `true` when the disposition settled conservatively at the full reserved ceiling.
+pub fn SettlementDisposition.is_conservative_charge(d: SettlementDisposition) -> bool {
+    match d {
+        .Settled { settlement } => settlement.conservative_charge
+        .Released { .. } => false
+    }
+}
+
+/// Authoritative `StrictTx` hierarchical ledger coordinating Write 1 (Reserve), Write 2
+/// (Settle / Release), period rollover, and process-local `owner_instance_id` liveness tracking.
+pub struct StrictLedger {
+    priv config: StrictLedgerConfig
+    priv registry: LiveReservationRegistry
+}
+
+/// Constructs and validates a `StrictLedger` with a fresh process-local `LiveReservationRegistry`.
+pub fn StrictLedger.new(config: StrictLedgerConfig) -> StrictLedger fails { Error } {
+    config.validate()?
+    let registry = LiveReservationRegistry.new(config.owner_instance_id)?
+    StrictLedger {
+        config: config.clone(),
+        registry: move registry,
+    }
+}
+
+/// Constructs and validates a `StrictLedger` bound to an existing shared `LiveReservationRegistry`
+/// for the same `owner_instance_id`.
+pub fn StrictLedger.new_with_registry(
+    config: StrictLedgerConfig,
+    move registry: LiveReservationRegistry,
+) -> StrictLedger fails { Error } {
+    if (try config.validate()) is .Err(err) {
+        LiveReservationRegistry.close(move registry)
+        fail err
+    }
+    if registry.owner_instance_id() != config.owner_instance_id {
+        let reg_owner = registry.owner_instance_id().to_owned()
+        LiveReservationRegistry.close(move registry)
+        fail Error.PolicyViolation {
+            field: "owner_instance_id",
+            message: "ledger owner_instance_id '${config.owner_instance_id}' does not match registry owner_instance_id '$reg_owner'",
+        }
+    }
+    StrictLedger {
+        config: config.clone(),
+        registry: move registry,
+    }
+}
+
+/// Borrows the validated `StrictLedgerConfig`.
+pub fn StrictLedger.config(ledger: StrictLedger) -> view StrictLedgerConfig {
+    ledger.config
+}
+
+/// Borrows the `owner_instance_id` stamped on every reservation issued by this ledger.
+pub fn StrictLedger.owner_instance_id(ledger: StrictLedger) -> view str {
+    ledger.config.owner_instance_id
+}
+
+/// Borrows the process-local `LiveReservationRegistry` shared with the crash-recovery sweeper.
+pub fn StrictLedger.live_registry(ledger: StrictLedger) -> view LiveReservationRegistry {
+    ledger.registry
+}
+
+/// Returns a shared handle to this ledger's `LiveReservationRegistry` so sibling components
+/// (`GroupCommitBatcher`, `ReservationSweeper`) track the exact same live-reservation set.
+pub fn StrictLedger.share_registry(ledger: StrictLedger) -> LiveReservationRegistry {
+    ledger.registry.share()
+}
+
+/// Explicitly consumes and closes `StrictLedger` and its internal `LiveReservationRegistry`.
+pub fn StrictLedger.close(move ledger: StrictLedger) {
+    let StrictLedger { registry, .. } = move ledger
+    LiveReservationRegistry.close(move registry)
+}
+
+/// Internal validated request + optional rollover accounts shared by `StrictLedger` and `GroupCommitBatcher`.
+priv struct PreparedReserve {
+    priv req: gw.store.StrictReserveRequest
+    priv ensure_accounts: Vec<gw.core.BudgetAccount>
+}
+
+priv fn prepare_reserve_with_amount(
+    config: StrictLedgerConfig,
+    input: ReserveAmountInput,
+) -> PreparedReserve fails { Error } {
+    config.validate()?
+    if input.amount.amount < 0i64 {
+        fail Error.NegativeAmount { amount: input.amount.amount }
+    }
+    if input.targets.is_empty() {
+        fail Error.PolicyViolation {
+            field: "targets",
+            message: "at least one budget scope target is required",
+        }
+    }
+    let expires_at_ms = compute_reservation_expires_at_ms(
+        input.now_ms,
+        input.effective_attempt_deadline_ms,
+        config.budget_defaults,
+    )?
+
+    let store_targets: Vec<gw.store.BudgetScopeTarget> =
+        Vec.with_capacity<gw.store.BudgetScopeTarget>(input.targets.len())
+    let ensure_accounts: Vec<gw.core.BudgetAccount> = []
+
+    for i in 0u64..input.targets.len() {
+        let t = input.targets[i]
+        let pk = match t.period_key_override {
+            .Some(custom) => {
+                if custom.is_empty() {
+                    fail Error.PolicyViolation {
+                        field: "period_key_override",
+                        message: "period_key_override must not be empty",
+                    }
+                }
+                custom.clone()
+            }
+            .None => period_key_for_window(t.window, input.now_ms)
+        }
+        store_targets.push(gw.store.BudgetScopeTarget {
+            scope: t.scope.clone(),
+            period_key: pk.clone(),
+        })
+        if t.auto_init_policy is .Some(policy) {
+            if policy.scope != t.scope {
+                fail Error.PolicyViolation {
+                    field: "auto_init_policy",
+                    message: "auto_init_policy scope does not match target scope",
+                }
+            }
+            if policy.window != t.window {
+                fail Error.PolicyViolation {
+                    field: "auto_init_policy",
+                    message: "auto_init_policy window does not match target window",
+                }
+            }
+            let acct = gw.core.BudgetAccount {
+                scope: policy.scope.clone(),
+                window: policy.window,
+                mode: .StrictTx,
+                period_key: pk,
+                hard_limit: policy.hard_limit,
+                soft_limit: policy.soft_limit,
+                spent: gw.core.NanoUsd.zero(),
+                reserved: gw.core.NanoUsd.zero(),
+            }
+            acct.validate() catch {
+                gw.core.InvalidPolicyError { field, message } => {
+                    fail Error.PolicyViolation { field, message }
+                }
+                gw.core.NegativeAmount { amount } => {
+                    fail Error.NegativeAmount { amount }
+                }
+            }
+            ensure_accounts.push(acct)
+        }
+    }
+
+    PreparedReserve {
+        req: gw.store.StrictReserveRequest {
+            reservation_id: input.reservation_id.clone(),
+            request_id: input.request_id.clone(),
+            targets: store_targets,
+            amount: input.amount,
+            created_at_ms: input.now_ms,
+            expires_at_ms,
+            attempt_id: input.attempt_id.clone(),
+            owner_instance_id: config.owner_instance_id.clone(),
+        },
+        ensure_accounts,
+    }
+}
+
+priv fn prepare_reserve_from_pricing(
+    config: StrictLedgerConfig,
+    input: ReserveInput,
+) -> PreparedReserve fails { Error } {
+    config.validate()?
+    let amount = compute_reservation_ceiling(
+        input.pricing,
+        input.bounds,
+        input.provider,
+        input.model,
+        input.price_variant,
+    )?
+    prepare_reserve_with_amount(
+        config,
+        ReserveAmountInput {
+            reservation_id: input.reservation_id.clone(),
+            request_id: input.request_id.clone(),
+            attempt_id: input.attempt_id.clone(),
+            targets: input.targets.clone(),
+            amount,
+            effective_attempt_deadline_ms: input.effective_attempt_deadline_ms,
+            now_ms: input.now_ms,
+        },
+    )?
+}
+
+/// Initializes zero-spend `StrictTx` accounts for every policy at `now_ms` if absent,
+/// preserving existing balances and caps when already present (idempotent period rollover).
+pub fn StrictLedger.ensure_period_accounts(
+    ledger: StrictLedger,
+    policies: [ScopeBudgetPolicy],
+    now_ms: i64,
+) -> Vec<gw.store.StoredBudgetAccount> needs { sql.Db } fails { Error } {
+    ledger.config.validate()?
+    if policies.len() == 0u64 {
+        return []
+    }
+    let ops: Vec<gw.store.StrictBatchOp> = Vec.with_capacity<gw.store.StrictBatchOp>(policies.len())
+    for i in 0u64..policies.len() {
+        let acct = policies[i].account_for_time(now_ms)
+        ops.push(gw.store.StrictBatchOp.EnsureAccount { account: acct, now_ms })
+    }
+    let results = execute_strict_batch_raw(ops.view_of())?
+    let out: Vec<gw.store.StoredBudgetAccount> = Vec.with_capacity<gw.store.StoredBudgetAccount>(results.len())
+    for i in 0u64..results.len() {
+        match results[i] {
+            .AccountEnsured { account } => out.push(account.clone())
+            .Failed { error } => fail map_store_error(error)
+            _ => fail Error.BudgetConflict {
+                message: "unexpected batch result during ensure_period_accounts",
+            }
+        }
+    }
+    out
+}
+
+priv fn finalize_committed_reservation(
+    stored: gw.store.StoredBudgetReservation,
+    already_existed: bool,
+) -> ActiveReservation fails { Error } {
+    match stored.state {
+        .Reserved => active_reservation_from_stored(stored, already_existed)
+        .Settled => fail Error.AlreadySettled {
+            reservation_id: stored.reservation_id.value().to_owned(),
+        }
+        other => fail Error.BudgetConflict {
+            message: "reservation '${stored.reservation_id.value()}' already closed in state '$other'",
+        }
+    }
+}
+
+/// Shared Write 1 execution path used by BOTH `StrictLedger.reserve_with_amount` and
+/// `StrictLedger.reserve` so liveness guards, rollback cleanup, and cross-restart recovery
+/// semantics can never diverge.
+priv fn execute_prepared_reserve(
+    ledger: StrictLedger,
+    move prepared: PreparedReserve,
+) -> ActiveReservation needs { sql.Db } fails { Error } {
+    let PreparedReserve { req, ensure_accounts } = move prepared
+    let res_id = req.reservation_id.clone()
+    if !ledger.registry.register(res_id) {
+        fail Error.BudgetConflict {
+            message: "reservation '${res_id.value()}' is already active or awaiting post-dispatch settlement in this process",
+        }
+    }
+    let commit_ok: bool = false
+    defer {
+        if !commit_ok {
+            let _ = registry_unregister(ledger.registry, res_id)
+        }
+    }
+
+    let outcome = if ensure_accounts.is_empty() {
+        gw.store.reserve_strict_with_status(req) catch {
+            err => fail map_store_error(err)
+        }
+    } else {
+        let batch_results = execute_strict_batch_raw([
+            gw.store.StrictBatchOp.Reserve {
+                req,
+                ensure_accounts,
+            },
+        ])?
+        match batch_results[0u64] {
+            .Reserved { reservation, already_existed } => gw.store.StrictReserveOutcome {
+                reservation: reservation.clone(),
+                already_existed,
+            }
+            .Failed { error } => fail map_store_error(error)
+            _ => fail Error.BudgetConflict {
+                message: "unexpected batch result for strict reserve",
+            }
+        }
+    }
+
+    let active = finalize_committed_reservation(outcome.reservation, outcome.already_existed)?
+    commit_ok = true
+    move active
+}
+
+/// Write 1 (Pre-dispatch Reserve) with an already-computed conservative `amount`.
+///
+/// Atomically ensures any rollover accounts, reserves `amount` across all `Org -> Project -> User`
+/// scopes in deterministic lock order, stamps `owner_instance_id` and unique `attempt_id`,
+/// rejects duplicate live or post-dispatch-unsettled acquisition in `live_registry` (while
+/// returning a chargeable-only `dispatched = true` handle on cross-restart / lost-ack recovery),
+/// rolls back registration on any error, and returns a sealed linear `ActiveReservation` ONLY
+/// AFTER commit succeeds.
+pub fn StrictLedger.reserve_with_amount(
+    ledger: StrictLedger,
+    input: ReserveAmountInput,
+) -> ActiveReservation needs { sql.Db } fails { Error } {
+    let prepared = prepare_reserve_with_amount(ledger.config, input)?
+    execute_prepared_reserve(ledger, move prepared)?
+}
+
+/// Write 1 (Pre-dispatch Reserve) computing exact worst-case ceiling via
+/// `PricingSnapshot.estimate_max_reservation_for` (using `billing_revision()`, safe for `ps1_` and
+/// `ps2_` snapshots) and hold TTL via `compute_budget_hold_ttl_ms`.
+pub fn StrictLedger.reserve(
+    ledger: StrictLedger,
+    input: ReserveInput,
+) -> ActiveReservation needs { sql.Db } fails { Error } {
+    let prepared = prepare_reserve_from_pricing(ledger.config, input)?
+    execute_prepared_reserve(ledger, move prepared)?
+}
+
+/// Write 2 (Pre-dispatch Release): releases `reserved_nano` with `$0` spend across all scopes.
+///
+/// Strictly forbidden once `res.is_dispatched()` is `true`: rejects with
+/// `Error.PostDispatchReleaseForbidden`, removes from `live` so the sweeper conservatively
+/// charges it at expiry, and records `reservation_id` in `dispatched_unsettled` so re-reserving
+/// the same ID in-process fails closed and can never produce an undispatched handle.
+pub fn StrictLedger.release_pre_dispatch(
+    ledger: StrictLedger,
+    move res: ActiveReservation,
+    released_at_ms: i64,
+) -> gw.store.StoredBudgetReservation needs { sql.Db } fails { Error } {
+    let snap = active_reservation_into_snapshot(move res)
+    if snap.dispatched {
+        registry_mark_dispatched_unsettled(ledger.registry, snap.reservation_id)
+        fail Error.PostDispatchReleaseForbidden {
+            reservation_id: snap.reservation_id.value().to_owned(),
+        }
+    }
+    let released_ok: bool = false
+    defer {
+        if released_ok {
+            registry_clear_settled(ledger.registry, snap.reservation_id)
+        } else {
+            let _ = registry_unregister(ledger.registry, snap.reservation_id)
+        }
+    }
+    let released = gw.store.release_reservation_strict(snap.reservation_id, released_at_ms) catch {
+        err => fail map_store_error(err)
+    }
+    released_ok = true
+    released
+}
+
+/// Write 2 (Actual Settlement): settles `res` for `actual` nanoUSD (`conservative_charge = false`),
+/// releasing `reserved_nano` and recording any overrun cleanly in `budget_settlements`.
+pub fn StrictLedger.settle_actual(
+    ledger: StrictLedger,
+    move res: ActiveReservation,
+    settlement_id: gw.core.SettlementId,
+    actual: gw.core.NanoUsd,
+    settled_at_ms: i64,
+) -> gw.store.StoredBudgetSettlement needs { sql.Db } fails { Error } {
+    let snap = active_reservation_into_snapshot(move res)
+    let settled_ok: bool = false
+    defer {
+        if settled_ok {
+            registry_clear_settled(ledger.registry, snap.reservation_id)
+        } else if snap.dispatched {
+            registry_mark_dispatched_unsettled(ledger.registry, snap.reservation_id)
+        } else {
+            let _ = registry_unregister(ledger.registry, snap.reservation_id)
+        }
+    }
+    if actual.amount < 0i64 {
+        fail Error.NegativeAmount { amount: actual.amount }
+    }
+    let settled = gw.store.settle_strict(gw.store.StrictSettleRequest {
+        settlement_id: settlement_id.clone(),
+        reservation_id: snap.reservation_id.clone(),
+        actual,
+        conservative_charge: false,
+        settled_at_ms,
+    }) catch {
+        err => fail map_store_error(err)
+    }
+    settled_ok = true
+    settled
+}
+
+/// Write 2 (Conservative Charge): settles `res` for its full `reserved` ceiling with
+/// `conservative_charge = true` (used for timeouts, resets, 5xx, cancellations after send,
+/// missing usage, and ambiguous billing).
+pub fn StrictLedger.settle_conservative(
+    ledger: StrictLedger,
+    move res: ActiveReservation,
+    settlement_id: gw.core.SettlementId,
+    settled_at_ms: i64,
+) -> gw.store.StoredBudgetSettlement needs { sql.Db } fails { Error } {
+    let snap = active_reservation_into_snapshot(move res)
+    let settled_ok: bool = false
+    defer {
+        if settled_ok {
+            registry_clear_settled(ledger.registry, snap.reservation_id)
+        } else if snap.dispatched {
+            registry_mark_dispatched_unsettled(ledger.registry, snap.reservation_id)
+        } else {
+            let _ = registry_unregister(ledger.registry, snap.reservation_id)
+        }
+    }
+    let settled = gw.store.settle_strict(gw.store.StrictSettleRequest {
+        settlement_id: settlement_id.clone(),
+        reservation_id: snap.reservation_id.clone(),
+        actual: snap.reserved,
+        conservative_charge: true,
+        settled_at_ms,
+    }) catch {
+        err => fail map_store_error(err)
+    }
+    settled_ok = true
+    settled
+}
+
+/// Resolves the frozen `gw.core.SettlementAction` for an upstream attempt outcome using
+/// `PricingSnapshot.calculate_cost` (via `billing_revision()`, safe for `ps1_` and `ps2_`),
+/// failing safe to `conservative_charge_ceiling(reserved)` if pricing or usage evaluation fails
+/// after dispatch.
+pub fn resolve_settlement(
+    outcome: gw.core.UpstreamOutcomeClass,
+    reserved: gw.core.NanoUsd,
+    pricing: Option<gw.core.PricingSnapshot>,
+    dispatched: bool,
+    reservation_id_str: str,
+) -> gw.core.SettlementAction fails { Error } {
+    match outcome {
+        .ConnectFailedBeforeSend | .CancelledBeforeSend => {
+            if dispatched {
+                fail Error.PostDispatchReleaseForbidden {
+                    reservation_id: reservation_id_str.clone(),
+                }
+            }
+            gw.core.SettlementAction.ReleaseHold
+        }
+        .SucceededWithFinalUsage { .. } => {
+            match pricing {
+                .Some(snapshot) => {
+                    let resolved: Option<gw.core.SettlementAction> =
+                        try gw.core.resolve_settlement_with_pricing(outcome, reserved, snapshot)
+                    match resolved {
+                        .Some(action) => action
+                        // Frozen billing policy: any post-dispatch pricing/usage calculation error
+                        // MUST fail safe to a conservative ceiling charge, never releasing or $0.
+                        .None => gw.core.conservative_charge_ceiling(reserved) catch {
+                            gw.core.NegativeAmount { amount } => fail Error.NegativeAmount { amount }
+                        }
+                    }
+                }
+                .None => gw.core.conservative_charge_ceiling(reserved) catch {
+                    gw.core.NegativeAmount { amount } => fail Error.NegativeAmount { amount }
+                }
+            }
+        }
+        _ => {
+            gw.core.resolve_settlement_action(outcome, reserved, .None) catch {
+                gw.core.NegativeAmount { amount } => fail Error.NegativeAmount { amount }
+                gw.core.InvalidPolicyError { .. } => gw.core.conservative_charge_ceiling(reserved) catch {
+                    gw.core.NegativeAmount { amount } => fail Error.NegativeAmount { amount }
+                }
+            }
+        }
+    }
+}
+
+/// Write 2 (Outcome-Driven Settle / Release): consumes `res` and applies the frozen
+/// `gw.core.UpstreamOutcomeClass` billing table:
+/// - `ConnectFailedBeforeSend` / `CancelledBeforeSend` (ONLY before dispatch!) -> `ReleaseHold`
+/// - `CodecRecognizedZeroOutputError` (valid 4xx/non-gateway 5xx) -> `settle_actual($0)`
+/// - `SucceededWithFinalUsage` -> `settle_actual(snapshot.calculate_cost(usage))` (falls back to
+///   conservative ceiling charge if pricing/usage fails after dispatch)
+/// - `TimedOut` / `TransportResetAfterSend` / `Unrecognized5xx` / `UnrecognizedHttpError` /
+///   `CancelledAfterSend` / `StreamMissingFinalUsage` / ambiguous zero-output status ->
+///   `settle_conservative` (full ceiling, `conservative_charge = true`).
+pub fn StrictLedger.settle_outcome(
+    ledger: StrictLedger,
+    move res: ActiveReservation,
+    settlement_id: gw.core.SettlementId,
+    outcome: gw.core.UpstreamOutcomeClass,
+    pricing: Option<gw.core.PricingSnapshot>,
+    settled_at_ms: i64,
+) -> SettlementDisposition needs { sql.Db } fails { Error } {
+    let snap = active_reservation_into_snapshot(move res)
+    let settled_ok: bool = false
+    defer {
+        if settled_ok {
+            registry_clear_settled(ledger.registry, snap.reservation_id)
+        } else if snap.dispatched {
+            registry_mark_dispatched_unsettled(ledger.registry, snap.reservation_id)
+        } else {
+            let _ = registry_unregister(ledger.registry, snap.reservation_id)
+        }
+    }
+    let action = resolve_settlement(
+        outcome,
+        snap.reserved,
+        pricing,
+        snap.dispatched,
+        snap.reservation_id.value().to_owned(),
+    )?
+    let disp = match action {
+        .ReleaseHold => {
+            let released = gw.store.release_reservation_strict(snap.reservation_id, settled_at_ms) catch {
+                err => fail map_store_error(err)
+            }
+            SettlementDisposition.Released { reservation: released }
+        }
+        .Settle { amount, conservative_charge } => {
+            let settled = gw.store.settle_strict(gw.store.StrictSettleRequest {
+                settlement_id: settlement_id.clone(),
+                reservation_id: snap.reservation_id.clone(),
+                actual: amount,
+                conservative_charge,
+                settled_at_ms,
+            }) catch {
+                err => fail map_store_error(err)
+            }
+            SettlementDisposition.Settled { settlement: settled }
+        }
+    }
+    settled_ok = true
+    disp
+}
+
+/// Idempotent retry helper for Write 2 settlement after a lost commit ack (when the original
+/// `ActiveReservation` was already consumed on the attempt whose commit succeeded before its ack
+/// was lost). Replays the exact `StrictSettleRequest` safely with zero double-charging.
+pub fn StrictLedger.retry_settle_idempotent(
+    ledger: StrictLedger,
+    req: gw.store.StrictSettleRequest,
+) -> gw.store.StoredBudgetSettlement needs { sql.Db } fails { Error } {
+    let _ = registry_unregister(ledger.registry, req.reservation_id)
+    let settled = gw.store.settle_strict(req) catch {
+        err => fail map_store_error(err)
+    }
+    registry_clear_settled(ledger.registry, req.reservation_id)
+    settled
+}
+
+/// Package-private test helper: consumes an `ActiveReservation` without touching the database
+/// and moves dispatched handles into `dispatched_unsettled` (or unregisters undispatched ones)
+/// to model abrupt process death mid-dispatch.
+priv fn abandon_for_simulated_crash(
+    ledger: StrictLedger,
+    move res: ActiveReservation,
+) -> ActiveReservationSnapshot {
+    let snap = active_reservation_into_snapshot(move res)
+    if snap.dispatched {
+        registry_mark_dispatched_unsettled(ledger.registry, snap.reservation_id)
+    } else {
+        let _ = registry_unregister(ledger.registry, snap.reservation_id)
+    }
+    snap
+}
