@@ -259,6 +259,15 @@ priv fn snap_utf8_boundary_left(text: str, pos: u64) -> u64 {
     p
 }
 
+priv fn snap_utf8_boundary_right(text: str, pos: u64) -> u64 {
+    let n = text.len()
+    let p = if pos > n { n } else { pos }
+    while p < n && (text.byte(p) & 0xC0u8) == 0x80u8 {
+        p += 1u64
+    }
+    p
+}
+
 priv fn channel_current_holdback(ch: ChannelState) -> u64 {
     let ov_bytes: u64 = match ch.overlong {
         .Some(ov) => ov.pem_tail.len() + ov.esc_tail.len() + ov.custom_prefix.len() + ov.custom_tail.len()
@@ -393,7 +402,7 @@ priv fn earliest_candidate_all_rules(
 
 /// Pulls `safe_end` left across any match span in `hits` that straddles `safe_end`
 /// (`lo < safe_end && hi > safe_end`) so overlapping multi-rule spans are never split mid-match.
-priv fn pullback_across_straddling_hits(safe_end_in: u64, hits: Vec<SpanHit>) -> u64 {
+priv fn pullback_across_straddling_hits(safe_end_in: u64, hits: view Vec<SpanHit>) -> u64 {
     let safe_end = safe_end_in
     let changed = true
     while changed && safe_end > 0u64 {
@@ -407,6 +416,50 @@ priv fn pullback_across_straddling_hits(safe_end_in: u64, hits: Vec<SpanHit>) ->
         }
     }
     safe_end
+}
+
+/// Returns the merged end offset of all overlapping completed hits in `hits` covering byte `0`,
+/// or `0` if no hit starts at byte `0`.
+priv fn completed_hit_cover_end_at_zero(hits: view Vec<SpanHit>) -> u64 {
+    let cover_end: u64 = 0u64
+    for i in 0..hits.len() {
+        let h = hits[i]
+        if h.lo == 0u64 && h.hi > cover_end {
+            cover_end = h.hi
+        }
+    }
+    if cover_end == 0u64 {
+        return 0u64
+    }
+    let expanded = true
+    while expanded {
+        expanded = false
+        for i in 0..hits.len() {
+            let h = hits[i]
+            if h.lo < cover_end && h.hi > cover_end {
+                cover_end = h.hi
+                expanded = true
+            }
+        }
+    }
+    cover_end
+}
+
+/// Expands `cut_in` rightward past any hit in `hits` that straddles `cut` (`lo < cut && hi > cut`).
+priv fn expand_cut_past_straddling_hits(cut_in: u64, hits: view Vec<SpanHit>) -> u64 {
+    let cut = cut_in
+    let expanded = true
+    while expanded {
+        expanded = false
+        for i in 0..hits.len() {
+            let h = hits[i]
+            if h.lo < cut && h.hi > cut {
+                cut = h.hi
+                expanded = true
+            }
+        }
+    }
+    cut
 }
 
 priv fn sorted_offsets_contain(offsets: view Vec<u64>, target: u64) -> bool {
@@ -473,6 +526,20 @@ priv fn ceil_raw_escape_boundary(dmap: DecodedOffsetMap, pos: u64, max_len: u64)
         }
     }
     if lo < n { dmap.raw_offsets[lo] } else { max_len }
+}
+
+priv fn floor_raw_escape_boundary_opt(dmap_opt: Option<DecodedOffsetMap>, pos: u64) -> u64 {
+    match dmap_opt {
+        .Some(dmap) => floor_raw_escape_boundary(dmap, pos)
+        .None => pos
+    }
+}
+
+priv fn ceil_raw_escape_boundary_opt(dmap_opt: Option<DecodedOffsetMap>, pos: u64, max_len: u64) -> u64 {
+    match dmap_opt {
+        .Some(dmap) => ceil_raw_escape_boundary(dmap, pos, max_len)
+        .None => pos
+    }
 }
 
 /// O(log H) check for whether `sorted_dec` (sorted by `(rule_slot asc, lo asc, hi desc)`) contains
@@ -774,13 +841,22 @@ priv fn json_num_next_state(state: u8, b: u8) -> u8 {
     }
 }
 
+priv fn can_precede_json_number(b: Option<u8>) -> bool {
+    match b {
+        .None => true
+        .Some(c) => c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == ':' || c == '[' || c == ','
+    }
+}
+
 /// Ensures `cand` on `.ToolCallArguments` never splits a strictly valid RFC 8259 unquoted JSON
 /// number token (`-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?`), capped at `max_num_len`
-/// bytes so pathological runs (`"-"*128KB`, `"1."*128KB`, `"4"*128KB`) never stall or go quadratic.
+/// bytes so pathological runs (`"-"*128KB`, `"1."*128KB`, `"4"*128KB`, `"-1-1-1..."`) never stall,
+/// go quadratic, or cut inside hyphenated tokens like `123-45-6789` / `EMP-123456` / `867-5309`.
 priv fn pullback_unquoted_json_number(
     raw_buf: str,
     cand_in: u64,
     max_holdback: u64,
+    raw_prev_byte: Option<u8>,
     json_in_str_init: bool,
     json_escaped_init: bool,
 ) -> u64 {
@@ -809,9 +885,10 @@ priv fn pullback_unquoted_json_number(
         if b == '"' {
             if num_state != JNUM_NONE
                 && num_state != JNUM_OVERLONG
+                && num_state != JNUM_SIGN
                 && (i - num_start) <= max_num_len
                 && cand > num_start
-                && cand <= i
+                && cand < i
             {
                 cand = num_start
             }
@@ -826,10 +903,13 @@ priv fn pullback_unquoted_json_number(
                 num_state = JNUM_NONE
             }
         } else if num_state == JNUM_NONE {
-            let ns = json_num_start_state(b)
-            if ns != JNUM_NONE {
-                num_state = ns
-                num_start = i
+            let prev_b: Option<u8> = if i == 0u64 { raw_prev_byte } else { .Some(raw_buf.byte(i - 1u64)) }
+            if can_precede_json_number(prev_b) {
+                let ns = json_num_start_state(b)
+                if ns != JNUM_NONE {
+                    num_state = ns
+                    num_start = i
+                }
             }
         } else {
             let nxt = json_num_next_state(num_state, b)
@@ -840,18 +920,14 @@ priv fn pullback_unquoted_json_number(
                     num_state = JNUM_OVERLONG
                 }
             } else {
-                // Only pull back across tokens that are actually valid numbers (not bare `-` before `-`).
-                if num_state != JNUM_SIGN && (i - num_start) <= max_num_len && cand > num_start && cand <= i {
+                // Only pull back when `cand` falls STRICTLY inside a completed valid JSON number
+                // (`cand < i`). A cut at `cand == i` already keeps `[num_start..i)` whole.
+                if num_state != JNUM_SIGN && (i - num_start) <= max_num_len && cand > num_start && cand < i {
                     cand = num_start
                 }
-                // Check if `b` itself begins a new JSON number (e.g., `-` right after `-` in `--123`).
-                let ns = json_num_start_state(b)
-                if ns != JNUM_NONE {
-                    num_state = ns
-                    num_start = i
-                } else {
-                    num_state = JNUM_NONE
-                }
+                // A new JSON number can never start immediately after a JSON number byte without
+                // a delimiter (whitespace, `,`, `:`, `[`), so return to `JNUM_NONE`.
+                num_state = JNUM_NONE
             }
         }
         i += 1u64
@@ -864,7 +940,7 @@ priv fn pullback_unquoted_json_number(
 
 /// Computes the largest byte offset `safe_raw_end` in `raw_buf` that can be safely committed and
 /// redacted right now without splitting any live candidate, incomplete escape, UTF-8 scalar,
-/// unquoted JSON number token, or straddling match.
+/// unquoted JSON number token, or straddling completed match.
 priv fn compute_safe_raw_end(
     policy: CompiledRedactionPolicy,
     stage: RedactionStage,
@@ -899,6 +975,7 @@ priv fn compute_safe_raw_end(
         at_start,
     )
 
+    let esc_map: Option<DecodedOffsetMap> = .None
     if has_bs {
         let (m1, m2_opt) = decode_stream_escapes_both(raw_buf)
         let d1_cand = earliest_candidate_all_rules(
@@ -920,32 +997,39 @@ priv fn compute_safe_raw_end(
         if m1.incomplete_escape_raw is .Some(inc1) && inc1 < cand {
             cand = inc1
         }
-        if m2_opt is .Some(m2) {
-            let d2_cand = earliest_candidate_all_rules(
-                policy,
-                m2.decoded,
-                dec_prev_byte,
-                dec_prev2_byte,
-                max_holdback,
-                at_start,
-            )
-            let d2_cand_raw = if d2_cand < m2.raw_offsets.len() {
-                m2.raw_offsets[d2_cand]
-            } else {
-                n
+        match m2_opt {
+            .Some(m2) => {
+                let d2_cand = earliest_candidate_all_rules(
+                    policy,
+                    m2.decoded,
+                    dec_prev_byte,
+                    dec_prev2_byte,
+                    max_holdback,
+                    at_start,
+                )
+                let d2_cand_raw = if d2_cand < m2.raw_offsets.len() {
+                    m2.raw_offsets[d2_cand]
+                } else {
+                    n
+                }
+                if d2_cand_raw < cand {
+                    cand = d2_cand_raw
+                }
+                if m2.incomplete_escape_raw is .Some(inc2) && inc2 < cand {
+                    cand = inc2
+                }
+                // Align `cand` so it never cuts inside a multi-byte escape sequence (O(log N)).
+                if cand > 0u64 && cand < n {
+                    cand = floor_raw_escape_boundary(m2, cand)
+                }
+                esc_map = .Some(m2)
             }
-            if d2_cand_raw < cand {
-                cand = d2_cand_raw
+            .None => {
+                if cand > 0u64 && cand < n {
+                    cand = floor_raw_escape_boundary(m1, cand)
+                }
+                esc_map = .Some(m1)
             }
-            if m2.incomplete_escape_raw is .Some(inc2) && inc2 < cand {
-                cand = inc2
-            }
-            // Align `cand` so it never cuts inside a multi-byte escape sequence (O(log N)).
-            if cand > 0u64 && cand < n {
-                cand = floor_raw_escape_boundary(m2, cand)
-            }
-        } else if cand > 0u64 && cand < n {
-            cand = floor_raw_escape_boundary(m1, cand)
         }
     } else {
         if prev1_differs {
@@ -976,7 +1060,22 @@ priv fn compute_safe_raw_end(
         }
     }
 
-    // Pull back across any complete match straddling `cand` so overlapping rules merge atomically.
+    // On `.ToolCallArguments`, if `cand == n`, check cheaply whether an unterminated bare JSON
+    // number at the tail of `raw_buf` pulls `cand < n` before deciding whether a hit probe is needed.
+    if is_tool_json && cand == n {
+        cand = pullback_unquoted_json_number(
+            raw_buf,
+            cand,
+            max_holdback,
+            raw_prev_byte,
+            json_in_string,
+            json_escaped,
+        )
+    }
+
+    // Compute completed hits AT MOST ONCE, then iterate cheap cut adjustments (straddling hits,
+    // escape boundaries, bare JSON numbers, UTF-8 boundaries) to a fixed point so the returned cut
+    // NEVER splits a completed match, escape sequence, bare JSON number, or UTF-8 scalar.
     // Pass `enforce_block: false` so tentative matches touching the non-EOF buffer end never
     // trigger a premature `.Block` before the right-context byte arrives.
     if cand > 0u64 && cand < n {
@@ -1001,11 +1100,25 @@ priv fn compute_safe_raw_end(
             at_start,
             false,
         )?
-        cand = pullback_across_straddling_hits(cand, probe_hits)
-    }
-
-    if is_tool_json && cand > 0u64 {
-        cand = pullback_unquoted_json_number(raw_buf, cand, max_holdback, json_in_string, json_escaped)
+        let prev_cand = n + 1u64
+        while cand > 0u64 && cand != prev_cand {
+            prev_cand = cand
+            cand = pullback_across_straddling_hits(cand, probe_hits)
+            if cand > 0u64 && cand < n {
+                cand = floor_raw_escape_boundary_opt(esc_map, cand)
+            }
+            if is_tool_json && cand > 0u64 {
+                cand = pullback_unquoted_json_number(
+                    raw_buf,
+                    cand,
+                    max_holdback,
+                    raw_prev_byte,
+                    json_in_string,
+                    json_escaped,
+                )
+            }
+            cand = snap_utf8_boundary_left(raw_buf, cand)
+        }
     }
 
     snap_utf8_boundary_left(raw_buf, cand)
@@ -1681,10 +1794,10 @@ priv fn channel_drain_holdback(
         ) {
             .None => {
                 // Unproven conservative fallback: commit a bulk safe prefix (up to half the buffer,
-                // never cutting a match or JSON escape, and ALWAYS running redaction/Block over it)
-                // so streaming stays strictly O(N) amortized and never leaks an embedded secret.
+                // never cutting a completed match, JSON escape, or UTF-8 scalar, and ALWAYS running
+                // redaction/Block over it) so streaming stays strictly O(N) amortized and never leaks
+                // an embedded secret.
                 let buf_len = ch.raw_buf.len()
-                let bulk_cut = snap_utf8_boundary_left(ch.raw_buf, std.num.max<u64>(buf_len / 2u64, 1u64))
                 let probe_hits = collect_dual_raw_hits(
                     redactor.policy,
                     config.stage,
@@ -1706,26 +1819,59 @@ priv fn channel_drain_holdback(
                     ch.at_stream_start,
                     false,
                 )?
-                bulk_cut = pullback_across_straddling_hits(bulk_cut, probe_hits)
-                if std.text.find_byte_in(ch.raw_buf, 0u64, buf_len, '\\') < buf_len {
-                    let dmap_fb = decode_stream_escapes_mapped(ch.raw_buf)
-                    bulk_cut = floor_raw_escape_boundary(dmap_fb, bulk_cut)
+                let dmap_fb_opt: Option<DecodedOffsetMap> =
+                    if std.text.find_byte_in(ch.raw_buf, 0u64, buf_len, '\\') < buf_len {
+                        .Some(decode_stream_escapes_mapped(ch.raw_buf))
+                    } else {
+                        .None
+                    }
+
+                let bulk_cut = snap_utf8_boundary_left(ch.raw_buf, std.num.max<u64>(buf_len / 2u64, 1u64))
+                let prev_bulk = buf_len + 1u64
+                while bulk_cut > 0u64 && bulk_cut != prev_bulk {
+                    prev_bulk = bulk_cut
+                    bulk_cut = pullback_across_straddling_hits(bulk_cut, probe_hits)
+                    if bulk_cut > 0u64 && bulk_cut < buf_len {
+                        bulk_cut = floor_raw_escape_boundary_opt(dmap_fb_opt, bulk_cut)
+                    }
+                    if is_tool_json && bulk_cut > 0u64 {
+                        let num_cut = pullback_unquoted_json_number(
+                            ch.raw_buf,
+                            bulk_cut,
+                            config.max_holdback_bytes,
+                            ch.raw_prev_byte,
+                            ch.json_in_string,
+                            ch.json_escaped,
+                        )
+                        if num_cut > 0u64 {
+                            bulk_cut = num_cut
+                        }
+                    }
+                    bulk_cut = snap_utf8_boundary_left(ch.raw_buf, bulk_cut)
                 }
-                if is_tool_json && bulk_cut > 0u64 {
-                    bulk_cut = pullback_unquoted_json_number(
-                        ch.raw_buf,
-                        bulk_cut,
-                        config.max_holdback_bytes,
-                        ch.json_in_string,
-                        ch.json_escaped,
-                    )
-                }
-                bulk_cut = snap_utf8_boundary_left(ch.raw_buf, bulk_cut)
+
                 if bulk_cut == 0u64 {
-                    bulk_cut = std.num.min<u64>(
-                        std.text.scalar_len(ch.raw_buf.byte(0u64)),
-                        buf_len,
-                    )
+                    // Never slice 1 raw byte off a completed match covering byte 0 (e.g. a 449..511B
+                    // JWT or 34B API key followed by email-local bytes at holdback capacity): commit
+                    // through the end of the completed match covering byte 0 so it redacts/blocks whole.
+                    let cover_end = completed_hit_cover_end_at_zero(probe_hits)
+                    if cover_end > 0u64 {
+                        let prev_cov: u64 = 0u64
+                        while cover_end != prev_cov && cover_end < buf_len {
+                            prev_cov = cover_end
+                            cover_end = expand_cut_past_straddling_hits(cover_end, probe_hits)
+                            if cover_end < buf_len {
+                                cover_end = ceil_raw_escape_boundary_opt(dmap_fb_opt, cover_end, buf_len)
+                            }
+                            cover_end = snap_utf8_boundary_right(ch.raw_buf, cover_end)
+                        }
+                        bulk_cut = std.num.min<u64>(cover_end, buf_len)
+                    } else {
+                        bulk_cut = std.num.min<u64>(
+                            std.text.scalar_len(ch.raw_buf.byte(0u64)),
+                            buf_len,
+                        )
+                    }
                 }
                 let head = ch.raw_buf[0..bulk_cut].clone()
                 let rem = if bulk_cut < buf_len {
