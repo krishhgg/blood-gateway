@@ -2369,10 +2369,12 @@ priv fn earliest_live_scanned_custom_in_text(
 
 /// Collects EVERY proven live custom rule running to `buf.len()` as `(start_pos, custom_slot)`,
 /// finding the earliest proven start offset `p < buf.len()` per rule slot (at most 1 entry per
-/// configured custom rule so active-set size stays strictly bounded).
+/// configured custom rule so active-set size stays strictly bounded), preserving `prev_byte`
+/// left context so `\b` rules never spuriously match mid-word.
 priv fn collect_all_proven_live_customs_in_text(
     custom_rules: view Vec<CompiledCustomRule>,
     buf: str,
+    prev_byte: Option<u8>,
     at_start: bool,
     mut out: Vec<(u64, u64)>,
 ) {
@@ -2386,7 +2388,7 @@ priv fn collect_all_proven_live_customs_in_text(
             continue
         }
         let c = custom_rule_earliest_candidate_start(rule, buf, at_start)
-        if c < n && custom_rule_proven_candidate_at(rule, buf, c) {
+        if c < n && custom_rule_proven_candidate_at(rule, buf, c, prev_byte) {
             let cslot = CUSTOM_SLOT_BASE + i
             let updated = false
             for oi in 0..out.len() {
@@ -3810,32 +3812,102 @@ priv fn custom_rule_find(
     regex.find(rule.matcher, text)
 }
 
-/// Returns true ONLY when `buf[pos..]` is runtime-proven to be an active match or genuine live
-/// prefix of `rule` (verified against the compiled NFA/scanner AND runtime gate literals so
-/// `"[^"]*password[^"]*"` never swallows clean 100 KB quotes while `[Pp]assword="[^"]+"`,
-/// `"[^"]+"`, `<[a-z]+>[^<]*</[a-z]+>`, `"?api_secret"?: "[^"]+"`, `<secret id="[^"]*">value[^<]*</secret>`,
-/// and `tok:[a-zA-Z0-9]{300,}` all enter overlong suppression cleanly).
-priv fn custom_rule_proven_candidate_at(rule: CompiledCustomRule, buf: str, pos: u64) -> bool {
+/// Checks whether `rule.matcher` matches `[pos..buf.len())` while preserving 1-byte left context
+/// (`buf[pos - 1]` or `prev_byte`) so `\b` rules (e.g. `\bsecret\b` on `xyzsecret`) NEVER falsely
+/// match when sliced mid-word!
+priv fn custom_rule_matches_to_end_with_ctx(
+    rule: CompiledCustomRule,
+    buf: str,
+    pos: u64,
+    prev_byte: Option<u8>,
+) -> bool {
     let n = buf.len()
     if pos >= n {
         return false
     }
-    let sub = buf[pos..n]
-    let sn = sub.len()
-    // 1. If `rule.matcher` actually matches `[pos..n)`, it is already a proven active match.
-    if regex.find(rule.matcher, sub) is .Some(sp) && sp.lo == 0u64 && sp.hi == sn {
+    if !rule.has_word_boundary {
+        let sub = buf[pos..n]
+        return regex.find(rule.matcher, sub) is .Some(sp) && sp.lo == 0u64 && sp.hi == sub.len()
+    }
+    if pos > 0u64 {
+        let ctx_lo = pos - 1u64
+        while ctx_lo > 0u64 && (buf.byte(ctx_lo) & 0xC0u8) == 0x80u8 {
+            ctx_lo -= 1u64
+        }
+        let shift = pos - ctx_lo
+        let ctx_sub = buf[ctx_lo..n]
+        let spans = regex.find_all(rule.matcher, ctx_sub)
+        for i in 0..spans.len() {
+            if spans[i].lo == shift && spans[i].hi == ctx_sub.len() {
+                return true
+            }
+        }
+        return false
+    }
+    match prev_byte {
+        .Some(pb) => {
+            if pb < 128u8 {
+                let padded = std.bytes.Bytes.with_capacity(n + 1u64)
+                padded.push_byte(pb)
+                padded.push_str(buf)
+                let pstr = padded.to_str() ?? ""
+                let spans = regex.find_all(rule.matcher, pstr)
+                for i in 0..spans.len() {
+                    if spans[i].lo == 1u64 && spans[i].hi == pstr.len() {
+                        return true
+                    }
+                }
+                return false
+            }
+            let spans = regex.find_all(rule.matcher, buf)
+            for i in 0..spans.len() {
+                if spans[i].lo == 0u64 && spans[i].hi == n {
+                    return true
+                }
+            }
+            false
+        }
+        .None => regex.find(rule.matcher, buf) is .Some(sp) && sp.lo == 0u64 && sp.hi == n
+    }
+}
+
+/// Returns true ONLY when `buf[pos..]` is runtime-proven to be an active match or genuine live
+/// prefix of `rule` (verified against the compiled NFA/scanner, left-boundary context, and
+/// runtime gate literals). At interior offsets `pos > 0`, requires either an already-complete
+/// match to `buf.len()` OR a candidate span of at least 16 bytes so stray 1-byte prefixes like
+/// `'a'`/`'d'`/`'n'`/`'p'` near the end of `ov.rolling` never falsely enter `OverlongState`
+/// (shorter prefixes crossing exit are caught cleanly by `seam_prefix`).
+priv fn custom_rule_proven_candidate_at(
+    rule: CompiledCustomRule,
+    buf: str,
+    pos: u64,
+    prev_byte: Option<u8>,
+) -> bool {
+    let n = buf.len()
+    if pos >= n {
+        return false
+    }
+    // 1. If `rule.matcher` actually matches `[pos..n)` with preserved left context, it is proven!
+    if custom_rule_matches_to_end_with_ctx(rule, buf, pos, prev_byte) {
         return true
     }
-    // 2. Before full match, every interior post-wildcard gate literal must already have appeared.
+    // 2. For interior offsets (`pos > 0`), reject short unconfirmed partial prefixes (< 16 bytes)
+    //    like trailing `'a'`/`'d'`/`'n'`/`'p'`; `seam_prefix` handles short prefixes crossing exit.
+    if pos > 0u64 && (n - pos) < 16u64 {
+        return false
+    }
+    // 3. Before full match, every interior post-wildcard gate literal must already have appeared.
     if !custom_rule_gate_satisfied(rule, buf, pos) {
         return false
     }
-    // 3. Check exact compiled Mealy scanner (or relaxed-quantifier overlong scanner for `{300,}`).
+    // 4. Check exact compiled Mealy scanner (or relaxed-quantifier overlong scanner for `{300,}`).
     let bytes = std.bytes.of_str(buf)
     if custom_rule_end_open(rule, bytes.view_of(), pos, false) is .Some(cut) {
         return cut is regex.Cut.Pending {}
     }
-    // 4. Fallback for no-scanner rules (e.g. complex lazy patterns with fixed lead literals).
+    // 5. Fallback for no-scanner rules (e.g. complex lazy patterns with fixed lead literals).
+    let sub = buf[pos..n]
+    let sn = sub.len()
     for li in 0..rule.lead_literals.len() {
         let lit = rule.lead_literals[li]
         if starts_with_at(buf, pos, lit) {
@@ -3851,7 +3923,7 @@ priv fn custom_rule_proven_candidate_at(rule: CompiledCustomRule, buf: str, pos:
 }
 
 priv fn custom_rule_proven_candidate_at_zero(rule: CompiledCustomRule, buf: str) -> bool {
-    custom_rule_proven_candidate_at(rule, buf, 0u64)
+    custom_rule_proven_candidate_at(rule, buf, 0u64, .None)
 }
 
 priv fn custom_rule_byte_can_start(rule: CompiledCustomRule, b: u8) -> bool {
