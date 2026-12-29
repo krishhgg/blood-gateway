@@ -1,0 +1,865 @@
+/// Deterministic pre-commit retry, failover, deadline bounding, exponential backoff with jitter,
+/// and RFC 7231 `Retry-After` parsing for `gw.router`.
+namespace gw.router
+
+/// Maximum whole-second delta accepted before clamping to `MAX_SAFE_DURATION_MS` (`u64.MAX / 1e9`).
+pub const MAX_RETRY_AFTER_SECS: u64 = std.u64.MAX / NS_PER_SEC
+
+/// Jitter strategy applied to bounded exponential retry backoff.
+@derive(Copy, Eq, Hash, Show)
+pub enum JitterMode {
+    /// Equal jitter in `[base/2, base]`: prevents zero-wait thundering herds while spreading load.
+    Equal
+    /// Full jitter in `[0, base]`.
+    Full
+    /// No jitter (`base` verbatim).
+    None
+}
+
+/// Deterministic zero-capability SplitMix64 PRNG for retry jitter and reproducible simulations.
+@derive(Copy, Eq, Hash, Show)
+pub struct DeterministicRng {
+    priv state: u64
+}
+
+/// Constructs a `DeterministicRng` initialized from `seed`.
+pub fn DeterministicRng.new(seed: u64) -> DeterministicRng {
+    DeterministicRng { state: seed }
+}
+
+@overflow(wrap)
+priv fn splitmix64_step(x: u64) -> (u64, u64) {
+    let next_state = x + 0x9e37_79b9_7f4a_7c15u64
+    let z = (next_state ^ (next_state >> 30u64)) * 0xbf58_476d_1ce4_e5b9u64
+    let z = (z ^ (z >> 27u64)) * 0x94d0_49bb_1331_11ebu64
+    (next_state, z ^ (z >> 31u64))
+}
+
+/// Advances the RNG and returns the next deterministic 64-bit word.
+pub fn DeterministicRng.next_u64(mut rng: DeterministicRng) -> u64 {
+    let (next_state, out) = splitmix64_step(rng.state)
+    rng.state = next_state
+    out
+}
+
+/// Advances the RNG and returns a uniform-ish value in `0..=max_inclusive`.
+pub fn DeterministicRng.next_u64_inclusive(mut rng: DeterministicRng, max_inclusive: u64) -> u64 {
+    if max_inclusive == 0u64 {
+        return 0u64
+    }
+    let word = rng.next_u64()
+    if max_inclusive == std.u64.MAX {
+        word
+    } else {
+        word % (max_inclusive + 1u64)
+    }
+}
+
+@overflow(wrap)
+priv fn mix_backoff_seed(seed: u64, attempt_number: u32) -> u64 {
+    let (_, w1) = splitmix64_step(seed ^ (attempt_number.to_u64() * 0x517c_c1b7_2722_0a95u64))
+    w1
+}
+
+/// Computes deterministic bounded exponential backoff in milliseconds:
+/// `base = min(max_backoff_ms, initial_backoff_ms * 2^(attempt_number - 1))`,
+/// then applies `jitter_mode` using `(seed, attempt_number)`.
+/// Never overflows or panics even for large `attempt_number` or inverted bounds.
+pub fn compute_backoff_ms(
+    retry: gw.config.RetryConfig,
+    attempt_number: u32,
+    seed: u64,
+    jitter_mode: JitterMode = .Equal,
+) -> u64 {
+    let cap = retry.max_backoff_ms
+    if retry.initial_backoff_ms == 0u64 || cap == 0u64 {
+        return 0u64
+    }
+    let shift: u64 = if attempt_number <= 1u32 {
+        0u64
+    } else {
+        let s = (attempt_number - 1u32).to_u64()
+        if s > 62u64 { 62u64 } else { s }
+    }
+    let factor = 1u64 << shift
+    let base: u64 = if retry.initial_backoff_ms >= cap {
+        cap
+    } else if factor > cap / retry.initial_backoff_ms {
+        cap
+    } else {
+        let prod = retry.initial_backoff_ms * factor
+        if prod > cap { cap } else { prod }
+    }
+
+    match jitter_mode {
+        .None => base
+        .Full => {
+            let rng = DeterministicRng.new(mix_backoff_seed(seed, attempt_number))
+            rng.next_u64_inclusive(base)
+        }
+        .Equal => {
+            let half = base / 2u64
+            let span = base - half
+            let rng = DeterministicRng.new(mix_backoff_seed(seed, attempt_number))
+            half + rng.next_u64_inclusive(span)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// RFC 7231 Retry-After header parsing (delta-seconds + HTTP-date)
+// ---------------------------------------------------------------------------
+
+priv fn is_ows_byte(b: u8) -> bool {
+    b == ' ' || b == '\t'
+}
+
+priv fn trim_http_ows(s: str) -> str {
+    let n = s.len()
+    let lo: u64 = 0u64
+    let hi: u64 = n
+    while lo < hi && is_ows_byte(s.byte(lo)) {
+        lo += 1u64
+    }
+    while hi > lo && is_ows_byte(s.byte(hi - 1u64)) {
+        hi -= 1u64
+    }
+    s[lo..hi].clone()
+}
+
+priv fn parse_fixed_digits(s: str, start: u64, len: u64) -> Option<u64> {
+    if len == 0u64 || start + len > s.len() {
+        return .None
+    }
+    let acc: u64 = 0u64
+    for i in start..(start + len) {
+        let b = s.byte(i)
+        if !std.text.is_ascii_digit(b) {
+            return .None
+        }
+        acc = acc * 10u64 + (b - '0').to_u64()
+    }
+    .Some(acc)
+}
+
+priv fn is_leap_year(year: u64) -> bool {
+    (year % 4u64 == 0u64 && year % 100u64 != 0u64) || (year % 400u64 == 0u64)
+}
+
+priv fn days_in_month(year: u64, month: u64) -> u64 {
+    match month {
+        1u64 | 3u64 | 5u64 | 7u64 | 8u64 | 10u64 | 12u64 => 31u64
+        4u64 | 6u64 | 9u64 | 11u64 => 30u64
+        2u64 => if is_leap_year(year) { 29u64 } else { 28u64 }
+        _ => 0u64
+    }
+}
+
+/// Converts a validated Gregorian calendar date to signed days since `1970-01-01`
+/// (Howard Hinnant's civil-to-days algorithm).
+priv fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2i64 { year - 1i64 } else { year }
+    let era = if y >= 0i64 { y / 400i64 } else { (y - 399i64) / 400i64 }
+    let yoe = y - era * 400i64
+    let m_adj = if month > 2i64 { month - 3i64 } else { month + 9i64 }
+    let doy = (153i64 * m_adj + 2i64) / 5i64 + day - 1i64
+    let doe = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    era * 146_097i64 + doe - 719_468i64
+}
+
+priv fn parse_day_name3(tok: str) -> bool {
+    tok == "Sun"
+        || tok == "Mon"
+        || tok == "Tue"
+        || tok == "Wed"
+        || tok == "Thu"
+        || tok == "Fri"
+        || tok == "Sat"
+}
+
+priv fn parse_day_name_long(tok: str) -> bool {
+    tok == "Sunday"
+        || tok == "Monday"
+        || tok == "Tuesday"
+        || tok == "Wednesday"
+        || tok == "Thursday"
+        || tok == "Friday"
+        || tok == "Saturday"
+}
+
+priv fn parse_month3(tok: str) -> Option<u64> {
+    if tok == "Jan" { .Some(1u64) }
+    else if tok == "Feb" { .Some(2u64) }
+    else if tok == "Mar" { .Some(3u64) }
+    else if tok == "Apr" { .Some(4u64) }
+    else if tok == "May" { .Some(5u64) }
+    else if tok == "Jun" { .Some(6u64) }
+    else if tok == "Jul" { .Some(7u64) }
+    else if tok == "Aug" { .Some(8u64) }
+    else if tok == "Sep" { .Some(9u64) }
+    else if tok == "Oct" { .Some(10u64) }
+    else if tok == "Nov" { .Some(11u64) }
+    else if tok == "Dec" { .Some(12u64) }
+    else { .None }
+}
+
+/// Converts a Unix timestamp in seconds to Gregorian `(year, month, day, time_of_day_secs)`
+/// using Howard Hinnant's inverse civil-from-days algorithm.
+priv fn civil_from_unix_secs(unix_secs: i64) -> (i64, u64, u64, u64) {
+    let days = if unix_secs >= 0i64 {
+        unix_secs / 86_400i64
+    } else {
+        (unix_secs - 86_399i64) / 86_400i64
+    }
+    let tod = (unix_secs - days * 86_400i64).to_u64()
+    let z = days + 719_468i64
+    let era = if z >= 0i64 { z / 146_097i64 } else { (z - 146_096i64) / 146_097i64 }
+    let doe = (z - era * 146_097i64).to_u64()
+    let yoe = (doe - doe / 1_460u64 + doe / 36_524u64 - doe / 146_096u64) / 365u64
+    let y = yoe.to_i64() + era * 400i64
+    let doy = doe - (365u64 * yoe + yoe / 4u64 - yoe / 100u64)
+    let mp = (5u64 * doy + 2u64) / 153u64
+    let day = doy - (153u64 * mp + 2u64) / 5u64 + 1u64
+    let month = if mp < 10u64 { mp + 3u64 } else { mp - 9u64 }
+    let year = if month <= 2u64 { y + 1i64 } else { y }
+    (year, month, day, tod)
+}
+
+/// Resolves an RFC 850 two-digit year using RFC 7231 §7.1.1.1's 50-year pivot relative to
+/// `now_wall_secs` when supplied (falling back to the classic 1970..2069 split when omitted).
+priv fn resolve_rfc850_year(
+    yy: u64,
+    month: u64,
+    day: u64,
+    hour: u64,
+    minute: u64,
+    second: u64,
+    now_wall_secs: Option<i64>,
+) -> Option<u64> {
+    let .Some(now_s) = now_wall_secs else {
+        return .Some(if yy >= 70u64 { 1900u64 + yy } else { 2000u64 + yy })
+    }
+    let (now_year, now_month, now_day, now_tod) = civil_from_unix_secs(now_s)
+    let century = if now_year >= 0i64 {
+        (now_year / 100i64) * 100i64
+    } else {
+        ((now_year - 99i64) / 100i64) * 100i64
+    }
+    let cand = century + yy.to_i64()
+    let eff_sec = if second == 60u64 { 59u64 } else { second }
+    let cand_tod = hour * 3_600u64 + minute * 60u64 + eff_sec
+    let after_plus_50 = cand - now_year > 50i64
+        || (cand - now_year == 50i64
+            && (month > now_month
+                || (month == now_month
+                    && (day > now_day || (day == now_day && cand_tod > now_tod)))))
+    let before_minus_50 = now_year - cand > 50i64
+        || (now_year - cand == 50i64
+            && (month < now_month
+                || (month == now_month
+                    && (day < now_day || (day == now_day && cand_tod < now_tod)))))
+    let resolved = if after_plus_50 {
+        cand - 100i64
+    } else if before_minus_50 {
+        cand + 100i64
+    } else {
+        cand
+    }
+    if resolved < 0i64 {
+        .None
+    } else {
+        .Some(resolved.to_u64())
+    }
+}
+
+priv fn civil_to_unix_secs(
+    year: u64,
+    month: u64,
+    day: u64,
+    hour: u64,
+    minute: u64,
+    second: u64,
+) -> Option<i64> {
+    if month < 1u64 || month > 12u64 {
+        return .None
+    }
+    let max_day = days_in_month(year, month)
+    if day < 1u64 || day > max_day {
+        return .None
+    }
+    if hour > 23u64 || minute > 59u64 {
+        return .None
+    }
+    // Accept UTC leap second 23:59:60 (clamped to 23:59:59); reject invalid :60 elsewhere.
+    let eff_second: u64 = if second <= 59u64 {
+        second
+    } else if second == 60u64 && hour == 23u64 && minute == 59u64 {
+        59u64
+    } else {
+        return .None
+    }
+    let days = days_from_civil(year.to_i64(), month.to_i64(), day.to_i64())
+    let day_secs = std.i64.checked_mul(days, 86_400i64) catch {
+        std.Overflow => return .None
+    }
+    let tod = (hour * 3_600u64 + minute * 60u64 + eff_second).to_i64()
+    let total = std.i64.checked_add(day_secs, tod) catch {
+        std.Overflow => return .None
+    }
+    .Some(total)
+}
+
+/// Parses RFC 7231 §7.1.1.1 IMF-fixdate: `"Sun, 06 Nov 1994 08:49:37 GMT"` (exact 29 bytes).
+priv fn parse_imf_fixdate(s: str) -> Option<i64> {
+    if s.len() != 29u64 {
+        return .None
+    }
+    if s.byte(3u64) != ','
+        || s.byte(4u64) != ' '
+        || s.byte(7u64) != ' '
+        || s.byte(11u64) != ' '
+        || s.byte(16u64) != ' '
+        || s.byte(19u64) != ':'
+        || s.byte(22u64) != ':'
+        || s.byte(25u64) != ' '
+    {
+        return .None
+    }
+    if !parse_day_name3(s[0u64..3u64]) {
+        return .None
+    }
+    if s[26u64..29u64] != "GMT" {
+        return .None
+    }
+    let .Some(day) = parse_fixed_digits(s, 5u64, 2u64) else { return .None }
+    let .Some(month) = parse_month3(s[8u64..11u64]) else { return .None }
+    let .Some(year) = parse_fixed_digits(s, 12u64, 4u64) else { return .None }
+    let .Some(hour) = parse_fixed_digits(s, 17u64, 2u64) else { return .None }
+    let .Some(minute) = parse_fixed_digits(s, 20u64, 2u64) else { return .None }
+    let .Some(second) = parse_fixed_digits(s, 23u64, 2u64) else { return .None }
+    civil_to_unix_secs(year, month, day, hour, minute, second)
+}
+
+/// Parses RFC 7231 obsolete RFC 850 date: `"Sunday, 06-Nov-94 08:49:37 GMT"`.
+priv fn parse_rfc850_date(s: str, now_wall_secs: Option<i64>) -> Option<i64> {
+    let comma_pos: Option<u64> = loop (i: u64 = 0u64) {
+        if i >= s.len() { break .None }
+        if s.byte(i) == ',' { break .Some(i) }
+        continue(i + 1u64)
+    }
+    let .Some(cpos) = comma_pos else { return .None }
+    if !parse_day_name_long(s[0u64..cpos]) {
+        return .None
+    }
+    let rest_start = cpos + 1u64
+    // Expected after ",": " DD-Mon-YY HH:MM:SS GMT" -> 23 bytes
+    if s.len() != rest_start + 23u64 {
+        return .None
+    }
+    if s.byte(rest_start) != ' '
+        || s.byte(rest_start + 3u64) != '-'
+        || s.byte(rest_start + 7u64) != '-'
+        || s.byte(rest_start + 10u64) != ' '
+        || s.byte(rest_start + 13u64) != ':'
+        || s.byte(rest_start + 16u64) != ':'
+        || s.byte(rest_start + 19u64) != ' '
+    {
+        return .None
+    }
+    if s[(rest_start + 20u64)..(rest_start + 23u64)] != "GMT" {
+        return .None
+    }
+    let .Some(day) = parse_fixed_digits(s, rest_start + 1u64, 2u64) else { return .None }
+    let .Some(month) = parse_month3(s[(rest_start + 4u64)..(rest_start + 7u64)]) else { return .None }
+    let .Some(yy) = parse_fixed_digits(s, rest_start + 8u64, 2u64) else { return .None }
+    let .Some(hour) = parse_fixed_digits(s, rest_start + 11u64, 2u64) else { return .None }
+    let .Some(minute) = parse_fixed_digits(s, rest_start + 14u64, 2u64) else { return .None }
+    let .Some(second) = parse_fixed_digits(s, rest_start + 17u64, 2u64) else { return .None }
+    let .Some(year) = resolve_rfc850_year(yy, month, day, hour, minute, second, now_wall_secs) else {
+        return .None
+    }
+    civil_to_unix_secs(year, month, day, hour, minute, second)
+}
+
+/// Parses RFC 7231 obsolete ANSI C `asctime()` date: `"Sun Nov  6 08:49:37 1994"` (24 bytes).
+priv fn parse_asctime_date(s: str) -> Option<i64> {
+    if s.len() != 24u64 {
+        return .None
+    }
+    if s.byte(3u64) != ' '
+        || s.byte(7u64) != ' '
+        || s.byte(10u64) != ' '
+        || s.byte(13u64) != ':'
+        || s.byte(16u64) != ':'
+        || s.byte(19u64) != ' '
+    {
+        return .None
+    }
+    if !parse_day_name3(s[0u64..3u64]) {
+        return .None
+    }
+    let .Some(month) = parse_month3(s[4u64..7u64]) else { return .None }
+    let day_opt: Option<u64> = if s.byte(8u64) == ' ' {
+        parse_fixed_digits(s, 9u64, 1u64)
+    } else {
+        parse_fixed_digits(s, 8u64, 2u64)
+    }
+    let .Some(day) = day_opt else { return .None }
+    let .Some(hour) = parse_fixed_digits(s, 11u64, 2u64) else { return .None }
+    let .Some(minute) = parse_fixed_digits(s, 14u64, 2u64) else { return .None }
+    let .Some(second) = parse_fixed_digits(s, 17u64, 2u64) else { return .None }
+    let .Some(year) = parse_fixed_digits(s, 20u64, 4u64) else { return .None }
+    civil_to_unix_secs(year, month, day, hour, minute, second)
+}
+
+priv fn is_all_ascii(s: str) -> bool {
+    for i in 0u64..s.len() {
+        if s.byte(i) >= 0x80u8 {
+            return false
+        }
+    }
+    true
+}
+
+/// Parses an RFC 7231 HTTP-date (IMF-fixdate, RFC 850, or ANSI C `asctime`) into Unix epoch seconds.
+/// When `now_wall_secs` is provided, RFC 850 two-digit years use RFC 7231 §7.1.1.1's 50-year pivot.
+pub fn parse_http_date_unix_secs(raw: str, now_wall_secs: Option<i64> = .None) -> Option<i64> {
+    let trimmed = trim_http_ows(raw)
+    if trimmed.is_empty() || !is_all_ascii(trimmed) {
+        return .None
+    }
+    if parse_imf_fixdate(trimmed) is .Some(ts) {
+        return .Some(ts)
+    }
+    if parse_rfc850_date(trimmed, now_wall_secs) is .Some(ts) {
+        return .Some(ts)
+    }
+    parse_asctime_date(trimmed)
+}
+
+priv fn parse_delta_seconds_ms(trimmed: str) -> Option<u64> {
+    if trimmed.is_empty() {
+        return .None
+    }
+    let secs: u64 = 0u64
+    let saturated = false
+    for i in 0u64..trimmed.len() {
+        let b = trimmed.byte(i)
+        if !std.text.is_ascii_digit(b) {
+            return .None
+        }
+        if !saturated {
+            let d = (b - '0').to_u64()
+            if secs > (MAX_RETRY_AFTER_SECS - d) / 10u64 {
+                secs = MAX_RETRY_AFTER_SECS
+                saturated = true
+            } else {
+                secs = secs * 10u64 + d
+            }
+        }
+    }
+    if saturated {
+        .Some(MAX_SAFE_DURATION_MS)
+    } else {
+        let ms = secs * 1_000u64
+        .Some(if ms > MAX_SAFE_DURATION_MS { MAX_SAFE_DURATION_MS } else { ms })
+    }
+}
+
+/// Safely parses an HTTP `Retry-After` header value (non-negative integer delta-seconds OR
+/// RFC 7231 HTTP-date relative to `now_wall_secs`) into milliseconds.
+///
+/// - Rejects malformed, negative, or empty inputs with `.None` (never panics).
+/// - Clamps overflowing all-digit delta-seconds or far-future dates safely to `MAX_SAFE_DURATION_MS`.
+/// - Returns `.Some(0)` for valid HTTP-dates at or prior to `now_wall_secs`.
+pub fn parse_retry_after_ms(raw: str, now_wall_secs: i64) -> Option<u64> {
+    let trimmed = trim_http_ows(raw)
+    if trimmed.is_empty() {
+        return .None
+    }
+    if std.text.is_ascii_digit(trimmed.byte(0u64)) {
+        return parse_delta_seconds_ms(trimmed)
+    }
+    let .Some(target_secs) = parse_http_date_unix_secs(trimmed, .Some(now_wall_secs)) else {
+        return .None
+    }
+    if target_secs <= now_wall_secs {
+        return .Some(0u64)
+    }
+    let diff_u64: u64 = match (try std.i64.checked_sub(target_secs, now_wall_secs)) {
+        .Ok(d) => d.to_u64()
+        .Err(_) => MAX_RETRY_AFTER_SECS
+    }
+    if diff_u64 >= MAX_RETRY_AFTER_SECS {
+        .Some(MAX_SAFE_DURATION_MS)
+    } else {
+        let ms = diff_u64 * 1_000u64
+        .Some(if ms > MAX_SAFE_DURATION_MS { MAX_SAFE_DURATION_MS } else { ms })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Deadline bounding & retry/failover decision engine
+// ---------------------------------------------------------------------------
+
+/// Computes a valid per-attempt `gw.core.DeadlinePolicy` bounded by remaining time from
+/// `now_ns + delay_ms` to `deadline_ns` and by `policy.total_ms`.
+///
+/// Returns `.None` when `now_ns + delay_ms >= deadline_ns` or fewer than `min_attempt_timeout_ms`
+/// (at least `1ms`) remain before `deadline_ns`.
+pub fn bound_attempt_deadline(
+    now_ns: u64,
+    deadline_ns: u64,
+    delay_ms: u64,
+    policy: gw.core.DeadlinePolicy,
+    min_attempt_timeout_ms: u64 = 1u64,
+) -> Option<gw.core.DeadlinePolicy> {
+    let start_ns = sat_add_ms_to_ns(now_ns, delay_ms)
+    if start_ns >= deadline_ns {
+        return .None
+    }
+    let rem_ns = deadline_ns - start_ns
+    let rem_ms = rem_ns / NS_PER_MS
+    let floor_ms = if min_attempt_timeout_ms == 0u64 { 1u64 } else { min_attempt_timeout_ms }
+    if rem_ms < floor_ms || policy.total_ms == 0u64 {
+        return .None
+    }
+    let total_ms = if rem_ms < policy.total_ms { rem_ms } else { policy.total_ms }
+    let ttft_ms = if total_ms < policy.ttft_ms { total_ms } else { policy.ttft_ms }
+    let idle_ms = if total_ms < policy.idle_ms { total_ms } else { policy.idle_ms }
+    let connect_ms = if ttft_ms < policy.connect_ms { ttft_ms } else { policy.connect_ms }
+    if connect_ms == 0u64 || ttft_ms == 0u64 || idle_ms == 0u64 || total_ms == 0u64 {
+        return .None
+    }
+    .Some(gw.core.DeadlinePolicy {
+        connect_ms,
+        ttft_ms,
+        idle_ms,
+        total_ms,
+    })
+}
+
+/// Terminal reason why the retry planner refused further retries or failovers.
+@derive(Copy, Eq, Hash, Show)
+pub enum RetryStopReason {
+    /// Downstream response headers or body bytes already committed (`CommitState.is_committed()`).
+    PostCommit
+    /// Non-idempotent POST/PATCH failed with ambiguous billing and `retry_ambiguous_post == false`.
+    AmbiguousBillingBlocked
+    /// Failure status or outcome is not retryable under `RetryConfig`.
+    NonRetryable
+    /// Caller cancelled the request.
+    Cancelled
+    /// Configured `RetryConfig.max_attempts` budget has been exhausted.
+    AttemptsExhausted
+    /// Remaining request deadline cannot accommodate the required wait or minimum attempt timeout.
+    DeadlineExceeded
+    /// Upstream rate-limited (`429`) and `Retry-After` / backoff exceeds remaining deadline with no fallback.
+    RateLimitedDeadlineExceeded
+    /// Target cannot accept another same-target attempt (e.g. HalfOpenFull or removed on reload)
+    /// and no eligible fallback target is available.
+    TargetUnavailable
+}
+
+/// Deterministic decision emitted by `plan_retry_decision`.
+@derive(Copy, Eq, Hash, Show)
+pub enum RetryAction {
+    /// Retry the same target after waiting `delay_ms` (`now_ns + delay_ns < deadline_ns` guaranteed).
+    RetrySameTarget { delay_ms: u64, attempt_timeout_ms: u64 }
+    /// Fail over immediately (`delay_ms = 0`) to the next eligible fallback target.
+    FailoverImmediate { attempt_timeout_ms: u64 }
+    /// Attempt succeeded; complete request normally.
+    StopSucceeded
+    /// Stop retrying and surface a terminal failure.
+    Abort {
+        reason: RetryStopReason
+        ambiguous_billing: bool
+        retry_after_ms: Option<u64> = .None
+    }
+}
+
+/// Inputs to `plan_retry_decision`.
+@derive(Eq, Show)
+pub struct RetryPlanInput {
+    pub commit_state: gw.core.CommitState
+    pub method_idempotent: bool = false
+    pub retry_ambiguous_post: bool = false
+    pub retry_config: gw.config.RetryConfig
+    pub target_timeout: gw.core.DeadlinePolicy = gw.core.DeadlinePolicy.default()
+    /// 1-based count of attempts already executed for this request (including the one that just ended).
+    pub attempts_executed: u32 = 1u32
+    pub outcome: gw.core.UpstreamOutcomeClass
+    /// Optional raw `Retry-After` header string from the upstream response.
+    pub retry_after_header: Option<str> = .None
+    /// Optional pre-parsed `Retry-After` duration in milliseconds (takes precedence if present).
+    pub retry_after_ms: Option<u64> = .None
+    /// Minimum milliseconds until the same target's post-completion circuit breaker or cooldown
+    /// permits another attempt (`available_at_ms - now_ms`). Same-target retry waits at least this long.
+    pub target_unavailable_ms: Option<u64> = .None
+    /// True when the same target cannot accept a retry at any known delay (e.g. `HalfOpenFull` or
+    /// removed during hot reload).
+    pub same_target_blocked: bool = false
+    pub now_ns: u64
+    pub now_wall_secs: i64 = 0i64
+    pub deadline_ns: u64
+    pub min_attempt_timeout_ms: u64 = 1u64
+    pub has_fallback_target: bool = false
+    /// When `true`, prefer retrying the same target after `delay_ms` if it fits in `deadline_ns`
+    /// and fall back immediately only if the wait would exceed `deadline_ns`.
+    /// When `false` (default), fail over immediately whenever a healthy fallback target exists.
+    pub prefer_same_target_retry: bool = false
+    pub seed: u64 = 0u64
+    pub jitter_mode: JitterMode = .Equal
+}
+
+priv fn status_in_retry_list(statuses: [u16], status: u16) -> bool {
+    for s in statuses {
+        if s == status {
+            return true
+        }
+    }
+    false
+}
+
+priv fn resolve_effective_retry_after(input: RetryPlanInput) -> Option<u64> {
+    if input.retry_after_ms is .Some(ms) {
+        return .Some(if ms > MAX_SAFE_DURATION_MS { MAX_SAFE_DURATION_MS } else { ms })
+    }
+    if input.retry_after_header is .Some(raw) {
+        return parse_retry_after_ms(raw, input.now_wall_secs)
+    }
+    .None
+}
+
+priv fn is_429_outcome(outcome: gw.core.UpstreamOutcomeClass) -> bool {
+    match outcome {
+        .CodecRecognizedZeroOutputError { http_status, .. } => http_status == 429u16
+        .UnrecognizedHttpError { http_status } => http_status == 429u16
+        _ => false
+    }
+}
+
+priv fn max_opt_u64(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (.Some(x), .Some(y)) => .Some(if x >= y { x } else { y })
+        (.Some(x), .None) => .Some(x)
+        (.None, .Some(y)) => .Some(y)
+        (.None, .None) => .None
+    }
+}
+
+/// Evaluates whether an upstream attempt failure should retry the same target, fail over
+/// immediately to an alternate eligible target, or abort terminally.
+///
+/// Safety invariants enforced unconditionally:
+/// 1. **Committed success completes cleanly:** `SucceededWithFinalUsage` ALWAYS returns `.StopSucceeded`,
+///    even after downstream headers/body are committed (normal completed streaming response).
+/// 2. **Pre-commit only for failures:** NEVER retries or fails over a failure once
+///    `CommitState.is_committed()` is true.
+/// 3. **Attempt ceiling:** NEVER permits another attempt when `attempts_executed >= retry_config.max_attempts`.
+/// 4. **Ambiguous-billing guard:** NEVER retries an ambiguous non-idempotent request (`POST`/`PATCH`)
+///    unless `retry_ambiguous_post == true`.
+/// 5. **Deadline, `Retry-After`, & breaker/cooldown cap:** NEVER sleeps past `deadline_ns` and NEVER
+///    dispatches before `max(backoff, retry_after, target_unavailable_ms)` or with less than
+///    `min_attempt_timeout_ms` remaining; fails over immediately if the wait would breach `deadline_ns`
+///    and a fallback target is ready.
+pub fn plan_retry_decision(input: RetryPlanInput) -> RetryAction {
+    // 1. Successful completion ALWAYS stops cleanly — including committed streaming responses!
+    if input.outcome is .SucceededWithFinalUsage { .. } {
+        return .StopSucceeded
+    }
+
+    let ambig = input.outcome.is_ambiguous_billing()
+    let parsed_ra = resolve_effective_retry_after(input)
+    let clamped_target_wait: Option<u64> = match input.target_unavailable_ms {
+        .Some(ms) if ms > 0u64 => .Some(if ms > MAX_SAFE_DURATION_MS { MAX_SAFE_DURATION_MS } else { ms })
+        _ => .None
+    }
+    let effective_ra = max_opt_u64(parsed_ra, clamped_target_wait)
+
+    // 2. Pre-commit invariant: once headers or body committed downstream, retries are forbidden.
+    if input.commit_state.is_committed() {
+        return .Abort {
+            reason: .PostCommit,
+            ambiguous_billing: ambig,
+            retry_after_ms: effective_ra,
+        }
+    }
+
+    // 3. Client cancel / stream-usage ambiguity checks.
+    match input.outcome {
+        .CancelledBeforeSend | .CancelledAfterSend => {
+            return .Abort {
+                reason: .Cancelled,
+                ambiguous_billing: ambig,
+                retry_after_ms: effective_ra,
+            }
+        }
+        .StreamMissingFinalUsage => {
+            return .Abort {
+                reason: .AmbiguousBillingBlocked,
+                ambiguous_billing: true,
+                retry_after_ms: effective_ra,
+            }
+        }
+        _ => ()
+    }
+
+    // 4. Retryability classification against RetryConfig + POST ambiguous-billing guard.
+    match input.outcome {
+        .ConnectFailedBeforeSend => ()
+        .TimedOut => {
+            if !input.retry_config.retry_on_timeout {
+                return .Abort {
+                    reason: .NonRetryable,
+                    ambiguous_billing: ambig,
+                    retry_after_ms: effective_ra,
+                }
+            }
+            if !input.method_idempotent && !input.retry_ambiguous_post {
+                return .Abort {
+                    reason: .AmbiguousBillingBlocked,
+                    ambiguous_billing: true,
+                    retry_after_ms: effective_ra,
+                }
+            }
+        }
+        .TransportResetAfterSend => {
+            if !input.method_idempotent && !input.retry_ambiguous_post {
+                return .Abort {
+                    reason: .AmbiguousBillingBlocked,
+                    ambiguous_billing: true,
+                    retry_after_ms: effective_ra,
+                }
+            }
+        }
+        .CodecRecognizedZeroOutputError { http_status, .. } => {
+            if !status_in_retry_list(input.retry_config.retry_on_status.view_of(), http_status) {
+                return .Abort {
+                    reason: .NonRetryable,
+                    ambiguous_billing: ambig,
+                    retry_after_ms: effective_ra,
+                }
+            }
+            if ambig && !input.method_idempotent && !input.retry_ambiguous_post {
+                return .Abort {
+                    reason: .AmbiguousBillingBlocked,
+                    ambiguous_billing: true,
+                    retry_after_ms: effective_ra,
+                }
+            }
+        }
+        .Unrecognized5xx { http_status } | .UnrecognizedHttpError { http_status } => {
+            if !status_in_retry_list(input.retry_config.retry_on_status.view_of(), http_status) {
+                return .Abort {
+                    reason: .NonRetryable,
+                    ambiguous_billing: ambig,
+                    retry_after_ms: effective_ra,
+                }
+            }
+            if ambig && !input.method_idempotent && !input.retry_ambiguous_post {
+                return .Abort {
+                    reason: .AmbiguousBillingBlocked,
+                    ambiguous_billing: true,
+                    retry_after_ms: effective_ra,
+                }
+            }
+        }
+        _ => ()
+    }
+
+    // 5. Max attempts check.
+    if input.attempts_executed >= input.retry_config.max_attempts {
+        return .Abort {
+            reason: .AttemptsExhausted,
+            ambiguous_billing: ambig,
+            retry_after_ms: effective_ra,
+        }
+    }
+
+    // 6. Check whether ANY remaining time exists before deadline for an immediate attempt.
+    let immediate_deadline = bound_attempt_deadline(
+        input.now_ns,
+        input.deadline_ns,
+        0u64,
+        input.target_timeout,
+        input.min_attempt_timeout_ms,
+    )
+    let .Some(imm_policy) = immediate_deadline else {
+        return .Abort {
+            reason: if is_429_outcome(input.outcome) {
+                .RateLimitedDeadlineExceeded
+            } else {
+                .DeadlineExceeded
+            },
+            ambiguous_billing: ambig,
+            retry_after_ms: effective_ra,
+        }
+    }
+
+    // 7. When failing over immediately to a different eligible target is preferred and available.
+    if !input.prefer_same_target_retry && input.has_fallback_target {
+        return .FailoverImmediate {
+            attempt_timeout_ms: imm_policy.total_ms,
+        }
+    }
+
+    // 8. If same target is blocked without a known recovery delay (e.g. HalfOpenFull / removed),
+    //    fail over immediately if a fallback exists, otherwise abort fast.
+    if input.same_target_blocked {
+        if input.has_fallback_target {
+            return .FailoverImmediate {
+                attempt_timeout_ms: imm_policy.total_ms,
+            }
+        }
+        return .Abort {
+            reason: .TargetUnavailable,
+            ambiguous_billing: ambig,
+            retry_after_ms: effective_ra,
+        }
+    }
+
+    // 9. Compute required same-target delay honoring BOTH Retry-After AND post-completion target
+    //    breaker/cooldown deadline (`max(backoff, retry_after, target_unavailable_ms)`).
+    let backoff_ms = compute_backoff_ms(
+        input.retry_config,
+        input.attempts_executed,
+        input.seed,
+        input.jitter_mode,
+    )
+    let delay_ms = match effective_ra {
+        .Some(min_wait_ms) => if min_wait_ms > backoff_ms { min_wait_ms } else { backoff_ms }
+        .None => backoff_ms
+    }
+
+    // 10. Verify `now_ns + delay_ns < deadline_ns` with >= `min_attempt_timeout_ms` remaining.
+    if bound_attempt_deadline(
+        input.now_ns,
+        input.deadline_ns,
+        delay_ms,
+        input.target_timeout,
+        input.min_attempt_timeout_ms,
+    ) is .Some(wait_policy) {
+        return .RetrySameTarget {
+            delay_ms,
+            attempt_timeout_ms: wait_policy.total_ms,
+        }
+    }
+
+    // 11. Delay would breach deadline: immediately fail over if a fallback target is ready, else abort fast.
+    if input.has_fallback_target {
+        return .FailoverImmediate {
+            attempt_timeout_ms: imm_policy.total_ms,
+        }
+    }
+
+    .Abort {
+        reason: if is_429_outcome(input.outcome) {
+            .RateLimitedDeadlineExceeded
+        } else {
+            .DeadlineExceeded
+        },
+        ambiguous_billing: ambig,
+        retry_after_ms: effective_ra,
+    }
+}
