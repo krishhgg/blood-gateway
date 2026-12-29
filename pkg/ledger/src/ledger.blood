@@ -126,17 +126,28 @@ pub fn map_store_error(err: gw.store.Error) -> Error {
     }
 }
 
+priv struct LiveRegistryState {
+    priv live: Set<gw.core.ReservationId>
+    priv dispatched_unsettled: Set<gw.core.ReservationId>
+}
+
 /// Thread-safe process-local registry of currently live in-process `ActiveReservation` IDs
-/// owned by a single gateway instance (`owner_instance_id`).
+/// and dispatched-but-unsettled reservation IDs owned by a single gateway instance
+/// (`owner_instance_id`).
 ///
-/// The crash-recovery sweeper consults this registry so a live in-process reservation owned by
-/// THIS `owner_instance_id` is NEVER swept or prematurely charged — even under large forward
-/// wall-clock / NTP jumps! Reservations owned by foreign instances OR owned by this
-/// `owner_instance_id` from a prior crashed incarnation (absent from this registry) ARE swept
-/// conservatively once `expires_at_ms <= now_ms`.
+/// Safety properties:
+/// 1. The crash-recovery sweeper consults `contains(id)` (`live` set only) so a live in-process
+///    reservation owned by THIS `owner_instance_id` is NEVER swept or prematurely charged — even
+///    under large forward wall-clock / NTP jumps.
+/// 2. Reservations that were dispatched and consumed without a successful settlement (e.g.
+///    rejected pre-dispatch release, failed settlement commit, or simulated post-dispatch crash)
+///    move from `live` into `dispatched_unsettled`: `ReservationSweeper` IS allowed to sweep and
+///    conservatively charge them at expiry, while `register(id)` rejects re-acquisition with
+///    `Error.BudgetConflict` so dispatched work can NEVER be re-acquired as an undispatched hold
+///    and released at `$0`!
 pub struct LiveReservationRegistry {
     priv owner_instance_id: str
-    priv live: std.sync.Shared<std.sync.Mutex<Set<gw.core.ReservationId>>>
+    priv state: std.sync.Shared<std.sync.Mutex<LiveRegistryState>>
 }
 
 /// Creates a fresh empty `LiveReservationRegistry` bound to `owner_instance_id`.
@@ -151,19 +162,20 @@ pub fn LiveReservationRegistry.new(
     }
     LiveReservationRegistry {
         owner_instance_id: owner_instance_id.clone(),
-        live: std.sync.Shared.new<std.sync.Mutex<Set<gw.core.ReservationId>>>(
-            std.sync.Mutex.new<Set<gw.core.ReservationId>>(Set.new()),
-        ),
+        state: std.sync.Shared.new_mutex(LiveRegistryState {
+            live: Set.new(),
+            dispatched_unsettled: Set.new(),
+        }),
     }
 }
 
-/// Returns a new handle sharing the EXACT SAME underlying process-local live-reservation set
+/// Returns a new handle sharing the EXACT SAME underlying process-local live-reservation state
 /// so `StrictLedger`, `GroupCommitBatcher`, and `ReservationSweeper` for the same
 /// `owner_instance_id` always observe one unified live registry by construction.
 pub fn LiveReservationRegistry.share(reg: LiveReservationRegistry) -> LiveReservationRegistry {
     LiveReservationRegistry {
         owner_instance_id: reg.owner_instance_id.clone(),
-        live: std.sync.Shared.share<std.sync.Mutex<Set<gw.core.ReservationId>>>(reg.live),
+        state: reg.state.share(),
     }
 }
 
@@ -173,27 +185,17 @@ pub fn LiveReservationRegistry.owner_instance_id(reg: LiveReservationRegistry) -
 }
 
 /// Records `reservation_id` as live in this process.
-/// Returns `true` if newly inserted, or `false` if it was already registered.
+/// Returns `true` if newly inserted, or `false` if `reservation_id` is already live OR awaits
+/// post-dispatch settlement (`dispatched_unsettled`) in this process.
 pub fn LiveReservationRegistry.register(
     reg: LiveReservationRegistry,
     reservation_id: gw.core.ReservationId,
 ) -> bool {
-    std.sync.Shared.with<std.sync.Mutex<Set<gw.core.ReservationId>>, bool>(reg.live) { m =>
-        std.sync.Mutex.with<Set<gw.core.ReservationId>, bool>(m) { mut s =>
-            s.insert(reservation_id.clone())
-        }
-    }
-}
-
-/// Removes `reservation_id` from the live in-process set.
-/// Returns `true` if the ID was present and removed.
-pub fn LiveReservationRegistry.unregister(
-    reg: LiveReservationRegistry,
-    reservation_id: gw.core.ReservationId,
-) -> bool {
-    std.sync.Shared.with<std.sync.Mutex<Set<gw.core.ReservationId>>, bool>(reg.live) { m =>
-        std.sync.Mutex.with<Set<gw.core.ReservationId>, bool>(m) { mut s =>
-            s.remove(reservation_id)
+    reg.state.with_mutex { mut st =>
+        if st.live.contains(reservation_id) || st.dispatched_unsettled.contains(reservation_id) {
+            false
+        } else {
+            st.live.insert(reservation_id.clone())
         }
     }
 }
@@ -203,32 +205,76 @@ pub fn LiveReservationRegistry.contains(
     reg: LiveReservationRegistry,
     reservation_id: gw.core.ReservationId,
 ) -> bool {
-    std.sync.Shared.with<std.sync.Mutex<Set<gw.core.ReservationId>>, bool>(reg.live) { m =>
-        std.sync.Mutex.with<Set<gw.core.ReservationId>, bool>(m) { s =>
-            s.contains(reservation_id)
-        }
+    reg.state.with_mutex { mut st =>
+        st.live.contains(reservation_id)
     }
 }
 
 /// Returns the current number of live in-process reservations owned by this instance.
 pub fn LiveReservationRegistry.len(reg: LiveReservationRegistry) -> u64 {
-    std.sync.Shared.with<std.sync.Mutex<Set<gw.core.ReservationId>>, u64>(reg.live) { m =>
-        std.sync.Mutex.with<Set<gw.core.ReservationId>, u64>(m) { s => s.len() }
-    }
-}
-
-/// Clears all entries in this process-local registry (used to simulate process death / restart
-/// in crash-recovery tests while preserving the persisted database rows).
-pub fn LiveReservationRegistry.clear(reg: LiveReservationRegistry) {
-    std.sync.Shared.with<std.sync.Mutex<Set<gw.core.ReservationId>>, ()>(reg.live) { m =>
-        std.sync.Mutex.with<Set<gw.core.ReservationId>, ()>(m) { mut s => s.clear() }
-    }
+    reg.state.with_mutex { mut st => st.live.len() }
 }
 
 /// Explicitly consumes and releases this `LiveReservationRegistry` handle's shared reference.
 pub fn LiveReservationRegistry.close(move reg: LiveReservationRegistry) {
-    let LiveReservationRegistry { live, .. } = move reg
-    std.sync.Shared.release_mutex<Set<gw.core.ReservationId>>(move live)
+    let LiveReservationRegistry { state, .. } = move reg
+    std.sync.Shared.release_mutex<LiveRegistryState>(move state)
+}
+
+/// Package-private guard check: returns `true` when `reservation_id` is either live in-process
+/// or awaiting post-dispatch settlement (`dispatched_unsettled`).
+priv fn registry_is_blocked_for_reserve(
+    reg: LiveReservationRegistry,
+    reservation_id: gw.core.ReservationId,
+) -> bool {
+    reg.state.with_mutex { mut st =>
+        st.live.contains(reservation_id) || st.dispatched_unsettled.contains(reservation_id)
+    }
+}
+
+/// Package-private mutator (sealed from external packages): removes `reservation_id` from the
+/// live in-process set without touching `dispatched_unsettled`.
+priv fn registry_unregister(
+    reg: LiveReservationRegistry,
+    reservation_id: gw.core.ReservationId,
+) -> bool {
+    reg.state.with_mutex { mut st =>
+        st.live.remove(reservation_id)
+    }
+}
+
+/// Package-private mutator (sealed from external packages): moves a dispatched reservation out of
+/// `live` (so the sweeper can conservatively charge it at expiry) and into `dispatched_unsettled`
+/// (so re-reserving the same ID in-process fails closed and can never produce an undispatched hold).
+priv fn registry_mark_dispatched_unsettled(
+    reg: LiveReservationRegistry,
+    reservation_id: gw.core.ReservationId,
+) {
+    reg.state.with_mutex { mut st =>
+        let _ = st.live.remove(reservation_id)
+        let _ = st.dispatched_unsettled.insert(reservation_id.clone())
+    }
+}
+
+/// Package-private mutator (sealed from external packages): removes `reservation_id` from both
+/// `live` and `dispatched_unsettled` after terminal DB settlement/release so memory stays bounded.
+priv fn registry_clear_settled(
+    reg: LiveReservationRegistry,
+    reservation_id: gw.core.ReservationId,
+) {
+    reg.state.with_mutex { mut st =>
+        let _ = st.live.remove(reservation_id)
+        let _ = st.dispatched_unsettled.remove(reservation_id)
+    }
+}
+
+/// Package-private test reset helper (sealed from external packages): clears all process-local
+/// registry sets to simulate process restart / test DB reset.
+priv fn registry_clear(reg: LiveReservationRegistry) {
+    reg.state.with_mutex { mut st =>
+        st.live.clear()
+        st.dispatched_unsettled.clear()
+    }
 }
 
 /// Read-only value snapshot of an `ActiveReservation`'s metadata (for logging/diagnostics without
@@ -272,7 +318,10 @@ pub linear struct ActiveReservation {
     priv dispatched: bool
 }
 
-priv fn active_reservation_from_stored(stored: gw.store.StoredBudgetReservation) -> ActiveReservation {
+priv fn active_reservation_from_stored(
+    stored: gw.store.StoredBudgetReservation,
+    already_existed: bool,
+) -> ActiveReservation {
     ActiveReservation {
         reservation_id: stored.reservation_id.clone(),
         request_id: stored.request_id.clone(),
@@ -284,7 +333,11 @@ priv fn active_reservation_from_stored(stored: gw.store.StoredBudgetReservation)
         reserved: stored.reserved,
         created_at_ms: stored.created_at_ms,
         expires_at_ms: stored.expires_at_ms,
-        dispatched: false,
+        // Cross-restart defense in depth: any idempotently recovered already-committed hold
+        // is chargeable-only (`dispatched: true`) because a prior incarnation may have sent
+        // upstream bytes before crashing; it may still settle (including $0 on recognized
+        // zero-output errors) but can NEVER be released pre-dispatch at $0.
+        dispatched: already_existed,
     }
 }
 
@@ -805,9 +858,10 @@ pub fn StrictLedger.ensure_period_accounts(
 
 priv fn finalize_committed_reservation(
     stored: gw.store.StoredBudgetReservation,
+    already_existed: bool,
 ) -> ActiveReservation fails { Error } {
     match stored.state {
-        .Reserved => active_reservation_from_stored(stored)
+        .Reserved => active_reservation_from_stored(stored, already_existed)
         .Settled => fail Error.AlreadySettled {
             reservation_id: stored.reservation_id.value().to_owned(),
         }
@@ -817,33 +871,28 @@ priv fn finalize_committed_reservation(
     }
 }
 
-/// Write 1 (Pre-dispatch Reserve) with an already-computed conservative `amount`.
-///
-/// Atomically ensures any rollover accounts, reserves `amount` across all `Org -> Project -> User`
-/// scopes in deterministic lock order, stamps `owner_instance_id` and unique `attempt_id`,
-/// rejects duplicate live acquisition if `reservation_id` is already active in `live_registry`
-/// (while preserving lost-ack recovery when absent from `live_registry`), rolls back registration
-/// on any error, and returns a sealed linear `ActiveReservation` ONLY AFTER commit succeeds.
-pub fn StrictLedger.reserve_with_amount(
+/// Shared Write 1 execution path used by BOTH `StrictLedger.reserve_with_amount` and
+/// `StrictLedger.reserve` so liveness guards, rollback cleanup, and cross-restart recovery
+/// semantics can never diverge.
+priv fn execute_prepared_reserve(
     ledger: StrictLedger,
-    input: ReserveAmountInput,
+    prepared: PreparedReserve,
 ) -> ActiveReservation needs { sql.Db } fails { Error } {
-    let prepared = prepare_reserve_with_amount(ledger.config, input)?
     let res_id = prepared.req.reservation_id.clone()
     if !ledger.registry.register(res_id) {
         fail Error.BudgetConflict {
-            message: "reservation '${res_id.value()}' is already active in this process",
+            message: "reservation '${res_id.value()}' is already active or awaiting post-dispatch settlement in this process",
         }
     }
     let commit_ok: bool = false
     defer {
         if !commit_ok {
-            let _ = ledger.registry.unregister(res_id)
+            let _ = registry_unregister(ledger.registry, res_id)
         }
     }
 
-    let stored = if prepared.ensure_accounts.is_empty() {
-        gw.store.reserve_strict(prepared.req) catch {
+    let outcome = if prepared.ensure_accounts.is_empty() {
+        gw.store.reserve_strict_with_status(prepared.req) catch {
             err => fail map_store_error(err)
         }
     } else {
@@ -854,17 +903,36 @@ pub fn StrictLedger.reserve_with_amount(
             },
         ])?
         match batch_results[0u64] {
-            .Reserved { reservation } => reservation.clone()
+            .Reserved { reservation, already_existed } => gw.store.StrictReserveOutcome {
+                reservation: reservation.clone(),
+                already_existed,
+            }
             .Failed { error } => fail map_store_error(error)
             _ => fail Error.BudgetConflict {
-                message: "unexpected batch result for reserve_with_amount",
+                message: "unexpected batch result for strict reserve",
             }
         }
     }
 
-    let active = finalize_committed_reservation(stored)?
+    let active = finalize_committed_reservation(outcome.reservation, outcome.already_existed)?
     commit_ok = true
     move active
+}
+
+/// Write 1 (Pre-dispatch Reserve) with an already-computed conservative `amount`.
+///
+/// Atomically ensures any rollover accounts, reserves `amount` across all `Org -> Project -> User`
+/// scopes in deterministic lock order, stamps `owner_instance_id` and unique `attempt_id`,
+/// rejects duplicate live or post-dispatch-unsettled acquisition in `live_registry` (while
+/// returning a chargeable-only `dispatched = true` handle on cross-restart / lost-ack recovery),
+/// rolls back registration on any error, and returns a sealed linear `ActiveReservation` ONLY
+/// AFTER commit succeeds.
+pub fn StrictLedger.reserve_with_amount(
+    ledger: StrictLedger,
+    input: ReserveAmountInput,
+) -> ActiveReservation needs { sql.Db } fails { Error } {
+    let prepared = prepare_reserve_with_amount(ledger.config, input)?
+    execute_prepared_reserve(ledger, prepared)?
 }
 
 /// Write 1 (Pre-dispatch Reserve) computing exact worst-case ceiling via
@@ -875,66 +943,40 @@ pub fn StrictLedger.reserve(
     input: ReserveInput,
 ) -> ActiveReservation needs { sql.Db } fails { Error } {
     let prepared = prepare_reserve_from_pricing(ledger.config, input)?
-    let res_id = prepared.req.reservation_id.clone()
-    if !ledger.registry.register(res_id) {
-        fail Error.BudgetConflict {
-            message: "reservation '${res_id.value()}' is already active in this process",
-        }
-    }
-    let commit_ok: bool = false
-    defer {
-        if !commit_ok {
-            let _ = ledger.registry.unregister(res_id)
-        }
-    }
-
-    let stored = if prepared.ensure_accounts.is_empty() {
-        gw.store.reserve_strict(prepared.req) catch {
-            err => fail map_store_error(err)
-        }
-    } else {
-        let batch_results = execute_strict_batch_raw([
-            gw.store.StrictBatchOp.Reserve {
-                req: prepared.req,
-                ensure_accounts: prepared.ensure_accounts,
-            },
-        ])?
-        match batch_results[0u64] {
-            .Reserved { reservation } => reservation.clone()
-            .Failed { error } => fail map_store_error(error)
-            _ => fail Error.BudgetConflict {
-                message: "unexpected batch result for reserve",
-            }
-        }
-    }
-
-    let active = finalize_committed_reservation(stored)?
-    commit_ok = true
-    move active
+    execute_prepared_reserve(ledger, prepared)?
 }
 
 /// Write 2 (Pre-dispatch Release): releases `reserved_nano` with `$0` spend across all scopes.
 ///
 /// Strictly forbidden once `res.is_dispatched()` is `true`: rejects with
-/// `Error.PostDispatchReleaseForbidden` (and unregisters from `live_registry` since `res`
-/// was consumed so the crash-recovery sweeper conservatively charges it at TTL expiry).
+/// `Error.PostDispatchReleaseForbidden`, removes from `live` so the sweeper conservatively
+/// charges it at expiry, and records `reservation_id` in `dispatched_unsettled` so re-reserving
+/// the same ID in-process fails closed and can never produce an undispatched handle.
 pub fn StrictLedger.release_pre_dispatch(
     ledger: StrictLedger,
     move res: ActiveReservation,
     released_at_ms: i64,
 ) -> gw.store.StoredBudgetReservation needs { sql.Db } fails { Error } {
     let snap = active_reservation_into_snapshot(move res)
-    defer {
-        let _ = ledger.registry.unregister(snap.reservation_id)
-    }
     if snap.dispatched {
+        registry_mark_dispatched_unsettled(ledger.registry, snap.reservation_id)
         fail Error.PostDispatchReleaseForbidden {
             reservation_id: snap.reservation_id.value().to_owned(),
         }
     }
-    gw.store.release_reservation_strict(snap.reservation_id, released_at_ms) catch {
+    let released_ok: bool = false
+    defer {
+        if released_ok {
+            registry_clear_settled(ledger.registry, snap.reservation_id)
+        } else {
+            let _ = registry_unregister(ledger.registry, snap.reservation_id)
+        }
+    }
+    let released = gw.store.release_reservation_strict(snap.reservation_id, released_at_ms) catch {
         err => fail map_store_error(err)
     }
+    released_ok = true
+    released
 }
 
 /// Write 2 (Actual Settlement): settles `res` for `actual` nanoUSD (`conservative_charge = false`),
@@ -947,13 +989,20 @@ pub fn StrictLedger.settle_actual(
     settled_at_ms: i64,
 ) -> gw.store.StoredBudgetSettlement needs { sql.Db } fails { Error } {
     let snap = active_reservation_into_snapshot(move res)
+    let settled_ok: bool = false
     defer {
-        let _ = ledger.registry.unregister(snap.reservation_id)
+        if settled_ok {
+            registry_clear_settled(ledger.registry, snap.reservation_id)
+        } else if snap.dispatched {
+            registry_mark_dispatched_unsettled(ledger.registry, snap.reservation_id)
+        } else {
+            let _ = registry_unregister(ledger.registry, snap.reservation_id)
+        }
     }
     if actual.amount < 0i64 {
         fail Error.NegativeAmount { amount: actual.amount }
     }
-    gw.store.settle_strict(gw.store.StrictSettleRequest {
+    let settled = gw.store.settle_strict(gw.store.StrictSettleRequest {
         settlement_id: settlement_id.clone(),
         reservation_id: snap.reservation_id.clone(),
         actual,
@@ -962,6 +1011,8 @@ pub fn StrictLedger.settle_actual(
     }) catch {
         err => fail map_store_error(err)
     }
+    settled_ok = true
+    settled
 }
 
 /// Write 2 (Conservative Charge): settles `res` for its full `reserved` ceiling with
@@ -974,10 +1025,17 @@ pub fn StrictLedger.settle_conservative(
     settled_at_ms: i64,
 ) -> gw.store.StoredBudgetSettlement needs { sql.Db } fails { Error } {
     let snap = active_reservation_into_snapshot(move res)
+    let settled_ok: bool = false
     defer {
-        let _ = ledger.registry.unregister(snap.reservation_id)
+        if settled_ok {
+            registry_clear_settled(ledger.registry, snap.reservation_id)
+        } else if snap.dispatched {
+            registry_mark_dispatched_unsettled(ledger.registry, snap.reservation_id)
+        } else {
+            let _ = registry_unregister(ledger.registry, snap.reservation_id)
+        }
     }
-    gw.store.settle_strict(gw.store.StrictSettleRequest {
+    let settled = gw.store.settle_strict(gw.store.StrictSettleRequest {
         settlement_id: settlement_id.clone(),
         reservation_id: snap.reservation_id.clone(),
         actual: snap.reserved,
@@ -986,6 +1044,8 @@ pub fn StrictLedger.settle_conservative(
     }) catch {
         err => fail map_store_error(err)
     }
+    settled_ok = true
+    settled
 }
 
 /// Resolves the frozen `gw.core.SettlementAction` for an upstream attempt outcome using
@@ -1056,8 +1116,15 @@ pub fn StrictLedger.settle_outcome(
     settled_at_ms: i64,
 ) -> SettlementDisposition needs { sql.Db } fails { Error } {
     let snap = active_reservation_into_snapshot(move res)
+    let settled_ok: bool = false
     defer {
-        let _ = ledger.registry.unregister(snap.reservation_id)
+        if settled_ok {
+            registry_clear_settled(ledger.registry, snap.reservation_id)
+        } else if snap.dispatched {
+            registry_mark_dispatched_unsettled(ledger.registry, snap.reservation_id)
+        } else {
+            let _ = registry_unregister(ledger.registry, snap.reservation_id)
+        }
     }
     let action = resolve_settlement(
         outcome,
@@ -1066,7 +1133,7 @@ pub fn StrictLedger.settle_outcome(
         snap.dispatched,
         snap.reservation_id.value().to_owned(),
     )?
-    match action {
+    let disp = match action {
         .ReleaseHold => {
             let released = gw.store.release_reservation_strict(snap.reservation_id, settled_at_ms) catch {
                 err => fail map_store_error(err)
@@ -1086,6 +1153,8 @@ pub fn StrictLedger.settle_outcome(
             SettlementDisposition.Settled { settlement: settled }
         }
     }
+    settled_ok = true
+    disp
 }
 
 /// Idempotent retry helper for Write 2 settlement after a lost commit ack (when the original
@@ -1095,19 +1164,26 @@ pub fn StrictLedger.retry_settle_idempotent(
     ledger: StrictLedger,
     req: gw.store.StrictSettleRequest,
 ) -> gw.store.StoredBudgetSettlement needs { sql.Db } fails { Error } {
-    let _ = ledger.registry.unregister(req.reservation_id)
-    gw.store.settle_strict(req) catch {
+    let _ = registry_unregister(ledger.registry, req.reservation_id)
+    let settled = gw.store.settle_strict(req) catch {
         err => fail map_store_error(err)
     }
+    registry_clear_settled(ledger.registry, req.reservation_id)
+    settled
 }
 
 /// Package-private test helper: consumes an `ActiveReservation` without touching the database
-/// and unregisters it from `live_registry` to model abrupt process death mid-dispatch.
+/// and moves dispatched handles into `dispatched_unsettled` (or unregisters undispatched ones)
+/// to model abrupt process death mid-dispatch.
 priv fn abandon_for_simulated_crash(
     ledger: StrictLedger,
     move res: ActiveReservation,
 ) -> ActiveReservationSnapshot {
     let snap = active_reservation_into_snapshot(move res)
-    let _ = ledger.registry.unregister(snap.reservation_id)
+    if snap.dispatched {
+        registry_mark_dispatched_unsettled(ledger.registry, snap.reservation_id)
+    } else {
+        let _ = registry_unregister(ledger.registry, snap.reservation_id)
+    }
     snap
 }

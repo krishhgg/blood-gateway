@@ -775,13 +775,13 @@ priv fn verify_idempotent_reservation(
     move existing
 }
 
-priv fn reserve_strict_body(
+priv fn reserve_strict_body_with_status(
     req: StrictReserveRequest,
     sorted: Vec<NormalizedScopeTarget>,
     scope_keys_csv: str,
     primary_org: str,
     primary_period: str,
-) -> StoredBudgetReservation needs { sql.Db } fails { Error } {
+) -> StrictReserveOutcome needs { sql.Db } fails { Error } {
     let res_id_str = req.reservation_id.value().to_owned()
     let req_id_str = req.request_id.value().to_owned()
     let attempt_id_opt: Option<str> = match req.attempt_id {
@@ -803,7 +803,11 @@ priv fn reserve_strict_body(
     }
     if existing_opt is .Some(row) {
         let decoded = decode_reservation_row(row)?
-        return verify_idempotent_reservation(move decoded, req, sorted, scope_keys_csv)?
+        let verified = verify_idempotent_reservation(move decoded, req, sorted, scope_keys_csv)?
+        return StrictReserveOutcome {
+            reservation: verified,
+            already_existed: true,
+        }
     }
 
     // Update every target in deterministic Org -> Project -> User order, enforcing strict_tx mode.
@@ -890,20 +894,23 @@ priv fn reserve_strict_body(
         """.query_one<BudgetReservationRow>() catch {
         err => fail map_sql_error(err, "reserve_strict reload")
     }
-    decode_reservation_row(row)?
+    StrictReserveOutcome {
+        reservation: decode_reservation_row(row)?,
+        already_existed: false,
+    }
 }
 
-priv fn reserve_strict_tx(
+priv fn reserve_strict_tx_with_status(
     req: StrictReserveRequest,
     sorted: Vec<NormalizedScopeTarget>,
     scope_keys_csv: str,
     primary_org: str,
     primary_period: str,
-) -> StoredBudgetReservation needs { sql.Db } fails { Error } {
+) -> StrictReserveOutcome needs { sql.Db } fails { Error } {
     let tx = begin_state_write_tx("reserve_strict")?
     defer WriteTx.finish(move tx)
     let out = provide { sql.InTx(tx.id()) } {
-        reserve_strict_body(req, sorted, scope_keys_csv, primary_org, primary_period)?
+        reserve_strict_body_with_status(req, sorted, scope_keys_csv, primary_org, primary_period)?
     }
     tx.commit()?
     out
@@ -921,70 +928,7 @@ priv fn reserve_strict_tx(
 pub fn reserve_strict(
     req: StrictReserveRequest,
 ) -> StoredBudgetReservation needs { sql.Db } fails { Error } {
-    if req.amount.amount < 0i64 {
-        fail Error.InvalidAmount {
-            amount: req.amount.amount,
-            message: "reservation amount must be non-negative",
-        }
-    }
-    if req.expires_at_ms < req.created_at_ms {
-        fail Error.InvalidData {
-            field: "expires_at_ms",
-            message: "expires_at_ms must be >= created_at_ms",
-        }
-    }
-    let sorted = normalize_and_sort_targets(req.targets)?
-    let scope_keys_csv = join_scope_keys(sorted)
-    let primary_org = sorted[0u64].org_id.clone()
-    let primary_period = sorted[0u64].period_key.clone()
-
-    reserve_strict_tx(req, sorted, scope_keys_csv, primary_org, primary_period) catch {
-        Error.Sql { error: sql.Error.UniqueViolation, .. } => {
-            // Concurrent idempotent retry raced on reservation_id OR a distinct reservation_id
-            // attempted to reuse an already-bound attempt_id.
-            let maybe = get_budget_reservation(req.reservation_id)?
-            match move maybe {
-                .Some(existing) => {
-                    verify_idempotent_reservation(move existing, req, sorted, scope_keys_csv)?
-                }
-                .None => {
-                    if req.attempt_id is .Some(att) {
-                        let att_str = att.value().to_owned()
-                        let dup_att = sql"""
-                            SELECT 1
-                            FROM budget_reservations
-                            WHERE attempt_id = $att_str
-                            """.scalar_opt<i64>() catch {
-                            err => fail map_sql_error(err, "reserve_strict check duplicate attempt_id")
-                        }
-                        if dup_att is .Some(_) {
-                            fail Error.BudgetConflict {
-                                message: "attempt_id '$att_str' is already bound to another reservation",
-                            }
-                        }
-                    }
-                    fail map_sql_error(sql.Error.UniqueViolation, "reserve_strict")
-                }
-            }
-        }
-        Error.BudgetExceeded { scope_key, period_key, requested_nano } => {
-            // Under PostgreSQL READ COMMITTED, a concurrent identical retry can block on
-            // budget_accounts, unblock after the winner commits, and fail the cap check.
-            // Re-read committed budget_reservations after rollback before failing BudgetExceeded.
-            let maybe = get_budget_reservation(req.reservation_id)?
-            match move maybe {
-                .Some(existing) => {
-                    verify_idempotent_reservation(move existing, req, sorted, scope_keys_csv)?
-                }
-                .None => fail Error.BudgetExceeded {
-                    scope_key: scope_key.clone(),
-                    period_key: period_key.clone(),
-                    requested_nano,
-                }
-            }
-        }
-        err => fail err
-    }
+    reserve_strict_with_status(req)?.reservation
 }
 
 /// Reads a single budget reservation by `reservation_id`.
@@ -2266,10 +2210,93 @@ pub enum StrictBatchOp {
     }
 }
 
+/// Outcome returned by `reserve_strict_with_status`, distinguishing a newly committed
+/// reservation (`already_existed == false`) from an idempotent DB recovery of an already-committed
+/// reservation (`already_existed == true`).
+@derive(Eq, Show)
+pub struct StrictReserveOutcome {
+    pub reservation: StoredBudgetReservation
+    pub already_existed: bool
+}
+
+/// Additive status-bearing variant of `reserve_strict`: returns `already_existed == true` when
+/// the reservation was recovered idempotently from an already-committed row.
+pub fn reserve_strict_with_status(
+    req: StrictReserveRequest,
+) -> StrictReserveOutcome needs { sql.Db } fails { Error } {
+    if req.amount.amount < 0i64 {
+        fail Error.InvalidAmount {
+            amount: req.amount.amount,
+            message: "reservation amount must be non-negative",
+        }
+    }
+    if req.expires_at_ms < req.created_at_ms {
+        fail Error.InvalidData {
+            field: "expires_at_ms",
+            message: "expires_at_ms must be >= created_at_ms",
+        }
+    }
+    let sorted = normalize_and_sort_targets(req.targets)?
+    let scope_keys_csv = join_scope_keys(sorted)
+    let primary_org = sorted[0u64].org_id.clone()
+    let primary_period = sorted[0u64].period_key.clone()
+
+    reserve_strict_tx_with_status(req, sorted, scope_keys_csv, primary_org, primary_period) catch {
+        Error.Sql { error: sql.Error.UniqueViolation, .. } => {
+            let maybe = get_budget_reservation(req.reservation_id)?
+            match move maybe {
+                .Some(existing) => {
+                    let verified = verify_idempotent_reservation(move existing, req, sorted, scope_keys_csv)?
+                    StrictReserveOutcome {
+                        reservation: verified,
+                        already_existed: true,
+                    }
+                }
+                .None => {
+                    if req.attempt_id is .Some(att) {
+                        let att_str = att.value().to_owned()
+                        let dup_att = sql"""
+                            SELECT 1
+                            FROM budget_reservations
+                            WHERE attempt_id = $att_str
+                            """.scalar_opt<i64>() catch {
+                            err => fail map_sql_error(err, "reserve_strict check duplicate attempt_id")
+                        }
+                        if dup_att is .Some(_) {
+                            fail Error.BudgetConflict {
+                                message: "attempt_id '$att_str' is already bound to another reservation",
+                            }
+                        }
+                    }
+                    fail map_sql_error(sql.Error.UniqueViolation, "reserve_strict")
+                }
+            }
+        }
+        Error.BudgetExceeded { scope_key, period_key, requested_nano } => {
+            let maybe = get_budget_reservation(req.reservation_id)?
+            match move maybe {
+                .Some(existing) => {
+                    let verified = verify_idempotent_reservation(move existing, req, sorted, scope_keys_csv)?
+                    StrictReserveOutcome {
+                        reservation: verified,
+                        already_existed: true,
+                    }
+                }
+                .None => fail Error.BudgetExceeded {
+                    scope_key: scope_key.clone(),
+                    period_key: period_key.clone(),
+                    requested_nano,
+                }
+            }
+        }
+        err => fail err
+    }
+}
+
 /// Per-item outcome returned by `execute_budget_strict_batch` strictly AFTER `tx.commit()`.
 @derive(Eq, Show)
 pub enum StrictBatchItemResult {
-    Reserved { reservation: StoredBudgetReservation }
+    Reserved { reservation: StoredBudgetReservation, already_existed: bool = false }
     Settled { settlement: StoredBudgetSettlement }
     Released { reservation: StoredBudgetReservation }
     AccountEnsured { account: StoredBudgetAccount }
@@ -2593,14 +2620,17 @@ priv fn execute_batch_op_once(
             for j in 0u64..ensure_accounts.len() {
                 let _ = ensure_budget_account_if_absent_body(ensure_accounts[j], req.created_at_ms)?
             }
-            let reservation = reserve_strict_body(
+            let outcome = reserve_strict_body_with_status(
                 req,
                 sorted,
                 scope_keys_csv,
                 primary_org,
                 primary_period,
             )?
-            StrictBatchItemResult.Reserved { reservation }
+            StrictBatchItemResult.Reserved {
+                reservation: outcome.reservation,
+                already_existed: outcome.already_existed,
+            }
         }
         .Settle { req } => {
             if req.actual.amount < 0i64 {
@@ -2643,7 +2673,10 @@ priv fn recover_batch_item_after_rollback(
             match move maybe {
                 .Some(existing) => {
                     match (try verify_idempotent_reservation(move existing, req, sorted, scope_keys_csv)) {
-                        .Ok(reservation) => StrictBatchItemResult.Reserved { reservation }
+                        .Ok(reservation) => StrictBatchItemResult.Reserved {
+                            reservation,
+                            already_existed: true,
+                        }
                         .Err(conflict_err) => StrictBatchItemResult.Failed { error: conflict_err }
                     }
                 }

@@ -212,6 +212,30 @@ priv fn pg_conc_exec_sweep_race(
     (try sweeper.sweep_once(reg, now_ms)).is_ok()
 }
 
+priv fn pg_conc_exec_settle_batch_race(
+    arrived: std.sync.Atomic<u64>,
+    target: u64,
+    ops: Vec<gw.store.StrictBatchOp>,
+) -> bool needs { sql.Db } {
+    pg_rendezvous_2(arrived, target)
+    match (try gw.store.execute_budget_strict_batch(ops.view_of())) {
+        .Err(_) => false
+        .Ok(results) => {
+            if results.len() != ops.len() {
+                return false
+            }
+            for i in 0u64..results.len() {
+                match results[i] {
+                    .Settled { .. } => ()
+                    .Failed { error: gw.store.Error.ReservationAlreadySettled { .. } } => ()
+                    _ => return false
+                }
+            }
+            true
+        }
+    }
+}
+
 test "postgres 16 synchronous_commit=on runs full ledger lifecycle, group-commit SAVEPOINT, crash-kill, and sweeper suite" {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let require_pg = (std.sys.Env.var("BLOOD_GATEWAY_REQUIRE_PG") ?? "") == "1"
@@ -726,6 +750,160 @@ test "postgres 16 two-connection concurrency: opposite-order reserves/settles, n
                             err => fail Error.Store { error: gw.store.map_sql_error(err, "pgsw sum settlements") }
                         }
                         assert sw_final.account.spent.amount == settled_sum
+                    }
+
+                    // -------------------------------------------------------
+                    // Subtest D (Polish #2): Opposite-order reservation lock sort
+                    // across TWO concurrent connections settling the EXACT SAME
+                    // `(res_a, res_b)` vs `(res_b, res_a)` -> 0 deadlocks / 0 Busy!
+                    // -------------------------------------------------------
+                    let dl_org_a = gw.core.BudgetScope.Org { org_id: lt_org("org-pgc-dl-a")? }
+                    let dl_org_b = gw.core.BudgetScope.Org { org_id: lt_org("org-pgc-dl-b")? }
+                    let dl_period = "2026-12-pgc-dl"
+                    provide { gw.store.PostgresStateDb(store_a) } {
+                        let _ = gw.store.upsert_budget_account(
+                            gw.core.BudgetAccount {
+                                scope: dl_org_a.clone(),
+                                window: .Daily,
+                                mode: .StrictTx,
+                                period_key: dl_period.clone(),
+                                hard_limit: gw.core.NanoUsd.from_nanos(10_000_000i64),
+                            },
+                            1_000i64,
+                        ) catch { e => fail map_store_error(e) }
+                        let _ = gw.store.upsert_budget_account(
+                            gw.core.BudgetAccount {
+                                scope: dl_org_b.clone(),
+                                window: .Daily,
+                                mode: .StrictTx,
+                                period_key: dl_period.clone(),
+                                hard_limit: gw.core.NanoUsd.from_nanos(10_000_000i64),
+                            },
+                            1_000i64,
+                        ) catch { e => fail map_store_error(e) }
+                    }
+                    let dl_tgt_a: Vec<gw.store.BudgetScopeTarget> = [gw.store.BudgetScopeTarget {
+                        scope: dl_org_a.clone(),
+                        period_key: dl_period.clone(),
+                    }]
+                    let dl_tgt_b: Vec<gw.store.BudgetScopeTarget> = [gw.store.BudgetScopeTarget {
+                        scope: dl_org_b.clone(),
+                        period_key: dl_period.clone(),
+                    }]
+
+                    let rounds_d: u64 = 20u64
+                    for r in 0u64..rounds_d {
+                        let res_a = lt_res("pgdl-a-${r}")?
+                        let res_b = lt_res("pgdl-b-${r}")?
+                        provide { gw.store.PostgresStateDb(store_a) } {
+                            let seeded = gw.store.execute_budget_strict_batch([
+                                .Reserve {
+                                    req: gw.store.StrictReserveRequest {
+                                        reservation_id: res_a.clone(),
+                                        request_id: lt_req("pgdl-qa-${r}")?,
+                                        targets: dl_tgt_a.clone(),
+                                        amount: gw.core.NanoUsd.from_nanos(1_000i64),
+                                        created_at_ms: 40_000i64 + r.to_i64(),
+                                        expires_at_ms: 90_000i64,
+                                        owner_instance_id: "pgc-dl-seed",
+                                    },
+                                },
+                                .Reserve {
+                                    req: gw.store.StrictReserveRequest {
+                                        reservation_id: res_b.clone(),
+                                        request_id: lt_req("pgdl-qb-${r}")?,
+                                        targets: dl_tgt_b.clone(),
+                                        amount: gw.core.NanoUsd.from_nanos(1_000i64),
+                                        created_at_ms: 40_000i64 + r.to_i64(),
+                                        expires_at_ms: 90_000i64,
+                                        owner_instance_id: "pgc-dl-seed",
+                                    },
+                                },
+                            ]) catch { e => fail map_store_error(e) }
+                            assert (seeded[0u64] is .Reserved { .. }) && (seeded[1u64] is .Reserved { .. })
+                        }
+
+                        // Connection A settles (res_a, res_b); Connection B simultaneously settles (res_b, res_a)!
+                        let dl_ops_a: Vec<gw.store.StrictBatchOp> = [
+                            .Settle {
+                                req: gw.store.StrictSettleRequest {
+                                    settlement_id: lt_settle("pgdl-sa1-${r}")?,
+                                    reservation_id: res_a.clone(),
+                                    actual: gw.core.NanoUsd.from_nanos(400i64),
+                                    conservative_charge: false,
+                                    settled_at_ms: 41_000i64 + r.to_i64(),
+                                },
+                            },
+                            .Settle {
+                                req: gw.store.StrictSettleRequest {
+                                    settlement_id: lt_settle("pgdl-sa2-${r}")?,
+                                    reservation_id: res_b.clone(),
+                                    actual: gw.core.NanoUsd.from_nanos(400i64),
+                                    conservative_charge: false,
+                                    settled_at_ms: 41_000i64 + r.to_i64(),
+                                },
+                            },
+                        ]
+                        let dl_ops_b: Vec<gw.store.StrictBatchOp> = [
+                            .Settle {
+                                req: gw.store.StrictSettleRequest {
+                                    settlement_id: lt_settle("pgdl-sb1-${r}")?,
+                                    reservation_id: res_b,
+                                    actual: gw.core.NanoUsd.from_nanos(400i64),
+                                    conservative_charge: false,
+                                    settled_at_ms: 41_000i64 + r.to_i64(),
+                                },
+                            },
+                            .Settle {
+                                req: gw.store.StrictSettleRequest {
+                                    settlement_id: lt_settle("pgdl-sb2-${r}")?,
+                                    reservation_id: res_a,
+                                    actual: gw.core.NanoUsd.from_nanos(400i64),
+                                    conservative_charge: false,
+                                    settled_at_ms: 41_000i64 + r.to_i64(),
+                                },
+                            },
+                        ]
+                        let bar_dl = std.sync.Atomic.new<u64>(0u64)
+                        let (ok_da, ok_db) = scope {
+                            let fa = fork {
+                                let bc = busy_counter.share()
+                                provide { gw.store.PostgresStateDb(store_a) } {
+                                    provide { CountBusyDb(move bc) } {
+                                        pg_conc_exec_settle_batch_race(bar_dl, 2u64, dl_ops_a)
+                                    }
+                                }
+                            }
+                            let fb = fork {
+                                let bc = busy_counter.share()
+                                provide { gw.store.PostgresStateDb(store_b) } {
+                                    provide { CountBusyDb(move bc) } {
+                                        pg_conc_exec_settle_batch_race(bar_dl, 2u64, dl_ops_b)
+                                    }
+                                }
+                            }
+                            (
+                                std.tasks.Task.join<bool, std.tasks.NoError>(move fa),
+                                std.tasks.Task.join<bool, std.tasks.NoError>(move fb),
+                            )
+                        }
+                        assert (ok_da is .Ok(true)) && (ok_db is .Ok(true))
+                    }
+
+                    assert (busy_counter.with_mutex { mut c => c }) == 0u64
+                    provide { gw.store.PostgresStateDb(store_a) } {
+                        let .Some(dla) = (gw.store.get_budget_account(dl_org_a, dl_period) catch { e => fail map_store_error(e) }) else { assert false }
+                        let .Some(dlb) = (gw.store.get_budget_account(dl_org_b, dl_period) catch { e => fail map_store_error(e) }) else { assert false }
+                        assert dla.account.reserved.is_zero() && dla.account.spent.amount == 8_000i64
+                        assert dlb.account.reserved.is_zero() && dlb.account.spent.amount == 8_000i64
+                        let dl_count = sql"""
+                            SELECT COUNT(*)
+                            FROM budget_settlements
+                            WHERE reservation_id LIKE 'pgdl-%'
+                            """.scalar<i64>() catch {
+                            err => fail Error.Store { error: gw.store.map_sql_error(err, "pgdl count settlements") }
+                        }
+                        assert dl_count == (rounds_d * 2u64).to_i64()
                     }
                 }
 

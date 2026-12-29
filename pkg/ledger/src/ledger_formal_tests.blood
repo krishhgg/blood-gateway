@@ -247,13 +247,16 @@ priv fn fm_step(m: FmModel, s: FmState, a: FmAct) -> Option<FmState> {
                 // B1: Re-acquiring an already-live reservation in the same process is FORBIDDEN!
                 return .None
             }
-            // Write 1 lost-ack recovery only applies before upstream dispatch.
+            // R2-1: Once dispatched and unsettled (even after CrashOwner or rejected release),
+            // re-acquiring in-process is FORBIDDEN by `dispatched_unsettled`!
             if cur.dispatched { return .None }
+            // Cross-restart / lost-ack recovery of an already-committed DB hold returns a
+            // chargeable-only handle (`dispatched: true`), forbidding $0 pre-dispatch release!
             let next = s
             fm_set_slot(mut next, slot, FmSlot {
                 phase: .Reserved,
                 in_live_registry: true,
-                dispatched: false,
+                dispatched: true,
             })
             .Some(next)
         }
@@ -755,12 +758,12 @@ impl verify.Sut<FmState, FmAct> for PureLedgerCoreSut {
                     } else if cur.in_live_registry {
                         sut.mutant is .AllowDuplicateLiveReserve
                     } else if cur.dispatched {
-                        false
+                        sut.mutant is .AllowDuplicateLiveReserve
                     } else {
                         pure_sut_set_slot(mut sut, slot, FmSlot {
                             phase: .Reserved,
                             in_live_registry: true,
-                            dispatched: false,
+                            dispatched: true,
                         })
                         true
                     }
@@ -1128,7 +1131,7 @@ priv fn fm_sut_seed_accounts() needs { sql.Db } fails { Error } {
 priv fn fm_sut_reset_db(
     ledger: StrictLedger,
 ) needs { sql.Db } fails { Error } {
-    ledger.live_registry().clear()
+    registry_clear(ledger.live_registry())
 
     let tx = gw.store.begin_state_write_tx("fm_sut_reset_db") catch { e => fail map_store_error(e) }
     defer gw.store.WriteTx.finish(move tx)
@@ -1331,13 +1334,9 @@ priv fn fm_sut_apply_db(
             let row_opt = gw.store.get_budget_reservation(rid) catch { e => fail map_store_error(e) }
             let .Some(r) = row_opt else { return .RefusedUnchanged }
             if !(r.state is .Reserved) { return .RefusedUnchanged }
-            // Write 1 lost-ack recovery only applies before upstream dispatch when not live.
-            if !real_handles_has(handles, slot) && real_handles_is_dispatched(handles, slot) {
-                return .RefusedUnchanged
-            }
-            // Note: deliberately calls REAL `StrictLedger.reserve_with_amount` EVEN when
-            // `handles` already holds a live ActiveReservation so B1 duplicate-live rejection
-            // is exhaustively exercised on real SQLite!
+            // R2-2: No harness shortcut! Always call production `StrictLedger.reserve_with_amount`
+            // directly so production itself rejects BOTH live handles (B1) AND dispatched-unsettled
+            // handles (R2-1), and marks recovered undispatched holds chargeable-only (`dispatched: true`)!
             let input = ReserveAmountInput {
                 reservation_id: rid,
                 request_id: fm_req_id(slot)?,
@@ -1634,10 +1633,11 @@ test "formal verification: exhaustive real SQLite WAL FULL edge conformance matc
             let sweeper = ReservationSweeper.for_ledger(ledger)?
 
             // 1. Exhaustive positive conformance over EVERY state and EVERY legal + illegal action
-            //    holding ACTUAL linear ActiveReservation handles (verifying B1 + N2 on real SQLite!).
+            //    holding ACTUAL linear ActiveReservation handles (verifying B1, R2-1, R2-2, N2 on real SQLite!).
             let verified_legal_edges: u64 = 0u64
             let verified_illegal_edges: u64 = 0u64
             let verified_live_dup_rejections: u64 = 0u64
+            let verified_dispatched_crash_rejections: u64 = 0u64
 
             for qi in 0u64..queue.len() {
                 let st = queue[qi].state
@@ -1667,15 +1667,19 @@ test "formal verification: exhaustive real SQLite WAL FULL edge conformance matc
                                 .RefusedUnchanged => {
                                     assert fm_sut_observe_db(ledger, handles)? == st
                                     if act is .RetryReserve { slot } {
-                                        if fm_get_slot(st, slot).in_live_registry {
+                                        let sl = fm_get_slot(st, slot)
+                                        if sl.in_live_registry {
                                             verified_live_dup_rejections += 1u64
+                                        } else if (sl.phase is .Reserved) && sl.dispatched {
+                                            verified_dispatched_crash_rejections += 1u64
                                         }
                                     }
                                 }
                                 .RefusedConsumedDispatched => {
                                     // `release_pre_dispatch(move h)` rejected a dispatched handle with
                                     // PostDispatchReleaseForbidden, left DB balances & reservation
-                                    // state strictly unchanged, and unregistered for sweeper cleanup.
+                                    // state strictly unchanged, moved it out of `live` (for sweeper)
+                                    // into `dispatched_unsettled` (blocking re-reserve!).
                                     let .ReleasePreDispatch { slot } = act else { assert false }
                                     assert fm_get_slot(st, slot).dispatched
                                     let observed = fm_sut_observe_db(ledger, handles)?
@@ -1685,6 +1689,15 @@ test "formal verification: exhaustive real SQLite WAL FULL edge conformance matc
                                     assert observed.proj_reserved == st.proj_reserved
                                     assert fm_get_slot(observed, slot).phase is .Reserved
                                     assert !fm_get_slot(observed, slot).in_live_registry
+                                    // R2-1: re-reserving after rejected post-dispatch release MUST fail!
+                                    let retry_after_refusal = fm_sut_apply_db(
+                                        ledger,
+                                        sweeper,
+                                        mut handles,
+                                        false,
+                                        .RetryReserve { slot },
+                                    )?
+                                    assert retry_after_refusal is .RefusedUnchanged
                                 }
                             }
                             verified_illegal_edges += 1u64
@@ -1697,6 +1710,7 @@ test "formal verification: exhaustive real SQLite WAL FULL edge conformance matc
             assert verified_legal_edges == space.generated_edges()
             assert verified_illegal_edges > 0u64
             assert verified_live_dup_rejections > 0u64
+            assert verified_dispatched_crash_rejections > 0u64
 
             // 2. Negative real-SQLite SUT mutant check: bypassing post-dispatch guard MUST be detected!
             let mutant_handles = real_handles_fresh()

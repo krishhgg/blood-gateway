@@ -61,7 +61,7 @@ pub struct BatchFlushReport {
 /// `tx.commit()` returns `.Ok`.
 @derive(Eq, Show)
 priv enum BatchCommitOutcome {
-    Reserved { reservation: gw.store.StoredBudgetReservation }
+    Reserved { reservation: gw.store.StoredBudgetReservation, already_existed: bool }
     Settled { settlement: gw.store.StoredBudgetSettlement }
     Released { reservation: gw.store.StoredBudgetReservation }
 }
@@ -82,6 +82,7 @@ priv enum PendingOpKind {
 priv linear struct PendingBatchEntry {
     priv kind: PendingOpKind
     priv reservation_id: gw.core.ReservationId
+    priv was_dispatched: bool
     priv store_op: gw.store.StrictBatchOp
     priv reply: std.sync.Sink<BatchCommitReply>
 }
@@ -101,7 +102,9 @@ pub fn PendingReserveTicket.wait(
     let PendingReserveTicket { ch } = move ticket
     defer std.sync.Channel.release<BatchCommitReply>(move ch)
     match move (try std.sync.Channel.recv<BatchCommitReply>(ch)) {
-        .Ok(.Ok { outcome: .Reserved { reservation } }) => active_reservation_from_stored(reservation)
+        .Ok(.Ok { outcome: .Reserved { reservation, already_existed } }) => {
+            active_reservation_from_stored(reservation, already_existed)
+        }
         .Ok(.Err { error }) => fail error
         .Ok(_) => fail Error.BudgetConflict {
             message: "unexpected batch reply variant for reservation ticket",
@@ -305,6 +308,7 @@ priv fn push_pending_entry(
     batcher: GroupCommitBatcher,
     kind: PendingOpKind,
     reservation_id: gw.core.ReservationId,
+    was_dispatched: bool,
     store_op: gw.store.StrictBatchOp,
 ) -> std.sync.Channel<BatchCommitReply> fails { Error } {
     if std.sync.Atomic.load(batcher.closed, std.sync.Ordering.Acquire) != 0u8 {
@@ -315,6 +319,7 @@ priv fn push_pending_entry(
     let pending_entry = PendingBatchEntry {
         kind,
         reservation_id: reservation_id.clone(),
+        was_dispatched,
         store_op: store_op.clone(),
         reply: move reply_sink,
     }
@@ -349,6 +354,18 @@ priv fn push_pending_entry(
     }
 }
 
+priv fn unregister_or_mark_dispatched_on_failure(
+    registry: LiveReservationRegistry,
+    reservation_id: gw.core.ReservationId,
+    was_dispatched: bool,
+) {
+    if was_dispatched {
+        registry_mark_dispatched_unsettled(registry, reservation_id)
+    } else {
+        let _ = registry_unregister(registry, reservation_id)
+    }
+}
+
 /// Enqueues a priced Write 1 reservation for group-commit execution without blocking on DB I/O.
 pub fn GroupCommitBatcher.enqueue_reserve(
     batcher: GroupCommitBatcher,
@@ -356,15 +373,16 @@ pub fn GroupCommitBatcher.enqueue_reserve(
 ) -> PendingReserveTicket fails { Error } {
     let prepared = prepare_reserve_from_pricing(batcher.ledger.config(), input)?
     let res_id = prepared.req.reservation_id.clone()
-    if batcher.ledger.live_registry().contains(res_id) {
+    if registry_is_blocked_for_reserve(batcher.ledger.live_registry(), res_id) {
         fail Error.BudgetConflict {
-            message: "reservation '${res_id.value()}' is already active in this process",
+            message: "reservation '${res_id.value()}' is already active or awaiting post-dispatch settlement in this process",
         }
     }
     let ch = push_pending_entry(
         batcher,
         .Reserve,
         res_id,
+        false,
         gw.store.StrictBatchOp.Reserve {
             req: prepared.req,
             ensure_accounts: prepared.ensure_accounts,
@@ -380,15 +398,16 @@ pub fn GroupCommitBatcher.enqueue_reserve_amount(
 ) -> PendingReserveTicket fails { Error } {
     let prepared = prepare_reserve_with_amount(batcher.ledger.config(), input)?
     let res_id = prepared.req.reservation_id.clone()
-    if batcher.ledger.live_registry().contains(res_id) {
+    if registry_is_blocked_for_reserve(batcher.ledger.live_registry(), res_id) {
         fail Error.BudgetConflict {
-            message: "reservation '${res_id.value()}' is already active in this process",
+            message: "reservation '${res_id.value()}' is already active or awaiting post-dispatch settlement in this process",
         }
     }
     let ch = push_pending_entry(
         batcher,
         .Reserve,
         res_id,
+        false,
         gw.store.StrictBatchOp.Reserve {
             req: prepared.req,
             ensure_accounts: prepared.ensure_accounts,
@@ -408,13 +427,18 @@ pub fn GroupCommitBatcher.enqueue_settle_actual(
 ) -> PendingSettleTicket fails { Error } {
     let snap = active_reservation_into_snapshot(move res)
     if actual.amount < 0i64 {
-        let _ = batcher.ledger.live_registry().unregister(snap.reservation_id)
+        unregister_or_mark_dispatched_on_failure(
+            batcher.ledger.live_registry(),
+            snap.reservation_id,
+            snap.dispatched,
+        )
         fail Error.NegativeAmount { amount: actual.amount }
     }
     let ch = push_pending_entry(
         batcher,
         .Settle,
         snap.reservation_id,
+        snap.dispatched,
         gw.store.StrictBatchOp.Settle {
             req: gw.store.StrictSettleRequest {
                 settlement_id: settlement_id.clone(),
@@ -426,7 +450,11 @@ pub fn GroupCommitBatcher.enqueue_settle_actual(
         },
     ) catch {
         err => {
-            let _ = batcher.ledger.live_registry().unregister(snap.reservation_id)
+            unregister_or_mark_dispatched_on_failure(
+                batcher.ledger.live_registry(),
+                snap.reservation_id,
+                snap.dispatched,
+            )
             fail err
         }
     }
@@ -445,6 +473,7 @@ pub fn GroupCommitBatcher.enqueue_settle_conservative(
         batcher,
         .Settle,
         snap.reservation_id,
+        snap.dispatched,
         gw.store.StrictBatchOp.Settle {
             req: gw.store.StrictSettleRequest {
                 settlement_id: settlement_id.clone(),
@@ -456,7 +485,11 @@ pub fn GroupCommitBatcher.enqueue_settle_conservative(
         },
     ) catch {
         err => {
-            let _ = batcher.ledger.live_registry().unregister(snap.reservation_id)
+            unregister_or_mark_dispatched_on_failure(
+                batcher.ledger.live_registry(),
+                snap.reservation_id,
+                snap.dispatched,
+            )
             fail err
         }
     }
@@ -472,7 +505,7 @@ pub fn GroupCommitBatcher.enqueue_release_pre_dispatch(
 ) -> PendingReleaseTicket fails { Error } {
     let snap = active_reservation_into_snapshot(move res)
     if snap.dispatched {
-        let _ = batcher.ledger.live_registry().unregister(snap.reservation_id)
+        registry_mark_dispatched_unsettled(batcher.ledger.live_registry(), snap.reservation_id)
         fail Error.PostDispatchReleaseForbidden {
             reservation_id: snap.reservation_id.value().to_owned(),
         }
@@ -481,13 +514,14 @@ pub fn GroupCommitBatcher.enqueue_release_pre_dispatch(
         batcher,
         .Release,
         snap.reservation_id,
+        false,
         gw.store.StrictBatchOp.Release {
             reservation_id: snap.reservation_id.clone(),
             released_at_ms,
         },
     ) catch {
         err => {
-            let _ = batcher.ledger.live_registry().unregister(snap.reservation_id)
+            let _ = registry_unregister(batcher.ledger.live_registry(), snap.reservation_id)
             fail err
         }
     }
@@ -512,7 +546,11 @@ pub fn GroupCommitBatcher.enqueue_settle_outcome(
         snap.reservation_id.value().to_owned(),
     ) catch {
         err => {
-            let _ = batcher.ledger.live_registry().unregister(snap.reservation_id)
+            unregister_or_mark_dispatched_on_failure(
+                batcher.ledger.live_registry(),
+                snap.reservation_id,
+                snap.dispatched,
+            )
             fail err
         }
     }
@@ -537,9 +575,13 @@ pub fn GroupCommitBatcher.enqueue_settle_outcome(
             },
         )
     }
-    let ch = push_pending_entry(batcher, kind, snap.reservation_id, store_op) catch {
+    let ch = push_pending_entry(batcher, kind, snap.reservation_id, snap.dispatched, store_op) catch {
         err => {
-            let _ = batcher.ledger.live_registry().unregister(snap.reservation_id)
+            unregister_or_mark_dispatched_on_failure(
+                batcher.ledger.live_registry(),
+                snap.reservation_id,
+                snap.dispatched,
+            )
             fail err
         }
     }
@@ -631,23 +673,25 @@ priv fn commit_and_ack_entries(
     let pre_rejected: Vec<Option<Error>> = Vec.with_capacity<Option<Error>>(n)
     let kinds: Vec<PendingOpKind> = Vec.with_capacity<PendingOpKind>(n)
     let res_ids: Vec<gw.core.ReservationId> = Vec.with_capacity<gw.core.ReservationId>(n)
+    let entry_dispatched: Vec<bool> = Vec.with_capacity<bool>(n)
     let registered_by_batch: Vec<bool> = Vec.with_capacity<bool>(n)
     let seen_attempts: Set<gw.core.AttemptId> = Set.new()
     let sinks: Vec<std.sync.Sink<BatchCommitReply>> = Vec.new_linear<std.sync.Sink<BatchCommitReply>>()
 
     // Drain linear `entries` in exact FIFO order (consumes `entries` even when empty).
     for entry in move entries {
-        let PendingBatchEntry { kind, reservation_id, store_op, reply } = move entry
+        let PendingBatchEntry { kind, reservation_id, was_dispatched, store_op, reply } = move entry
         kinds.push(kind)
         res_ids.push(reservation_id.clone())
+        entry_dispatched.push(was_dispatched)
         if kind is .Reserve {
             // Pre-register before tx.commit() so a concurrent sweeper can never race a newly
-            // committed reservation, AND reject duplicate live `reservation_id` / `attempt_id`
-            // acquisitions before touching the database.
+            // committed reservation, AND reject duplicate live / dispatched-unsettled
+            // `reservation_id` / `attempt_id` acquisitions before touching the database.
             if !registry.register(reservation_id) {
                 registered_by_batch.push(false)
                 pre_rejected.push(.Some(Error.BudgetConflict {
-                    message: "reservation '${reservation_id.value()}' is already active in this process",
+                    message: "reservation '${reservation_id.value()}' is already active or awaiting post-dispatch settlement in this process",
                 }))
                 entry_to_db_idx.push(.None)
             } else {
@@ -666,7 +710,7 @@ priv fn commit_and_ack_entries(
                 }
                 match dup_attempt {
                     .Some(att_str) => {
-                        let _ = registry.unregister(reservation_id)
+                        let _ = registry_unregister(registry, reservation_id)
                         registered_by_batch.push(false)
                         pre_rejected.push(.Some(Error.BudgetConflict {
                             message: "attempt_id '$att_str' is duplicated within the same batch",
@@ -730,17 +774,22 @@ priv fn commit_and_ack_entries(
     match batch_res {
         .Err(store_err) => {
             // CRITICAL DURABILITY INVARIANT: tx.commit() (or tx begin/savepoint/transport) FAILED!
-            // Unregister ONLY holds registered by this batch and pending settles/releases, NEVER
-            // touching pre-existing live holds whose duplicate request was pre-rejected, and fail
-            // EVERY caller in the batch so ZERO requests dispatch without a committed hold.
+            // Unregister ONLY holds registered by this batch and pending settles/releases (moving
+            // dispatched holds into `dispatched_unsettled`), NEVER touching pre-existing live holds
+            // whose duplicate request was pre-rejected, and fail EVERY caller in the batch so ZERO
+            // requests dispatch without a committed hold.
             let _ = std.sync.Atomic.fetch_add(batches_failed, 1u64, std.sync.Ordering.Relaxed)
             for i in 0u64..n {
                 if kinds[i] is .Reserve {
                     if registered_by_batch[i] {
-                        let _ = registry.unregister(res_ids[i])
+                        let _ = registry_unregister(registry, res_ids[i])
                     }
                 } else if pre_rejected[i].is_none() {
-                    let _ = registry.unregister(res_ids[i])
+                    unregister_or_mark_dispatched_on_failure(
+                        registry,
+                        res_ids[i],
+                        entry_dispatched[i],
+                    )
                 }
             }
             let batch_err = Error.BatchCommitFailed {
@@ -783,19 +832,20 @@ priv fn commit_and_ack_entries(
                     continue
                 }
                 match results[db_idx] {
-                    .Reserved { reservation } => {
+                    .Reserved { reservation, already_existed } => {
                         match reservation.state {
                             .Reserved => {
                                 ok_count += 1u64
                                 replies.push(BatchCommitReply.Ok {
                                     outcome: BatchCommitOutcome.Reserved {
                                         reservation: reservation.clone(),
+                                        already_existed,
                                     },
                                 })
                             }
                             .Settled => {
                                 if registered_by_batch[i] {
-                                    let _ = registry.unregister(res_ids[i])
+                                    let _ = registry_unregister(registry, res_ids[i])
                                 }
                                 fail_count += 1u64
                                 replies.push(BatchCommitReply.Err {
@@ -806,7 +856,7 @@ priv fn commit_and_ack_entries(
                             }
                             other => {
                                 if registered_by_batch[i] {
-                                    let _ = registry.unregister(res_ids[i])
+                                    let _ = registry_unregister(registry, res_ids[i])
                                 }
                                 fail_count += 1u64
                                 replies.push(BatchCommitReply.Err {
@@ -818,7 +868,7 @@ priv fn commit_and_ack_entries(
                         }
                     }
                     .Settled { settlement } => {
-                        let _ = registry.unregister(res_ids[i])
+                        registry_clear_settled(registry, res_ids[i])
                         ok_count += 1u64
                         replies.push(BatchCommitReply.Ok {
                             outcome: BatchCommitOutcome.Settled {
@@ -827,7 +877,7 @@ priv fn commit_and_ack_entries(
                         })
                     }
                     .Released { reservation } => {
-                        let _ = registry.unregister(res_ids[i])
+                        registry_clear_settled(registry, res_ids[i])
                         ok_count += 1u64
                         replies.push(BatchCommitReply.Ok {
                             outcome: BatchCommitOutcome.Released {
@@ -846,10 +896,14 @@ priv fn commit_and_ack_entries(
                     .Failed { error } => {
                         if kinds[i] is .Reserve {
                             if registered_by_batch[i] {
-                                let _ = registry.unregister(res_ids[i])
+                                let _ = registry_unregister(registry, res_ids[i])
                             }
                         } else {
-                            let _ = registry.unregister(res_ids[i])
+                            unregister_or_mark_dispatched_on_failure(
+                                registry,
+                                res_ids[i],
+                                entry_dispatched[i],
+                            )
                         }
                         fail_count += 1u64
                         replies.push(BatchCommitReply.Err {
@@ -865,7 +919,7 @@ priv fn commit_and_ack_entries(
                 // If a caller dropped/closed its reply channel before receiving a committed
                 // reservation, unregister from live_registry so the sweeper recovers it.
                 if !delivered && (kinds[idx] is .Reserve) && registered_by_batch[idx] {
-                    let _ = registry.unregister(res_ids[idx])
+                    let _ = registry_unregister(registry, res_ids[idx])
                 }
                 idx += 1u64
             }
@@ -1055,9 +1109,13 @@ pub fn GroupCommitBatcher.close_and_discard(
     std.sync.Atomic.store(closed, 1u8, std.sync.Ordering.Release)
     let discarded: Vec<PendingBatchEntry> = std.sync.Channel.into_vec<PendingBatchEntry>(move pending)
     for entry in move discarded {
-        let PendingBatchEntry { kind, reservation_id, reply, .. } = move entry
+        let PendingBatchEntry { kind, reservation_id, was_dispatched, reply, .. } = move entry
         if !(kind is .Reserve) {
-            let _ = ledger.live_registry().unregister(reservation_id)
+            unregister_or_mark_dispatched_on_failure(
+                ledger.live_registry(),
+                reservation_id,
+                was_dispatched,
+            )
         }
         let _ = deliver_reply(
             move reply,
