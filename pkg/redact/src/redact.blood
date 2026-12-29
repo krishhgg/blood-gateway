@@ -1,0 +1,595 @@
+namespace gw.redact
+
+/// Pipeline channel at which redaction is evaluated.
+@derive(Copy, Eq, Hash, Show)
+pub enum RedactionStage {
+    Request
+    Response
+    Streaming
+    Logs
+    Cache
+    Traces
+    Evals
+}
+
+/// Returns the canonical lowercase channel name for `stage`.
+pub fn RedactionStage.name(stage: RedactionStage) -> str {
+    match stage {
+        .Request => "request"
+        .Response => "response"
+        .Streaming => "streaming"
+        .Logs => "logs"
+        .Cache => "cache"
+        .Traces => "traces"
+        .Evals => "evals"
+    }
+}
+
+/// Returns true when `config` enables redaction for `stage`.
+pub fn RedactionStage.is_enabled(stage: RedactionStage, config: gw.config.RedactionConfig) -> bool {
+    match stage {
+        .Request => config.request
+        .Response => config.response
+        .Streaming => config.streaming
+        .Logs => config.logs
+        .Cache => config.cache
+        .Traces => config.traces
+        .Evals => config.evals
+    }
+}
+
+/// Returns a `gw.config.BuiltinDetectors` configuration with all built-in PII/credential
+/// detectors explicitly disabled (for custom-regex-only policies prior to Phase 2.1b).
+pub fn disabled_builtin_detectors() -> gw.config.BuiltinDetectors {
+    gw.config.BuiltinDetectors {
+        email: false,
+        ssn: false,
+        credit_card_luhn: false,
+        phone: false,
+        api_keys: false,
+    }
+}
+
+/// Typed redaction compilation or enforcement error.
+/// Never embeds raw matched secret text.
+@derive(Eq, Show)
+pub enum RedactionError {
+    BuiltInDetectorsNotYetImplemented { detectors: Vec<str> }
+    InvalidRuleName { message: str }
+    DuplicateRuleName { name: str }
+    InvalidRegex { rule: str, message: str }
+    UnsupportedLookaround { rule: str }
+    Blocked { stage: RedactionStage, rule: str, finding_count: u64 }
+}
+
+/// Sealed output produced exclusively by `gw.redact` redaction routines when redaction actually ran.
+///
+/// All fields are `priv` so no package outside `gw.redact` can construct a `RedactedPayload`
+/// struct literal or mutate its fields (including `stage`). Downstream storage, cache, trace,
+/// and eval boundaries verify both the sealed type and `payload.stage()`.
+@derive(Eq, Show)
+pub struct RedactedPayload {
+    priv stage: RedactionStage
+    priv text: str
+    priv modified: bool
+    priv finding_count: u64
+    priv matched_rules: Vec<str>
+    priv policy_version: u64
+}
+
+/// Returns the pipeline stage at which this payload was redacted.
+pub fn RedactedPayload.stage(p: RedactedPayload) -> RedactionStage {
+    p.stage
+}
+
+/// Borrows the redacted text without copying.
+pub fn RedactedPayload.as_str(p: RedactedPayload) -> view str {
+    p.text
+}
+
+/// Consumes `p` and returns its owned redacted text.
+pub fn RedactedPayload.into_str(move p: RedactedPayload) -> str {
+    p.text
+}
+
+/// Returns true when at least one detector modified the payload text.
+pub fn RedactedPayload.was_modified(p: RedactedPayload) -> bool {
+    p.modified
+}
+
+/// Returns the total number of findings detected across all active rules.
+pub fn RedactedPayload.finding_count(p: RedactedPayload) -> u64 {
+    p.finding_count
+}
+
+/// Borrows the deduplicated list of rule names that matched this payload.
+pub fn RedactedPayload.matched_rules(p: RedactedPayload) -> view Vec<str> {
+    p.matched_rules
+}
+
+/// Returns the compiled redaction policy version that produced this payload.
+pub fn RedactedPayload.policy_version(p: RedactedPayload) -> u64 {
+    p.policy_version
+}
+
+/// Explicit outcome returned by `Redactor.redact_for_stage`, separating genuinely redacted
+/// payloads from disabled stages so raw unredacted text can NEVER masquerade as a sealed
+/// `RedactedPayload`.
+@derive(Eq, Show)
+pub enum StageRedactionResult {
+    Redacted { payload: RedactedPayload }
+    StageDisabled { stage: RedactionStage, policy_version: u64 }
+}
+
+/// Returns true when redaction executed and produced a sealed `RedactedPayload`.
+pub fn StageRedactionResult.is_redacted(res: StageRedactionResult) -> bool {
+    res is .Redacted { .. }
+}
+
+/// Returns true when the requested stage was disabled by policy and no `RedactedPayload` was minted.
+pub fn StageRedactionResult.is_stage_disabled(res: StageRedactionResult) -> bool {
+    res is .StageDisabled { .. }
+}
+
+/// Extracts the sealed `RedactedPayload` when `res` is `.Redacted`, or `.None` when `.StageDisabled`.
+pub fn StageRedactionResult.into_payload(move res: StageRedactionResult) -> Option<RedactedPayload> {
+    match res {
+        .Redacted { payload } => .Some(payload)
+        .StageDisabled { .. } => .None
+    }
+}
+
+priv struct CompiledCustomRule {
+    pub name: str
+    pub matcher: regex.Matcher
+    pub replacement: str
+    pub mode: gw.config.RedactionMode
+}
+
+/// Validated, pre-compiled NFA-only redaction policy built from `gw.config.RedactionConfig`.
+/// Never uses backtracking PCRE compilation; rejects all lookaround, empty-matching patterns,
+/// and unimplemented built-in detector flags at compile time.
+pub struct CompiledRedactionPolicy {
+    priv policy_version: u64
+    priv config: gw.config.RedactionConfig
+    priv rules: Vec<CompiledCustomRule>
+}
+
+priv fn collect_enabled_builtin_detectors(detectors: gw.config.BuiltinDetectors) -> Vec<str> {
+    let enabled: Vec<str> = []
+    if detectors.email {
+        enabled.push("email")
+    }
+    if detectors.ssn {
+        enabled.push("ssn")
+    }
+    if detectors.credit_card_luhn {
+        enabled.push("credit_card_luhn")
+    }
+    if detectors.phone {
+        enabled.push("phone")
+    }
+    if detectors.api_keys {
+        enabled.push("api_keys")
+    }
+    enabled
+}
+
+priv fn starts_with_lookaround_at(pattern: str, pos: u64) -> bool {
+    let n = pattern.len()
+    if pos + 2 >= n {
+        return false
+    }
+    if pattern.byte(pos) == '(' && pattern.byte(pos + 1) == '?' {
+        let c = pattern.byte(pos + 2)
+        if c == '=' || c == '!' {
+            return true
+        }
+        if c == '<' && pos + 3 < n {
+            let d = pattern.byte(pos + 3)
+            if d == '=' || d == '!' {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn pattern_contains_lookaround_syntax(pattern: str) -> bool {
+    let n = pattern.len()
+    let escaped: bool = false
+    let in_class: bool = false
+    for i in 0..n {
+        let b = pattern.byte(i)
+        if escaped {
+            escaped = false
+            continue
+        }
+        if b == '\\' {
+            escaped = true
+            continue
+        }
+        if in_class {
+            if b == ']' {
+                in_class = false
+            }
+            continue
+        }
+        if b == '[' {
+            in_class = true
+            continue
+        }
+        if starts_with_lookaround_at(pattern, i) {
+            return true
+        }
+    }
+    false
+}
+
+/// Compiles `config` into an immutable, NFA-only `CompiledRedactionPolicy`.
+///
+/// Fails closed with `BuiltInDetectorsNotYetImplemented` whenever any built-in detector flag in
+/// `config.detectors` is enabled (built-in PII/key detectors and Luhn validation land in Phase
+/// 2.1b), and rejects empty or duplicate rule names, empty patterns, invalid regex syntax, any
+/// lookaround assertion (including single-symbol negative lookahead via
+/// `PatternInfo.has_lookaround`), and patterns that match the empty string.
+pub fn CompiledRedactionPolicy.compile(
+    config: gw.config.RedactionConfig,
+    policy_version: u64 = 1u64,
+) -> CompiledRedactionPolicy fails { RedactionError } {
+    let enabled_builtins = collect_enabled_builtin_detectors(config.detectors)
+    if !enabled_builtins.is_empty() {
+        fail RedactionError.BuiltInDetectorsNotYetImplemented {
+            detectors: enabled_builtins,
+        }
+    }
+
+    let seen_names: Map<str, bool> = Map.new()
+    let compiled_rules: Vec<CompiledCustomRule> = []
+    let opts = regex.CompileOptions {}
+
+    for rule in config.custom_regex_rules {
+        let name = rule.name.trim()
+        if name.is_empty() {
+            fail RedactionError.InvalidRuleName {
+                message: "custom redaction rule name must not be empty",
+            }
+        }
+        if seen_names.contains_str(name) {
+            fail RedactionError.DuplicateRuleName { name }
+        }
+        seen_names.insert(name.clone(), true)
+
+        if rule.pattern.trim().is_empty() {
+            fail RedactionError.InvalidRegex {
+                rule: name,
+                message: "custom redaction regex pattern must not be empty",
+            }
+        }
+
+        let parsed = regex.parse_unicode(rule.pattern) catch {
+            regex.Refused { from, why, .. } => {
+                if starts_with_lookaround_at(rule.pattern, from)
+                    || (from > 0 && starts_with_lookaround_at(rule.pattern, from - 1))
+                    || pattern_contains_lookaround_syntax(rule.pattern)
+                {
+                    fail RedactionError.UnsupportedLookaround { rule: name }
+                }
+                fail RedactionError.InvalidRegex {
+                    rule: name,
+                    message: why,
+                }
+            }
+        }
+        if parsed.info().has_lookaround {
+            fail RedactionError.UnsupportedLookaround { rule: name }
+        }
+
+        let matcher = regex.Matcher.compile(rule.pattern, opts) catch {
+            regex.Refused { why, .. } => {
+                fail RedactionError.InvalidRegex {
+                    rule: name,
+                    message: why,
+                }
+            }
+        }
+
+        if regex.is_match(matcher, "") {
+            fail RedactionError.InvalidRegex {
+                rule: name,
+                message: "custom redaction regex must not match the empty string",
+            }
+        }
+
+        let mode = rule.mode ?? config.mode
+        let replacement = match rule.replacement {
+            .Some(r) => r.clone()
+            .None => "[REDACTED:$name]"
+        }
+        compiled_rules.push(CompiledCustomRule {
+            name,
+            matcher,
+            replacement,
+            mode,
+        })
+    }
+
+    CompiledRedactionPolicy {
+        policy_version,
+        config: config.clone(),
+        rules: compiled_rules,
+    }
+}
+
+/// Returns the version identifier of this compiled redaction policy.
+pub fn CompiledRedactionPolicy.policy_version(policy: CompiledRedactionPolicy) -> u64 {
+    policy.policy_version
+}
+
+/// Borrows the underlying `gw.config.RedactionConfig`.
+pub fn CompiledRedactionPolicy.config(policy: CompiledRedactionPolicy) -> view gw.config.RedactionConfig {
+    policy.config
+}
+
+/// Returns the number of compiled custom regex rules.
+pub fn CompiledRedactionPolicy.rule_count(policy: CompiledRedactionPolicy) -> u64 {
+    policy.rules.len()
+}
+
+/// Returns true when `stage` is enabled in this policy.
+pub fn CompiledRedactionPolicy.stage_enabled(
+    policy: CompiledRedactionPolicy,
+    stage: RedactionStage,
+) -> bool {
+    stage.is_enabled(policy.config)
+}
+
+/// Deterministic redactor engine producing sealed `RedactedPayload` values.
+pub struct Redactor {
+    priv policy: CompiledRedactionPolicy
+}
+
+/// Constructs a `Redactor` from an already-compiled `CompiledRedactionPolicy`.
+pub fn Redactor.from_policy(move policy: CompiledRedactionPolicy) -> Redactor {
+    Redactor { policy }
+}
+
+/// Compiles `config` and constructs a ready-to-use `Redactor`.
+pub fn Redactor.compile(
+    config: gw.config.RedactionConfig,
+    policy_version: u64 = 1u64,
+) -> Redactor fails { RedactionError } {
+    let policy = CompiledRedactionPolicy.compile(config, policy_version)?
+    Redactor { policy }
+}
+
+/// Returns the policy version attached to this `Redactor`.
+pub fn Redactor.policy_version(redactor: Redactor) -> u64 {
+    redactor.policy.policy_version
+}
+
+/// Returns the number of compiled custom regex rules attached to this `Redactor`.
+pub fn Redactor.rule_count(redactor: Redactor) -> u64 {
+    redactor.policy.rules.len()
+}
+
+/// Returns true when `stage` is enabled by this `Redactor`'s policy.
+pub fn Redactor.stage_enabled(redactor: Redactor, stage: RedactionStage) -> bool {
+    redactor.policy.stage_enabled(stage)
+}
+
+@derive(Copy, Eq)
+priv struct MatchHit {
+    pub lo: u64
+    pub hi: u64
+    pub rule_idx: u64
+}
+
+priv fn hit_precedes(a: MatchHit, b: MatchHit) -> bool {
+    if a.lo != b.lo {
+        return a.lo < b.lo
+    }
+    if a.hi != b.hi {
+        return a.hi > b.hi
+    }
+    a.rule_idx <= b.rule_idx
+}
+
+/// O(N log N) stable bottom-up merge sort for matched spans ordered by `(lo asc, hi desc, rule_idx asc)`.
+priv fn sort_match_hits(move hits: Vec<MatchHit>) -> Vec<MatchHit> {
+    let n = hits.len()
+    if n <= 1 {
+        return hits
+    }
+    let src = hits
+    let width: u64 = 1
+    while width < n {
+        let dst: Vec<MatchHit> = []
+        let left: u64 = 0
+        while left < n {
+            let mid = std.num.min<u64>(left + width, n)
+            let right = std.num.min<u64>(left + width * 2, n)
+            let i = left
+            let j = mid
+            while i < mid && j < right {
+                let a = src[i]
+                let b = src[j]
+                if hit_precedes(a, b) {
+                    dst.push(a)
+                    i += 1
+                } else {
+                    dst.push(b)
+                    j += 1
+                }
+            }
+            while i < mid {
+                dst.push(src[i])
+                i += 1
+            }
+            while j < right {
+                dst.push(src[j])
+                j += 1
+            }
+            left = right
+        }
+        src = dst
+        width *= 2
+    }
+    src
+}
+
+priv fn push_unique_rule(mut matched_rules: Vec<str>, mut seen: Map<str, bool>, name: str) {
+    if !seen.contains_str(name) {
+        seen.insert(name.clone(), true)
+        matched_rules.push(name.clone())
+    }
+}
+
+priv fn apply_redaction(
+    redactor: Redactor,
+    stage: RedactionStage,
+    text: str,
+) -> RedactedPayload fails { RedactionError } {
+    let hits: Vec<MatchHit> = []
+    let rule_count = redactor.policy.rules.len()
+
+    for rule_idx in 0..rule_count {
+        let rule = redactor.policy.rules[rule_idx]
+        let spans = regex.find_all(rule.matcher, text)
+        let non_empty_count: u64 = 0
+        for s_idx in 0..spans.len() {
+            let sp = spans.get(s_idx)
+            if sp.hi > sp.lo && sp.hi <= text.len() {
+                non_empty_count += 1
+                hits.push(MatchHit {
+                    lo: sp.lo,
+                    hi: sp.hi,
+                    rule_idx,
+                })
+            }
+        }
+        if non_empty_count > 0 && (rule.mode is .Block) {
+            fail RedactionError.Blocked {
+                stage,
+                rule: rule.name.clone(),
+                finding_count: non_empty_count,
+            }
+        }
+    }
+
+    if hits.is_empty() {
+        return RedactedPayload {
+            stage,
+            text: text.clone(),
+            modified: false,
+            finding_count: 0u64,
+            matched_rules: [],
+            policy_version: redactor.policy.policy_version,
+        }
+    }
+
+    let sorted = sort_match_hits(move hits)
+    let matched_rules: Vec<str> = []
+    let seen_rules: Map<str, bool> = Map.new()
+    let finding_count: u64 = sorted.len()
+
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let cursor: u64 = 0
+    let idx: u64 = 0
+    let total_hits = sorted.len()
+
+    while idx < total_hits {
+        let first = sorted[idx]
+        let span_lo = first.lo
+        let span_hi = first.hi
+        let primary_rule_idx = first.rule_idx
+        let primary_rule = redactor.policy.rules[primary_rule_idx]
+        push_unique_rule(mut matched_rules, mut seen_rules, primary_rule.name)
+
+        // Merge any overlapping spans so partial secret bytes can never leak between rules.
+        idx += 1
+        while idx < total_hits {
+            let next = sorted[idx]
+            if next.lo < span_hi {
+                let next_rule = redactor.policy.rules[next.rule_idx]
+                push_unique_rule(mut matched_rules, mut seen_rules, next_rule.name)
+                if next.hi > span_hi {
+                    span_hi = next.hi
+                }
+                idx += 1
+            } else {
+                break
+            }
+        }
+
+        if span_lo > cursor {
+            out.push_str(text[cursor..span_lo])
+        }
+
+        match primary_rule.mode {
+            .Mask => {
+                out.push_str(primary_rule.replacement)
+            }
+            .Hash => {
+                let matched_slice: view str = text[span_lo..span_hi]
+                let digest = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(matched_slice.to_owned()).view_of()))
+                out.push_str("[REDACTED:sha256:")
+                out.push_str(digest)
+                out.push_byte(']')
+            }
+            .Drop => ()
+            .Block => {
+                fail RedactionError.Blocked {
+                    stage,
+                    rule: primary_rule.name.clone(),
+                    finding_count,
+                }
+            }
+        }
+
+        cursor = span_hi
+    }
+
+    if cursor < text.len() {
+        out.push_str(text[cursor..text.len()])
+    }
+
+    let final_text = out.to_str() ?? ""
+    RedactedPayload {
+        stage,
+        text: final_text,
+        modified: true,
+        finding_count,
+        matched_rules,
+        policy_version: redactor.policy.policy_version,
+    }
+}
+
+/// Applies all compiled rules unconditionally to `text` and returns a sealed `RedactedPayload`
+/// tagged with `RedactionStage.Request`.
+pub fn Redactor.redact_text(
+    redactor: Redactor,
+    text: str,
+) -> RedactedPayload fails { RedactionError } {
+    apply_redaction(redactor, .Request, text)?
+}
+
+/// Evaluates redaction for a specific `RedactionStage`:
+/// - When `stage` is disabled in config, returns `StageRedactionResult.StageDisabled` and NEVER
+///   mints a sealed `RedactedPayload` over raw unredacted text.
+/// - When `stage` is enabled, runs all active rules (failing with `RedactionError.Blocked` on
+///   `.Block` matches) and returns `StageRedactionResult.Redacted` tagged with `stage`.
+pub fn Redactor.redact_for_stage(
+    redactor: Redactor,
+    stage: RedactionStage,
+    text: str,
+) -> StageRedactionResult fails { RedactionError } {
+    if !redactor.stage_enabled(stage) {
+        return .StageDisabled {
+            stage,
+            policy_version: redactor.policy.policy_version,
+        }
+    }
+    let payload = apply_redaction(redactor, stage, text)?
+    .Redacted { payload }
+}

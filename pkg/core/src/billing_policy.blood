@@ -1,0 +1,201 @@
+namespace gw.core
+
+/// Exhaustive classification of upstream attempt outcomes governing budget settlement.
+///
+/// Frozen cost table:
+/// - `ConnectFailedBeforeSend` -> `ReleaseHold` ($0, release full reservation; pairs with `AttemptPipelineState.on_connect_failed_before_send`)
+/// - `CancelledBeforeSend` -> `ReleaseHold` ($0, release full reservation; pairs with `AttemptPipelineState.on_aborted_before_dispatch`)
+/// - `CodecRecognizedZeroOutputError` -> `Settle { amount: 0, conservative_charge: false }` ONLY when
+///   `is_valid_zero_output_error_status(http_status)` is true (400..=499 or non-gateway 5xx excluding
+///   502/504); 2xx, 502, 504, or out-of-range statuses fail safe to `Settle { amount: estimated_max, conservative_charge: true }`
+/// - `SucceededWithFinalUsage` -> `Settle { amount: actual_cost, conservative_charge: false }`
+/// - `TimedOut` -> `Settle { amount: estimated_max, conservative_charge: true }`
+/// - `TransportResetAfterSend` -> `Settle { amount: estimated_max, conservative_charge: true }`
+/// - `Unrecognized5xx` -> `Settle { amount: estimated_max, conservative_charge: true }`
+/// - `UnrecognizedHttpError` -> `Settle { amount: estimated_max, conservative_charge: true }`
+/// - `CancelledAfterSend` -> `Settle { amount: estimated_max, conservative_charge: true }`
+/// - `StreamMissingFinalUsage` -> `Settle { amount: estimated_max, conservative_charge: true }`
+///
+/// Any pricing lookup error, usage extraction failure, or cost calculation failure after dispatch
+/// MUST conservatively charge the full `estimated_max` ceiling (via `conservative_charge_ceiling`).
+@derive(Eq, Show)
+pub enum UpstreamOutcomeClass {
+    ConnectFailedBeforeSend
+    CancelledBeforeSend
+    CodecRecognizedZeroOutputError { http_status: u16, provider_code: Option<str> = .None }
+    SucceededWithFinalUsage { usage: TokenUsage }
+    TimedOut
+    TransportResetAfterSend
+    Unrecognized5xx { http_status: u16 }
+    UnrecognizedHttpError { http_status: u16 }
+    CancelledAfterSend
+    StreamMissingFinalUsage
+}
+
+/// Returns true only for HTTP status codes eligible for a `$0` codec-recognized zero-output error
+/// settlement: upstream `400..=599` excluding ambiguous timeout/gateway statuses `408` (Request
+/// Timeout), `499` (Client Closed Request), `502` (Bad Gateway), `504` (Gateway Timeout), and
+/// `524` (Origin Timeout). Any `2xx`, `3xx`, `408`, `499`, `502`, `504`, `524`, or out-of-range
+/// status returns `false` so settlement fails safe to a conservative ceiling charge.
+pub fn is_valid_zero_output_error_status(http_status: u16) -> bool {
+    if http_status == 408u16
+        || http_status == 499u16
+        || http_status == 502u16
+        || http_status == 504u16
+        || http_status == 524u16
+    {
+        return false
+    }
+    http_status >= 400u16 && http_status <= 599u16
+}
+
+/// Returns true when the outcome has ambiguous upstream billing and must trigger a conservative
+/// ceiling charge.
+pub fn UpstreamOutcomeClass.is_ambiguous_billing(outcome: UpstreamOutcomeClass) -> bool {
+    match outcome {
+        .ConnectFailedBeforeSend
+        | .CancelledBeforeSend
+        | .SucceededWithFinalUsage { .. } => false
+        .CodecRecognizedZeroOutputError { http_status, .. } => {
+            !is_valid_zero_output_error_status(http_status)
+        }
+        .TimedOut
+        | .TransportResetAfterSend
+        | .Unrecognized5xx { .. }
+        | .UnrecognizedHttpError { .. }
+        | .CancelledAfterSend
+        | .StreamMissingFinalUsage => true
+    }
+}
+
+/// Deterministic budget disposition resolved for an upstream attempt outcome.
+@derive(Copy, Eq, Hash, Show)
+pub enum SettlementAction {
+    ReleaseHold
+    Settle { amount: NanoUsd, conservative_charge: bool }
+}
+
+/// Returns true when `action` releases the reservation hold with no settlement charge.
+pub fn SettlementAction.is_release_hold(action: SettlementAction) -> bool {
+    action is .ReleaseHold
+}
+
+/// Returns true when `action` settles conservatively at the reservation ceiling.
+pub fn SettlementAction.is_conservative_charge(action: SettlementAction) -> bool {
+    match action {
+        .Settle { conservative_charge, .. } => conservative_charge
+        .ReleaseHold => false
+    }
+}
+
+/// Returns the settled `NanoUsd` amount when `action` is `Settle`, or `.None` for `ReleaseHold`.
+pub fn SettlementAction.settled_amount(action: SettlementAction) -> Option<NanoUsd> {
+    match action {
+        .Settle { amount, .. } => .Some(amount)
+        .ReleaseHold => .None
+    }
+}
+
+/// Constructs a fail-safe conservative ceiling settlement for any post-dispatch pricing lookup,
+/// usage extraction, or cost calculation error. Rejects negative `estimated_max`.
+pub fn conservative_charge_ceiling(
+    estimated_max: NanoUsd,
+) -> SettlementAction fails { NegativeAmount } {
+    if estimated_max.amount < 0 {
+        fail NegativeAmount { amount: estimated_max.amount }
+    }
+    .Settle {
+        amount: estimated_max,
+        conservative_charge: true,
+    }
+}
+
+/// Maps an `UpstreamOutcomeClass` deterministically to its frozen `SettlementAction`.
+///
+/// Validates `estimated_max >= 0`, validates any supplied `actual_cost >= 0`, guards
+/// `CodecRecognizedZeroOutputError` against 2xx and gateway 502/504 statuses (falling back to
+/// conservative ceiling charge), and fails closed with `InvalidPolicyError` when
+/// `SucceededWithFinalUsage` lacks `actual_cost` or carries invalid `TokenUsage` subset invariants.
+///
+/// Runtime callers encountering pricing or usage extraction errors after dispatch MUST settle
+/// conservatively at `estimated_max` (via `conservative_charge_ceiling`) rather than releasing
+/// the hold or settling `$0`.
+pub fn resolve_settlement_action(
+    outcome: UpstreamOutcomeClass,
+    estimated_max: NanoUsd,
+    actual_cost: Option<NanoUsd>,
+) -> SettlementAction fails { NegativeAmount, InvalidPolicyError } {
+    if estimated_max.amount < 0 {
+        fail NegativeAmount { amount: estimated_max.amount }
+    }
+    if actual_cost is .Some(cost) && cost.amount < 0 {
+        fail NegativeAmount { amount: cost.amount }
+    }
+
+    match outcome {
+        .ConnectFailedBeforeSend | .CancelledBeforeSend => .ReleaseHold
+        .CodecRecognizedZeroOutputError { http_status, .. } => {
+            if is_valid_zero_output_error_status(http_status) {
+                .Settle {
+                    amount: NanoUsd.zero(),
+                    conservative_charge: false,
+                }
+            } else {
+                .Settle {
+                    amount: estimated_max,
+                    conservative_charge: true,
+                }
+            }
+        }
+        .SucceededWithFinalUsage { usage } => {
+            usage.validate() catch {
+                InvalidUsageError { message } => {
+                    fail InvalidPolicyError {
+                        field: "usage",
+                        message,
+                    }
+                }
+            }
+            let .Some(actual) = actual_cost else {
+                fail InvalidPolicyError {
+                    field: "actual_cost",
+                    message: "SucceededWithFinalUsage requires an explicit non-negative actual_cost",
+                }
+            }
+            .Settle {
+                amount: actual,
+                conservative_charge: false,
+            }
+        }
+        .TimedOut
+        | .TransportResetAfterSend
+        | .Unrecognized5xx { .. }
+        | .UnrecognizedHttpError { .. }
+        | .CancelledAfterSend
+        | .StreamMissingFinalUsage => .Settle {
+            amount: estimated_max,
+            conservative_charge: true,
+        }
+    }
+}
+
+/// Computes `actual_cost` from `pricing.calculate_cost(usage)` for `SucceededWithFinalUsage` and
+/// resolves the frozen `SettlementAction` via `resolve_settlement_action`.
+///
+/// Callers handling any `MoneyOverflow` or `InvalidUsageError` from pricing/usage extraction after
+/// dispatch MUST conservatively charge the full `estimated_max` ceiling via
+/// `conservative_charge_ceiling(estimated_max)`.
+pub fn resolve_settlement_with_pricing(
+    outcome: UpstreamOutcomeClass,
+    estimated_max: NanoUsd,
+    pricing: PricingSnapshot,
+) -> SettlementAction fails { NegativeAmount, InvalidPolicyError, MoneyOverflow, InvalidUsageError } {
+    let actual_cost: Option<NanoUsd> = match outcome {
+        .SucceededWithFinalUsage { usage } => {
+            let breakdown = pricing.calculate_cost(usage)?
+            .Some(breakdown.total_cost)
+        }
+        _ => .None
+    }
+    resolve_settlement_action(outcome, estimated_max, actual_cost)?
+}
