@@ -24,6 +24,11 @@ pub const DEFAULT_EWMA_EXPLORE_EVERY_N: u64 = 64u64
 /// isolated bad requests or tight caller deadlines never demote a healthy target.
 pub const NON_SUCCESS_DEMOTE_THRESHOLD: u32 = 5u32
 
+/// Maximum number of active caller-keyed passthrough probe denials retained per target.
+/// Once full (after pruning expired entries), unrecorded passthrough callers defer probing
+/// until a slot expires rather than evicting an active denied caller.
+pub const MAX_PASSTHROUGH_PROBE_DENIALS: u64 = 128u64
+
 /// Upper clamp on SWRR current weights to prevent arithmetic overflow across target churn.
 priv const SWRR_WEIGHT_CLAMP: i64 = 1_000_000_000_000i64
 
@@ -492,6 +497,13 @@ pub struct Options {
 // Internal router state
 // ---------------------------------------------------------------------------
 
+@derive(Copy, Eq, Show)
+priv struct PassthroughProbeDenial {
+    pub denied_seq: u64
+    pub denied_ns: u64
+    pub backwards_anchor_ns: Option<u64>
+}
+
 priv struct TargetRuntime {
     pub runtime_id: u64
     pub target_key: str
@@ -511,8 +523,10 @@ priv struct TargetRuntime {
     pub ewma_last_probe_ns: u64
     pub explore_backwards_anchor_ns: Option<u64>
     pub ewma_last_dispatch_seq: u64
+    pub ewma_last_vk_dispatch_seq: u64
     pub probe_in_flight: bool
     pub swrr_current_weight: i64
+    pub passthrough_probe_denials: Map<str, PassthroughProbeDenial>
 }
 
 priv struct CompiledRoute {
@@ -530,6 +544,7 @@ priv struct RouterState {
     pub route_id_by_alias: Map<str, gw.core.RouteId>
     pub rr_cursors: Map<gw.core.RouteId, u64>
     pub ewma_dispatch_seq: Map<gw.core.RouteId, u64>
+    pub vk_ewma_dispatch_seq: Map<gw.core.RouteId, u64>
     pub targets: Map<str, TargetRuntime>
     pub target_key_by_runtime_id: Map<u64, str>
     /// Removed targets retained strictly while `inflight > 0` so post-reload lease completions
@@ -554,6 +569,7 @@ priv struct AcquireGrant {
     pub has_caller_deadline: bool
     pub is_ewma_probe: bool
     pub caller_owned_credential: bool
+    pub passthrough_caller_key: Option<str>
 }
 
 /// Thread-safe intelligent gateway router backed by `std.sync.Shared<std.sync.Mutex<RouterState>>`.
@@ -586,6 +602,7 @@ pub linear struct TargetDispatchLease {
     priv has_caller_deadline: bool
     priv is_ewma_probe: bool
     priv caller_owned_credential: bool
+    priv passthrough_caller_key: Option<str>
 }
 
 /// Borrows the matched `gw.core.RouteId` for this lease.
@@ -785,6 +802,194 @@ priv fn ewma_effective_now_ro(rt: TargetRuntime, now_ns: u64) -> u64 {
             .None => rt.ewma_last_updated_ns
         }
     }
+}
+
+priv fn push_len_field(mut buf: std.bytes.Bytes, tag: str, val: str) {
+    buf.push_str(tag)
+    buf.push_byte('=')
+    buf.push_u64(val.len())
+    buf.push_byte(':')
+    buf.push_str(val)
+    buf.push_byte('|')
+}
+
+/// Computes a non-reversible SHA-256 caller identifier for passthrough requests combining tenant
+/// attribution and the hashed credential secret (never storing raw secrets in router state).
+priv fn compute_passthrough_caller_key(
+    auth: gw.core.AuthContext,
+    passthrough: Option<gw.core.PassthroughCredential>,
+) -> Option<str> {
+    if !(auth.tenant.auth_mode is .Passthrough) {
+        return .None
+    }
+    let .Some(cred) = passthrough else {
+        return .None
+    }
+    let buf = std.bytes.Bytes.with_capacity(192u64)
+    buf.push_str("gw.router.pt_caller.v1|")
+    if auth.tenant.org_id is .Some(v) {
+        push_len_field(mut buf, "o", v.value())
+    } else {
+        buf.push_str("o=-|")
+    }
+    if auth.tenant.project_id is .Some(v) {
+        push_len_field(mut buf, "p", v.value())
+    } else {
+        buf.push_str("p=-|")
+    }
+    if auth.tenant.user_id is .Some(v) {
+        push_len_field(mut buf, "u", v.value())
+    } else {
+        buf.push_str("u=-|")
+    }
+    if auth.tenant.key_id is .Some(v) {
+        push_len_field(mut buf, "k", v.value())
+    } else {
+        buf.push_str("k=-|")
+    }
+    push_len_field(mut buf, "pk", cred.provider_kind().slug())
+    push_len_field(mut buf, "pi", cred.pinned_provider_id().value())
+    push_len_field(mut buf, "s", cred.expose())
+    .Some(std.enc.hex_32(std.crypto.sha256(buf.view_of())))
+}
+
+priv fn passthrough_denial_elapsed_ns(denial: PassthroughProbeDenial, now_ns: u64) -> u64 {
+    if now_ns >= denial.denied_ns {
+        now_ns - denial.denied_ns
+    } else {
+        match denial.backwards_anchor_ns {
+            .Some(anchor) => if now_ns > anchor { now_ns - anchor } else { 0u64 }
+            .None => 0u64
+        }
+    }
+}
+
+priv fn anchor_passthrough_denial(
+    denial: PassthroughProbeDenial,
+    now_ns: u64,
+) -> PassthroughProbeDenial {
+    if now_ns >= denial.denied_ns {
+        PassthroughProbeDenial {
+            denied_seq: denial.denied_seq,
+            denied_ns: denial.denied_ns,
+            backwards_anchor_ns: .None,
+        }
+    } else {
+        match denial.backwards_anchor_ns {
+            .None => PassthroughProbeDenial {
+                denied_seq: denial.denied_seq,
+                denied_ns: denial.denied_ns,
+                backwards_anchor_ns: .Some(now_ns),
+            }
+            .Some(anchor) => if now_ns < anchor {
+                PassthroughProbeDenial {
+                    denied_seq: denial.denied_seq,
+                    denied_ns: denial.denied_ns,
+                    backwards_anchor_ns: .Some(now_ns),
+                }
+            } else {
+                denial
+            }
+        }
+    }
+}
+
+priv fn is_passthrough_denial_expired(
+    denial: PassthroughProbeDenial,
+    route_seq: u64,
+    now_ns: u64,
+    options: Options,
+) -> bool {
+    let explore_enabled = options.ewma_explore_every_n_dispatches > 0u64
+        || options.ewma_explore_interval_ms > 0u64
+    let elapsed_ns = passthrough_denial_elapsed_ns(denial, now_ns)
+    if explore_enabled {
+        let count_ok = options.ewma_explore_every_n_dispatches == 0u64
+            || (route_seq >= denial.denied_seq
+                && (route_seq - denial.denied_seq) >= options.ewma_explore_every_n_dispatches)
+        let time_ok = options.ewma_explore_interval_ms == 0u64
+            || elapsed_ns >= sat_ms_to_ns(options.ewma_explore_interval_ms)
+        count_ok && time_ok
+    } else {
+        elapsed_ns >= sat_ms_to_ns(options.ewma_ttl_ms)
+    }
+}
+
+priv fn passthrough_denials_need_maintenance(
+    rt: TargetRuntime,
+    route_seq: u64,
+    now_ns: u64,
+    options: Options,
+) -> bool {
+    for k in rt.passthrough_probe_denials.keys_view() {
+        if rt.passthrough_probe_denials.get_view(k) is .Some(d) {
+            let anchored = anchor_passthrough_denial(d, now_ns)
+            if anchored != d || is_passthrough_denial_expired(anchored, route_seq, now_ns, options) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn prune_and_anchor_passthrough_denials(
+    mut rt: TargetRuntime,
+    route_seq: u64,
+    now_ns: u64,
+    options: Options,
+) {
+    if rt.passthrough_probe_denials.is_empty() {
+        return
+    }
+    let to_remove: Vec<str> = []
+    let update_keys: Vec<str> = []
+    let update_vals: Vec<PassthroughProbeDenial> = []
+    for k in rt.passthrough_probe_denials.keys_view() {
+        if rt.passthrough_probe_denials.get_view(k) is .Some(d) {
+            let anchored = anchor_passthrough_denial(d, now_ns)
+            if is_passthrough_denial_expired(anchored, route_seq, now_ns, options) {
+                to_remove.push(k.clone())
+            } else if anchored != d {
+                update_keys.push(k.clone())
+                update_vals.push(anchored)
+            }
+        }
+    }
+    for k in to_remove {
+        let _ = rt.passthrough_probe_denials.remove(k)
+    }
+    for i in 0u64..update_keys.len() {
+        rt.passthrough_probe_denials.insert(update_keys[i].clone(), update_vals[i])
+    }
+}
+
+priv fn is_passthrough_probe_suppressed(
+    rt: TargetRuntime,
+    caller_key: str,
+    route_seq: u64,
+    now_ns: u64,
+    options: Options,
+) -> bool {
+    if rt.passthrough_probe_denials.is_empty() {
+        return false
+    }
+    if rt.passthrough_probe_denials.get_view(caller_key) is .Some(d) {
+        let anchored = anchor_passthrough_denial(d, now_ns)
+        return !is_passthrough_denial_expired(anchored, route_seq, now_ns, options)
+    }
+    if rt.passthrough_probe_denials.len() < MAX_PASSTHROUGH_PROBE_DENIALS {
+        return false
+    }
+    let active_count: u64 = 0u64
+    for k in rt.passthrough_probe_denials.keys_view() {
+        if rt.passthrough_probe_denials.get_view(k) is .Some(d) {
+            let anchored = anchor_passthrough_denial(d, now_ns)
+            if !is_passthrough_denial_expired(anchored, route_seq, now_ns, options) {
+                active_count += 1u64
+            }
+        }
+    }
+    active_count >= MAX_PASSTHROUGH_PROBE_DENIALS
 }
 
 priv fn is_passthrough_caller_account_outcome(completion: AttemptCompletion) -> bool {
@@ -1048,6 +1253,7 @@ priv fn compile_router_state(
     let route_id_by_alias: Map<str, gw.core.RouteId> = Map.new()
     let rr_cursors: Map<gw.core.RouteId, u64> = Map.new()
     let ewma_dispatch_seq: Map<gw.core.RouteId, u64> = Map.new()
+    let vk_ewma_dispatch_seq: Map<gw.core.RouteId, u64> = Map.new()
     let new_targets: Map<str, TargetRuntime> = Map.new()
     let new_key_by_id: Map<u64, str> = Map.new()
     let preserved_keys: Set<str> = Set.new()
@@ -1118,8 +1324,10 @@ priv fn compile_router_state(
                         ewma_last_probe_ns: old_probe_ts,
                         explore_backwards_anchor_ns: old_explore_anchor,
                         ewma_last_dispatch_seq: old_disp_seq,
+                        ewma_last_vk_dispatch_seq: old_vk_disp_seq,
                         probe_in_flight: old_probe_in_flight,
                         swrr_current_weight: old_swrr,
+                        passthrough_probe_denials: old_pt_denials,
                     } = move old_rt
                     updated_cb.update_policy(bpolicy)?
                     let next_swrr = if reset_swrr {
@@ -1146,8 +1354,10 @@ priv fn compile_router_state(
                         ewma_last_probe_ns: old_probe_ts,
                         explore_backwards_anchor_ns: old_explore_anchor,
                         ewma_last_dispatch_seq: old_disp_seq,
+                        ewma_last_vk_dispatch_seq: old_vk_disp_seq,
                         probe_in_flight: old_probe_in_flight,
                         swrr_current_weight: next_swrr,
+                        passthrough_probe_denials: old_pt_denials,
                     }
                     let _ = preserved_keys.insert(tkey.clone())
                     new_key_by_id.insert(kept.runtime_id, tkey.clone())
@@ -1176,8 +1386,10 @@ priv fn compile_router_state(
                         ewma_last_probe_ns: 0u64,
                         explore_backwards_anchor_ns: .None,
                         ewma_last_dispatch_seq: 0u64,
+                        ewma_last_vk_dispatch_seq: 0u64,
                         probe_in_flight: false,
                         swrr_current_weight: 0i64,
+                        passthrough_probe_denials: Map.new(),
                     }
                     new_key_by_id.insert(rt_id, tkey.clone())
                     new_targets.insert(tkey.clone(), fresh)
@@ -1185,7 +1397,7 @@ priv fn compile_router_state(
             }
         }
 
-        // Preserve RoundRobin cursor and EWMA dispatch sequence for unchanged route IDs.
+        // Preserve RoundRobin cursor and EWMA dispatch sequences for unchanged route IDs.
         let prev_cursor: u64 = match prev_opt {
             .Some(prev) => match (try prev.rr_cursors.get(r.id)).ok() {
                 .Some(c) => if r.targets.is_empty() { 0u64 } else { c % r.targets.len() }
@@ -1197,8 +1409,13 @@ priv fn compile_router_state(
             .Some(prev) => (try prev.ewma_dispatch_seq.get(r.id)).ok() ?? 0u64
             .None => 0u64
         }
+        let prev_vk_seq: u64 = match prev_opt {
+            .Some(prev) => (try prev.vk_ewma_dispatch_seq.get(r.id)).ok() ?? 0u64
+            .None => 0u64
+        }
         rr_cursors.insert(r.id.clone(), prev_cursor)
         ewma_dispatch_seq.insert(r.id.clone(), prev_seq)
+        vk_ewma_dispatch_seq.insert(r.id.clone(), prev_vk_seq)
         route_id_by_alias.insert(r.model_alias.clone(), r.id.clone())
         routes_by_id.insert(r.id.clone(), CompiledRoute {
             config: r.clone(),
@@ -1234,6 +1451,7 @@ priv fn compile_router_state(
         route_id_by_alias,
         rr_cursors,
         ewma_dispatch_seq,
+        vk_ewma_dispatch_seq,
         targets: new_targets,
         target_key_by_runtime_id: new_key_by_id,
         draining_targets: draining,
@@ -1294,6 +1512,7 @@ pub fn Router.reload(
                 route_id_by_alias: st.route_id_by_alias.clone(),
                 rr_cursors: st.rr_cursors.clone(),
                 ewma_dispatch_seq: st.ewma_dispatch_seq.clone(),
+                vk_ewma_dispatch_seq: st.vk_ewma_dispatch_seq.clone(),
                 targets: st.targets.clone(),
                 target_key_by_runtime_id: st.target_key_by_runtime_id.clone(),
                 draining_targets: st.draining_targets.clone(),
@@ -1602,7 +1821,9 @@ priv struct CandidateTarget {
     pub ewma_last_probe_ns: u64
     pub explore_backwards_anchor_ns: Option<u64>
     pub ewma_last_dispatch_seq: u64
+    pub ewma_last_vk_dispatch_seq: u64
     pub probe_in_flight: bool
+    pub pt_probe_suppressed: bool
     pub needs_exclusive_probe: bool
     pub ranking_cost: Option<gw.core.NanoUsd>
     pub configured_timeout: gw.core.DeadlinePolicy
@@ -1621,6 +1842,8 @@ priv struct RouteEvaluation {
     pub clock_anchor_keys: Vec<str>
     pub ewma_anchor_keys: Vec<str>
     pub explore_anchor_keys: Vec<str>
+    pub pt_denial_anchor_keys: Vec<str>
+    pub passthrough_caller_key: Option<str>
     pub failure: Option<RouteRejection>
 }
 
@@ -1724,6 +1947,9 @@ priv fn evaluate_route_candidates(
     let clock_anchor_keys: Vec<str> = []
     let ewma_anchor_keys: Vec<str> = []
     let explore_anchor_keys: Vec<str> = []
+    let pt_denial_anchor_keys: Vec<str> = []
+    let route_ewma_seq: u64 = (try st.ewma_dispatch_seq.get(route.id)).ok() ?? 0u64
+    let pt_caller_key = compute_passthrough_caller_key(req.auth, req.passthrough)
 
     let first_missing_req_cap_on_route_capable: Option<(str, str)> = .None
     let first_missing_req_cap: Option<(str, str)> = .None
@@ -1988,11 +2214,27 @@ priv fn evaluate_route_candidates(
                 explore_anchor_keys.push(tkey.clone())
             }
         }
+        if (route.strategy is .LeastLatencyEwma)
+            && !rt.passthrough_probe_denials.is_empty()
+            && passthrough_denials_need_maintenance(rt, route_ewma_seq, req.now_ns, st.options)
+        {
+            pt_denial_anchor_keys.push(tkey.clone())
+        }
 
         // Health & cooldown admission peek (non-mutating); record Open/CoolingDown targets so
         // `acquire_grant_locked` anchors their breaker clocks after clock spikes.
         match rt.breaker.peek_admission(req.now_ns) {
             .Available => {
+                let pt_probe_suppressed: bool = match pt_caller_key {
+                    .Some(ck) => is_passthrough_probe_suppressed(
+                        rt,
+                        ck,
+                        route_ewma_seq,
+                        req.now_ns,
+                        st.options,
+                    )
+                    .None => false
+                }
                 admissible.push(CandidateTarget {
                     target_index: idx,
                     target_key: tkey.clone(),
@@ -2012,7 +2254,9 @@ priv fn evaluate_route_candidates(
                     ewma_last_probe_ns: rt.ewma_last_probe_ns,
                     explore_backwards_anchor_ns: rt.explore_backwards_anchor_ns,
                     ewma_last_dispatch_seq: rt.ewma_last_dispatch_seq,
+                    ewma_last_vk_dispatch_seq: rt.ewma_last_vk_dispatch_seq,
                     probe_in_flight: rt.probe_in_flight,
+                    pt_probe_suppressed,
                     needs_exclusive_probe,
                     ranking_cost,
                     configured_timeout: prov.timeout,
@@ -2124,6 +2368,8 @@ priv fn evaluate_route_candidates(
         clock_anchor_keys,
         ewma_anchor_keys,
         explore_anchor_keys,
+        pt_denial_anchor_keys,
+        passthrough_caller_key: pt_caller_key,
         failure,
     })
 }
@@ -2283,13 +2529,20 @@ priv fn pick_lowest_cost_pos(cands: [CandidateTarget]) -> u64 {
 priv fn pick_least_latency_ewma_pos(
     cands: [CandidateTarget],
     route_seq: u64,
+    route_vk_seq: u64,
+    caller_owned_credential: bool,
     now_ns: u64,
     options: Options,
 ) -> (u64, bool) {
-    // 1. True cold start: admit at most 1 initial measurement probe for a never-attempted target.
+    // 1. True cold start: admit at most 1 initial measurement probe for a never-attempted target,
+    //    skipping targets where this passthrough caller has an active denial (or cap is full).
     let best_cold: Option<u64> = .None
     for i in 0u64..cands.len() {
-        if !cands[i].ever_attempted && !cands[i].probe_in_flight && cands[i].inflight == 0u64 {
+        if !cands[i].ever_attempted
+            && !cands[i].probe_in_flight
+            && cands[i].inflight == 0u64
+            && !cands[i].pt_probe_suppressed
+        {
             best_cold = match best_cold {
                 .None => .Some(i)
                 .Some(prev) => if cands[i].target_index < cands[prev].target_index { .Some(i) } else { .Some(prev) }
@@ -2301,15 +2554,21 @@ priv fn pick_least_latency_ewma_pos(
     }
 
     // 2. Bounded single-flight recovery/re-measurement probe.
-    //    When early exploration options are enabled, require BOTH dispatch-count AND time-interval
-    //    gates. When both are `0`, still allow degraded/unmeasured targets to recover after `ewma_ttl_ms`.
+    //    Skip targets suppressed for this passthrough caller. For non-passthrough (VK) callers
+    //    re-measuring an already-healthy slow peer (`last_attempt_succeeded`), gate `count_ok` by
+    //    VK dispatches (`route_vk_seq`) so 99% denied passthrough traffic cannot force 100% of
+    //    1% VK traffic onto the slow peer; degraded/unmeasured targets still use `route_seq`.
     let explore_enabled = options.ewma_explore_every_n_dispatches > 0u64
         || options.ewma_explore_interval_ms > 0u64
     let explore_ns = sat_ms_to_ns(options.ewma_explore_interval_ms)
     let ttl_ns = sat_ms_to_ns(options.ewma_ttl_ms)
     let best_explore: Option<u64> = .None
     for i in 0u64..cands.len() {
-        if cands[i].ever_attempted && !cands[i].probe_in_flight && cands[i].inflight == 0u64 {
+        if cands[i].ever_attempted
+            && !cands[i].probe_in_flight
+            && cands[i].inflight == 0u64
+            && !cands[i].pt_probe_suppressed
+        {
             let last_touch_ns = target_last_touch_ns(
                 cands[i].ewma_last_probe_ns,
                 cands[i].ewma_last_updated_ns,
@@ -2320,10 +2579,17 @@ priv fn pick_least_latency_ewma_pos(
                 cands[i].explore_backwards_anchor_ns,
                 now_ns,
             )
+            let use_vk_seq = !caller_owned_credential && cands[i].last_attempt_succeeded
+            let cur_seq = if use_vk_seq { route_vk_seq } else { route_seq }
+            let last_seq = if use_vk_seq {
+                cands[i].ewma_last_vk_dispatch_seq
+            } else {
+                cands[i].ewma_last_dispatch_seq
+            }
             let due = if explore_enabled {
                 let count_ok = options.ewma_explore_every_n_dispatches == 0u64
-                    || (route_seq >= cands[i].ewma_last_dispatch_seq
-                        && (route_seq - cands[i].ewma_last_dispatch_seq) >= options.ewma_explore_every_n_dispatches)
+                    || (cur_seq >= last_seq
+                        && (cur_seq - last_seq) >= options.ewma_explore_every_n_dispatches)
                 let time_ok = options.ewma_explore_interval_ms == 0u64 || elapsed_ns >= explore_ns
                 count_ok && time_ok
             } else {
@@ -2524,10 +2790,18 @@ priv fn acquire_grant_locked(
             st.targets.insert(ekey.clone(), rt)
         }
     }
+    let route_ewma_seq: u64 = (try st.ewma_dispatch_seq.get(eval.route_id)).ok() ?? 0u64
+    let route_vk_ewma_seq: u64 = (try st.vk_ewma_dispatch_seq.get(eval.route_id)).ok() ?? 0u64
     for xkey in eval.explore_anchor_keys {
         if (try st.targets.get(xkey)).ok() is .Some(rt) {
             anchor_explore_clock(mut rt, req.now_ns)
             st.targets.insert(xkey.clone(), rt)
+        }
+    }
+    for pkey in eval.pt_denial_anchor_keys {
+        if (try st.targets.get(pkey)).ok() is .Some(rt) {
+            prune_and_anchor_passthrough_denials(mut rt, route_ewma_seq, req.now_ns, st.options)
+            st.targets.insert(pkey.clone(), rt)
         }
     }
 
@@ -2535,7 +2809,7 @@ priv fn acquire_grant_locked(
         return .Err(rej.clone())
     }
 
-    let route_ewma_seq: u64 = (try st.ewma_dispatch_seq.get(eval.route_id)).ok() ?? 0u64
+    let caller_owned_credential = req.auth.tenant.auth_mode is .Passthrough
     let sticky_pick = pick_sticky_candidate_pos(eval, req.headers.view_of())
     let used_sticky = sticky_pick.is_some()
     let (chosen_pos, strategy_ewma_probe): (u64, bool) = match sticky_pick {
@@ -2547,6 +2821,8 @@ priv fn acquire_grant_locked(
             .LeastLatencyEwma => pick_least_latency_ewma_pos(
                 eval.admissible.view_of(),
                 route_ewma_seq,
+                route_vk_ewma_seq,
+                caller_owned_credential,
                 req.now_ns,
                 st.options,
             )
@@ -2603,13 +2879,12 @@ priv fn acquire_grant_locked(
     // Derive `caller_owned_credential` strictly from `auth_mode` so a stray passthrough field on
     // a virtual-key request cannot mask a revoked managed key. Refresh exploration timers ONLY on
     // cross-target exploration probes, multi-target healthy dispatches, or true cold starts; for
-    // passthrough cross-target probes on previously-attempted targets, defer consuming the window
-    // until completion so a neutral 401/429 leaves the window intact for other tenants.
-    let caller_owned_credential = req.auth.tenant.auth_mode is .Passthrough
+    // passthrough cross-target probes, defer consuming the window until completion so a neutral
+    // 401/402/403/429 leaves the shared window intact while per-caller denial suppresses repeats.
     let is_cross_target_explore_probe = strategy_ewma_probe && eval.admissible.len() > 1u64
     let chosen_is_ewma_probe = chosen_needs_exclusive_probe
         || (strategy_ewma_probe && (!rt.ever_attempted || is_cross_target_explore_probe))
-    let defer_probe_window = is_cross_target_explore_probe && caller_owned_credential && rt.ever_attempted
+    let defer_probe_window = is_cross_target_explore_probe && caller_owned_credential
     let refresh_explore_window = !defer_probe_window
         && (is_cross_target_explore_probe
             || (rt.last_attempt_succeeded && eval.admissible.len() > 1u64)
@@ -2620,10 +2895,19 @@ priv fn acquire_grant_locked(
     } else {
         route_ewma_seq
     }
+    let advance_vk_ewma_seq = !caller_owned_credential && advance_route_ewma_seq
+    let next_vk_ewma_seq = if advance_vk_ewma_seq && route_vk_ewma_seq < std.u64.MAX {
+        route_vk_ewma_seq + 1u64
+    } else {
+        route_vk_ewma_seq
+    }
     rt.inflight += 1u64
     rt.ever_attempted = true
     if refresh_explore_window {
         rt.ewma_last_dispatch_seq = next_ewma_seq
+        if !caller_owned_credential {
+            rt.ewma_last_vk_dispatch_seq = next_vk_ewma_seq
+        }
         if req.now_ns > rt.ewma_last_probe_ns {
             rt.ewma_last_probe_ns = req.now_ns
         }
@@ -2636,6 +2920,9 @@ priv fn acquire_grant_locked(
     st.targets.insert(chosen_key.clone(), rt)
     if advance_route_ewma_seq {
         st.ewma_dispatch_seq.insert(eval.route_id.clone(), next_ewma_seq)
+    }
+    if advance_vk_ewma_seq {
+        st.vk_ewma_dispatch_seq.insert(eval.route_id.clone(), next_vk_ewma_seq)
     }
 
     // Advance RoundRobin cursor ONLY on actual RoundRobin admission (never on sticky hit or failure).
@@ -2653,6 +2940,8 @@ priv fn acquire_grant_locked(
         clock_anchor_keys: _,
         ewma_anchor_keys: _,
         explore_anchor_keys: _,
+        pt_denial_anchor_keys: _,
+        passthrough_caller_key: eval_pt_caller_key,
         failure: _,
     } = move eval
 
@@ -2673,6 +2962,7 @@ priv fn acquire_grant_locked(
         has_caller_deadline: chosen_has_deadline,
         is_ewma_probe: chosen_is_ewma_probe,
         caller_owned_credential,
+        passthrough_caller_key: eval_pt_caller_key,
     })
 }
 
@@ -2687,6 +2977,7 @@ priv fn release_lease_locked(
     attempt_timeout: gw.core.DeadlinePolicy = gw.core.DeadlinePolicy.default(),
     is_ewma_probe: bool = false,
     caller_owned_credential: bool = false,
+    passthrough_caller_key: Option<str> = .None,
 ) {
     // Isolate shared target health, cooldowns, and circuit breakers from a passthrough caller's
     // own credential or quota errors (401/402/403/429), while still counting target infrastructure
@@ -2720,8 +3011,27 @@ priv fn release_lease_locked(
             rt.breaker.record_outcome(ticket, effective_outcome, now_ns)
             if passthrough_caller_error {
                 // Caller-owned passthrough 401/402/403/429 leaves shared target health, error
-                // counters, and cooldowns completely untouched. If this target has never completed
-                // a real attempt yet, reset `ever_attempted` so a healthy tenant still measures it.
+                // counters, and cooldowns completely untouched. Record a bounded per-caller probe
+                // denial so this caller does not immediately re-enter the denied target while
+                // keeping the shared window open for other tenants. If this target has never
+                // completed a real attempt yet, reset `ever_attempted` so healthy tenants still
+                // perform initial measurement.
+                if is_ewma_probe && passthrough_caller_key is .Some(ck) {
+                    let cur_seq: u64 = (try st.ewma_dispatch_seq.get(rt.route_id)).ok() ?? 0u64
+                    prune_and_anchor_passthrough_denials(mut rt, cur_seq, now_ns, st.options)
+                    if rt.passthrough_probe_denials.get_view(ck).is_some()
+                        || rt.passthrough_probe_denials.len() < MAX_PASSTHROUGH_PROBE_DENIALS
+                    {
+                        rt.passthrough_probe_denials.insert(
+                            ck.clone(),
+                            PassthroughProbeDenial {
+                                denied_seq: cur_seq,
+                                denied_ns: now_ns,
+                                backwards_anchor_ns: .None,
+                            },
+                        )
+                    }
+                }
                 if rt.ewma_samples == 0u64 && rt.last_attempt_ns == 0u64 && rt.inflight == 0u64 {
                     rt.ever_attempted = false
                 }
@@ -2737,11 +3047,19 @@ priv fn release_lease_locked(
                     .Success | .Unused => false
                 }
                 if effective_outcome is .Success {
+                    if passthrough_caller_key is .Some(ck) {
+                        let _ = rt.passthrough_probe_denials.remove(ck)
+                    }
                     rt.last_attempt_succeeded = true
                     rt.consecutive_target_errors = 0u32
                     rt.consecutive_non_success_sent = 0u32
                     if now_ns > rt.last_attempt_ns {
                         rt.last_attempt_ns = now_ns
+                    }
+                    if !caller_owned_credential
+                        && (try st.vk_ewma_dispatch_seq.get(rt.route_id)).ok() is .Some(cur_vk_seq)
+                    {
+                        rt.ewma_last_vk_dispatch_seq = cur_vk_seq
                     }
                     // Feed latency EWMA strictly on successful upstream completions; never let fast
                     // 4xx/5xx errors lower a broken target's EWMA latency!
@@ -2764,6 +3082,11 @@ priv fn release_lease_locked(
                     }
                     if (try st.ewma_dispatch_seq.get(rt.route_id)).ok() is .Some(cur_seq) {
                         rt.ewma_last_dispatch_seq = cur_seq
+                    }
+                    if !caller_owned_credential
+                        && (try st.vk_ewma_dispatch_seq.get(rt.route_id)).ok() is .Some(cur_vk_seq)
+                    {
+                        rt.ewma_last_vk_dispatch_seq = cur_vk_seq
                     }
                     record_explore_touch(mut rt, now_ns)
                 } else if caller_timeout || (effective_outcome is .ClientError) || completion.sent_to_upstream {
@@ -2898,6 +3221,7 @@ pub fn Router.acquire_target_checked(
         has_caller_deadline: grant.has_caller_deadline,
         is_ewma_probe: grant.is_ewma_probe,
         caller_owned_credential: grant.caller_owned_credential,
+        passthrough_caller_key: grant.passthrough_caller_key,
     }
 }
 
@@ -2953,6 +3277,7 @@ pub fn Router.complete_attempt(
         has_caller_deadline,
         is_ewma_probe,
         caller_owned_credential,
+        passthrough_caller_key,
     } = move lease
     std.sync.Shared.with<std.sync.Mutex<RouterState>, ()>(lease_router.inner) { m =>
         std.sync.Mutex.with<RouterState, ()>(m) { mut st =>
@@ -2967,6 +3292,7 @@ pub fn Router.complete_attempt(
                 attempt_timeout,
                 is_ewma_probe,
                 caller_owned_credential,
+                passthrough_caller_key,
             )
         }
     }
@@ -2994,6 +3320,7 @@ pub fn TargetDispatchLease.release_unused(move lease: TargetDispatchLease, now_n
         has_caller_deadline: _,
         is_ewma_probe,
         caller_owned_credential: _,
+        passthrough_caller_key: _,
     } = move lease
     let unused = AttemptCompletion {
         breaker_outcome: .Unused,
@@ -3013,6 +3340,7 @@ pub fn TargetDispatchLease.release_unused(move lease: TargetDispatchLease, now_n
                 attempt_timeout,
                 is_ewma_probe,
                 false,
+                .None,
             )
         }
     }
@@ -3055,6 +3383,7 @@ priv fn router_state_complete_and_plan_retry(
     configured_timeout: gw.core.DeadlinePolicy = gw.core.DeadlinePolicy.default(),
     is_ewma_probe: bool = false,
     caller_owned_credential: bool = false,
+    passthrough_caller_key: Option<str> = .None,
 ) -> RetryAction {
     let parsed_ra: Option<u64> = match ctx.retry_after_ms {
         .Some(ms) => .Some(if ms > MAX_SAFE_DURATION_MS { MAX_SAFE_DURATION_MS } else { ms })
@@ -3081,6 +3410,7 @@ priv fn router_state_complete_and_plan_retry(
         target_timeout,
         is_ewma_probe,
         caller_owned_credential,
+        passthrough_caller_key,
     )
 
     // Incorporate the target's actual post-completion breaker/cooldown/latency availability window
@@ -3155,6 +3485,7 @@ pub fn Router.complete_and_plan_retry(
         has_caller_deadline,
         is_ewma_probe,
         caller_owned_credential,
+        passthrough_caller_key,
     } = move lease
     let action = std.sync.Shared.with<std.sync.Mutex<RouterState>, RetryAction>(lease_router.inner) { m =>
         std.sync.Mutex.with<RouterState, RetryAction>(m) { mut st =>
@@ -3171,6 +3502,7 @@ pub fn Router.complete_and_plan_retry(
                 configured_timeout,
                 is_ewma_probe,
                 caller_owned_credential,
+                passthrough_caller_key,
             )
         }
     }
