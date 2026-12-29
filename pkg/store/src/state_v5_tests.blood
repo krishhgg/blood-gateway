@@ -1,0 +1,1060 @@
+/// Dual-backend integration, upgrade, and budget mode/uniqueness enforcement test suite
+/// for Phase 2.0c forward state migration v5 (`gw_state_v5_sqlite` / `gw_state_v5_postgres`)
+/// across two-file `bsqlite` and live PostgreSQL 16 (shared pool, split pool same schema,
+/// and split pool separate schemas).
+namespace gw.store
+
+// --- Helpers for legacy pre-v5 row seeding ---
+
+priv fn v5_insert_legacy_ps1_row(
+    snap: gw.core.PricingSnapshot,
+    created_at_ms: i64,
+) needs { sql.Db } fails { Error } {
+    assert snap.version() == .V1
+    let sid = snap.snapshot_id().to_owned()
+    let r = snap.revision()
+    let tier_str = ps_tier_str(snap.tier())
+    let _ = sql"""
+        INSERT INTO pricing_snapshots (
+            snapshot_id, revision_id, provider, model, effective_from_ms, pricing_tier,
+            input_per_million_nano, output_per_million_nano, cached_input_per_million_nano,
+            reasoning_per_million_nano, image_per_unit_nano, audio_in_per_million_nano,
+            audio_out_per_million_nano, embedding_per_million_nano, created_at_ms
+        ) VALUES (
+            $sid, ${r.revision_id}, ${r.provider}, ${r.model}, ${r.effective_from_ms}, $tier_str,
+            ${r.input_per_million.amount}, ${r.output_per_million.amount}, ${r.cached_input_per_million.amount},
+            ${r.reasoning_per_million.amount}, ${r.image_per_unit.amount}, ${r.audio_in_per_million.amount},
+            ${r.audio_out_per_million.amount}, ${r.embedding_per_million.amount}, $created_at_ms
+        )
+        """.exec() catch {
+        err => fail map_sql_error(err, "v5_insert_legacy_ps1_row")
+    }
+}
+
+priv fn v5_insert_legacy_reservation_row(
+    res_id: str,
+    req_id: str,
+    org_id: str,
+    scope_key: str,
+    period_key: str,
+    reserved_nano: i64,
+    created_at_ms: i64,
+) needs { sql.Db } fails { Error } {
+    let _ = sql"""
+        INSERT INTO budget_reservations (
+            reservation_id, request_id, org_id, scope_keys, period_key,
+            reserved_nano, state, created_at_ms, expires_at_ms, settled_at_ms
+        ) VALUES (
+            $res_id, $req_id, $org_id, $scope_key, $period_key,
+            $reserved_nano, 'reserved', $created_at_ms, ${created_at_ms + 60_000i64}, NULL
+        )
+        """.exec() catch {
+        err => fail map_sql_error(err, "v5_insert_legacy_reservation_row reservation")
+    }
+    let _ = sql"""
+        INSERT INTO budget_reservation_scopes (
+            reservation_id, scope_key, period_key, sort_order
+        ) VALUES (
+            $res_id, $scope_key, $period_key, 0
+        )
+        """.exec() catch {
+        err => fail map_sql_error(err, "v5_insert_legacy_reservation_row scope")
+    }
+    let _ = sql"""
+        UPDATE budget_accounts
+        SET reserved_nano = reserved_nano + $reserved_nano,
+            updated_at_ms = $created_at_ms
+        WHERE scope_key = $scope_key AND period_key = $period_key
+        """.exec() catch {
+        err => fail map_sql_error(err, "v5_insert_legacy_reservation_row account")
+    }
+}
+
+priv fn v5_sample_ps1_snapshot(tag: str) -> gw.core.PricingSnapshot fails { Error } {
+    let rev = gw.core.PricingRevision {
+        revision_id: "Legacy-V1-${tag}",
+        provider: "openai",
+        model: "gpt-4o",
+        effective_from_ms: 5_000i64,
+        price_variant: "standard",
+        input_per_million: gw.core.NanoUsd.from_nanos(2_500_000_000i64),
+        output_per_million: gw.core.NanoUsd.from_nanos(10_000_000_000i64),
+        cached_input_per_million: gw.core.NanoUsd.from_nanos(1_250_000_000i64),
+        audio_in_per_million: gw.core.NanoUsd.from_nanos(40_000_000_000i64),
+    }
+    ps_make_snapshot_v1(rev, .Standard)?
+}
+
+priv fn v5_sample_ps2_snapshot(tag: str) -> gw.core.PricingSnapshot fails { Error } {
+    let rev = gw.core.PricingRevision {
+        revision_id: "Modern-V2-${tag}",
+        provider: "anthropic",
+        model: "claude-3-7-sonnet",
+        effective_from_ms: 10_000i64,
+        price_variant: "regional-eu",
+        input_per_million: gw.core.NanoUsd.from_nanos(3_000_000_000i64),
+        output_per_million: gw.core.NanoUsd.from_nanos(15_000_000_000i64),
+        cached_input_per_million: gw.core.NanoUsd.from_nanos(300_000_000i64),
+        cache_write_short_per_million: gw.core.NanoUsd.from_nanos(3_750_000_000i64),
+        cache_write_long_per_million: gw.core.NanoUsd.from_nanos(6_000_000_000i64),
+        cached_audio_in_per_million: gw.core.NanoUsd.from_nanos(100_000_000i64),
+    }
+    ps_make_snapshot(rev, .Standard)?
+}
+
+priv fn v5_assert_ps1_ps2_coexistence(
+    legacy_ps1: gw.core.PricingSnapshot,
+    tag: str,
+) needs { sql.Db } fails { Error } {
+    // Pre-existing v1 (`ps1_`) row survived v5 migration with defaults snapshot_version=1,
+    // price_variant='standard', and 0 for the 3 new v2 rates.
+    let .Some(loaded_v1) = get_pricing_snapshot(legacy_ps1.snapshot_id().to_owned())? else {
+        assert false
+        return
+    }
+    assert loaded_v1 == legacy_ps1
+    assert loaded_v1.version() == .V1
+    assert std.text.starts_with(loaded_v1.snapshot_id(), "ps1_")
+    assert loaded_v1.revision().price_variant == "standard"
+    assert loaded_v1.revision().cache_write_short_per_million.is_zero()
+    assert loaded_v1.revision().cache_write_long_per_million.is_zero()
+    assert loaded_v1.revision().cached_audio_in_per_million.is_zero()
+
+    // New v2 (`ps2_`) row persists alongside it with non-standard variant & non-zero v2 rates.
+    let modern_ps2 = v5_sample_ps2_snapshot(tag)?
+    assert modern_ps2.version() == .V2
+    assert std.text.starts_with(modern_ps2.snapshot_id(), "ps2_")
+    assert put_pricing_snapshot(modern_ps2, 20_000i64)?
+    assert !put_pricing_snapshot(modern_ps2, 25_000i64)?
+
+    let .Some(loaded_v2) = get_pricing_snapshot(modern_ps2.snapshot_id().to_owned())? else {
+        assert false
+        return
+    }
+    assert loaded_v2 == modern_ps2
+    assert loaded_v2.version() == .V2
+    assert loaded_v2.revision().price_variant == "regional-eu"
+    assert loaded_v2.revision().cache_write_short_per_million.amount == 3_750_000_000i64
+    assert loaded_v2.revision().cache_write_long_per_million.amount == 6_000_000_000i64
+    assert loaded_v2.revision().cached_audio_in_per_million.amount == 100_000_000i64
+
+    let all_listed = list_pricing_snapshots()?
+    assert ps_contains_snapshot(all_listed, legacy_ps1)
+    assert ps_contains_snapshot(all_listed, modern_ps2)
+
+    let eu_only = list_pricing_snapshots(.Some("anthropic"), .Some("claude-3-7-sonnet"), .None, .Some("regional-eu"))?
+    assert ps_contains_snapshot(eu_only, modern_ps2)
+    let std_only = list_pricing_snapshots(.Some("openai"), .Some("gpt-4o"), .None, .Some("standard"))?
+    assert ps_contains_snapshot(std_only, legacy_ps1)
+}
+
+// --- Shared Budget Mode, Mode-Switch, Attempt Uniqueness & Settlement Uniqueness Suite ---
+
+priv fn run_shared_v5_budget_mode_and_uniqueness_suite(tag: str) needs { sql.Db } fails { Error } {
+    let org_id = gw.core.OrgId.from_str("org-v5-${tag}") catch { err => fail map_id_error(err) }
+    let proj_id = gw.core.ProjectId.from_str("proj-v5-${tag}") catch { err => fail map_id_error(err) }
+    let org_scope = gw.core.BudgetScope.Org { org_id: org_id.clone() }
+    let proj_scope = gw.core.BudgetScope.Project { org_id: org_id.clone(), project_id: proj_id.clone() }
+
+    let period_strict = "2026-12-v5-strict-${tag}"
+    let period_lease = "2026-12-v5-lease-${tag}"
+    let period_switch = "2026-12-v5-switch-${tag}"
+    let period_uniq = "2026-12-v5-uniq-${tag}"
+    let period_settle = "2026-12-v5-settle-${tag}"
+
+    // 1. Verify StrictTx rejects acquire_lease with BudgetModeMismatch (and maps to GatewayError).
+    let _ = upsert_budget_account(
+        gw.core.BudgetAccount {
+            scope: org_scope.clone(),
+            window: .Daily,
+            mode: .StrictTx,
+            period_key: period_strict.clone(),
+            hard_limit: gw.core.NanoUsd.from_nanos(10_000i64),
+        },
+        1_000i64,
+    )?
+
+    let lease_on_strict_id = gw.core.LeaseId.from_str("lease-wrong-mode-${tag}") catch { err => fail map_id_error(err) }
+    let lease_on_strict = try acquire_lease(LeaseAcquireRequest {
+        lease_id: lease_on_strict_id.clone(),
+        scope: org_scope.clone(),
+        period_key: period_strict.clone(),
+        owner_shard: "shard-a",
+        generation: 1u64,
+        allocated: gw.core.NanoUsd.from_nanos(1_000i64),
+        expires_at_ms: 5_000i64,
+        now_ms: 1_000i64,
+    })
+    match lease_on_strict {
+        .Err(Error.BudgetModeMismatch { scope_key, period_key, expected, actual }) => {
+            assert scope_key == org_scope.canonical_key()
+            assert period_key == period_strict
+            assert expected == "sharded_lease"
+            assert actual == "strict_tx"
+            let gw_err = Error.BudgetModeMismatch {
+                scope_key,
+                period_key,
+                expected,
+                actual,
+            }.to_gateway_error()
+            assert gw_err is gw.core.GatewayError.InternalError { .. }
+        }
+        _ => assert false
+    }
+    assert get_budget_lease(lease_on_strict_id)? is .None
+    let .Some(strict_acct_after_lease_fail) = get_budget_account(org_scope, period_strict)? else { assert false }
+    assert strict_acct_after_lease_fail.account.reserved == gw.core.NanoUsd.zero()
+
+    // 2. Verify ShardedLease rejects reserve_strict (single-scope AND multi-scope with rollback!).
+    let _ = upsert_budget_account(
+        gw.core.BudgetAccount {
+            scope: proj_scope.clone(),
+            window: .Daily,
+            mode: .ShardedLease,
+            period_key: period_lease.clone(),
+            hard_limit: gw.core.NanoUsd.from_nanos(10_000i64),
+        },
+        1_000i64,
+    )?
+
+    let res_on_lease_id = gw.core.ReservationId.from_str("res-wrong-mode-${tag}") catch { err => fail map_id_error(err) }
+    let req_wrong_mode = gw.core.RequestId.from_str("req-wrong-mode-${tag}") catch { err => fail map_id_error(err) }
+    let single_mismatch = try reserve_strict(StrictReserveRequest {
+        reservation_id: res_on_lease_id.clone(),
+        request_id: req_wrong_mode.clone(),
+        targets: [BudgetScopeTarget { scope: proj_scope.clone(), period_key: period_lease.clone() }],
+        amount: gw.core.NanoUsd.from_nanos(500i64),
+        created_at_ms: 1_000i64,
+        expires_at_ms: 60_000i64,
+    })
+    match single_mismatch {
+        .Err(Error.BudgetModeMismatch { scope_key, period_key, expected, actual }) => {
+            assert scope_key == proj_scope.canonical_key()
+            assert period_key == period_lease
+            assert expected == "strict_tx"
+            assert actual == "sharded_lease"
+        }
+        _ => assert false
+    }
+    assert get_budget_reservation(res_on_lease_id)? is .None
+
+    // Multi-scope reserve across StrictTx org + ShardedLease project MUST fail BudgetModeMismatch
+    // and roll back the org's reserved_nano cleanly to 0!
+    let res_multi_mismatch = gw.core.ReservationId.from_str("res-multi-mismatch-${tag}") catch { err => fail map_id_error(err) }
+    let multi_mismatch = try reserve_strict(StrictReserveRequest {
+        reservation_id: res_multi_mismatch.clone(),
+        request_id: req_wrong_mode.clone(),
+        targets: [
+            BudgetScopeTarget { scope: org_scope.clone(), period_key: period_strict.clone() },
+            BudgetScopeTarget { scope: proj_scope.clone(), period_key: period_lease.clone() },
+        ],
+        amount: gw.core.NanoUsd.from_nanos(750i64),
+        created_at_ms: 1_100i64,
+        expires_at_ms: 60_000i64,
+    })
+    assert multi_mismatch is .Err(Error.BudgetModeMismatch { expected: "strict_tx", actual: "sharded_lease", .. })
+    assert get_budget_reservation(res_multi_mismatch)? is .None
+    let .Some(org_after_rollback) = get_budget_account(org_scope, period_strict)? else { assert false }
+    assert org_after_rollback.account.reserved == gw.core.NanoUsd.zero()
+    let .Some(proj_after_rollback) = get_budget_account(proj_scope, period_lease)? else { assert false }
+    assert proj_after_rollback.account.reserved == gw.core.NanoUsd.zero()
+
+    // 3. Mode-switch enforcement in upsert_budget_account:
+    //    blocked by open reservation (>0 and $0), active lease (>0 and $0), expired lease,
+    //    or reserved_nano > 0; allowed once all reservations are terminal and all leases reconciled.
+    let _ = upsert_budget_account(
+        gw.core.BudgetAccount {
+            scope: org_scope.clone(),
+            window: .Daily,
+            mode: .StrictTx,
+            period_key: period_switch.clone(),
+            hard_limit: gw.core.NanoUsd.from_nanos(50_000i64),
+        },
+        2_000i64,
+    )?
+
+    // 3a: Open reservation with amount > 0 blocks StrictTx -> ShardedLease.
+    let sw_res1 = gw.core.ReservationId.from_str("res-sw1-${tag}") catch { err => fail map_id_error(err) }
+    let sw_req1 = gw.core.RequestId.from_str("req-sw1-${tag}") catch { err => fail map_id_error(err) }
+    let _ = reserve_strict(StrictReserveRequest {
+        reservation_id: sw_res1.clone(),
+        request_id: sw_req1.clone(),
+        targets: [BudgetScopeTarget { scope: org_scope.clone(), period_key: period_switch.clone() }],
+        amount: gw.core.NanoUsd.from_nanos(2_000i64),
+        created_at_ms: 2_000i64,
+        expires_at_ms: 60_000i64,
+    })?
+
+    // Same-mode cap update succeeds while open reservation exists.
+    let same_mode_upd = upsert_budget_account(
+        gw.core.BudgetAccount {
+            scope: org_scope.clone(),
+            window: .Daily,
+            mode: .StrictTx,
+            period_key: period_switch.clone(),
+            hard_limit: gw.core.NanoUsd.from_nanos(60_000i64),
+        },
+        2_050i64,
+    )?
+    assert same_mode_upd.account.hard_limit.amount == 60_000i64
+    assert same_mode_upd.account.reserved.amount == 2_000i64
+
+    let sw_blocked_nonzero = try upsert_budget_account(
+        gw.core.BudgetAccount {
+            scope: org_scope.clone(),
+            window: .Daily,
+            mode: .ShardedLease,
+            period_key: period_switch.clone(),
+            hard_limit: gw.core.NanoUsd.from_nanos(60_000i64),
+        },
+        2_100i64,
+    )
+    assert sw_blocked_nonzero is .Err(Error.BudgetConflict { .. })
+
+    // Settle sw_res1 -> still add a $0 open reservation (reserved_nano == 0) to verify the open
+    // reservation check blocks mode switch even when reserved_nano == 0!
+    let sw_settle1 = gw.core.SettlementId.from_str("set-sw1-${tag}") catch { err => fail map_id_error(err) }
+    let _ = settle_strict(StrictSettleRequest {
+        settlement_id: sw_settle1,
+        reservation_id: sw_res1,
+        actual: gw.core.NanoUsd.from_nanos(1_500i64),
+        settled_at_ms: 2_200i64,
+    })?
+
+    let sw_res_zero = gw.core.ReservationId.from_str("res-sw0-${tag}") catch { err => fail map_id_error(err) }
+    let _ = reserve_strict(StrictReserveRequest {
+        reservation_id: sw_res_zero.clone(),
+        request_id: sw_req1.clone(),
+        targets: [BudgetScopeTarget { scope: org_scope.clone(), period_key: period_switch.clone() }],
+        amount: gw.core.NanoUsd.zero(),
+        created_at_ms: 2_250i64,
+        expires_at_ms: 60_000i64,
+    })?
+    let .Some(sw_acct_zero_res) = get_budget_account(org_scope, period_switch)? else { assert false }
+    assert sw_acct_zero_res.account.reserved == gw.core.NanoUsd.zero()
+
+    let sw_blocked_zero = try upsert_budget_account(
+        gw.core.BudgetAccount {
+            scope: org_scope.clone(),
+            window: .Daily,
+            mode: .ShardedLease,
+            period_key: period_switch.clone(),
+            hard_limit: gw.core.NanoUsd.from_nanos(60_000i64),
+        },
+        2_300i64,
+    )
+    assert sw_blocked_zero is .Err(Error.BudgetConflict { .. })
+
+    // Release the $0 reservation -> all reservations are now terminal (settled/released), reserved == 0!
+    let _ = release_reservation_strict(sw_res_zero, 2_350i64)?
+
+    // Now StrictTx -> ShardedLease MUST succeed, preserving spent_nano (1_500).
+    let switched_to_lease = upsert_budget_account(
+        gw.core.BudgetAccount {
+            scope: org_scope.clone(),
+            window: .Daily,
+            mode: .ShardedLease,
+            period_key: period_switch.clone(),
+            hard_limit: gw.core.NanoUsd.from_nanos(60_000i64),
+        },
+        2_400i64,
+    )?
+    assert switched_to_lease.account.mode == .ShardedLease
+    assert switched_to_lease.account.spent.amount == 1_500i64
+    assert switched_to_lease.account.reserved == gw.core.NanoUsd.zero()
+
+    // Strict reservation on switched account now fails BudgetModeMismatch!
+    let sw_res_after_switch = gw.core.ReservationId.from_str("res-sw-after-${tag}") catch { err => fail map_id_error(err) }
+    let strict_after_switch = try reserve_strict(StrictReserveRequest {
+        reservation_id: sw_res_after_switch,
+        request_id: sw_req1.clone(),
+        targets: [BudgetScopeTarget { scope: org_scope.clone(), period_key: period_switch.clone() }],
+        amount: gw.core.NanoUsd.from_nanos(100i64),
+        created_at_ms: 2_450i64,
+        expires_at_ms: 60_000i64,
+    })
+    assert strict_after_switch is .Err(Error.BudgetModeMismatch { expected: "strict_tx", actual: "sharded_lease", .. })
+
+    // 3b: Active lease (non-zero) blocks ShardedLease -> StrictTx.
+    let sw_lease1 = gw.core.LeaseId.from_str("lease-sw1-${tag}") catch { err => fail map_id_error(err) }
+    let _ = acquire_lease(LeaseAcquireRequest {
+        lease_id: sw_lease1.clone(),
+        scope: org_scope.clone(),
+        period_key: period_switch.clone(),
+        owner_shard: "shard-sw",
+        generation: 1u64,
+        allocated: gw.core.NanoUsd.from_nanos(4_000i64),
+        expires_at_ms: 3_000i64,
+        now_ms: 2_500i64,
+    })?
+
+    let back_blocked_active = try upsert_budget_account(
+        gw.core.BudgetAccount {
+            scope: org_scope.clone(),
+            window: .Daily,
+            mode: .StrictTx,
+            period_key: period_switch.clone(),
+            hard_limit: gw.core.NanoUsd.from_nanos(60_000i64),
+        },
+        2_600i64,
+    )
+    assert back_blocked_active is .Err(Error.BudgetConflict { .. })
+
+    // 3c: Expired (non-reconciled) lease ALSO blocks ShardedLease -> StrictTx.
+    let _ = expire_lease_conservative(sw_lease1, 3_100i64)?
+    let back_blocked_expired = try upsert_budget_account(
+        gw.core.BudgetAccount {
+            scope: org_scope.clone(),
+            window: .Daily,
+            mode: .StrictTx,
+            period_key: period_switch.clone(),
+            hard_limit: gw.core.NanoUsd.from_nanos(60_000i64),
+        },
+        3_150i64,
+    )
+    assert back_blocked_expired is .Err(Error.BudgetConflict { .. })
+
+    // Conservatively settle expired lease -> state becomes 'reconciled', reserved returns to 0.
+    let _ = settle_expired_lease_conservatively(sw_lease1, 3_200i64)?
+
+    // 3d: Active $0 lease (reserved_nano == 0) STILL blocks ShardedLease -> StrictTx!
+    let sw_lease_zero = gw.core.LeaseId.from_str("lease-sw0-${tag}") catch { err => fail map_id_error(err) }
+    let _ = acquire_lease(LeaseAcquireRequest {
+        lease_id: sw_lease_zero.clone(),
+        scope: org_scope.clone(),
+        period_key: period_switch.clone(),
+        owner_shard: "shard-sw",
+        generation: 2u64,
+        allocated: gw.core.NanoUsd.zero(),
+        expires_at_ms: 5_000i64,
+        now_ms: 3_250i64,
+    })?
+    let back_blocked_zero_lease = try upsert_budget_account(
+        gw.core.BudgetAccount {
+            scope: org_scope.clone(),
+            window: .Daily,
+            mode: .StrictTx,
+            period_key: period_switch.clone(),
+            hard_limit: gw.core.NanoUsd.from_nanos(60_000i64),
+        },
+        3_300i64,
+    )
+    assert back_blocked_zero_lease is .Err(Error.BudgetConflict { .. })
+
+    // Close/reconcile the $0 lease -> now ShardedLease -> StrictTx MUST succeed!
+    let _ = reconcile_lease(sw_lease_zero, 2u64, gw.core.NanoUsd.zero(), true, 3_350i64)?
+    let switched_back = upsert_budget_account(
+        gw.core.BudgetAccount {
+            scope: org_scope.clone(),
+            window: .Daily,
+            mode: .StrictTx,
+            period_key: period_switch.clone(),
+            hard_limit: gw.core.NanoUsd.from_nanos(60_000i64),
+        },
+        3_400i64,
+    )?
+    assert switched_back.account.mode == .StrictTx
+    assert switched_back.account.spent.amount == 5_500i64
+    assert switched_back.account.reserved == gw.core.NanoUsd.zero()
+
+    // Strict reservation works again after switching back, and acquire_lease fails BudgetModeMismatch!
+    let sw_res_back = gw.core.ReservationId.from_str("res-sw-back-${tag}") catch { err => fail map_id_error(err) }
+    let _ = reserve_strict(StrictReserveRequest {
+        reservation_id: sw_res_back.clone(),
+        request_id: sw_req1.clone(),
+        targets: [BudgetScopeTarget { scope: org_scope.clone(), period_key: period_switch.clone() }],
+        amount: gw.core.NanoUsd.from_nanos(500i64),
+        created_at_ms: 3_450i64,
+        expires_at_ms: 60_000i64,
+    })?
+    let _ = release_reservation_strict(sw_res_back, 3_460i64)?
+    let lease_after_back = try acquire_lease(LeaseAcquireRequest {
+        lease_id: gw.core.LeaseId.from_str("lease-sw-after-back-${tag}") catch { err => fail map_id_error(err) },
+        scope: org_scope.clone(),
+        period_key: period_switch.clone(),
+        owner_shard: "shard-sw",
+        generation: 3u64,
+        allocated: gw.core.NanoUsd.from_nanos(100i64),
+        expires_at_ms: 6_000i64,
+        now_ms: 3_470i64,
+    })
+    assert lease_after_back is .Err(Error.BudgetModeMismatch { expected: "sharded_lease", actual: "strict_tx", .. })
+
+    // 3e: Defensive check: stray reserved_nano > 0 without open reservations/leases STILL blocks mode switch.
+    let sw_sk = org_scope.canonical_key()
+    let _ = sql"""
+        UPDATE budget_accounts SET reserved_nano = 1
+        WHERE scope_key = $sw_sk AND period_key = $period_switch
+        """.exec() catch {
+        err => fail map_sql_error(err, "seed stray reserved_nano")
+    }
+    let blocked_by_reserved = try upsert_budget_account(
+        gw.core.BudgetAccount {
+            scope: org_scope.clone(),
+            window: .Daily,
+            mode: .ShardedLease,
+            period_key: period_switch.clone(),
+            hard_limit: gw.core.NanoUsd.from_nanos(60_000i64),
+        },
+        3_500i64,
+    )
+    assert blocked_by_reserved is .Err(Error.BudgetConflict { .. })
+    let _ = sql"""
+        UPDATE budget_accounts SET reserved_nano = 0
+        WHERE scope_key = $sw_sk AND period_key = $period_switch
+        """.exec() catch {
+        err => fail map_sql_error(err, "clear stray reserved_nano")
+    }
+
+    // 4. attempt_id partial uniqueness and owner_instance_id persistence/idempotency.
+    let _ = upsert_budget_account(
+        gw.core.BudgetAccount {
+            scope: org_scope.clone(),
+            window: .Daily,
+            mode: .StrictTx,
+            period_key: period_uniq.clone(),
+            hard_limit: gw.core.NanoUsd.from_nanos(20_000i64),
+        },
+        4_000i64,
+    )?
+
+    let att1 = gw.core.AttemptId.from_str("att-v5-1-${tag}") catch { err => fail map_id_error(err) }
+    let att2 = gw.core.AttemptId.from_str("att-v5-2-${tag}") catch { err => fail map_id_error(err) }
+    let res_att1 = gw.core.ReservationId.from_str("res-att1-${tag}") catch { err => fail map_id_error(err) }
+    let req_att = gw.core.RequestId.from_str("req-att-${tag}") catch { err => fail map_id_error(err) }
+
+    let r_att_req = StrictReserveRequest {
+        reservation_id: res_att1.clone(),
+        request_id: req_att.clone(),
+        targets: [BudgetScopeTarget { scope: org_scope.clone(), period_key: period_uniq.clone() }],
+        amount: gw.core.NanoUsd.from_nanos(1_000i64),
+        created_at_ms: 4_000i64,
+        expires_at_ms: 60_000i64,
+        attempt_id: .Some(att1.clone()),
+        owner_instance_id: "gw-node-01",
+    }
+    let stored_att1 = reserve_strict(r_att_req)?
+    assert stored_att1.attempt_id == .Some(att1.clone())
+    assert stored_att1.owner_instance_id == "gw-node-01"
+
+    let .Some(fetched_att1) = get_budget_reservation(res_att1)? else { assert false }
+    assert fetched_att1 == stored_att1
+
+    // Exact idempotent retry returns stored record without changing reserved_nano.
+    let retry_ok = reserve_strict(r_att_req)?
+    assert retry_ok == stored_att1
+
+    // Same reservation_id with different attempt_id -> BudgetConflict.
+    let retry_bad_att = try reserve_strict(StrictReserveRequest {
+        reservation_id: res_att1.clone(),
+        request_id: req_att.clone(),
+        targets: [BudgetScopeTarget { scope: org_scope.clone(), period_key: period_uniq.clone() }],
+        amount: gw.core.NanoUsd.from_nanos(1_000i64),
+        created_at_ms: 4_000i64,
+        expires_at_ms: 60_000i64,
+        attempt_id: .Some(att2.clone()),
+        owner_instance_id: "gw-node-01",
+    })
+    assert retry_bad_att is .Err(Error.BudgetConflict { .. })
+
+    // Same reservation_id with different owner_instance_id -> BudgetConflict.
+    let retry_bad_owner = try reserve_strict(StrictReserveRequest {
+        reservation_id: res_att1.clone(),
+        request_id: req_att.clone(),
+        targets: [BudgetScopeTarget { scope: org_scope.clone(), period_key: period_uniq.clone() }],
+        amount: gw.core.NanoUsd.from_nanos(1_000i64),
+        created_at_ms: 4_000i64,
+        expires_at_ms: 60_000i64,
+        attempt_id: .Some(att1.clone()),
+        owner_instance_id: "gw-node-02",
+    })
+    assert retry_bad_owner is .Err(Error.BudgetConflict { .. })
+
+    // Distinct reservation_id reusing att1 MUST fail BudgetConflict AND roll back reserved_nano!
+    let res_dup_att = gw.core.ReservationId.from_str("res-dup-att-${tag}") catch { err => fail map_id_error(err) }
+    let dup_att_res = try reserve_strict(StrictReserveRequest {
+        reservation_id: res_dup_att.clone(),
+        request_id: req_att.clone(),
+        targets: [BudgetScopeTarget { scope: org_scope.clone(), period_key: period_uniq.clone() }],
+        amount: gw.core.NanoUsd.from_nanos(3_000i64),
+        created_at_ms: 4_100i64,
+        expires_at_ms: 60_000i64,
+        attempt_id: .Some(att1.clone()),
+        owner_instance_id: "gw-node-01",
+    })
+    assert dup_att_res is .Err(Error.BudgetConflict { .. })
+    assert get_budget_reservation(res_dup_att)? is .None
+    let .Some(uniq_acct_after_dup) = get_budget_account(org_scope, period_uniq)? else { assert false }
+    assert uniq_acct_after_dup.account.reserved.amount == 1_000i64
+
+    // Multiple distinct reservations with attempt_id = .None MUST both succeed (partial unique index).
+    let res_none1 = gw.core.ReservationId.from_str("res-none1-${tag}") catch { err => fail map_id_error(err) }
+    let res_none2 = gw.core.ReservationId.from_str("res-none2-${tag}") catch { err => fail map_id_error(err) }
+    let rn1 = reserve_strict(StrictReserveRequest {
+        reservation_id: res_none1,
+        request_id: req_att.clone(),
+        targets: [BudgetScopeTarget { scope: org_scope.clone(), period_key: period_uniq.clone() }],
+        amount: gw.core.NanoUsd.from_nanos(200i64),
+        created_at_ms: 4_200i64,
+        expires_at_ms: 60_000i64,
+    })?
+    let rn2 = reserve_strict(StrictReserveRequest {
+        reservation_id: res_none2,
+        request_id: req_att.clone(),
+        targets: [BudgetScopeTarget { scope: org_scope.clone(), period_key: period_uniq.clone() }],
+        amount: gw.core.NanoUsd.from_nanos(300i64),
+        created_at_ms: 4_201i64,
+        expires_at_ms: 60_000i64,
+    })?
+    assert rn1.attempt_id is .None && rn1.owner_instance_id == ""
+    assert rn2.attempt_id is .None && rn2.owner_instance_id == ""
+
+    // 5. Unique index idx_budget_settlements_reservation_unique + settle_strict mapping.
+    let _ = upsert_budget_account(
+        gw.core.BudgetAccount {
+            scope: org_scope.clone(),
+            window: .Daily,
+            mode: .StrictTx,
+            period_key: period_settle.clone(),
+            hard_limit: gw.core.NanoUsd.from_nanos(20_000i64),
+        },
+        5_000i64,
+    )?
+    let set_res1 = gw.core.ReservationId.from_str("res-set1-${tag}") catch { err => fail map_id_error(err) }
+    let set_req1 = gw.core.RequestId.from_str("req-set1-${tag}") catch { err => fail map_id_error(err) }
+    let _ = reserve_strict(StrictReserveRequest {
+        reservation_id: set_res1.clone(),
+        request_id: set_req1.clone(),
+        targets: [BudgetScopeTarget { scope: org_scope.clone(), period_key: period_settle.clone() }],
+        amount: gw.core.NanoUsd.from_nanos(1_000i64),
+        created_at_ms: 5_000i64,
+        expires_at_ms: 60_000i64,
+    })?
+    let sid1 = gw.core.SettlementId.from_str("set-u1-${tag}") catch { err => fail map_id_error(err) }
+    let sid2 = gw.core.SettlementId.from_str("set-u2-${tag}") catch { err => fail map_id_error(err) }
+    let s1 = settle_strict(StrictSettleRequest {
+        settlement_id: sid1.clone(),
+        reservation_id: set_res1.clone(),
+        actual: gw.core.NanoUsd.from_nanos(800i64),
+        settled_at_ms: 5_100i64,
+    })?
+    assert s1.actual.amount == 800i64
+
+    // Distinct settlement_id for same reservation fails ReservationAlreadySettled.
+    let dup_set = try settle_strict(StrictSettleRequest {
+        settlement_id: sid2.clone(),
+        reservation_id: set_res1.clone(),
+        actual: gw.core.NanoUsd.from_nanos(800i64),
+        settled_at_ms: 5_150i64,
+    })
+    assert dup_set is .Err(Error.ReservationAlreadySettled { .. })
+
+    // Direct SQL duplicate insert into budget_settlements hits idx_budget_settlements_reservation_unique.
+    let set_res1_str = set_res1.value().to_owned()
+    let direct_dup_id = "set-direct-dup-${tag}"
+    let cons_false = false
+    let direct_dup = try sql"""
+        INSERT INTO budget_settlements (
+            settlement_id, reservation_id, actual_nano, reserved_nano,
+            overrun_nano, conservative_charge, created_at_ms
+        ) VALUES (
+            $direct_dup_id, $set_res1_str, 800, 1000, 0, $cons_false, 5200
+        )
+        """.exec()
+    assert direct_dup is .Err(sql.Error.UniqueViolation)
+
+    // Race / DB-index collision simulation: a reservation still marked 'reserved' that already has
+    // a row in budget_settlements MUST hit the unique index, roll back budget_accounts, and map
+    // cleanly to Error.ReservationAlreadySettled (never raw Error.Sql).
+    let set_res2 = gw.core.ReservationId.from_str("res-set2-${tag}") catch { err => fail map_id_error(err) }
+    let _ = reserve_strict(StrictReserveRequest {
+        reservation_id: set_res2.clone(),
+        request_id: set_req1,
+        targets: [BudgetScopeTarget { scope: org_scope.clone(), period_key: period_settle.clone() }],
+        amount: gw.core.NanoUsd.from_nanos(1_200i64),
+        created_at_ms: 5_300i64,
+        expires_at_ms: 60_000i64,
+    })?
+    let set_res2_str = set_res2.value().to_owned()
+    let preseeded_id = "set-preseeded-${tag}"
+    let _ = sql"""
+        INSERT INTO budget_settlements (
+            settlement_id, reservation_id, actual_nano, reserved_nano,
+            overrun_nano, conservative_charge, created_at_ms
+        ) VALUES (
+            $preseeded_id, $set_res2_str, 900, 1200, 0, $cons_false, 5350
+        )
+        """.exec() catch {
+        err => fail map_sql_error(err, "seed conflicting budget_settlements row")
+    }
+    let race_settle = try settle_strict(StrictSettleRequest {
+        settlement_id: gw.core.SettlementId.from_str("set-race-${tag}") catch { err => fail map_id_error(err) },
+        reservation_id: set_res2.clone(),
+        actual: gw.core.NanoUsd.from_nanos(900i64),
+        settled_at_ms: 5_400i64,
+    })
+    assert race_settle is .Err(Error.ReservationAlreadySettled { .. })
+    // Verify transaction rolled back: reservation still 'reserved' and spent_nano still 800 (not 1_700).
+    let .Some(set_acct_after_race) = get_budget_account(org_scope, period_settle)? else { assert false }
+    assert set_acct_after_race.account.spent.amount == 800i64
+    assert set_acct_after_race.account.reserved.amount == 1_200i64
+}
+
+// --- Two-file bsqlite v5 fresh + upgrade (v1->v3+v5, v1+v3->v5) + full budget mode matrix ---
+
+test "two-file bsqlite fresh v5+v4, v1+v3->v5 ps1 coexistence, and full budget mode matrix" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("gw-store-state-v5")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.r#test.TempDir.path(tmp)
+
+        // Part A: Fresh v5 state + v4 telemetry dual-storage + full budget mode & uniqueness matrix.
+        let fresh_cfg = SqliteStoreConfig {
+            state_path: std.path.join(root, "fresh-state.db"),
+            telemetry_path: std.path.join(root, "fresh-telemetry.db"),
+            state_readers: 0u64,
+            telemetry_readers: 2u64,
+        }
+        provide { TrackSqliteFile(fresh_cfg.state_path), SqliteFileFs, sql.sqlite.Open(fresh_cfg.state_path, fresh_cfg.state_open_options()) } {
+            provide { StateSqliteGuard(fresh_cfg.clone(), SqliteOpenPolicy {}) } {
+                assert list_applied_migration_versions()? == [1i64, 3i64, 5i64]
+                assert migrate_state()? == 0u64
+                assert sql"SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_pricing_snapshots_variant_lookup'".scalar<i64>()? == 1i64
+                assert sql"SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_budget_reservations_attempt_id'".scalar<i64>()? == 1i64
+                assert sql"SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_budget_settlements_reservation_unique'".scalar<i64>()? == 1i64
+                run_shared_v5_budget_mode_and_uniqueness_suite("sqfresh")?
+            }
+        }
+        provide { TrackSqliteFile(fresh_cfg.telemetry_path), SqliteFileFs, sql.sqlite.Open(fresh_cfg.telemetry_path, fresh_cfg.telemetry_open_options()) } {
+            provide { TelemetrySqliteGuard(fresh_cfg.clone(), SqliteOpenPolicy {}) } {
+                assert list_applied_migration_versions()? == [2i64, 4i64]
+                assert migrate_telemetry()? == 0u64
+            }
+        }
+
+        // Part B: Existing v1+v3 state DB with pre-existing ps1_ snapshot + pre-v5 budget_reservation
+        // upgrades cleanly to [1, 3, 5], preserving ps1_ row, coexisting with ps2_, and decoding
+        // pre-v5 reservations with attempt_id = None, owner_instance_id = "".
+        let upg_cfg = SqliteStoreConfig {
+            state_path: std.path.join(root, "upg-state.db"),
+            telemetry_path: std.path.join(root, "upg-telemetry.db"),
+            state_readers: 0u64,
+            telemetry_readers: 2u64,
+        }
+        let legacy_ps1 = v5_sample_ps1_snapshot("squpg")?
+        let legacy_org = gw.core.OrgId.from_str("org-sq-v3-leg")?
+        let legacy_scope = gw.core.BudgetScope.Org { org_id: legacy_org.clone() }
+        let legacy_res_id = gw.core.ReservationId.from_str("res-sq-v3-leg")?
+
+        provide { TrackSqliteFile(upg_cfg.state_path), SqliteFileFs, sql.sqlite.Open(upg_cfg.state_path, upg_cfg.state_open_options()) } {
+            provide { StateSqliteGuard(upg_cfg.clone(), SqliteOpenPolicy { run_migrations: false }) } {
+                let migs = state_migrations(.Sqlite)?
+                let v1_v3: Vec<sql.Migration> = [
+                    sql.Migration { version: migs[0u64].version, name: migs[0u64].name.clone(), up: migs[0u64].up.clone() },
+                    sql.Migration { version: migs[1u64].version, name: migs[1u64].name.clone(), up: migs[1u64].up.clone() },
+                ]
+                assert sql.migrate(v1_v3.view_of())? == 2u64
+                assert list_applied_migration_versions()? == [1i64, 3i64]
+                assert sql"SELECT COUNT(*) FROM sqlite_master WHERE name = 'idx_budget_reservations_attempt_id'".scalar<i64>()? == 0i64
+
+                v5_insert_legacy_ps1_row(legacy_ps1, 5_000i64)?
+                let _ = upsert_budget_account(
+                    gw.core.BudgetAccount {
+                        scope: legacy_scope.clone(),
+                        window: .Daily,
+                        mode: .StrictTx,
+                        period_key: "2026-12-v3-leg",
+                        hard_limit: gw.core.NanoUsd.from_nanos(10_000i64),
+                    },
+                    5_000i64,
+                )?
+                v5_insert_legacy_reservation_row(
+                    "res-sq-v3-leg",
+                    "req-sq-v3-leg",
+                    "org-sq-v3-leg",
+                    legacy_scope.canonical_key(),
+                    "2026-12-v3-leg",
+                    2_500i64,
+                    5_000i64,
+                )?
+            }
+        }
+
+        // Reopen with run_migrations=true -> applies ONLY v5 ([1, 3] -> [1, 3, 5]).
+        provide { TrackSqliteFile(upg_cfg.state_path), SqliteFileFs, sql.sqlite.Open(upg_cfg.state_path, upg_cfg.state_open_options()) } {
+            provide { StateSqliteGuard(upg_cfg.clone(), SqliteOpenPolicy { run_migrations: true }) } {
+                assert list_applied_migration_versions()? == [1i64, 3i64, 5i64]
+                assert migrate_state()? == 0u64
+
+                v5_assert_ps1_ps2_coexistence(legacy_ps1, "squpg")?
+
+                // Pre-v5 reservation decodes cleanly with attempt_id = None, owner_instance_id = "",
+                // blocks mode switch until settled, and then allows switching!
+                let .Some(leg_res) = get_budget_reservation(legacy_res_id)? else { assert false }
+                assert leg_res.attempt_id is .None
+                assert leg_res.owner_instance_id == ""
+                assert leg_res.reserved.amount == 2_500i64
+
+                let blocked_sw = try upsert_budget_account(
+                    gw.core.BudgetAccount {
+                        scope: legacy_scope.clone(),
+                        window: .Daily,
+                        mode: .ShardedLease,
+                        period_key: "2026-12-v3-leg",
+                        hard_limit: gw.core.NanoUsd.from_nanos(10_000i64),
+                    },
+                    6_000i64,
+                )
+                assert blocked_sw is .Err(Error.BudgetConflict { .. })
+
+                let _ = settle_strict(StrictSettleRequest {
+                    settlement_id: gw.core.SettlementId.from_str("set-sq-v3-leg")?,
+                    reservation_id: legacy_res_id,
+                    actual: gw.core.NanoUsd.from_nanos(2_000i64),
+                    settled_at_ms: 6_100i64,
+                })?
+                let allowed_sw = upsert_budget_account(
+                    gw.core.BudgetAccount {
+                        scope: legacy_scope,
+                        window: .Daily,
+                        mode: .ShardedLease,
+                        period_key: "2026-12-v3-leg",
+                        hard_limit: gw.core.NanoUsd.from_nanos(10_000i64),
+                    },
+                    6_200i64,
+                )?
+                assert allowed_sw.account.mode == .ShardedLease
+                assert allowed_sw.account.spent.amount == 2_000i64
+            }
+        }
+    }
+}
+
+// --- Live PostgreSQL 16 v5 fresh, upgrade matrix (v1+v2->v3+v4+v5, v1+v2+v3->v4+v5,
+//     v1+v2+v3+v4->v5 on shared/split-same/split-separate), ps1/ps2 coexistence, and budget matrix ---
+
+priv fn ps_pg_index_exists(index_name: str) -> bool needs { sql.Db } fails { Error } {
+    let count = sql"""
+        SELECT COUNT(*)
+        FROM pg_indexes
+        WHERE schemaname = current_schema()
+          AND indexname = $index_name
+        """.scalar<i64>() catch {
+        err => fail map_sql_error(err, "ps_pg_index_exists")
+    }
+    count == 1i64
+}
+
+test "postgres 16 v5 fresh, all upgrade paths with ps1 coexistence, and full budget mode matrix" {
+    provide { std.sys.Host } {
+        let require_pg = (std.sys.Env.var("BLOOD_GATEWAY_REQUIRE_PG") ?? "") == "1"
+        let maybe_url = std.sys.Env.var("BLOOD_GATEWAY_TEST_PG_URL")
+        match maybe_url {
+            .Some(url) if !url.is_empty() => {
+                let base = ps_make_pg_schema_name()?
+                let s_fresh = "${base}_v5fr"
+                let s_sh_v4 = "${base}_v5s4"
+                let s_ss_v4 = "${base}_v5ss4"
+                let s_sp_st = "${base}_v5spst"
+                let s_sp_tl = "${base}_v5sptl"
+
+                let admin_store = PostgresStore.open(PostgresStoreConfig { state_url: url.clone() })?
+                defer PostgresStore.close(move admin_store)
+
+                let (public_before, canary_rows_before) = provide { PostgresStateDb(admin_store) } {
+                    let pub_tables = ps_list_public_pg_tables()?
+                    let canary_opt: Option<Vec<str>> = if ps_has_canary(pub_tables) {
+                        .Some(ps_read_canary_rows()?)
+                    } else {
+                        .None
+                    }
+                    sql.exec_script(
+                        "CREATE SCHEMA \"${s_fresh}\"; CREATE SCHEMA \"${s_sh_v4}\"; CREATE SCHEMA \"${s_ss_v4}\"; CREATE SCHEMA \"${s_sp_st}\"; CREATE SCHEMA \"${s_sp_tl}\";",
+                    ) catch {
+                        err => fail map_sql_error(err, "create isolated pg v5 test schemas")
+                    }
+                    (pub_tables, canary_opt)
+                }
+
+                let schemas_dropped: bool = false
+                defer {
+                    if !schemas_dropped {
+                        ps_drop_pg_schema_quiet(admin_store, s_fresh)
+                        ps_drop_pg_schema_quiet(admin_store, s_sh_v4)
+                        ps_drop_pg_schema_quiet(admin_store, s_ss_v4)
+                        ps_drop_pg_schema_quiet(admin_store, s_sp_st)
+                        ps_drop_pg_schema_quiet(admin_store, s_sp_tl)
+                    }
+                }
+
+                let pg_state = state_migrations(.Postgres)?
+                let pg_tel = telemetry_migrations(.Postgres)?
+                let v1_v2_v3_v4: Vec<sql.Migration> = [
+                    sql.Migration { version: pg_state[0u64].version, name: pg_state[0u64].name.clone(), up: pg_state[0u64].up.clone() },
+                    sql.Migration { version: pg_tel[0u64].version, name: pg_tel[0u64].name.clone(), up: pg_tel[0u64].up.clone() },
+                    sql.Migration { version: pg_state[1u64].version, name: pg_state[1u64].name.clone(), up: pg_state[1u64].up.clone() },
+                    sql.Migration { version: pg_tel[1u64].version, name: pg_tel[1u64].name.clone(), up: pg_tel[1u64].up.clone() },
+                ]
+                let v1_v3: Vec<sql.Migration> = [
+                    sql.Migration { version: pg_state[0u64].version, name: pg_state[0u64].name.clone(), up: pg_state[0u64].up.clone() },
+                    sql.Migration { version: pg_state[1u64].version, name: pg_state[1u64].name.clone(), up: pg_state[1u64].up.clone() },
+                ]
+
+                // Case 1: Fresh v5 state + v4 telemetry on shared pool + full budget mode & uniqueness matrix.
+                {
+                    let scoped_url = ps_append_pg_search_path(url, s_fresh)
+                    let store = PostgresStore.open(PostgresStoreConfig { state_url: scoped_url })?
+                    defer PostgresStore.close(move store)
+                    assert store.migrate()? == 5u64
+                    assert store.migrate()? == 0u64
+
+                    provide { PostgresStateDb(store) } {
+                        assert list_applied_migration_versions()? == [1i64, 2i64, 3i64, 4i64, 5i64]
+                        assert ps_pg_index_exists("idx_pricing_snapshots_variant_lookup")?
+                        assert ps_pg_index_exists("idx_budget_reservations_attempt_id")?
+                        assert ps_pg_index_exists("idx_budget_settlements_reservation_unique")?
+                        run_shared_v5_budget_mode_and_uniqueness_suite("pgfresh")?
+                    }
+                }
+
+                // Case 2: Shared-pool PG16 v1+v2+v3+v4 -> v5 upgrade with pre-existing ps1_ + legacy reservation.
+                {
+                    let scoped_url = ps_append_pg_search_path(url, s_sh_v4)
+                    let store = PostgresStore.open(PostgresStoreConfig { state_url: scoped_url })?
+                    defer PostgresStore.close(move store)
+
+                    let legacy_ps1 = v5_sample_ps1_snapshot("pgsh4")?
+                    let leg_org = gw.core.OrgId.from_str("org-pgsh4-leg")?
+                    let leg_scope = gw.core.BudgetScope.Org { org_id: leg_org }
+                    let leg_res_id = gw.core.ReservationId.from_str("res-pgsh4-leg")?
+
+                    provide { PostgresStateDb(store) } {
+                        assert sql.migrate(v1_v2_v3_v4.view_of())? == 4u64
+                        assert list_applied_migration_versions()? == [1i64, 2i64, 3i64, 4i64]
+                        assert !ps_pg_index_exists("idx_budget_reservations_attempt_id")?
+                        v5_insert_legacy_ps1_row(legacy_ps1, 5_000i64)?
+                        let _ = upsert_budget_account(
+                            gw.core.BudgetAccount {
+                                scope: leg_scope.clone(),
+                                window: .Daily,
+                                mode: .StrictTx,
+                                period_key: "2026-12-pgsh4",
+                                hard_limit: gw.core.NanoUsd.from_nanos(10_000i64),
+                            },
+                            5_000i64,
+                        )?
+                        v5_insert_legacy_reservation_row(
+                            "res-pgsh4-leg",
+                            "req-pgsh4-leg",
+                            "org-pgsh4-leg",
+                            leg_scope.canonical_key(),
+                            "2026-12-pgsh4",
+                            1_500i64,
+                            5_000i64,
+                        )?
+                    }
+
+                    assert store.migrate()? == 1u64
+                    assert store.migrate()? == 0u64
+
+                    provide { PostgresStateDb(store) } {
+                        assert list_applied_migration_versions()? == [1i64, 2i64, 3i64, 4i64, 5i64]
+                        assert ps_pg_index_exists("idx_pricing_snapshots_variant_lookup")?
+                        assert ps_pg_index_exists("idx_budget_reservations_attempt_id")?
+                        assert ps_pg_index_exists("idx_budget_settlements_reservation_unique")?
+                        v5_assert_ps1_ps2_coexistence(legacy_ps1, "pgsh4")?
+                        let .Some(leg_res) = get_budget_reservation(leg_res_id)? else { assert false }
+                        assert leg_res.attempt_id is .None
+                        assert leg_res.owner_instance_id == ""
+                        assert leg_res.reserved.amount == 1_500i64
+                    }
+                }
+
+                // Case 3: Split-pool PG16 aliasing one schema v1+v2+v3+v4 -> v5 with ps1_ coexistence.
+                {
+                    let same_url = ps_append_pg_search_path(url, s_ss_v4)
+                    let store = PostgresStore.open(PostgresStoreConfig {
+                        state_url: same_url.clone(),
+                        telemetry_url: .Some(same_url),
+                    })?
+                    defer PostgresStore.close(move store)
+                    assert !store.shares_pool()
+
+                    let legacy_ps1 = v5_sample_ps1_snapshot("pgss4")?
+                    provide { PostgresStateDb(store) } {
+                        assert sql.migrate(v1_v2_v3_v4.view_of())? == 4u64
+                        assert list_applied_migration_versions()? == [1i64, 2i64, 3i64, 4i64]
+                        v5_insert_legacy_ps1_row(legacy_ps1, 6_000i64)?
+                    }
+
+                    assert store.migrate()? == 1u64
+                    assert store.migrate()? == 0u64
+
+                    provide { PostgresStateDb(store) } {
+                        assert list_applied_migration_versions()? == [1i64, 2i64, 3i64, 4i64, 5i64]
+                        v5_assert_ps1_ps2_coexistence(legacy_ps1, "pgss4")?
+                    }
+                }
+
+                // Case 4: Split-pool PG16 separate schemas (state [1, 3] -> [1, 3, 5], telemetry [2, 4])
+                // with pre-existing ps1_ row + full budget mode matrix on split state schema!
+                {
+                    let st_url = ps_append_pg_search_path(url, s_sp_st)
+                    let tl_url = ps_append_pg_search_path(url, s_sp_tl)
+                    let store = PostgresStore.open(PostgresStoreConfig {
+                        state_url: st_url,
+                        telemetry_url: .Some(tl_url),
+                    })?
+                    defer PostgresStore.close(move store)
+                    assert !store.shares_pool()
+
+                    let legacy_ps1 = v5_sample_ps1_snapshot("pgsp4")?
+                    provide { PostgresStateDb(store) } {
+                        assert sql.migrate(v1_v3.view_of())? == 2u64
+                        assert list_applied_migration_versions()? == [1i64, 3i64]
+                        v5_insert_legacy_ps1_row(legacy_ps1, 7_000i64)?
+                    }
+                    provide { PostgresTelemetryDb(store) } {
+                        assert migrate_telemetry()? == 2u64
+                        assert list_applied_migration_versions()? == [2i64, 4i64]
+                    }
+
+                    assert store.migrate()? == 1u64
+                    assert store.migrate()? == 0u64
+
+                    provide { PostgresStateDb(store) } {
+                        assert list_applied_migration_versions()? == [1i64, 3i64, 5i64]
+                        assert !ps_pg_table_exists("traces")?
+                        v5_assert_ps1_ps2_coexistence(legacy_ps1, "pgsp4")?
+                        run_shared_v5_budget_mode_and_uniqueness_suite("pgsp")?
+                    }
+                    provide { PostgresTelemetryDb(store) } {
+                        assert list_applied_migration_versions()? == [2i64, 4i64]
+                        assert !ps_pg_table_exists("budget_accounts")?
+                    }
+                }
+
+                let canary_status = ps_verify_pg_cleanup(
+                    admin_store,
+                    [
+                        s_fresh.clone(),
+                        s_sh_v4.clone(),
+                        s_ss_v4.clone(),
+                        s_sp_st.clone(),
+                        s_sp_tl.clone(),
+                    ],
+                    public_before,
+                    canary_rows_before,
+                )?
+                schemas_dropped = true
+
+                std.sys.Stdio.write_out(
+                    "gw.store: verified live PostgreSQL 16 v5 fresh, upgrades (v1+v2+v3+v4->v5 shared/split-same/split-sep), ps1/ps2 coexistence, and full budget mode matrix (fresh=${s_fresh}, sh4=${s_sh_v4}, ss4=${s_ss_v4}, sp_st=${s_sp_st}, sp_tl=${s_sp_tl}, dropped=true, public_untouched=true, canary=${canary_status})\n",
+                )?
+            }
+            _ => {
+                assert !require_pg
+            }
+        }
+    }
+}
