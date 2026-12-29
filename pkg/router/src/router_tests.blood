@@ -2913,3 +2913,711 @@ test "max_latency_ms recovers on schedule after forward-then-back clock spike an
     assert z_win.provider_id().value() == "z-cold503"
     rz.complete_attempt(move z_win, AttemptCompletion.success(40u64 * NS_PER_MS), 6_240u64 * NS_PER_MS)
 }
+
+// ---------------------------------------------------------------------------
+// 9. Round 4 Regression & Mutant-Kill Tests (R4-1, R4-2, 6 Mutants, Clock Spike)
+// ---------------------------------------------------------------------------
+
+priv fn mk_pt_req(
+    model_or_route: str,
+    org_str: str,
+    prov_kind: gw.core.ProviderKind,
+    prov_id_str: str,
+    token: str,
+    now_ns: u64,
+) -> RouteRequest fails { gw.core.InvalidIdError } {
+    let org = gw.core.OrgId.from_str(org_str)?
+    let pid = gw.core.ProviderId.from_str(prov_id_str)?
+    let auth = gw.core.AuthContext {
+        tenant: gw.core.TenantContext.passthrough(.Some(org), .None, .None, .None),
+        role: .Developer,
+        passthrough_provider_kind: .Some(prov_kind.clone()),
+    }
+    let cred = gw.core.PassthroughCredential.new(prov_kind, pid, token)
+    RouteRequest {
+        model_or_route: model_or_route.clone(),
+        auth,
+        passthrough: .Some(cred),
+        now_ns,
+        now_wall_ms: 1_767_225_600_000i64,
+    }
+}
+
+priv fn mk_long_timeout_provider(
+    id_str: str,
+    kind: gw.core.ProviderKind,
+) -> gw.config.ProviderConfig fails { gw.core.InvalidIdError } {
+    gw.config.ProviderConfig {
+        id: gw.core.ProviderId.from_str(id_str)?,
+        kind: kind.clone(),
+        base_url: "https://example.invalid/$id_str",
+        timeout: gw.core.DeadlinePolicy {
+            connect_ms: 5_000u64,
+            ttft_ms: 30_000u64,
+            idle_ms: 30_000u64,
+            total_ms: 120_000u64,
+        },
+        capabilities: gw.core.ProviderCapabilities { streaming: true, tools: true },
+    }
+}
+
+test "R4-1: measured target that hangs, disconnects, returns universal 404, or universal managed 402 is demoted after sustained non-successes" {
+    let cb10 = gw.config.CircuitBreakerConfig { failure_threshold: 10u32 }
+    let cfg = gw.config.GatewayConfig {
+        providers: [
+            mk_long_timeout_provider("t0", .OpenAi)?,
+            mk_long_timeout_provider("t1", .Anthropic)?,
+        ],
+        routes: [
+            gw.config.RouteConfig {
+                id: gw.core.RouteId.from_str("r-r4-1")?,
+                model_alias: "chat-r4-1",
+                strategy: .LeastLatencyEwma,
+                targets: [
+                    mk_target("t0", "gpt-4o", 0u32, 100u32, cb10)?,
+                    mk_target("t1", "claude-3-5-sonnet", 0u32, 100u32, cb10)?,
+                ],
+            },
+        ],
+    }
+    let auth = mk_dev_auth()?
+
+    // (a) t0 measured at 50ms, t1 at 200ms, then t0 hangs under 20s caller deadlines (TTFT=30s) ->
+    //     demoted after 5 consecutive non-successes: t0 gets <= 12 / 200, then recovers on probe!
+    let r_hang = Router.new(cfg)?
+    defer r_hang.release_handle()
+    let s0 = must_acquire(r_hang, mk_req("chat-r4-1", auth, 1_000u64 * NS_PER_MS))
+    let s1 = must_acquire(r_hang, mk_req("chat-r4-1", auth, 1_001u64 * NS_PER_MS))
+    r_hang.complete_attempt(move s0, AttemptCompletion.success(50u64 * NS_PER_MS), 1_050u64 * NS_PER_MS)
+    r_hang.complete_attempt(move s1, AttemptCompletion.success(200u64 * NS_PER_MS), 1_201u64 * NS_PER_MS)
+
+    let hang_t0: u64 = 0u64
+    let hang_t1: u64 = 0u64
+    for i in 0u64..200u64 {
+        let now = (5_000u64 + i * 25_000u64) * NS_PER_MS
+        let l = must_acquire(r_hang, RouteRequest {
+            deadline_ns: .Some(now + 20_000u64 * NS_PER_MS),
+            ..mk_req("chat-r4-1", auth, now)
+        })
+        if l.provider_id().value() == "t0" {
+            hang_t0 += 1u64
+            r_hang.complete_attempt(
+                move l,
+                AttemptCompletion.from_upstream_outcome(.TimedOut),
+                now + 20_000u64 * NS_PER_MS,
+            )
+        } else {
+            hang_t1 += 1u64
+            r_hang.complete_attempt(move l, AttemptCompletion.success(200u64 * NS_PER_MS), now + 200u64 * NS_PER_MS)
+        }
+    }
+    assert hang_t0 <= 12u64 && hang_t1 >= 188u64
+
+    // Recovery check: drive dispatches until t0 gets an exploration probe, succeed -> t0 wins again!
+    let recovered_t0 = false
+    for i in 0u64..80u64 {
+        let now = (6_000_000u64 + i * 1_000u64) * NS_PER_MS
+        let l = must_acquire(r_hang, mk_req("chat-r4-1", auth, now))
+        if l.provider_id().value() == "t0" {
+            recovered_t0 = true
+            r_hang.complete_attempt(move l, AttemptCompletion.success(40u64 * NS_PER_MS), now + 40u64 * NS_PER_MS)
+            break
+        }
+        r_hang.complete_attempt(move l, AttemptCompletion.success(200u64 * NS_PER_MS), now + 200u64 * NS_PER_MS)
+    }
+    assert recovered_t0
+    let l_rec = must_acquire(r_hang, mk_req("chat-r4-1", auth, 7_000_000u64 * NS_PER_MS))
+    assert l_rec.provider_id().value() == "t0"
+    r_hang.complete_attempt(move l_rec, AttemptCompletion.success(40u64 * NS_PER_MS), 7_000_040u64 * NS_PER_MS)
+
+    // (b) t0 measured at 50ms, t1 at 200ms, then clients disconnect at 20s (CancelledAfterSend) ->
+    //     demoted after 5 consecutive disconnects: t0 gets <= 12 / 200!
+    let r_disc = Router.new(cfg)?
+    defer r_disc.release_handle()
+    let d0 = must_acquire(r_disc, mk_req("chat-r4-1", auth, 1_000u64 * NS_PER_MS))
+    let d1 = must_acquire(r_disc, mk_req("chat-r4-1", auth, 1_001u64 * NS_PER_MS))
+    r_disc.complete_attempt(move d0, AttemptCompletion.success(50u64 * NS_PER_MS), 1_050u64 * NS_PER_MS)
+    r_disc.complete_attempt(move d1, AttemptCompletion.success(200u64 * NS_PER_MS), 1_201u64 * NS_PER_MS)
+
+    let disc_t0: u64 = 0u64
+    let disc_t1: u64 = 0u64
+    for i in 0u64..200u64 {
+        let now = (5_000u64 + i * 25_000u64) * NS_PER_MS
+        let l = must_acquire(r_disc, mk_req("chat-r4-1", auth, now))
+        if l.provider_id().value() == "t0" {
+            disc_t0 += 1u64
+            r_disc.complete_attempt(
+                move l,
+                AttemptCompletion.from_upstream_outcome(.CancelledAfterSend),
+                now + 20_000u64 * NS_PER_MS,
+            )
+        } else {
+            disc_t1 += 1u64
+            r_disc.complete_attempt(move l, AttemptCompletion.success(200u64 * NS_PER_MS), now + 200u64 * NS_PER_MS)
+        }
+    }
+    assert disc_t0 <= 12u64 && disc_t1 >= 188u64
+
+    // (c) Universal 404 (retired model) AND (d) universal managed 402 (out of credit):
+    //     both demote t0 after 5 consecutive failures -> t0 gets <= 25 / 1_000!
+    let statuses: Vec<u16> = [404u16, 402u16]
+    for st_idx in 0u64..2u64 {
+        let err_status = statuses[st_idx]
+        let r_st = Router.new(cfg)?
+        defer r_st.release_handle()
+        let x0 = must_acquire(r_st, mk_req("chat-r4-1", auth, 1_000u64 * NS_PER_MS))
+        let x1 = must_acquire(r_st, mk_req("chat-r4-1", auth, 1_001u64 * NS_PER_MS))
+        r_st.complete_attempt(move x0, AttemptCompletion.success(50u64 * NS_PER_MS), 1_050u64 * NS_PER_MS)
+        r_st.complete_attempt(move x1, AttemptCompletion.success(200u64 * NS_PER_MS), 1_201u64 * NS_PER_MS)
+
+        let bad_t0: u64 = 0u64
+        let ok_t1: u64 = 0u64
+        for i in 0u64..1_000u64 {
+            let now = (5_000u64 + i * 250u64) * NS_PER_MS
+            let l = must_acquire(r_st, mk_req("chat-r4-1", auth, now))
+            if l.provider_id().value() == "t0" {
+                bad_t0 += 1u64
+                r_st.complete_attempt(
+                    move l,
+                    AttemptCompletion.from_upstream_outcome(
+                        .CodecRecognizedZeroOutputError { http_status: err_status },
+                        .None,
+                        .Some(5u64 * NS_PER_MS),
+                    ),
+                    now + 5u64 * NS_PER_MS,
+                )
+            } else {
+                ok_t1 += 1u64
+                r_st.complete_attempt(move l, AttemptCompletion.success(200u64 * NS_PER_MS), now + 200u64 * NS_PER_MS)
+            }
+        }
+        assert bad_t0 <= 25u64 && ok_t1 >= 975u64
+    }
+
+    // (e) Unsent cancellations (5x CancelledBeforeSend + 5x release_unused) NEVER increment
+    //     consecutive_non_success_sent or demote healthy measured t0; and 4x 404 + 1x 200 resets it!
+    let r_unsent = Router.new(cfg)?
+    defer r_unsent.release_handle()
+    let u0 = must_acquire(r_unsent, mk_req("chat-r4-1", auth, 1_000u64 * NS_PER_MS))
+    let u1 = must_acquire(r_unsent, mk_req("chat-r4-1", auth, 1_001u64 * NS_PER_MS))
+    r_unsent.complete_attempt(move u0, AttemptCompletion.success(50u64 * NS_PER_MS), 1_050u64 * NS_PER_MS)
+    r_unsent.complete_attempt(move u1, AttemptCompletion.success(200u64 * NS_PER_MS), 1_201u64 * NS_PER_MS)
+
+    for i in 0u64..5u64 {
+        let now = (2_000u64 + i * 10u64) * NS_PER_MS
+        let l = must_acquire(r_unsent, mk_req("chat-r4-1", auth, now))
+        assert l.provider_id().value() == "t0"
+        r_unsent.complete_attempt(move l, AttemptCompletion.from_upstream_outcome(.CancelledBeforeSend), now + NS_PER_MS)
+    }
+    for i in 0u64..5u64 {
+        let now = (2_100u64 + i * 10u64) * NS_PER_MS
+        let l = must_acquire(r_unsent, mk_req("chat-r4-1", auth, now))
+        assert l.provider_id().value() == "t0"
+        l.release_unused(now + NS_PER_MS)
+    }
+    // 4x 404 (< threshold 5) -> still t0 -> 1x 200 resets streak -> another 4x 404 -> STILL t0!
+    for round in 0u64..2u64 {
+        for j in 0u64..4u64 {
+            let now = (2_300u64 + round * 200u64 + j * 10u64) * NS_PER_MS
+            let l = must_acquire(r_unsent, mk_req("chat-r4-1", auth, now))
+            assert l.provider_id().value() == "t0"
+            r_unsent.complete_attempt(move l, AttemptCompletion.client_error_status(404u16, .Some(5u64 * NS_PER_MS)), now + 5u64 * NS_PER_MS)
+        }
+        let ok_now = (2_360u64 + round * 200u64) * NS_PER_MS
+        let l_ok = must_acquire(r_unsent, mk_req("chat-r4-1", auth, ok_now))
+        assert l_ok.provider_id().value() == "t0"
+        r_unsent.complete_attempt(move l_ok, AttemptCompletion.success(50u64 * NS_PER_MS), ok_now + 50u64 * NS_PER_MS)
+    }
+}
+
+test "R4-2: passthrough caller 401/402/403/429 never degrades shared target health, cooldowns, or HalfOpen probes while still honoring caller Retry-After" {
+    let cb1 = gw.config.CircuitBreakerConfig {
+        failure_threshold: 1u32,
+        success_threshold: 1u32,
+        open_timeout_ms: 5_000u64,
+        half_open_max_probes: 1u32,
+    }
+    let cb10 = gw.config.CircuitBreakerConfig { failure_threshold: 10u32 }
+    let retry_429 = gw.config.RetryConfig {
+        max_attempts: 3u32,
+        initial_backoff_ms: 100u64,
+        max_backoff_ms: 500u64,
+        retry_on_status: [429u16, 503u16],
+        retry_on_timeout: true,
+    }
+    let ewma_cfg = gw.config.GatewayConfig {
+        providers: [
+            mk_provider("t0", .OpenAi)?,
+            mk_provider("t1", .Anthropic)?,
+        ],
+        routes: [
+            gw.config.RouteConfig {
+                id: gw.core.RouteId.from_str("r-r4-2-ewma")?,
+                model_alias: "chat-r4-2-ewma",
+                strategy: .LeastLatencyEwma,
+                targets: [
+                    mk_target("t0", "gpt-4o", 0u32, 100u32, cb10, retry_429)?,
+                    mk_target("t1", "claude-3-5-sonnet", 0u32, 100u32, cb10, retry_429)?,
+                ],
+            },
+        ],
+    }
+    let vk_auth = mk_dev_auth()?
+    let rid_ewma = gw.core.RouteId.from_str("r-r4-2-ewma")?
+    let pid_t0 = gw.core.ProviderId.from_str("t0")?
+
+    // (a) 1% passthrough callers with bad keys (401) on 50ms t0 vs 5_000ms t1 ->
+    //     other virtual-key tenants stay overwhelmingly on 50ms t0 (>= 1_940 / 1_980)!
+    let r_401 = Router.new(ewma_cfg)?
+    defer r_401.release_handle()
+    let w0 = must_acquire(r_401, mk_req("chat-r4-2-ewma", vk_auth, 1_000u64 * NS_PER_MS))
+    let w1 = must_acquire(r_401, mk_req("chat-r4-2-ewma", vk_auth, 1_001u64 * NS_PER_MS))
+    assert !w0.is_caller_owned_credential() && !w1.is_caller_owned_credential()
+    r_401.complete_attempt(move w0, AttemptCompletion.success(50u64 * NS_PER_MS), 1_050u64 * NS_PER_MS)
+    r_401.complete_attempt(move w1, AttemptCompletion.success(5_000u64 * NS_PER_MS), 6_001u64 * NS_PER_MS)
+
+    let vk_fast_hits: u64 = 0u64
+    let vk_slow_hits: u64 = 0u64
+    for i in 0u64..2_000u64 {
+        let now = (10_000u64 + i * 50u64) * NS_PER_MS
+        if (i % 100u64) == 0u64 {
+            let pt_l = must_acquire(r_401, mk_pt_req("chat-r4-2-ewma", "org-bad-pt", .OpenAi, "t0", "synthetic_bad_pt_key", now)?)
+            assert pt_l.provider_id().value() == "t0" && pt_l.is_caller_owned_credential()
+            r_401.complete_attempt(
+                move pt_l,
+                AttemptCompletion.from_upstream_outcome(.CodecRecognizedZeroOutputError { http_status: 401u16 }, .None, .Some(5u64 * NS_PER_MS)),
+                now + 5u64 * NS_PER_MS,
+            )
+        } else {
+            let vk_l = must_acquire(r_401, mk_req("chat-r4-2-ewma", vk_auth, now))
+            if vk_l.provider_id().value() == "t0" {
+                vk_fast_hits += 1u64
+                r_401.complete_attempt(move vk_l, AttemptCompletion.success(50u64 * NS_PER_MS), now + 50u64 * NS_PER_MS)
+            } else {
+                vk_slow_hits += 1u64
+                r_401.complete_attempt(move vk_l, AttemptCompletion.success(5_000u64 * NS_PER_MS), now + 5_000u64 * NS_PER_MS)
+            }
+        }
+    }
+    assert vk_fast_hits >= 1_940u64 && vk_slow_hits <= 40u64
+
+    // (b) Burst of 10 consecutive passthrough 401s, 10x 402s, and 10x 403s on 50ms t0 ->
+    //     NEVER demotes t0 (kills deleting 401, 402, or 403 passthrough isolation)!
+    let burst_statuses: Vec<u16> = [401u16, 402u16, 403u16]
+    for s_idx in 0u64..3u64 {
+        let st_code = burst_statuses[s_idx]
+        let r_b = Router.new(ewma_cfg)?
+        defer r_b.release_handle()
+        let b0 = must_acquire(r_b, mk_req("chat-r4-2-ewma", vk_auth, 1_000u64 * NS_PER_MS))
+        let b1 = must_acquire(r_b, mk_req("chat-r4-2-ewma", vk_auth, 1_001u64 * NS_PER_MS))
+        r_b.complete_attempt(move b0, AttemptCompletion.success(50u64 * NS_PER_MS), 1_050u64 * NS_PER_MS)
+        r_b.complete_attempt(move b1, AttemptCompletion.success(5_000u64 * NS_PER_MS), 6_001u64 * NS_PER_MS)
+
+        for k in 0u64..10u64 {
+            let now = (7_000u64 + k * 20u64) * NS_PER_MS
+            let pl = must_acquire(r_b, mk_pt_req("chat-r4-2-ewma", "org-burst-pt", .OpenAi, "t0", "synthetic_burst_pt_key", now)?)
+            assert pl.is_caller_owned_credential()
+            let comp = if st_code == 401u16 {
+                AttemptCompletion.provider_auth_error(.Some(5u64 * NS_PER_MS))
+            } else if st_code == 402u16 {
+                AttemptCompletion.from_upstream_outcome(.CodecRecognizedZeroOutputError { http_status: 402u16 }, .None, .Some(5u64 * NS_PER_MS))
+            } else {
+                AttemptCompletion.client_error_status(403u16, .Some(5u64 * NS_PER_MS))
+            }
+            r_b.complete_attempt(move pl, comp, now + 5u64 * NS_PER_MS)
+        }
+        let next_vk = must_acquire(r_b, mk_req("chat-r4-2-ewma", vk_auth, 7_500u64 * NS_PER_MS))
+        assert next_vk.provider_id().value() == "t0"
+        r_b.complete_attempt(move next_vk, AttemptCompletion.success(50u64 * NS_PER_MS), 7_550u64 * NS_PER_MS)
+    }
+
+    // (b2) Raw struct-literal passthrough completions (covering every branch of
+    //      is_passthrough_caller_account_outcome: .RateLimited without http_status,
+    //      ClientError+demotes without http_status, and http_status 401/402/403/429 alone)
+    //      plus cold-start passthrough 401 leaving target unmeasured for healthy tenants!
+    let r_raw = Router.new(ewma_cfg)?
+    defer r_raw.release_handle()
+    let cold_pt = must_acquire(r_raw, mk_pt_req("chat-r4-2-ewma", "org-cold-pt", .OpenAi, "t0", "synthetic_cold_pt", 900u64 * NS_PER_MS)?)
+    assert cold_pt.provider_id().value() == "t0" && cold_pt.is_caller_owned_credential()
+    r_raw.complete_attempt(move cold_pt, AttemptCompletion.provider_auth_error(), 905u64 * NS_PER_MS)
+    // Healthy virtual-key caller still measures t0 cleanly on cold start!
+    let r_w0 = must_acquire(r_raw, mk_req("chat-r4-2-ewma", vk_auth, 1_000u64 * NS_PER_MS))
+    let r_w1 = must_acquire(r_raw, mk_req("chat-r4-2-ewma", vk_auth, 1_001u64 * NS_PER_MS))
+    assert r_w0.provider_id().value() == "t0" && r_w1.provider_id().value() == "t1"
+    r_raw.complete_attempt(move r_w0, AttemptCompletion.success(50u64 * NS_PER_MS), 1_050u64 * NS_PER_MS)
+    r_raw.complete_attempt(move r_w1, AttemptCompletion.success(5_000u64 * NS_PER_MS), 6_001u64 * NS_PER_MS)
+
+    // Raw .RateLimited (http_status: .None) and raw ClientError+demotes (http_status: .None)
+    let l_rl_raw = must_acquire(r_raw, mk_pt_req("chat-r4-2-ewma", "org-raw-rl", .OpenAi, "t0", "synthetic_raw_rl", 7_000u64 * NS_PER_MS)?)
+    r_raw.complete_attempt(move l_rl_raw, AttemptCompletion { breaker_outcome: .RateLimited { retry_after_ms: .Some(60_000u64) } }, 7_005u64 * NS_PER_MS)
+    let l_ce_raw = must_acquire(r_raw, mk_pt_req("chat-r4-2-ewma", "org-raw-ce", .OpenAi, "t0", "synthetic_raw_ce", 7_010u64 * NS_PER_MS)?)
+    r_raw.complete_attempt(move l_ce_raw, AttemptCompletion { breaker_outcome: .ClientError, demotes_target_health: true }, 7_015u64 * NS_PER_MS)
+    // 5x each raw http_status (401/402/403/429) with demotes_target_health: false
+    let raw_codes: Vec<u16> = [401u16, 402u16, 403u16, 429u16]
+    for rc_idx in 0u64..4u64 {
+        let rc = raw_codes[rc_idx]
+        for rep in 0u64..5u64 {
+            let now = (7_100u64 + rc_idx * 100u64 + rep * 10u64) * NS_PER_MS
+            let l_rc = must_acquire(r_raw, mk_pt_req("chat-r4-2-ewma", "org-raw-st", .OpenAi, "t0", "synthetic_raw_st", now)?)
+            r_raw.complete_attempt(
+                move l_rc,
+                AttemptCompletion { breaker_outcome: .ClientError, http_status: .Some(rc) },
+                now + 5u64 * NS_PER_MS,
+            )
+        }
+    }
+    let l_raw_ok = must_acquire(r_raw, mk_req("chat-r4-2-ewma", vk_auth, 7_600u64 * NS_PER_MS))
+    assert l_raw_ok.provider_id().value() == "t0"
+    r_raw.complete_attempt(move l_raw_ok, AttemptCompletion.success(50u64 * NS_PER_MS), 7_650u64 * NS_PER_MS)
+
+    // (c) Passthrough 429 with Retry-After: 3600 honors Retry-After for THAT caller while leaving
+    //     other passthrough tenants AND virtual-key traffic uncooled under BOTH Priority & LeastLatencyEwma!
+    let prio_cfg = gw.config.GatewayConfig {
+        providers: [
+            mk_provider("t0", .OpenAi)?,
+            mk_provider("t1", .Anthropic)?,
+        ],
+        routes: [
+            gw.config.RouteConfig {
+                id: gw.core.RouteId.from_str("r-r4-2-prio")?,
+                model_alias: "chat-r4-2-prio",
+                strategy: .Priority,
+                targets: [
+                    mk_target("t0", "gpt-4o", 0u32, 100u32, cb10, retry_429)?,
+                    mk_target("t1", "claude-3-5-sonnet", 1u32, 100u32, cb10, retry_429)?,
+                ],
+            },
+        ],
+    }
+    let rid_prio = gw.core.RouteId.from_str("r-r4-2-prio")?
+    let r_prio = Router.new(prio_cfg)?
+    defer r_prio.release_handle()
+    let pt_a_req = mk_pt_req("chat-r4-2-prio", "org-pt-a", .OpenAi, "t0", "synthetic_pt_a_key", 1_000u64 * NS_PER_MS)?
+    let l_pt_a = must_acquire(r_prio, pt_a_req)
+    assert l_pt_a.provider_id().value() == "t0" && l_pt_a.is_caller_owned_credential()
+    let act_pt_a = r_prio.complete_and_plan_retry(
+        move l_pt_a,
+        FailoverPlanContext {
+            commit_state: .PreCommit,
+            attempts_executed: 1u32,
+            outcome: .CodecRecognizedZeroOutputError { http_status: 429u16 },
+            retry_after_header: .Some("3600"),
+            now_ns: 1_010u64 * NS_PER_MS,
+            deadline_ns: 31_010u64 * NS_PER_MS,
+            min_attempt_timeout_ms: 10u64,
+            prefer_same_target_retry: true,
+            jitter_mode: .None,
+        },
+        pt_a_req,
+    )
+    // Caller A's own retry plan STILL honors Retry-After: 3600 (cannot retry within 30s deadline)!
+    assert act_pt_a == .Abort {
+        reason: .RateLimitedDeadlineExceeded,
+        ambiguous_billing: false,
+        retry_after_ms: .Some(3_600_000u64),
+    }
+    // Shared target has ZERO cooldown!
+    assert r_prio.target_snapshot(rid_prio, pid_t0, "gpt-4o", 1_020u64 * NS_PER_MS) is .Some(sp)
+        && sp.breaker.cooldown_until_ns == 0u64
+    // Another passthrough tenant B succeeds immediately AND 60s later!
+    let l_pt_b1 = must_acquire(r_prio, mk_pt_req("chat-r4-2-prio", "org-pt-b", .OpenAi, "t0", "synthetic_pt_b_key", 1_020u64 * NS_PER_MS)?)
+    assert l_pt_b1.provider_id().value() == "t0"
+    r_prio.complete_attempt(move l_pt_b1, AttemptCompletion.success(40u64 * NS_PER_MS), 1_060u64 * NS_PER_MS)
+    let l_pt_b2 = must_acquire(r_prio, mk_pt_req("chat-r4-2-prio", "org-pt-b", .OpenAi, "t0", "synthetic_pt_b_key", 61_020u64 * NS_PER_MS)?)
+    assert l_pt_b2.provider_id().value() == "t0"
+    r_prio.complete_attempt(move l_pt_b2, AttemptCompletion.success(40u64 * NS_PER_MS), 61_060u64 * NS_PER_MS)
+    // Virtual-key traffic gets 1_000 / 1_000 hits on t0 under Priority!
+    let prio_vk_t0: u64 = 0u64
+    for i in 0u64..1_000u64 {
+        let now = (62_000u64 + i * 20u64) * NS_PER_MS
+        let l = must_acquire(r_prio, mk_req("chat-r4-2-prio", vk_auth, now))
+        if l.provider_id().value() == "t0" {
+            prio_vk_t0 += 1u64
+        }
+        r_prio.complete_attempt(move l, AttemptCompletion.success(40u64 * NS_PER_MS), now + 10u64 * NS_PER_MS)
+    }
+    assert prio_vk_t0 == 1_000u64
+
+    // Same 429 Retry-After: 3600 check under LeastLatencyEwma (t0=50ms vs t1=200ms) -> >= 970 / 1_000 on t0!
+    let r_429_e = Router.new(ewma_cfg)?
+    defer r_429_e.release_handle()
+    let e0 = must_acquire(r_429_e, mk_req("chat-r4-2-ewma", vk_auth, 1_000u64 * NS_PER_MS))
+    let e1 = must_acquire(r_429_e, mk_req("chat-r4-2-ewma", vk_auth, 1_001u64 * NS_PER_MS))
+    r_429_e.complete_attempt(move e0, AttemptCompletion.success(50u64 * NS_PER_MS), 1_050u64 * NS_PER_MS)
+    r_429_e.complete_attempt(move e1, AttemptCompletion.success(200u64 * NS_PER_MS), 1_201u64 * NS_PER_MS)
+
+    let l_e_pt = must_acquire(r_429_e, mk_pt_req("chat-r4-2-ewma", "org-pt-429", .OpenAi, "t0", "synthetic_pt_429_key", 2_000u64 * NS_PER_MS)?)
+    r_429_e.complete_attempt(move l_e_pt, AttemptCompletion.rate_limited(.Some(3_600_000u64)), 2_010u64 * NS_PER_MS)
+    assert r_429_e.target_snapshot(rid_ewma, pid_t0, "gpt-4o", 2_020u64 * NS_PER_MS) is .Some(se)
+        && se.breaker.cooldown_until_ns == 0u64
+    let ewma_vk_t0: u64 = 0u64
+    for i in 0u64..1_000u64 {
+        let now = (2_100u64 + i * 50u64) * NS_PER_MS
+        let l = must_acquire(r_429_e, mk_req("chat-r4-2-ewma", vk_auth, now))
+        if l.provider_id().value() == "t0" {
+            ewma_vk_t0 += 1u64
+            r_429_e.complete_attempt(move l, AttemptCompletion.success(50u64 * NS_PER_MS), now + 40u64 * NS_PER_MS)
+        } else {
+            r_429_e.complete_attempt(move l, AttemptCompletion.success(200u64 * NS_PER_MS), now + 40u64 * NS_PER_MS)
+        }
+    }
+    assert ewma_vk_t0 >= 970u64
+
+    // (d) Half-Open probe with passthrough 401 and 429 (even with count_429_as_failure: true) ->
+    //     releases inflight and active_probes cleanly without closing OR re-opening the breaker!
+    let ho_cfg = gw.config.GatewayConfig {
+        providers: [mk_provider("t0", .OpenAi)?],
+        routes: [
+            gw.config.RouteConfig {
+                id: gw.core.RouteId.from_str("r-r4-2-ho")?,
+                model_alias: "chat-r4-2-ho",
+                strategy: .Priority,
+                targets: [mk_target("t0", "gpt-4o", 0u32, 100u32, cb1, retry_429)?],
+            },
+        ],
+    }
+    let rid_ho = gw.core.RouteId.from_str("r-r4-2-ho")?
+    let r_ho = Router.with_options(ho_cfg, Options { count_429_as_failure: true })?
+    defer r_ho.release_handle()
+
+    // Trip breaker via real 503 on a passthrough lease (also proves infrastructure 503s STILL trip!)
+    let l_trip = must_acquire(r_ho, mk_pt_req("chat-r4-2-ho", "org-ho-infra", .OpenAi, "t0", "synthetic_ho_infra", 1_000u64 * NS_PER_MS)?)
+    r_ho.complete_attempt(move l_trip, AttemptCompletion.retryable_failure(), 1_010u64 * NS_PER_MS)
+    assert r_ho.target_snapshot(rid_ho, pid_t0, "gpt-4o", 1_020u64 * NS_PER_MS) is .Some(s_open)
+        && s_open.effective_state == .Open
+
+    // At t = 6_020ms (open_timeout_ms elapsed), passthrough acquires HalfOpen probe, returns 401 ->
+    // inflight == 0, active_probes == 0, state STAYS .HalfOpen (neither closed nor re-opened)!
+    let ho_401 = must_acquire(r_ho, mk_pt_req("chat-r4-2-ho", "org-ho-401", .OpenAi, "t0", "synthetic_ho_401", 6_020u64 * NS_PER_MS)?)
+    assert ho_401.is_half_open_probe() && ho_401.is_caller_owned_credential()
+    r_ho.complete_attempt(move ho_401, AttemptCompletion.provider_auth_error(), 6_030u64 * NS_PER_MS)
+    assert r_ho.target_snapshot(rid_ho, pid_t0, "gpt-4o", 6_035u64 * NS_PER_MS) is .Some(s_ho1)
+        && s_ho1.breaker.state == .HalfOpen
+        && s_ho1.breaker.active_probes == 0u32
+        && s_ho1.inflight == 0u64
+
+    // Next passthrough HalfOpen probe gets 429 Retry-After: 3600 (with count_429_as_failure: true!) ->
+    // STILL stays .HalfOpen with active_probes == 0, inflight == 0, cooldown_until_ns == 0!
+    let ho_429 = must_acquire(r_ho, mk_pt_req("chat-r4-2-ho", "org-ho-429", .OpenAi, "t0", "synthetic_ho_429", 6_040u64 * NS_PER_MS)?)
+    assert ho_429.is_half_open_probe() && ho_429.is_caller_owned_credential()
+    r_ho.complete_attempt(move ho_429, AttemptCompletion.rate_limited(.Some(3_600_000u64)), 6_050u64 * NS_PER_MS)
+    assert r_ho.target_snapshot(rid_ho, pid_t0, "gpt-4o", 6_055u64 * NS_PER_MS) is .Some(s_ho2)
+        && s_ho2.breaker.state == .HalfOpen
+        && s_ho2.breaker.active_probes == 0u32
+        && s_ho2.breaker.cooldown_until_ns == 0u64
+        && s_ho2.inflight == 0u64
+
+    // Virtual-key HalfOpen probe succeeds -> cleanly closes breaker!
+    let ho_ok = must_acquire(r_ho, mk_req("chat-r4-2-ho", vk_auth, 6_060u64 * NS_PER_MS))
+    assert ho_ok.is_half_open_probe() && !ho_ok.is_caller_owned_credential()
+    r_ho.complete_attempt(move ho_ok, AttemptCompletion.success(30u64 * NS_PER_MS), 6_090u64 * NS_PER_MS)
+    assert r_ho.target_snapshot(rid_ho, pid_t0, "gpt-4o", 6_100u64 * NS_PER_MS) is .Some(s_cl)
+        && s_cl.effective_state == .Closed
+        && s_cl.breaker.active_probes == 0u32
+        && s_cl.inflight == 0u64
+}
+
+test "R3-1 mutant kills: Tier 1a fallback, Tier 1a error ordering, single caller deadline, and non-passthrough 401/403 demotion" {
+    let cb10 = gw.config.CircuitBreakerConfig { failure_threshold: 10u32 }
+    let cfg = gw.config.GatewayConfig {
+        providers: [
+            mk_provider("t0", .OpenAi)?,
+            mk_provider("t1", .Anthropic)?,
+        ],
+        routes: [
+            gw.config.RouteConfig {
+                id: gw.core.RouteId.from_str("r-m6")?,
+                model_alias: "chat-m6",
+                strategy: .LeastLatencyEwma,
+                targets: [
+                    mk_target("t0", "gpt-4o", 0u32, 100u32, cb10)?,
+                    mk_target("t1", "claude-3-5-sonnet", 0u32, 100u32, cb10)?,
+                ],
+            },
+        ],
+    }
+    let auth = mk_dev_auth()?
+
+    // Mutant 1: Tier 1a previously-succeeded fallback (ewma_samples > 0 beats ewma_samples == 0)
+    // t0 (index 0): never succeeded, 1 target error; t1 (index 1): succeeded once, then 1 target error.
+    // Very next single request MUST pick t1 (not index-0 t0)!
+    let r_m1 = Router.new(cfg)?
+    defer r_m1.release_handle()
+    let m1_0 = must_acquire(r_m1, mk_req("chat-m6", auth, 1_000u64 * NS_PER_MS))
+    let m1_1 = must_acquire(r_m1, mk_req("chat-m6", auth, 1_001u64 * NS_PER_MS))
+    assert m1_0.provider_id().value() == "t0" && m1_1.provider_id().value() == "t1"
+    r_m1.complete_attempt(move m1_0, AttemptCompletion.provider_auth_error(.Some(5u64 * NS_PER_MS)), 1_005u64 * NS_PER_MS)
+    r_m1.complete_attempt(move m1_1, AttemptCompletion.success(200u64 * NS_PER_MS), 1_201u64 * NS_PER_MS)
+    let m1_fail = must_acquire(r_m1, mk_req("chat-m6", auth, 1_300u64 * NS_PER_MS))
+    assert m1_fail.provider_id().value() == "t1"
+    r_m1.complete_attempt(move m1_fail, AttemptCompletion.retryable_failure(), 1_310u64 * NS_PER_MS)
+    let m1_next = must_acquire(r_m1, mk_req("chat-m6", auth, 1_400u64 * NS_PER_MS))
+    assert m1_next.provider_id().value() == "t1"
+    r_m1.complete_attempt(move m1_next, AttemptCompletion.success(200u64 * NS_PER_MS), 1_600u64 * NS_PER_MS)
+
+    // Mutant 2: Tier 1a consecutive_target_errors ordering beats lower EWMA
+    // t0 (index 0, 50ms EWMA, 2 errors) vs t1 (index 1, 200ms EWMA, 1 error):
+    // Very next single request MUST pick t1 (fewer consecutive_target_errors beats lower EWMA)!
+    let r_m2 = Router.new(cfg)?
+    defer r_m2.release_handle()
+    let m2_0 = must_acquire(r_m2, mk_req("chat-m6", auth, 1_000u64 * NS_PER_MS))
+    let m2_1 = must_acquire(r_m2, mk_req("chat-m6", auth, 1_001u64 * NS_PER_MS))
+    r_m2.complete_attempt(move m2_0, AttemptCompletion.success(50u64 * NS_PER_MS), 1_050u64 * NS_PER_MS)
+    r_m2.complete_attempt(move m2_1, AttemptCompletion.success(200u64 * NS_PER_MS), 1_201u64 * NS_PER_MS)
+    let m2_e1 = must_acquire(r_m2, mk_req("chat-m6", auth, 1_300u64 * NS_PER_MS))
+    let m2_e2 = must_acquire(r_m2, mk_req("chat-m6", auth, 1_301u64 * NS_PER_MS))
+    assert m2_e1.provider_id().value() == "t0" && m2_e2.provider_id().value() == "t0"
+    r_m2.complete_attempt(move m2_e1, AttemptCompletion.retryable_failure(), 1_310u64 * NS_PER_MS)
+    r_m2.complete_attempt(move m2_e2, AttemptCompletion.retryable_failure(), 1_311u64 * NS_PER_MS)
+    let m2_t1f = must_acquire(r_m2, mk_req("chat-m6", auth, 1_350u64 * NS_PER_MS))
+    assert m2_t1f.provider_id().value() == "t1"
+    r_m2.complete_attempt(move m2_t1f, AttemptCompletion.retryable_failure(), 1_360u64 * NS_PER_MS)
+    let m2_next = must_acquire(r_m2, mk_req("chat-m6", auth, 1_400u64 * NS_PER_MS))
+    assert m2_next.provider_id().value() == "t1"
+    r_m2.complete_attempt(move m2_next, AttemptCompletion.success(200u64 * NS_PER_MS), 1_600u64 * NS_PER_MS)
+
+    // Mutant 3: single caller-tightened 2ms deadline MUST NOT demote healthy measured t0 (50ms vs 200ms)
+    let r_m3 = Router.new(cfg)?
+    defer r_m3.release_handle()
+    let m3_0 = must_acquire(r_m3, mk_req("chat-m6", auth, 1_000u64 * NS_PER_MS))
+    let m3_1 = must_acquire(r_m3, mk_req("chat-m6", auth, 1_001u64 * NS_PER_MS))
+    r_m3.complete_attempt(move m3_0, AttemptCompletion.success(50u64 * NS_PER_MS), 1_050u64 * NS_PER_MS)
+    r_m3.complete_attempt(move m3_1, AttemptCompletion.success(200u64 * NS_PER_MS), 1_201u64 * NS_PER_MS)
+    let m3_dl = must_acquire(r_m3, RouteRequest {
+        deadline_ns: .Some(1_302u64 * NS_PER_MS),
+        ..mk_req("chat-m6", auth, 1_300u64 * NS_PER_MS)
+    })
+    assert m3_dl.provider_id().value() == "t0"
+    r_m3.complete_attempt(move m3_dl, AttemptCompletion.from_upstream_outcome(.TimedOut), 1_302u64 * NS_PER_MS)
+    let m3_next = must_acquire(r_m3, mk_req("chat-m6", auth, 1_400u64 * NS_PER_MS))
+    assert m3_next.provider_id().value() == "t0"
+    r_m3.complete_attempt(move m3_next, AttemptCompletion.success(50u64 * NS_PER_MS), 1_450u64 * NS_PER_MS)
+
+    // Mutants 4, 5, 6: non-passthrough 401/403 in from_upstream_outcome (both CodecRecognized &
+    // UnrecognizedHttpError) AND client_error_status(403) MUST immediately demote healthy 50ms t0!
+    for case_idx in 0u64..5u64 {
+        let r_auth = Router.new(cfg)?
+        defer r_auth.release_handle()
+        let a0 = must_acquire(r_auth, mk_req("chat-m6", auth, 1_000u64 * NS_PER_MS))
+        let a1 = must_acquire(r_auth, mk_req("chat-m6", auth, 1_001u64 * NS_PER_MS))
+        r_auth.complete_attempt(move a0, AttemptCompletion.success(50u64 * NS_PER_MS), 1_050u64 * NS_PER_MS)
+        r_auth.complete_attempt(move a1, AttemptCompletion.success(200u64 * NS_PER_MS), 1_201u64 * NS_PER_MS)
+
+        let l_err = must_acquire(r_auth, mk_req("chat-m6", auth, 1_300u64 * NS_PER_MS))
+        assert l_err.provider_id().value() == "t0"
+        let comp = if case_idx == 0u64 {
+            AttemptCompletion.from_upstream_outcome(.CodecRecognizedZeroOutputError { http_status: 401u16 }, .None, .Some(5u64 * NS_PER_MS))
+        } else if case_idx == 1u64 {
+            AttemptCompletion.from_upstream_outcome(.UnrecognizedHttpError { http_status: 401u16 }, .None, .Some(5u64 * NS_PER_MS))
+        } else if case_idx == 2u64 {
+            AttemptCompletion.from_upstream_outcome(.CodecRecognizedZeroOutputError { http_status: 403u16 }, .None, .Some(5u64 * NS_PER_MS))
+        } else if case_idx == 3u64 {
+            AttemptCompletion.from_upstream_outcome(.UnrecognizedHttpError { http_status: 403u16 }, .None, .Some(5u64 * NS_PER_MS))
+        } else {
+            AttemptCompletion.client_error_status(403u16, .Some(5u64 * NS_PER_MS))
+        }
+        r_auth.complete_attempt(move l_err, comp, 1_305u64 * NS_PER_MS)
+        let l_after = must_acquire(r_auth, mk_req("chat-m6", auth, 1_400u64 * NS_PER_MS))
+        assert l_after.provider_id().value() == "t1"
+        r_auth.complete_attempt(move l_after, AttemptCompletion.success(200u64 * NS_PER_MS), 1_600u64 * NS_PER_MS)
+    }
+}
+
+test "LeastLatencyEwma exploration probes recover after +1,000s forward-then-back clock spike without oscillation" {
+    let cb10 = gw.config.CircuitBreakerConfig { failure_threshold: 10u32 }
+    let cfg = gw.config.GatewayConfig {
+        providers: [
+            mk_provider("sp-t0", .OpenAi)?,
+            mk_provider("sp-t1", .Anthropic)?,
+        ],
+        routes: [
+            gw.config.RouteConfig {
+                id: gw.core.RouteId.from_str("r-exp-spike")?,
+                model_alias: "chat-exp-spike",
+                strategy: .LeastLatencyEwma,
+                targets: [
+                    mk_target("sp-t0", "gpt-4o", 0u32, 100u32, cb10)?,
+                    mk_target("sp-t1", "claude-3-5-sonnet", 0u32, 100u32, cb10)?,
+                ],
+            },
+        ],
+    }
+    let auth = mk_dev_auth()?
+
+    // 1. Standard exploration (interval = 2_000ms, every_n = 64):
+    //    sp-t0 fails 401 during a +1,000s forward clock spike, then clock drops back to 1_002ms.
+    let rs = Router.new(cfg)?
+    defer rs.release_handle()
+    let a0 = must_acquire(rs, mk_req("chat-exp-spike", auth, 1_000u64 * NS_PER_MS))
+    let a1 = must_acquire(rs, mk_req("chat-exp-spike", auth, 1_001u64 * NS_PER_MS))
+    assert a0.provider_id().value() == "sp-t0" && a1.provider_id().value() == "sp-t1"
+    rs.complete_attempt(move a1, AttemptCompletion.success(200u64 * NS_PER_MS), 1_201u64 * NS_PER_MS)
+    // Forward +1,000s clock spike stamps sp-t0 at 1_001_000ms!
+    rs.complete_attempt(move a0, AttemptCompletion.provider_auth_error(.Some(5u64 * NS_PER_MS)), 1_001_000u64 * NS_PER_MS)
+
+    // Clock drops back to 1_002ms: first 64 dispatches across 1_002..2_500ms stay on sp-t1
+    // (anchoring sp-t0's explore clock at 1_002ms).
+    for i in 0u64..64u64 {
+        let now = (1_002u64 + i * 20u64) * NS_PER_MS
+        let l = must_acquire(rs, mk_req("chat-exp-spike", auth, now))
+        assert l.provider_id().value() == "sp-t1"
+        rs.complete_attempt(move l, AttemptCompletion.success(200u64 * NS_PER_MS), now + 10u64 * NS_PER_MS)
+    }
+
+    // Oscillating backwards/forwards (1_002 <-> 2_002ms) NEVER prematurely triggers exploration!
+    for _ in 0u64..10u64 {
+        let l_lo = must_acquire(rs, mk_req("chat-exp-spike", auth, 1_002u64 * NS_PER_MS))
+        assert l_lo.provider_id().value() == "sp-t1"
+        rs.complete_attempt(move l_lo, AttemptCompletion.success(200u64 * NS_PER_MS), 1_012u64 * NS_PER_MS)
+        let l_hi = must_acquire(rs, mk_req("chat-exp-spike", auth, 2_002u64 * NS_PER_MS))
+        assert l_hi.provider_id().value() == "sp-t1"
+        rs.complete_attempt(move l_hi, AttemptCompletion.success(200u64 * NS_PER_MS), 2_012u64 * NS_PER_MS)
+    }
+
+    // Once +2_000ms elapses from anchor (3_002ms) with >= 64 dispatches: sp-t0 gets probed!
+    let l_p1 = must_acquire(rs, mk_req("chat-exp-spike", auth, 3_002u64 * NS_PER_MS))
+    assert l_p1.provider_id().value() == "sp-t0"
+    // If sp-t0 fails again, rebase prevents probe storm immediately afterwards!
+    rs.complete_attempt(move l_p1, AttemptCompletion.provider_auth_error(.Some(5u64 * NS_PER_MS)), 3_010u64 * NS_PER_MS)
+
+    for i in 0u64..64u64 {
+        let now = (3_050u64 + i * 25u64) * NS_PER_MS
+        let l = must_acquire(rs, mk_req("chat-exp-spike", auth, now))
+        assert l.provider_id().value() == "sp-t1"
+        rs.complete_attempt(move l, AttemptCompletion.success(200u64 * NS_PER_MS), now + 10u64 * NS_PER_MS)
+    }
+
+    // After another +2_000ms (5_010ms) and 64 dispatches: sp-t0 probed again, recovers at 40ms, wins!
+    let l_p2 = must_acquire(rs, mk_req("chat-exp-spike", auth, 5_010u64 * NS_PER_MS))
+    assert l_p2.provider_id().value() == "sp-t0"
+    rs.complete_attempt(move l_p2, AttemptCompletion.success(40u64 * NS_PER_MS), 5_050u64 * NS_PER_MS)
+    let l_win = must_acquire(rs, mk_req("chat-exp-spike", auth, 5_100u64 * NS_PER_MS))
+    assert l_win.provider_id().value() == "sp-t0"
+    rs.complete_attempt(move l_win, AttemptCompletion.success(40u64 * NS_PER_MS), 5_140u64 * NS_PER_MS)
+
+    // 2. TTL-only exploration (explore_interval_ms = 0, every_n = 0, ewma_ttl_ms = 5_000):
+    //    sp-t0 fails 503 during +1,000s spike, reverts to 1_002ms, recovers cleanly at 6_002ms!
+    let r_ttl = Router.with_options(cfg, Options {
+        ewma_ttl_ms: 5_000u64,
+        ewma_explore_interval_ms: 0u64,
+        ewma_explore_every_n_dispatches: 0u64,
+    })?
+    defer r_ttl.release_handle()
+    let t0 = must_acquire(r_ttl, mk_req("chat-exp-spike", auth, 1_000u64 * NS_PER_MS))
+    let t1 = must_acquire(r_ttl, mk_req("chat-exp-spike", auth, 1_001u64 * NS_PER_MS))
+    r_ttl.complete_attempt(move t1, AttemptCompletion.success(200u64 * NS_PER_MS), 1_201u64 * NS_PER_MS)
+    r_ttl.complete_attempt(move t0, AttemptCompletion.retryable_failure(), 1_001_000u64 * NS_PER_MS)
+
+    // Anchors at 1_002ms; stays on sp-t1 through 5_900ms (< 5_000ms elapsed from anchor)
+    let l_pre1 = must_acquire(r_ttl, mk_req("chat-exp-spike", auth, 1_002u64 * NS_PER_MS))
+    assert l_pre1.provider_id().value() == "sp-t1"
+    r_ttl.complete_attempt(move l_pre1, AttemptCompletion.success(200u64 * NS_PER_MS), 1_100u64 * NS_PER_MS)
+    let l_pre2 = must_acquire(r_ttl, mk_req("chat-exp-spike", auth, 5_900u64 * NS_PER_MS))
+    assert l_pre2.provider_id().value() == "sp-t1"
+    r_ttl.complete_attempt(move l_pre2, AttemptCompletion.success(200u64 * NS_PER_MS), 5_950u64 * NS_PER_MS)
+
+    // At 6_002ms (+5_000ms from anchor): sp-t0 gets TTL recovery probe and takes over!
+    let l_ttl_rec = must_acquire(r_ttl, mk_req("chat-exp-spike", auth, 6_002u64 * NS_PER_MS))
+    assert l_ttl_rec.provider_id().value() == "sp-t0"
+    r_ttl.complete_attempt(move l_ttl_rec, AttemptCompletion.success(40u64 * NS_PER_MS), 6_042u64 * NS_PER_MS)
+}

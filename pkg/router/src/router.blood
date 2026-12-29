@@ -18,6 +18,12 @@ pub const DEFAULT_EWMA_EXPLORE_INTERVAL_MS: u64 = 2_000u64
 /// exploration probe under `LeastLatencyEwma`.
 pub const DEFAULT_EWMA_EXPLORE_EVERY_N: u64 = 64u64
 
+/// Number of consecutive sent non-success completions (e.g. caller-deadline timeouts,
+/// `CancelledAfterSend`, or universal `404`/`402` responses) required to demote an already-measured
+/// target out of the healthy EWMA tier so persistent hangs or retired models fail over while
+/// isolated bad requests or tight caller deadlines never demote a healthy target.
+pub const NON_SUCCESS_DEMOTE_THRESHOLD: u32 = 5u32
+
 /// Upper clamp on SWRR current weights to prevent arithmetic overflow across target churn.
 priv const SWRR_WEIGHT_CLAMP: i64 = 1_000_000_000_000i64
 
@@ -298,6 +304,9 @@ pub struct AttemptCompletion {
     /// (e.g. `CancelledAfterSend`), preventing cold-start `ever_attempted` reset; `false` for
     /// `CancelledBeforeSend` and `TargetDispatchLease.release_unused`.
     pub sent_to_upstream: bool = true
+    /// Optional upstream HTTP status code when known (used to isolate passthrough caller-owned
+    /// credential/account errors `401`/`402`/`403`/`429` from shared target health).
+    pub http_status: Option<u16> = .None
 }
 
 /// Helper constructor for a successful attempt completion with observed latency.
@@ -359,6 +368,7 @@ pub fn AttemptCompletion.rate_limited(
         breaker_outcome: .RateLimited { retry_after_ms },
         latency_ns,
         demotes_target_health: true,
+        http_status: .Some(429u16),
     }
 }
 
@@ -373,6 +383,7 @@ pub fn AttemptCompletion.client_error(
         breaker_outcome: .ClientError,
         latency_ns,
         demotes_target_health: http_status == 401u16 || http_status == 403u16,
+        http_status: .Some(http_status),
     }
 }
 
@@ -394,6 +405,7 @@ pub fn AttemptCompletion.provider_auth_error(
         breaker_outcome: .ClientError,
         latency_ns,
         demotes_target_health: true,
+        http_status: .Some(401u16),
     }
 }
 
@@ -407,6 +419,12 @@ pub fn AttemptCompletion.from_upstream_outcome(
 ) -> AttemptCompletion {
     let is_to = (outcome is .TimedOut) || timeout_phase.is_some()
     let sent = !(outcome is .CancelledBeforeSend)
+    let status_opt: Option<u16> = match outcome {
+        .CodecRecognizedZeroOutputError { http_status, .. }
+        | .UnrecognizedHttpError { http_status }
+        | .Unrecognized5xx { http_status } => .Some(http_status)
+        _ => .None
+    }
     let breaker_out: BreakerOutcome = if caller_deadline_exceeded {
         .Unused
     } else {
@@ -436,6 +454,7 @@ pub fn AttemptCompletion.from_upstream_outcome(
         caller_deadline_exceeded,
         demotes_target_health: demotes,
         sent_to_upstream: sent,
+        http_status: status_opt,
     }
 }
 
@@ -488,7 +507,9 @@ priv struct TargetRuntime {
     pub last_attempt_ns: u64
     pub last_attempt_succeeded: bool
     pub consecutive_target_errors: u32
+    pub consecutive_non_success_sent: u32
     pub ewma_last_probe_ns: u64
+    pub explore_backwards_anchor_ns: Option<u64>
     pub ewma_last_dispatch_seq: u64
     pub probe_in_flight: bool
     pub swrr_current_weight: i64
@@ -532,6 +553,7 @@ priv struct AcquireGrant {
     pub acquired_at_ns: u64
     pub has_caller_deadline: bool
     pub is_ewma_probe: bool
+    pub caller_owned_credential: bool
 }
 
 /// Thread-safe intelligent gateway router backed by `std.sync.Shared<std.sync.Mutex<RouterState>>`.
@@ -563,6 +585,7 @@ pub linear struct TargetDispatchLease {
     priv acquired_at_ns: u64
     priv has_caller_deadline: bool
     priv is_ewma_probe: bool
+    priv caller_owned_credential: bool
 }
 
 /// Borrows the matched `gw.core.RouteId` for this lease.
@@ -635,6 +658,12 @@ pub fn TargetDispatchLease.configured_timeout(lease: TargetDispatchLease) -> gw.
 pub fn TargetDispatchLease.is_caller_deadline_tightened(lease: TargetDispatchLease) -> bool {
     lease.has_caller_deadline
         && is_phase_meaningfully_tightened(lease.attempt_timeout.total_ms, lease.configured_timeout.total_ms)
+}
+
+/// Returns true when this lease uses a caller-owned passthrough credential (so caller-specific
+/// `401`/`402`/`403`/`429` outcomes are isolated from shared target health and cooldowns).
+pub fn TargetDispatchLease.is_caller_owned_credential(lease: TargetDispatchLease) -> bool {
+    lease.caller_owned_credential
 }
 
 // ---------------------------------------------------------------------------
@@ -758,11 +787,78 @@ priv fn ewma_effective_now_ro(rt: TargetRuntime, now_ns: u64) -> u64 {
     }
 }
 
+priv fn is_passthrough_caller_account_outcome(completion: AttemptCompletion) -> bool {
+    if completion.breaker_outcome is .RateLimited { .. } {
+        return true
+    }
+    if (completion.breaker_outcome is .ClientError) && completion.demotes_target_health {
+        return true
+    }
+    match completion.http_status {
+        .Some(st) => st == 401u16 || st == 402u16 || st == 403u16 || st == 429u16
+        .None => false
+    }
+}
+
 priv fn anchor_ewma_clock(mut rt: TargetRuntime, now_ns: u64) {
     if now_ns >= rt.ewma_last_updated_ns {
         rt.ewma_backwards_anchor_ns = .None
     } else if rt.ewma_backwards_anchor_ns is .None {
         rt.ewma_backwards_anchor_ns = .Some(now_ns)
+    }
+}
+
+priv fn target_last_touch_ns(
+    ewma_last_probe_ns: u64,
+    ewma_last_updated_ns: u64,
+    last_attempt_ns: u64,
+) -> u64 {
+    let touch_a = if ewma_last_probe_ns >= ewma_last_updated_ns {
+        ewma_last_probe_ns
+    } else {
+        ewma_last_updated_ns
+    }
+    if last_attempt_ns >= touch_a { last_attempt_ns } else { touch_a }
+}
+
+priv fn explore_elapsed_ns(
+    last_touch_ns: u64,
+    explore_backwards_anchor_ns: Option<u64>,
+    now_ns: u64,
+) -> u64 {
+    if now_ns >= last_touch_ns {
+        now_ns - last_touch_ns
+    } else {
+        match explore_backwards_anchor_ns {
+            .Some(anchor) => if now_ns > anchor { now_ns - anchor } else { 0u64 }
+            .None => 0u64
+        }
+    }
+}
+
+priv fn anchor_explore_clock(mut rt: TargetRuntime, now_ns: u64) {
+    let last_touch = target_last_touch_ns(
+        rt.ewma_last_probe_ns,
+        rt.ewma_last_updated_ns,
+        rt.last_attempt_ns,
+    )
+    if now_ns >= last_touch {
+        rt.explore_backwards_anchor_ns = .None
+    } else if rt.explore_backwards_anchor_ns is .None {
+        rt.explore_backwards_anchor_ns = .Some(now_ns)
+    }
+}
+
+priv fn record_explore_touch(mut rt: TargetRuntime, now_ns: u64) {
+    let last_touch = target_last_touch_ns(
+        rt.ewma_last_probe_ns,
+        rt.ewma_last_updated_ns,
+        rt.last_attempt_ns,
+    )
+    if now_ns >= last_touch {
+        rt.explore_backwards_anchor_ns = .None
+    } else {
+        rt.explore_backwards_anchor_ns = .Some(now_ns)
     }
 }
 
@@ -996,7 +1092,9 @@ priv fn compile_router_state(
                         last_attempt_ns: old_last_attempt_ts,
                         last_attempt_succeeded: old_last_succeeded,
                         consecutive_target_errors: old_consec_errs,
+                        consecutive_non_success_sent: old_consec_non_ok,
                         ewma_last_probe_ns: old_probe_ts,
+                        explore_backwards_anchor_ns: old_explore_anchor,
                         ewma_last_dispatch_seq: old_disp_seq,
                         probe_in_flight: old_probe_in_flight,
                         swrr_current_weight: old_swrr,
@@ -1022,7 +1120,9 @@ priv fn compile_router_state(
                         last_attempt_ns: old_last_attempt_ts,
                         last_attempt_succeeded: old_last_succeeded,
                         consecutive_target_errors: old_consec_errs,
+                        consecutive_non_success_sent: old_consec_non_ok,
                         ewma_last_probe_ns: old_probe_ts,
+                        explore_backwards_anchor_ns: old_explore_anchor,
                         ewma_last_dispatch_seq: old_disp_seq,
                         probe_in_flight: old_probe_in_flight,
                         swrr_current_weight: next_swrr,
@@ -1050,7 +1150,9 @@ priv fn compile_router_state(
                         last_attempt_ns: 0u64,
                         last_attempt_succeeded: false,
                         consecutive_target_errors: 0u32,
+                        consecutive_non_success_sent: 0u32,
                         ewma_last_probe_ns: 0u64,
+                        explore_backwards_anchor_ns: .None,
                         ewma_last_dispatch_seq: 0u64,
                         probe_in_flight: false,
                         swrr_current_weight: 0i64,
@@ -1476,6 +1578,7 @@ priv struct CandidateTarget {
     pub last_attempt_succeeded: bool
     pub consecutive_target_errors: u32
     pub ewma_last_probe_ns: u64
+    pub explore_backwards_anchor_ns: Option<u64>
     pub ewma_last_dispatch_seq: u64
     pub probe_in_flight: bool
     pub needs_exclusive_probe: bool
@@ -1495,6 +1598,7 @@ priv struct RouteEvaluation {
     pub admissible: Vec<CandidateTarget>
     pub clock_anchor_keys: Vec<str>
     pub ewma_anchor_keys: Vec<str>
+    pub explore_anchor_keys: Vec<str>
     pub failure: Option<RouteRejection>
 }
 
@@ -1597,6 +1701,7 @@ priv fn evaluate_route_candidates(
     let admissible: Vec<CandidateTarget> = []
     let clock_anchor_keys: Vec<str> = []
     let ewma_anchor_keys: Vec<str> = []
+    let explore_anchor_keys: Vec<str> = []
 
     let first_missing_req_cap_on_route_capable: Option<(str, str)> = .None
     let first_missing_req_cap: Option<(str, str)> = .None
@@ -1841,6 +1946,21 @@ priv fn evaluate_route_candidates(
             priority: rt.config.priority,
         })
 
+        // Anchor exploration clocks on LeastLatencyEwma targets after a forward-then-back clock
+        // spike so demoted or slow targets never starve of exploration probes.
+        if (route.strategy is .LeastLatencyEwma) && rt.ever_attempted {
+            let last_touch = target_last_touch_ns(
+                rt.ewma_last_probe_ns,
+                rt.ewma_last_updated_ns,
+                rt.last_attempt_ns,
+            )
+            if (req.now_ns < last_touch && rt.explore_backwards_anchor_ns is .None)
+                || (req.now_ns >= last_touch && rt.explore_backwards_anchor_ns.is_some())
+            {
+                explore_anchor_keys.push(tkey.clone())
+            }
+        }
+
         // Health & cooldown admission peek (non-mutating); record Open/CoolingDown targets so
         // `acquire_grant_locked` anchors their breaker clocks after clock spikes.
         match rt.breaker.peek_admission(req.now_ns) {
@@ -1862,6 +1982,7 @@ priv fn evaluate_route_candidates(
                     last_attempt_succeeded: rt.last_attempt_succeeded,
                     consecutive_target_errors: rt.consecutive_target_errors,
                     ewma_last_probe_ns: rt.ewma_last_probe_ns,
+                    explore_backwards_anchor_ns: rt.explore_backwards_anchor_ns,
                     ewma_last_dispatch_seq: rt.ewma_last_dispatch_seq,
                     probe_in_flight: rt.probe_in_flight,
                     needs_exclusive_probe,
@@ -1974,6 +2095,7 @@ priv fn evaluate_route_candidates(
         admissible,
         clock_anchor_keys,
         ewma_anchor_keys,
+        explore_anchor_keys,
         failure,
     })
 }
@@ -2160,27 +2282,25 @@ priv fn pick_least_latency_ewma_pos(
     let best_explore: Option<u64> = .None
     for i in 0u64..cands.len() {
         if cands[i].ever_attempted && !cands[i].probe_in_flight && cands[i].inflight == 0u64 {
-            let touch_a = if cands[i].ewma_last_probe_ns >= cands[i].ewma_last_updated_ns {
-                cands[i].ewma_last_probe_ns
-            } else {
-                cands[i].ewma_last_updated_ns
-            }
-            let last_touch_ns = if cands[i].last_attempt_ns >= touch_a {
-                cands[i].last_attempt_ns
-            } else {
-                touch_a
-            }
+            let last_touch_ns = target_last_touch_ns(
+                cands[i].ewma_last_probe_ns,
+                cands[i].ewma_last_updated_ns,
+                cands[i].last_attempt_ns,
+            )
+            let elapsed_ns = explore_elapsed_ns(
+                last_touch_ns,
+                cands[i].explore_backwards_anchor_ns,
+                now_ns,
+            )
             let due = if explore_enabled {
                 let count_ok = options.ewma_explore_every_n_dispatches == 0u64
                     || (route_seq >= cands[i].ewma_last_dispatch_seq
                         && (route_seq - cands[i].ewma_last_dispatch_seq) >= options.ewma_explore_every_n_dispatches)
-                let time_ok = options.ewma_explore_interval_ms == 0u64
-                    || (now_ns >= last_touch_ns && (now_ns - last_touch_ns) >= explore_ns)
+                let time_ok = options.ewma_explore_interval_ms == 0u64 || elapsed_ns >= explore_ns
                 count_ok && time_ok
             } else {
                 (!cands[i].last_attempt_succeeded || cands[i].ewma_samples == 0u64)
-                    && now_ns >= last_touch_ns
-                    && (now_ns - last_touch_ns) >= ttl_ns
+                    && elapsed_ns >= ttl_ns
             }
             if due {
                 best_explore = match best_explore {
@@ -2376,6 +2496,12 @@ priv fn acquire_grant_locked(
             st.targets.insert(ekey.clone(), rt)
         }
     }
+    for xkey in eval.explore_anchor_keys {
+        if (try st.targets.get(xkey)).ok() is .Some(rt) {
+            anchor_explore_clock(mut rt, req.now_ns)
+            st.targets.insert(xkey.clone(), rt)
+        }
+    }
 
     if eval.failure is .Some(rej) {
         return .Err(rej.clone())
@@ -2446,6 +2572,7 @@ priv fn acquire_grant_locked(
     }
 
     // Increment inflight counter, stamp EWMA attempt/probe tracking, and commit target runtime.
+    let caller_owned_credential = (req.auth.tenant.auth_mode is .Passthrough) || req.passthrough.is_some()
     let next_ewma_seq = if route_ewma_seq < std.u64.MAX { route_ewma_seq + 1u64 } else { route_ewma_seq }
     rt.inflight += 1u64
     rt.ever_attempted = true
@@ -2453,6 +2580,7 @@ priv fn acquire_grant_locked(
     if req.now_ns > rt.ewma_last_probe_ns {
         rt.ewma_last_probe_ns = req.now_ns
     }
+    record_explore_touch(mut rt, req.now_ns)
     if chosen_is_ewma_probe {
         rt.probe_in_flight = true
     }
@@ -2474,6 +2602,7 @@ priv fn acquire_grant_locked(
         admissible: _,
         clock_anchor_keys: _,
         ewma_anchor_keys: _,
+        explore_anchor_keys: _,
         failure: _,
     } = move eval
 
@@ -2493,6 +2622,7 @@ priv fn acquire_grant_locked(
         acquired_at_ns: req.now_ns,
         has_caller_deadline: chosen_has_deadline,
         is_ewma_probe: chosen_is_ewma_probe,
+        caller_owned_credential,
     })
 }
 
@@ -2506,17 +2636,23 @@ priv fn release_lease_locked(
     configured_timeout: gw.core.DeadlinePolicy = gw.core.DeadlinePolicy.default(),
     attempt_timeout: gw.core.DeadlinePolicy = gw.core.DeadlinePolicy.default(),
     is_ewma_probe: bool = false,
+    caller_owned_credential: bool = false,
 ) {
+    // Isolate shared target health, cooldowns, and circuit breakers from a passthrough caller's
+    // own credential or quota errors (401/402/403/429), while still counting target infrastructure
+    // failures (5xx, connect errors, upstream timeouts, sustained hangs) normally.
+    let passthrough_caller_error = caller_owned_credential
+        && is_passthrough_caller_account_outcome(completion)
     // Isolate shared circuit breakers ONLY when the specific timeout phase that fired was
     // genuinely shortened by the caller's deadline (never masking genuine upstream connect/TTFT
     // timeouts or 1us/1ms transit rounding on a 30s deadline).
-    let caller_timeout = is_caller_caused_timeout(
+    let caller_timeout = !passthrough_caller_error && is_caller_caused_timeout(
         has_caller_deadline,
         configured_timeout,
         attempt_timeout,
         completion,
     )
-    let effective_outcome: BreakerOutcome = if caller_timeout {
+    let effective_outcome: BreakerOutcome = if passthrough_caller_error || caller_timeout {
         .Unused
     } else {
         completion.breaker_outcome
@@ -2532,43 +2668,70 @@ priv fn release_lease_locked(
                 rt.probe_in_flight = false
             }
             rt.breaker.record_outcome(ticket, effective_outcome, now_ns)
-            let is_target_failure = !caller_timeout && match effective_outcome {
-                .RetryableFailure { .. } | .RateLimited { .. } => true
-                .ClientError => completion.demotes_target_health
-                .Success | .Unused => false
-            }
-            if effective_outcome is .Success {
-                rt.last_attempt_succeeded = true
-                rt.consecutive_target_errors = 0u32
-                if now_ns > rt.last_attempt_ns {
-                    rt.last_attempt_ns = now_ns
+            if passthrough_caller_error {
+                // Caller-owned passthrough 401/402/403/429 leaves shared target health, error
+                // counters, and cooldowns completely untouched. If this target has never completed
+                // a real attempt yet, reset `ever_attempted` so a healthy tenant still measures it.
+                if rt.ewma_samples == 0u64 && rt.last_attempt_ns == 0u64 && rt.inflight == 0u64 {
+                    rt.ever_attempted = false
                 }
-                // Feed latency EWMA strictly on successful upstream completions; never let fast
-                // 4xx/5xx errors lower a broken target's EWMA latency!
-                if completion.latency_ns is .Some(lat_ns) {
-                    update_ewma_us(mut rt, lat_ns, now_ns, st.options.ewma_ttl_ms)
+            } else {
+                let is_target_failure = !caller_timeout && match effective_outcome {
+                    .RetryableFailure { .. } | .RateLimited { .. } => true
+                    .ClientError => completion.demotes_target_health
+                    .Success | .Unused => false
                 }
-            } else if is_target_failure {
-                // Provider/target-level failure (5xx, 429, upstream timeout, or 401/403 provider
-                // auth failure): demote target out of the healthy EWMA tier.
-                rt.last_attempt_succeeded = false
-                if rt.consecutive_target_errors < std.u32.MAX {
-                    rt.consecutive_target_errors += 1u32
+                if effective_outcome is .Success {
+                    rt.last_attempt_succeeded = true
+                    rt.consecutive_target_errors = 0u32
+                    rt.consecutive_non_success_sent = 0u32
+                    if now_ns > rt.last_attempt_ns {
+                        rt.last_attempt_ns = now_ns
+                    }
+                    // Feed latency EWMA strictly on successful upstream completions; never let fast
+                    // 4xx/5xx errors lower a broken target's EWMA latency!
+                    if completion.latency_ns is .Some(lat_ns) {
+                        update_ewma_us(mut rt, lat_ns, now_ns, st.options.ewma_ttl_ms)
+                    }
+                    record_explore_touch(mut rt, now_ns)
+                } else if is_target_failure {
+                    // Provider/target-level failure (5xx, 429, upstream timeout, or 401/403 provider
+                    // auth failure): demote target out of the healthy EWMA tier.
+                    rt.last_attempt_succeeded = false
+                    if rt.consecutive_target_errors < std.u32.MAX {
+                        rt.consecutive_target_errors += 1u32
+                    }
+                    if rt.consecutive_non_success_sent < std.u32.MAX {
+                        rt.consecutive_non_success_sent += 1u32
+                    }
+                    if now_ns > rt.last_attempt_ns {
+                        rt.last_attempt_ns = now_ns
+                    }
+                    record_explore_touch(mut rt, now_ns)
+                } else if caller_timeout || (effective_outcome is .ClientError) || completion.sent_to_upstream {
+                    // Request-specific 4xx (400/402/404/413/422), caller-tightened deadline, or
+                    // CancelledAfterSend: isolated occurrences NEVER demote an already-healthy
+                    // measured target and NEVER reset `ever_attempted`; however, sustained
+                    // consecutive sent non-successes (>= NON_SUCCESS_DEMOTE_THRESHOLD) indicate a
+                    // broken/hung/retired target and demote it until an exploration probe succeeds.
+                    if now_ns > rt.last_attempt_ns {
+                        rt.last_attempt_ns = now_ns
+                    }
+                    record_explore_touch(mut rt, now_ns)
+                    if rt.consecutive_non_success_sent < std.u32.MAX {
+                        rt.consecutive_non_success_sent += 1u32
+                    }
+                    if rt.consecutive_non_success_sent >= NON_SUCCESS_DEMOTE_THRESHOLD {
+                        rt.last_attempt_succeeded = false
+                        if rt.consecutive_target_errors < std.u32.MAX {
+                            rt.consecutive_target_errors += 1u32
+                        }
+                    }
+                } else if is_ewma_probe && rt.ewma_samples == 0u64 && rt.last_attempt_ns == 0u64 && rt.inflight == 0u64 {
+                    // Never-dispatched cold-start lease cancelled before send (`CancelledBeforeSend` or
+                    // `release_unused`): allow clean initial measurement next time.
+                    rt.ever_attempted = false
                 }
-                if now_ns > rt.last_attempt_ns {
-                    rt.last_attempt_ns = now_ns
-                }
-            } else if caller_timeout || (effective_outcome is .ClientError) || completion.sent_to_upstream {
-                // Request-specific 4xx (400/404/413/422), caller-tightened deadline, or
-                // CancelledAfterSend: NEVER demote an already-healthy measured target, and NEVER
-                // reset `ever_attempted` (preventing hung-target spin loops on disconnect!).
-                if now_ns > rt.last_attempt_ns {
-                    rt.last_attempt_ns = now_ns
-                }
-            } else if is_ewma_probe && rt.ewma_samples == 0u64 && rt.last_attempt_ns == 0u64 && rt.inflight == 0u64 {
-                // Never-dispatched cold-start lease cancelled before send (`CancelledBeforeSend` or
-                // `release_unused`): allow clean initial measurement next time.
-                rt.ever_attempted = false
             }
             st.targets.insert(tkey, rt)
             return
@@ -2671,6 +2834,7 @@ pub fn Router.acquire_target_checked(
         acquired_at_ns: grant.acquired_at_ns,
         has_caller_deadline: grant.has_caller_deadline,
         is_ewma_probe: grant.is_ewma_probe,
+        caller_owned_credential: grant.caller_owned_credential,
     }
 }
 
@@ -2725,6 +2889,7 @@ pub fn Router.complete_attempt(
         acquired_at_ns: _,
         has_caller_deadline,
         is_ewma_probe,
+        caller_owned_credential,
     } = move lease
     std.sync.Shared.with<std.sync.Mutex<RouterState>, ()>(lease_router.inner) { m =>
         std.sync.Mutex.with<RouterState, ()>(m) { mut st =>
@@ -2738,6 +2903,7 @@ pub fn Router.complete_attempt(
                 configured_timeout,
                 attempt_timeout,
                 is_ewma_probe,
+                caller_owned_credential,
             )
         }
     }
@@ -2764,6 +2930,7 @@ pub fn TargetDispatchLease.release_unused(move lease: TargetDispatchLease, now_n
         acquired_at_ns: _,
         has_caller_deadline: _,
         is_ewma_probe,
+        caller_owned_credential: _,
     } = move lease
     let unused = AttemptCompletion {
         breaker_outcome: .Unused,
@@ -2782,6 +2949,7 @@ pub fn TargetDispatchLease.release_unused(move lease: TargetDispatchLease, now_n
                 configured_timeout,
                 attempt_timeout,
                 is_ewma_probe,
+                false,
             )
         }
     }
@@ -2823,6 +2991,7 @@ priv fn router_state_complete_and_plan_retry(
     has_caller_deadline: bool = false,
     configured_timeout: gw.core.DeadlinePolicy = gw.core.DeadlinePolicy.default(),
     is_ewma_probe: bool = false,
+    caller_owned_credential: bool = false,
 ) -> RetryAction {
     let parsed_ra: Option<u64> = match ctx.retry_after_ms {
         .Some(ms) => .Some(if ms > MAX_SAFE_DURATION_MS { MAX_SAFE_DURATION_MS } else { ms })
@@ -2848,6 +3017,7 @@ priv fn router_state_complete_and_plan_retry(
         configured_timeout,
         target_timeout,
         is_ewma_probe,
+        caller_owned_credential,
     )
 
     // Incorporate the target's actual post-completion breaker/cooldown/latency availability window
@@ -2921,6 +3091,7 @@ pub fn Router.complete_and_plan_retry(
         acquired_at_ns: _,
         has_caller_deadline,
         is_ewma_probe,
+        caller_owned_credential,
     } = move lease
     let action = std.sync.Shared.with<std.sync.Mutex<RouterState>, RetryAction>(lease_router.inner) { m =>
         std.sync.Mutex.with<RouterState, RetryAction>(m) { mut st =>
@@ -2936,6 +3107,7 @@ pub fn Router.complete_and_plan_retry(
                 has_caller_deadline,
                 configured_timeout,
                 is_ewma_probe,
+                caller_owned_credential,
             )
         }
     }
