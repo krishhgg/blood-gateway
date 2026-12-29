@@ -337,16 +337,15 @@ test "Weighted strategy uses deterministic smooth weighted selection, skips weig
     for i in 0u64..80u64 {
         let now = (1_000u64 + i * 10u64) * NS_PER_MS
         let lease = must_acquire(router, mk_req("chat-weighted", auth, now))
-        let pid = lease.provider_id().value().to_owned()
-        if pid == "w-a" {
+        if lease.provider_id().value() == "w-a" {
             cnt_a += 1u64
             cur_a_run += 1u64
             if cur_a_run > max_a_run { max_a_run = cur_a_run }
         } else {
             cur_a_run = 0u64
-            if pid == "w-b" { cnt_b += 1u64 }
-            else if pid == "w-c" { cnt_c += 1u64 }
-            else if pid == "w-zero" { cnt_z += 1u64 }
+            if lease.provider_id().value() == "w-b" { cnt_b += 1u64 }
+            else if lease.provider_id().value() == "w-c" { cnt_c += 1u64 }
+            else if lease.provider_id().value() == "w-zero" { cnt_z += 1u64 }
         }
         router.complete_attempt(move lease, AttemptCompletion.success(2_000_000u64), now + NS_PER_MS)
     }
@@ -677,7 +676,7 @@ test "predicates enforce capabilities, cost ceilings (fail-closed), latency (col
         tags: ["prod", "eu", "extra"],
         ..mk_req("r-pred", auth) // exact RouteId lookup works too!
     }
-    let l1 = must_acquire(router, ok_req.clone())
+    let l1 = must_acquire(router, ok_req)
     assert l1.provider_id().value() == "p-cheap-rich"
     // Record 250ms latency -> now EWMA (250ms) exceeds max_latency_ms (100ms) -> rejected!
     router.complete_attempt(move l1, AttemptCompletion.success(250u64 * NS_PER_MS), 1_300u64 * NS_PER_MS)
@@ -763,7 +762,7 @@ test "auth scopes, passthrough pinned_provider_id (case-sensitive), and typed fa
         passthrough: .Some(pt_cred),
         ..mk_req("chat-sec", pt_auth, 2_000u64 * NS_PER_MS)
     }
-    let l_pt = must_acquire(router, pt_req.clone())
+    let l_pt = must_acquire(router, pt_req)
     assert l_pt.provider_id().value() == "openai"
 
     // Trip lowercase "openai" circuit -> next request MUST fail with CircuitOpen (503) + retry_after_ms,
@@ -826,13 +825,17 @@ test "sticky_session_header pins deterministically and cleanly falls back when s
     }
 
     // Repeated requests with same sticky header ALWAYS hit the same target despite RoundRobin strategy
-    let first_lease = must_acquire(router, sticky_req.clone())
+    let first_lease = must_acquire(router, sticky_req)
     let pinned_provider = first_lease.provider_id().value().to_owned()
     router.complete_attempt(move first_lease, AttemptCompletion.success(1_000_000u64), 1_010u64 * NS_PER_MS)
 
     for i in 0u64..5u64 {
         let now = (1_100u64 + i * 10u64) * NS_PER_MS
-        let l = must_acquire(router, RouteRequest { now_ns: now, ..sticky_req.clone() })
+        let req_i = RouteRequest {
+            headers: [RouteHeader.new("x-session-id", "sess-alpha-42")],
+            ..mk_req("chat-sticky", auth, now)
+        }
+        let l = must_acquire(router, req_i)
         assert l.provider_id().value() == pinned_provider
         router.complete_attempt(move l, AttemptCompletion.success(1_000_000u64), now + NS_PER_MS)
     }
@@ -901,7 +904,7 @@ test "Router.reload preserves unchanged target state, drains removed live leases
             },
         ],
     }
-    let router = Router.new(cfg_v1.clone())?
+    let router = Router.new(cfg_v1)?
     defer router.release_handle()
     assert router.config_generation() == 1u64
     let auth = mk_dev_auth()?
@@ -1026,6 +1029,58 @@ test "compute_backoff_ms is deterministic, bounded, overflow-safe, and respects 
     }
 }
 
+priv fn assert_post_commit_aborts(
+    retry_cfg: gw.config.RetryConfig,
+    cs: gw.core.CommitState,
+    now: u64,
+    deadline: u64,
+) {
+    let act = plan_retry_decision(RetryPlanInput {
+        commit_state: cs,
+        method_idempotent: true,
+        retry_config: retry_cfg.clone(),
+        attempts_executed: 1u32,
+        outcome: .CodecRecognizedZeroOutputError { http_status: 503u16 },
+        now_ns: now,
+        deadline_ns: deadline,
+        has_fallback_target: true,
+    })
+    assert act is .Abort { reason: .PostCommit, .. }
+}
+
+priv fn assert_ambiguous_post_guarded(
+    retry_cfg: gw.config.RetryConfig,
+    outcome: gw.core.UpstreamOutcomeClass,
+    now: u64,
+    deadline: u64,
+) {
+    let blocked = plan_retry_decision(RetryPlanInput {
+        commit_state: .PreCommit,
+        method_idempotent: false,
+        retry_ambiguous_post: false,
+        retry_config: retry_cfg.clone(),
+        attempts_executed: 1u32,
+        outcome: outcome.clone(),
+        now_ns: now,
+        deadline_ns: deadline,
+        has_fallback_target: true,
+    })
+    assert blocked is .Abort { reason: .AmbiguousBillingBlocked, ambiguous_billing: true, .. }
+
+    let opted_in = plan_retry_decision(RetryPlanInput {
+        commit_state: .PreCommit,
+        method_idempotent: false,
+        retry_ambiguous_post: true,
+        retry_config: retry_cfg.clone(),
+        attempts_executed: 1u32,
+        outcome: outcome.clone(),
+        now_ns: now,
+        deadline_ns: deadline,
+        has_fallback_target: true,
+    })
+    assert opted_in is .FailoverImmediate { .. }
+}
+
 test "plan_retry_decision enforces pre-commit, Retry-After within deadline, failover escape hatch, and POST ambiguous billing" {
     let retry_cfg = gw.config.RetryConfig {
         max_attempts: 3u32,
@@ -1038,19 +1093,8 @@ test "plan_retry_decision enforces pre-commit, Retry-After within deadline, fail
     let deadline = 15_000u64 * NS_PER_MS // 5_000ms remaining
 
     // 1. Committed headers or body NEVER retry or fail over
-    for cs in [gw.core.CommitState.HeadersCommitted, gw.core.CommitState.BodyCommitted] {
-        let act = plan_retry_decision(RetryPlanInput {
-            commit_state: cs,
-            method_idempotent: true,
-            retry_config: retry_cfg.clone(),
-            attempts_executed: 1u32,
-            outcome: .CodecRecognizedZeroOutputError { http_status: 503u16 },
-            now_ns: now,
-            deadline_ns: deadline,
-            has_fallback_target: true,
-        })
-        assert act is .Abort { reason: .PostCommit, .. }
-    }
+    assert_post_commit_aborts(retry_cfg, .HeadersCommitted, now, deadline)
+    assert_post_commit_aborts(retry_cfg, .BodyCommitted, now, deadline)
 
     // 2. Honors valid Retry-After (`max(backoff, retry_after)`) when it fits within remaining deadline
     let act_ra_fit = plan_retry_decision(RetryPlanInput {
@@ -1106,39 +1150,10 @@ test "plan_retry_decision enforces pre-commit, Retry-After within deadline, fail
 
     // 5. Non-idempotent POST with ambiguous failure (TimedOut / TransportResetAfterSend / Unrecognized5xx / 502)
     //    is BLOCKED unless retry_ambiguous_post == true!
-    for ambig_outcome in [
-        gw.core.UpstreamOutcomeClass.TimedOut,
-        gw.core.UpstreamOutcomeClass.TransportResetAfterSend,
-        gw.core.UpstreamOutcomeClass.Unrecognized5xx { http_status: 500u16 },
-        gw.core.UpstreamOutcomeClass.CodecRecognizedZeroOutputError { http_status: 502u16 },
-    ] {
-        let blocked = plan_retry_decision(RetryPlanInput {
-            commit_state: .PreCommit,
-            method_idempotent: false,
-            retry_ambiguous_post: false,
-            retry_config: retry_cfg.clone(),
-            attempts_executed: 1u32,
-            outcome: ambig_outcome.clone(),
-            now_ns: now,
-            deadline_ns: deadline,
-            has_fallback_target: true,
-        })
-        assert blocked is .Abort { reason: .AmbiguousBillingBlocked, ambiguous_billing: true, .. }
-
-        // Explicit policy opt-in permits retry/failover
-        let opted_in = plan_retry_decision(RetryPlanInput {
-            commit_state: .PreCommit,
-            method_idempotent: false,
-            retry_ambiguous_post: true,
-            retry_config: retry_cfg.clone(),
-            attempts_executed: 1u32,
-            outcome: ambig_outcome.clone(),
-            now_ns: now,
-            deadline_ns: deadline,
-            has_fallback_target: true,
-        })
-        assert opted_in is .FailoverImmediate { .. }
-    }
+    assert_ambiguous_post_guarded(retry_cfg, .TimedOut, now, deadline)
+    assert_ambiguous_post_guarded(retry_cfg, .TransportResetAfterSend, now, deadline)
+    assert_ambiguous_post_guarded(retry_cfg, .Unrecognized5xx { http_status: 500u16 }, now, deadline)
+    assert_ambiguous_post_guarded(retry_cfg, .CodecRecognizedZeroOutputError { http_status: 502u16 }, now, deadline)
 
     // 6. Safe pre-write ConnectFailedBeforeSend IS retryable on POST without opt-in
     let conn_fail = plan_retry_decision(RetryPlanInput {
