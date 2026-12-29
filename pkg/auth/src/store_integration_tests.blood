@@ -1,0 +1,546 @@
+/// Live storage end-to-end authentication tests for `gw.auth` against:
+/// 1. File-backed two-file `bsqlite` (`gateway-state.db` with WAL + `synchronous = FULL` + migrations),
+/// 2. Live PostgreSQL 16 in an isolated ephemeral schema when `BLOOD_GATEWAY_TEST_PG_URL` is set
+///    (and failing closed if `BLOOD_GATEWAY_REQUIRE_PG=1` without a URL).
+namespace gw.auth
+
+priv fn run_shared_auth_virtual_key_db_suite(tag: str) needs { sql.Db } fails { gw.core.GatewayError } {
+    let org_a = gw.core.OrgId.from_str("org-auth-${tag}-a") catch {
+        _ => fail gw.core.GatewayError.InternalError { message: "bad org_a id" }
+    }
+    let org_b = gw.core.OrgId.from_str("org-auth-${tag}-b") catch {
+        _ => fail gw.core.GatewayError.InternalError { message: "bad org_b id" }
+    }
+    let proj_1 = gw.core.ProjectId.from_str("proj-auth-${tag}-1") catch {
+        _ => fail gw.core.GatewayError.InternalError { message: "bad proj_1 id" }
+    }
+    let user_1 = gw.core.UserId.from_str("user-auth-${tag}-1") catch {
+        _ => fail gw.core.GatewayError.InternalError { message: "bad user_1 id" }
+    }
+    let prov_oai = gw.core.ProviderId.from_str("openai") catch {
+        _ => fail gw.core.GatewayError.InternalError { message: "bad prov_oai id" }
+    }
+    let prov_anth = gw.core.ProviderId.from_str("anthropic") catch {
+        _ => fail gw.core.GatewayError.InternalError { message: "bad prov_anth id" }
+    }
+    let route_chat = gw.core.RouteId.from_str("route-chat") catch {
+        _ => fail gw.core.GatewayError.InternalError { message: "bad route_chat id" }
+    }
+    let route_embed = gw.core.RouteId.from_str("route-embed") catch {
+        _ => fail gw.core.GatewayError.InternalError { message: "bad route_embed id" }
+    }
+
+    // Seed organizations, project, and user via gw.store
+    gw.store.upsert_org(gw.store.OrgRecord {
+        org_id: org_a.clone(),
+        name: "Acme Auth Org A",
+        created_at_ms: 1_000i64,
+        updated_at_ms: 1_000i64,
+    }) catch { err => fail err.to_gateway_error() }
+    gw.store.upsert_org(gw.store.OrgRecord {
+        org_id: org_b.clone(),
+        name: "Acme Auth Org B",
+        created_at_ms: 1_000i64,
+        updated_at_ms: 1_000i64,
+    }) catch { err => fail err.to_gateway_error() }
+    gw.store.upsert_project(gw.store.ProjectRecord {
+        org_id: org_a.clone(),
+        project_id: proj_1.clone(),
+        name: "Auth Project 1",
+        created_at_ms: 1_000i64,
+        updated_at_ms: 1_000i64,
+    }) catch { err => fail err.to_gateway_error() }
+    gw.store.upsert_user(gw.store.UserRecord {
+        org_id: org_a.clone(),
+        user_id: user_1.clone(),
+        email: .Some("dev@example.test"),
+        display_name: "Dev User",
+        role: .Developer,
+        created_at_ms: 1_000i64,
+        updated_at_ms: 1_000i64,
+    }) catch { err => fail err.to_gateway_error() }
+
+    // 1. Mint & persist a scoped Developer virtual key with expiry
+    let vk_scoped_id = gw.core.VirtualKeyId.from_str("vk-${tag}-scoped") catch {
+        _ => fail gw.core.GatewayError.InternalError { message: "bad vk_scoped_id" }
+    }
+    let entropy_1: Vec<u8> = [
+        0xa1u8, 0xb2u8, 0xc3u8, 0xd4u8, 0xe5u8, 0xf6u8, 0x07u8, 0x18u8,
+        0x29u8, 0x3au8, 0x4bu8, 0x5cu8, 0x6du8, 0x7eu8, 0x8fu8, 0x90u8,
+    ]
+    let minted_scoped = mint_virtual_key_record(
+        "dev01",
+        entropy_1.view_of(),
+        VirtualKeyMintSpec {
+            key_id: vk_scoped_id.clone(),
+            org_id: org_a.clone(),
+            project_id: .Some(proj_1.clone()),
+            user_id: .Some(user_1.clone()),
+            name: "scoped-dev-key",
+            role: .Developer,
+            rate_limit_rpm: .Some(120u64),
+            rate_limit_tpm: .Some(50_000u64),
+            max_concurrency: .Some(8u32),
+            scopes: KeyScopes {
+                allowed_providers: .Some([prov_oai.clone()]),
+                allowed_models: .Some(["gpt-4o", "gpt-4o-mini"]),
+                allowed_routes: .Some([route_chat.clone()]),
+            },
+            expires_at_ms: .Some(10_000i64),
+            created_at_ms: 1_000i64,
+        },
+    )?
+    gw.store.create_virtual_key(minted_scoped.record) catch { err => fail err.to_gateway_error() }
+    let raw_scoped = minted_scoped.raw_key.expose().to_owned()
+
+    // 2. Mint & persist an org-wide OrgAdmin key with legacy unrestricted "[]" scopes
+    let vk_admin_id = gw.core.VirtualKeyId.from_str("vk-${tag}-admin") catch {
+        _ => fail gw.core.GatewayError.InternalError { message: "bad vk_admin_id" }
+    }
+    let entropy_2: Vec<u8> = [
+        0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8, 0x66u8, 0x77u8, 0x88u8,
+        0x99u8, 0xaau8, 0xbbu8, 0xccu8, 0xddu8, 0xeeu8, 0xffu8, 0x01u8,
+    ]
+    let minted_admin = mint_virtual_key_record(
+        "adm01",
+        entropy_2.view_of(),
+        VirtualKeyMintSpec {
+            key_id: vk_admin_id.clone(),
+            org_id: org_a.clone(),
+            name: "org-admin-key",
+            role: .OrgAdmin,
+            scopes: KeyScopes.unrestricted(),
+            created_at_ms: 1_000i64,
+        },
+    )?
+    gw.store.create_virtual_key(minted_admin.record) catch { err => fail err.to_gateway_error() }
+    let raw_admin = minted_admin.raw_key.expose().to_owned()
+
+    // 3. Persist a deny-all models key ({"models": []}) to verify explicit empty array denies all
+    let vk_deny_id = gw.core.VirtualKeyId.from_str("vk-${tag}-deny") catch {
+        _ => fail gw.core.GatewayError.InternalError { message: "bad vk_deny_id" }
+    }
+    let entropy_3: Vec<u8> = [
+        0x21u8, 0x32u8, 0x43u8, 0x54u8, 0x65u8, 0x76u8, 0x87u8, 0x98u8,
+        0xa9u8, 0xbau8, 0xcbu8, 0xdcu8, 0xedu8, 0xfeu8, 0x0fu8, 0x10u8,
+    ]
+    let minted_deny = mint_virtual_key_record(
+        "dny01",
+        entropy_3.view_of(),
+        VirtualKeyMintSpec {
+            key_id: vk_deny_id.clone(),
+            org_id: org_a.clone(),
+            name: "deny-all-models-key",
+            role: .Developer,
+            scopes: KeyScopes { allowed_models: .Some([]) },
+            created_at_ms: 1_000i64,
+        },
+    )?
+    gw.store.create_virtual_key(minted_deny.record) catch { err => fail err.to_gateway_error() }
+    let raw_deny = minted_deny.raw_key.expose().to_owned()
+
+    let cfg = gw.config.AuthConfig { mode: .VirtualKey }
+
+    // Authenticate via Authorization: Bearer (case-insensitive header & scheme)
+    let auth_bearer = authenticate_virtual_key(
+        cfg,
+        gw.core.InboundAuthRequest {
+            headers: [
+                gw.core.InboundAuthHeader { name: "authorization", value: "bearer $raw_scoped" },
+                gw.core.InboundAuthHeader { name: "X-Blood-Tenant-Session", value: "sess-ok-1" },
+            ],
+            remote_is_loopback: false,
+            proxy_headers_present: true,
+            now_ms: 5_000i64,
+        },
+    )?
+    assert auth_bearer.passthrough is .None
+    assert auth_bearer.context.tenant.auth_mode == .VirtualKey
+    assert auth_bearer.context.tenant.org_id == .Some(org_a.clone())
+    assert auth_bearer.context.tenant.project_id == .Some(proj_1.clone())
+    assert auth_bearer.context.tenant.user_id == .Some(user_1.clone())
+    assert auth_bearer.context.tenant.key_id == .Some(vk_scoped_id.clone())
+    assert auth_bearer.context.tenant.session_id == .Some("sess-ok-1")
+    assert auth_bearer.context.role == .Developer
+    assert auth_bearer.context.rate_limit_rpm == .Some(120u64)
+    assert auth_bearer.context.rate_limit_tpm == .Some(50_000u64)
+    assert auth_bearer.context.max_concurrency == .Some(8u32)
+
+    // Default read-only authenticate_virtual_key did NOT write last_used_at_ms
+    let stored_before_touch = gw.store.get_virtual_key(vk_scoped_id) catch { err => fail err.to_gateway_error() }
+    assert stored_before_touch is .Some(r) && r.last_used_at_ms is .None
+
+    // Authenticate via X-Api-Key with touch_last_used: true updates last_used_at_ms
+    let auth_apikey = authenticate_request(
+        cfg,
+        gw.core.InboundAuthRequest {
+            headers: [
+                gw.core.InboundAuthHeader { name: "x-api-key", value: raw_scoped.clone() },
+            ],
+            remote_is_loopback: false,
+            proxy_headers_present: false,
+            now_ms: 5_500i64,
+        },
+        .None,
+        true,
+    )?
+    assert auth_apikey.context.tenant.key_id == .Some(vk_scoped_id.clone())
+    let stored_after_touch = gw.store.get_virtual_key(vk_scoped_id) catch { err => fail err.to_gateway_error() }
+    assert stored_after_touch is .Some(r) && r.last_used_at_ms == .Some(5_500i64)
+
+    // Matching explicit tenant headers succeed
+    let auth_matching_tenant = authenticate_virtual_key(
+        cfg,
+        gw.core.InboundAuthRequest {
+            headers: [
+                gw.core.InboundAuthHeader { name: "Authorization", value: "Bearer $raw_scoped" },
+                gw.core.InboundAuthHeader { name: "X-Blood-Tenant-Org", value: org_a.value().to_owned() },
+                gw.core.InboundAuthHeader { name: "X-Blood-Tenant-Project", value: proj_1.value().to_owned() },
+                gw.core.InboundAuthHeader { name: "X-Blood-Tenant-User", value: user_1.value().to_owned() },
+            ],
+            remote_is_loopback: true,
+            proxy_headers_present: false,
+            now_ms: 5_600i64,
+        },
+    )?
+    assert auth_matching_tenant.context.tenant.org_id == .Some(org_a.clone())
+
+    // Tenant spoofing MUST FAIL CLOSED (cannot switch org, project, or user via headers!)
+    let spoof_org = try authenticate_virtual_key(
+        cfg,
+        gw.core.InboundAuthRequest {
+            headers: [
+                gw.core.InboundAuthHeader { name: "Authorization", value: "Bearer $raw_scoped" },
+                gw.core.InboundAuthHeader { name: "X-Blood-Tenant-Org", value: org_b.value().to_owned() },
+            ],
+            remote_is_loopback: true,
+            proxy_headers_present: false,
+            now_ms: 5_600i64,
+        },
+    )
+    assert spoof_org.err() is .Some(.Forbidden { .. })
+
+    let spoof_proj = try authenticate_virtual_key(
+        cfg,
+        gw.core.InboundAuthRequest {
+            headers: [
+                gw.core.InboundAuthHeader { name: "Authorization", value: "Bearer $raw_scoped" },
+                gw.core.InboundAuthHeader { name: "X-Blood-Tenant-Project", value: "proj-other" },
+            ],
+            remote_is_loopback: true,
+            proxy_headers_present: false,
+            now_ms: 5_600i64,
+        },
+    )
+    assert spoof_proj.err() is .Some(.Forbidden { .. })
+
+    let spoof_user = try authenticate_virtual_key(
+        cfg,
+        gw.core.InboundAuthRequest {
+            headers: [
+                gw.core.InboundAuthHeader { name: "Authorization", value: "Bearer $raw_scoped" },
+                gw.core.InboundAuthHeader { name: "X-Blood-Tenant-User", value: "user-other" },
+            ],
+            remote_is_loopback: true,
+            proxy_headers_present: false,
+            now_ms: 5_600i64,
+        },
+    )
+    assert spoof_user.err() is .Some(.Forbidden { .. })
+
+    // Org-wide key (project_id: None) ALSO rejects spoofed project header injection
+    let spoof_orgwide_proj = try authenticate_virtual_key(
+        cfg,
+        gw.core.InboundAuthRequest {
+            headers: [
+                gw.core.InboundAuthHeader { name: "Authorization", value: "Bearer $raw_admin" },
+                gw.core.InboundAuthHeader { name: "X-Blood-Tenant-Project", value: proj_1.value().to_owned() },
+            ],
+            remote_is_loopback: true,
+            proxy_headers_present: false,
+            now_ms: 5_600i64,
+        },
+    )
+    assert spoof_orgwide_proj.err() is .Some(.Forbidden { .. })
+
+    // Scope enforcement + dispatch strips inbound virtual key so it NEVER leaks upstream
+    let op_oai_key = "op_oai_secret_live_001"
+    let prep_ok = authorize_and_prepare_target_dispatch(
+        cfg,
+        auth_bearer,
+        TargetDispatchSpec {
+            route_id: route_chat.clone(),
+            provider_id: prov_oai.clone(),
+            provider_kind: .OpenAi,
+            model: "GPT-4O",
+            auth_header_name: "Authorization",
+            auth_header_prefix: "Bearer ",
+            configured_api_key: .Some(gw.config.SecretString.from_str(op_oai_key)),
+        },
+        [
+            gw.core.DispatchHeader.new("Authorization", "Bearer $raw_scoped"),
+            gw.core.DispatchHeader.new("Content-Type", "application/json"),
+        ],
+        [],
+        6_000i64,
+    )?
+    assert prep_ok.credential_binding == .ProviderConfigured { provider_id: prov_oai.clone() }
+    assert headers_contain_secret(prep_ok.headers.view_of(), op_oai_key)
+    assert !headers_contain_secret(prep_ok.headers.view_of(), raw_scoped)
+
+    // Out-of-scope provider, model, or route -> Forbidden
+    assert (try authorize_model_invocation(auth_bearer.context, prov_anth, "gpt-4o", route_chat, 6_000i64)).err()
+        is .Some(.Forbidden { .. })
+    assert (try authorize_model_invocation(auth_bearer.context, prov_oai, "gpt-4.1", route_chat, 6_000i64)).err()
+        is .Some(.Forbidden { .. })
+    assert (try authorize_model_invocation(auth_bearer.context, prov_oai, "gpt-4o", route_embed, 6_000i64)).err()
+        is .Some(.Forbidden { .. })
+
+    // Deny-all models key authenticates, then denies all model invocations
+    let auth_deny = authenticate_virtual_key(
+        cfg,
+        gw.core.InboundAuthRequest {
+            headers: [gw.core.InboundAuthHeader { name: "X-Api-Key", value: raw_deny }],
+            remote_is_loopback: true,
+            proxy_headers_present: false,
+            now_ms: 6_000i64,
+        },
+    )?
+    assert auth_deny.context.allowed_models == .Some([])
+    assert (try authorize_model_invocation(auth_deny.context, prov_oai, "gpt-4o", route_chat, 6_000i64)).err()
+        is .Some(.Forbidden { .. })
+
+    // Conflicting Authorization + X-Api-Key headers -> AuthFailed
+    let conflict_res = try authenticate_virtual_key(
+        cfg,
+        gw.core.InboundAuthRequest {
+            headers: [
+                gw.core.InboundAuthHeader { name: "Authorization", value: "Bearer $raw_scoped" },
+                gw.core.InboundAuthHeader { name: "X-Api-Key", value: raw_admin.clone() },
+            ],
+            remote_is_loopback: true,
+            proxy_headers_present: false,
+            now_ms: 6_000i64,
+        },
+    )
+    assert conflict_res.err() is .Some(.AuthFailed { .. })
+
+    // Prefix oracle prevention: wrong hash on existing prefix vs unknown prefix return IDENTICAL error!
+    let err_wrong_hash = (try authenticate_virtual_key(
+        cfg,
+        gw.core.InboundAuthRequest {
+            headers: [gw.core.InboundAuthHeader { name: "Authorization", value: "Bearer bgw_dev01_00000000000000000000000000000000" }],
+            remote_is_loopback: true,
+            proxy_headers_present: false,
+            now_ms: 6_000i64,
+        },
+    )).err()
+    let err_unknown_prefix = (try authenticate_virtual_key(
+        cfg,
+        gw.core.InboundAuthRequest {
+            headers: [gw.core.InboundAuthHeader { name: "Authorization", value: "Bearer bgw_nope1_00000000000000000000000000000000" }],
+            remote_is_loopback: true,
+            proxy_headers_present: false,
+            now_ms: 6_000i64,
+        },
+    )).err()
+    assert err_wrong_hash == err_unknown_prefix
+    assert err_wrong_hash == .Some(gw.core.GatewayError.AuthFailed { message: "invalid virtual API key" })
+
+    // Expiry boundary: 9_999ms succeeds, 10_000ms (== expires_at_ms) fails AuthFailed!
+    assert (try authenticate_virtual_key(
+        cfg,
+        gw.core.InboundAuthRequest {
+            headers: [gw.core.InboundAuthHeader { name: "Authorization", value: "Bearer $raw_scoped" }],
+            remote_is_loopback: true,
+            proxy_headers_present: false,
+            now_ms: 9_999i64,
+        },
+    )).is_ok()
+    assert (try authenticate_virtual_key(
+        cfg,
+        gw.core.InboundAuthRequest {
+            headers: [gw.core.InboundAuthHeader { name: "Authorization", value: "Bearer $raw_scoped" }],
+            remote_is_loopback: true,
+            proxy_headers_present: false,
+            now_ms: 10_000i64,
+        },
+    )).err() is .Some(.AuthFailed { .. })
+
+    // Revocation: revoke_virtual_key immediately blocks authentication even before expiry
+    let revoked = gw.store.revoke_virtual_key(vk_scoped_id, 7_000i64) catch { err => fail err.to_gateway_error() }
+    assert revoked
+    assert (try authenticate_virtual_key(
+        cfg,
+        gw.core.InboundAuthRequest {
+            headers: [gw.core.InboundAuthHeader { name: "Authorization", value: "Bearer $raw_scoped" }],
+            remote_is_loopback: true,
+            proxy_headers_present: false,
+            now_ms: 7_500i64,
+        },
+    )).err() is .Some(.AuthFailed { .. })
+
+    // OrgAdmin key authenticates and enforces org-scoped RBAC (allows org_a, denies org_b)
+    let auth_admin = authenticate_virtual_key(
+        cfg,
+        gw.core.InboundAuthRequest {
+            headers: [gw.core.InboundAuthHeader { name: "Authorization", value: "Bearer $raw_admin" }],
+            remote_is_loopback: true,
+            proxy_headers_present: false,
+            now_ms: 7_500i64,
+        },
+    )?
+    authorize_action(auth_admin.context, .ManageKeys, ResourceScope.for_org(org_a), 7_500i64)?
+    assert (try authorize_action(auth_admin.context, .ManageKeys, ResourceScope.for_org(org_b), 7_500i64)).err()
+        is .Some(.Forbidden { .. })
+
+    // Unified authenticate_request dispatches LocalOpen & Passthrough cleanly too
+    let local_res = authenticate_request(
+        gw.config.AuthConfig { mode: .LocalOpen },
+        gw.core.InboundAuthRequest {
+            headers: [],
+            remote_is_loopback: true,
+            proxy_headers_present: false,
+            now_ms: 8_000i64,
+        },
+    )?
+    assert local_res.context.tenant.auth_mode == .LocalOpen
+
+    let pt_res = authenticate_request(
+        gw.config.AuthConfig { mode: .Passthrough },
+        gw.core.InboundAuthRequest {
+            headers: [gw.core.InboundAuthHeader { name: "Authorization", value: "Bearer pt_unified_secret_01" }],
+            remote_is_loopback: false,
+            proxy_headers_present: true,
+            now_ms: 8_000i64,
+        },
+        .Some(PassthroughTarget { provider_id: prov_oai, provider_kind: .OpenAi }),
+    )?
+    assert pt_res.context.tenant.auth_mode == .Passthrough
+    assert pt_res.passthrough is .Some(_)
+}
+
+test "live file-backed bsqlite runs end-to-end virtual key lifecycle, scopes, revocation, expiry, and anti-spoofing" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("gw-auth-bsqlite")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.r#test.TempDir.path(tmp)
+        let cfg = gw.store.SqliteStoreConfig {
+            state_path: std.path.join(root, "gateway-state.db"),
+            telemetry_path: std.path.join(root, "gateway-telemetry.db"),
+            state_readers: 0u64,
+            telemetry_readers: 1u64,
+        }
+
+        provide {
+            gw.store.TrackSqliteFile(cfg.state_path),
+            gw.store.SqliteFileFs,
+            sql.sqlite.Open(cfg.state_path, cfg.state_open_options()),
+        } {
+            provide { gw.store.StateSqliteGuard(cfg.clone(), gw.store.SqliteOpenPolicy {}) } {
+                let report = gw.store.SqliteDurability.report()
+                assert report.synchronous == gw.store.SQLITE_SYNC_FULL
+                assert report.foreign_keys == 1i64
+                run_shared_auth_virtual_key_db_suite("sqlite")?
+            }
+        }
+    }
+}
+
+// --- Live PostgreSQL 16 Virtual Key Integration Suite (isolated ephemeral schema) ---
+
+priv fn make_auth_pg_schema_name() -> str needs { std.sys.Clock, std.sys.Random } fails { gw.store.Error } {
+    let now_ns = std.sys.Clock.now()
+    let raw = std.sys.Random.bytes(8u64) catch {
+        err => fail gw.store.Error.InvalidData { field: "random", message: "$err" }
+    }
+    let hex_chars = "0123456789abcdef"
+    let hex = ""
+    for i in 0u64..raw.len() {
+        let b = raw[i].to_u64()
+        let hi = (b >> 4u64) & 15u64
+        let lo = b & 15u64
+        hex.push(hex_chars[hi..(hi + 1u64)])
+        hex.push(hex_chars[lo..(lo + 1u64)])
+    }
+    "bgw_auth_test_${now_ns}_${hex}"
+}
+
+priv fn append_auth_pg_search_path(url: str, schema: str) -> str {
+    let hash_pos = std.text.find_byte_in(url, 0u64, url.len(), '#')
+    let base = url[0u64..hash_pos]
+    let suffix = url[hash_pos..]
+    let sep = if std.text.find_byte_in(base, 0u64, base.len(), '?') < base.len() { "&" } else { "?" }
+    "${base}${sep}options=-c%20search_path%3D${schema}${suffix}"
+}
+
+priv fn drop_auth_pg_schema_quiet(
+    store: gw.store.PostgresStore,
+    schema: str,
+) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    provide { gw.store.PostgresStateDb(store) } {
+        let _ = (try sql.exec_script("DROP SCHEMA IF EXISTS \"${schema}\" CASCADE;")).ok()
+    }
+}
+
+test "postgres 16 runs end-to-end virtual key auth suite when BLOOD_GATEWAY_TEST_PG_URL is configured" {
+    provide { std.sys.Host } {
+        let require_pg = (std.sys.Env.var("BLOOD_GATEWAY_REQUIRE_PG") ?? "") == "1"
+        let maybe_url = std.sys.Env.var("BLOOD_GATEWAY_TEST_PG_URL")
+        match maybe_url {
+            .Some(url) if !url.is_empty() => {
+                let schema = make_auth_pg_schema_name()?
+                let admin_store = gw.store.PostgresStore.open(
+                    gw.store.PostgresStoreConfig { state_url: url.clone() },
+                )?
+                defer gw.store.PostgresStore.close(move admin_store)
+
+                provide { gw.store.PostgresStateDb(admin_store) } {
+                    sql.exec_script("CREATE SCHEMA \"${schema}\";")?
+                }
+
+                let schema_dropped = false
+                defer {
+                    if !schema_dropped {
+                        drop_auth_pg_schema_quiet(admin_store, schema)
+                    }
+                }
+
+                {
+                    let scoped_url = append_auth_pg_search_path(url, schema)
+                    let store = gw.store.PostgresStore.open(
+                        gw.store.PostgresStoreConfig { state_url: scoped_url },
+                    )?
+                    defer gw.store.PostgresStore.close(move store)
+
+                    provide { gw.store.PostgresStateDb(store) } {
+                        assert sql.Db.dialect() == .Postgres
+                        let active = sql"SELECT current_schema()".scalar<str>()?
+                        assert active == schema
+                    }
+
+                    let _ = store.migrate()?
+                    provide { gw.store.PostgresStateDb(store) } {
+                        assert sql.Db.dialect() == .Postgres
+                        run_shared_auth_virtual_key_db_suite("pg")?
+                    }
+                }
+
+                provide { gw.store.PostgresStateDb(admin_store) } {
+                    sql.exec_script("DROP SCHEMA \"${schema}\" CASCADE;")?
+                    schema_dropped = true
+                    let remaining = sql"""
+                        SELECT COUNT(*)
+                        FROM information_schema.schemata
+                        WHERE schema_name = $schema
+                        """.scalar<i64>()?
+                    assert remaining == 0i64
+                }
+                std.sys.Stdio.write_out("gw.auth: verified live PostgreSQL 16 virtual key suite (schema=${schema})\n")?
+            }
+            _ => {
+                assert !require_pg
+            }
+        }
+    }
+}

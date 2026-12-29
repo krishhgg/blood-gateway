@@ -1,0 +1,1648 @@
+/// Unit, RBAC, scope-codec, cross-provider isolation, and secret-hygiene tests for `gw.auth`.
+namespace gw.auth
+
+priv fn mk_req(
+    headers: Vec<gw.core.InboundAuthHeader>,
+    query_params: Vec<gw.core.InboundAuthQueryParam> = [],
+    remote_is_loopback: bool = true,
+    proxy_headers_present: bool = false,
+    now_ms: i64 = 1_767_225_600_000i64,
+) -> gw.core.InboundAuthRequest {
+    gw.core.InboundAuthRequest {
+        headers: headers.clone(),
+        query_params: query_params.clone(),
+        remote_is_loopback,
+        proxy_headers_present,
+        now_ms,
+    }
+}
+
+priv fn hdr(name: str, value: str) -> gw.core.InboundAuthHeader {
+    gw.core.InboundAuthHeader { name: name.clone(), value: value.clone() }
+}
+
+priv fn qp(name: str, value: str) -> gw.core.InboundAuthQueryParam {
+    gw.core.InboundAuthQueryParam { name: name.clone(), value: value.clone() }
+}
+
+priv fn headers_contain_secret(headers: [gw.core.DispatchHeader], secret: str) -> bool {
+    for h in headers {
+        if h.expose_value().contains(secret) || h.name.contains(secret) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn query_contains_secret(params: [gw.core.DispatchQueryParam], secret: str) -> bool {
+    for p in params {
+        if p.expose_value().contains(secret) || p.name.contains(secret) {
+            return true
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// 1. Constant-time comparison & virtual key format/minting
+// ---------------------------------------------------------------------------
+
+test "constant_time_eq_bytes and constant_time_eq_str compare full inputs accurately" {
+    let h1 = gw.store.hash_virtual_key_sha256("bgw_test_synthetic_secret_000001")
+    let h2 = gw.store.hash_virtual_key_sha256("bgw_test_synthetic_secret_000001")
+    let h3 = gw.store.hash_virtual_key_sha256("bgw_test_synthetic_secret_000002")
+
+    assert constant_time_eq_str(h1, h2)
+    assert !constant_time_eq_str(h1, h3)
+    assert constant_time_eq_str("", "")
+    assert !constant_time_eq_str("abc", "abcd")
+    assert !constant_time_eq_str("abcd", "abc")
+    assert !constant_time_eq_str("xbc", "abc")
+    assert !constant_time_eq_str("abx", "abc")
+
+    let b1: Vec<u8> = [1u8, 2u8, 3u8, 4u8]
+    let b2: Vec<u8> = [1u8, 2u8, 3u8, 4u8]
+    let b3: Vec<u8> = [1u8, 2u8, 3u8, 5u8]
+    assert constant_time_eq_bytes(b1.view_of(), b2.view_of())
+    assert !constant_time_eq_bytes(b1.view_of(), b3.view_of())
+}
+
+test "virtual key format, prefix extraction, and minting enforce strict rules and hash-only records" {
+    assert extract_virtual_key_prefix("bgw_test_synthetic_token_sqlite_0001")? == "bgw_test"
+    assert extract_virtual_key_prefix("bgw_prod-01_a1b2c3d4e5f6g7h8")? == "bgw_prod-01"
+    // Max prefix token len (20) -> "bgw_" + 20 = 24 bytes (gw.store ceiling)
+    let p20 = "abcdefghij0123456789"
+    assert extract_virtual_key_prefix("bgw_${p20}_0123456789abcdef")? == "bgw_${p20}"
+
+    // Invalid formats MUST fail closed with uniform AuthFailed never echoing raw input
+    assert extract_virtual_key_prefix("bgw_test_1234567890123456")? == "bgw_test"
+    let bad_keys = [
+        "",
+        "sk-openai-not-a-virtual-key",
+        "bgw_abc_0123456789abcdef", // prefix token too short (<4)
+        "bgw_abcdefghij0123456789X_0123456789abcdef", // prefix token too long (>20)
+        "bgw_test_123456789012345", // secret too short (15 < 16)
+        "bgw_testnosecondsep0123456789abcdef", // missing second underscore
+        "bgw_test", // missing second underscore
+        "bgw_te!t_0123456789abcdef", // disallowed char in prefix
+        "bgw_test_0123456789abcde!", // disallowed char in secret
+        "bgw_test_01234567 89abcdef", // whitespace in secret
+        "bgw_test_01234567\r\n89abcdef", // CRLF in secret
+    ]
+    for bad in bad_keys {
+        let res = try extract_virtual_key_prefix(bad)
+        let .Err(err) = res else { assert false; return }
+        assert err == gw.core.GatewayError.AuthFailed { message: "invalid virtual API key" }
+    }
+
+    // Minting from 16+ bytes produces redacted SecretString + hash-only VirtualKeyRecord
+    let org = gw.core.OrgId.from_str("org-mint")?
+    let proj = gw.core.ProjectId.from_str("proj-mint")?
+    let user = gw.core.UserId.from_str("user-mint")?
+    let key_id = gw.core.VirtualKeyId.from_str("vk-mint-1")?
+    let prov = gw.core.ProviderId.from_str("openai")?
+    let route = gw.core.RouteId.from_str("route-chat")?
+
+    let entropy: Vec<u8> = [
+        0x10u8, 0x22u8, 0x34u8, 0x46u8, 0x58u8, 0x6au8, 0x7cu8, 0x8eu8,
+        0x91u8, 0xa3u8, 0xb5u8, 0xc7u8, 0xd9u8, 0xebu8, 0xfdu8, 0x0fu8,
+    ]
+    let minted = mint_virtual_key_record(
+        "prod01",
+        entropy.view_of(),
+        VirtualKeyMintSpec {
+            key_id: key_id.clone(),
+            org_id: org.clone(),
+            project_id: .Some(proj.clone()),
+            user_id: .Some(user.clone()),
+            name: "prod-runner",
+            role: .Developer,
+            rate_limit_rpm: .Some(300u64),
+            rate_limit_tpm: .Some(100_000u64),
+            max_concurrency: .Some(16u32),
+            scopes: KeyScopes {
+                allowed_providers: .Some([prov.clone()]),
+                allowed_models: .Some(["gpt-4o"]),
+                allowed_routes: .Some([route.clone()]),
+            },
+            expires_at_ms: .Some(2_000_000i64),
+            created_at_ms: 1_000_000i64,
+        },
+    )?
+
+    let raw_plaintext = minted.raw_key.expose().to_owned()
+    assert raw_plaintext == "bgw_prod01_10223446586a7c8e91a3b5c7d9ebfd0f"
+    assert minted.record.key_prefix == "bgw_prod01"
+    assert minted.record.key_hash_sha256 == gw.store.hash_virtual_key_sha256(raw_plaintext)
+    assert gw.store.is_valid_sha256_hex(minted.record.key_hash_sha256)
+    assert minted.record.max_concurrency == .Some(16u64)
+
+    // Secret hygiene: Show on MintedVirtualKey and VirtualKeyRecord NEVER contains plaintext secret!
+    let minted_shown = "$minted"
+    let rec_shown = "${minted.record}"
+    assert !minted_shown.contains(raw_plaintext)
+    assert !minted_shown.contains("10223446586a7c8e91a3b5c7d9ebfd0f")
+    assert !rec_shown.contains(raw_plaintext)
+    assert !rec_shown.contains("10223446586a7c8e91a3b5c7d9ebfd0f")
+
+    // Reject weak entropy (<16 bytes), empty name, zero limits, or invalid expiry
+    let short_entropy: Vec<u8> = [1u8, 2u8, 3u8, 4u8]
+    assert (try format_virtual_key_from_bytes("prod01", short_entropy.view_of())).is_err()
+    assert (try build_virtual_key_record(
+        raw_plaintext,
+        VirtualKeyMintSpec {
+            key_id: key_id.clone(),
+            org_id: org.clone(),
+            name: "   ",
+            created_at_ms: 100i64,
+        },
+    )).is_err()
+    assert (try build_virtual_key_record(
+        raw_plaintext,
+        VirtualKeyMintSpec {
+            key_id: key_id.clone(),
+            org_id: org.clone(),
+            name: "zero-rpm",
+            rate_limit_rpm: .Some(0u64),
+            created_at_ms: 100i64,
+        },
+    )).is_err()
+    assert (try build_virtual_key_record(
+        raw_plaintext,
+        VirtualKeyMintSpec {
+            key_id: key_id.clone(),
+            org_id: org.clone(),
+            name: "zero-mc",
+            max_concurrency: .Some(0u32),
+            created_at_ms: 100i64,
+        },
+    )).is_err()
+    assert (try build_virtual_key_record(
+        raw_plaintext,
+        VirtualKeyMintSpec {
+            key_id,
+            org_id: org,
+            name: "bad-exp",
+            expires_at_ms: .Some(100i64),
+            created_at_ms: 100i64,
+        },
+    )).is_err()
+}
+
+// ---------------------------------------------------------------------------
+// 2. Scope JSON decoding & encoding (legacy + structured + fail-closed)
+// ---------------------------------------------------------------------------
+
+test "decode_key_scopes_json and encode_key_scopes_json handle legacy, structured, deny-all, and fail-closed inputs" {
+    let prov_oai = gw.core.ProviderId.from_str("openai")?
+    let prov_anth = gw.core.ProviderId.from_str("anthropic")?
+    let route_chat = gw.core.RouteId.from_str("route-chat")?
+
+    // Legacy SQL default "[]" -> unrestricted
+    let s_default = decode_key_scopes_json("[]")?
+    assert s_default == KeyScopes.unrestricted()
+    assert encode_key_scopes_json(s_default)? == "[]"
+
+    // Legacy model array -> allowed_models populated, providers & routes unrestricted
+    let s_legacy = decode_key_scopes_json(r#"["gpt-4o", " claude-sonnet-4 "]"#)?
+    assert s_legacy.allowed_providers is .None
+    assert s_legacy.allowed_routes is .None
+    assert s_legacy.allowed_models == .Some(["gpt-4o", "claude-sonnet-4"])
+
+    // Structured object with omitted or null fields -> unrestricted
+    assert decode_key_scopes_json("{}")? == KeyScopes.unrestricted()
+    assert decode_key_scopes_json(r#"{"models": null, "providers": null, "routes": null}"#)? == KeyScopes.unrestricted()
+
+    // Explicit empty array inside structured object -> DENY-ALL (.Some([])), NOT .None!
+    let s_deny_models = decode_key_scopes_json(r#"{"models": []}"#)?
+    assert s_deny_models.allowed_models == .Some([])
+    assert s_deny_models.allowed_providers is .None
+    assert s_deny_models.allowed_routes is .None
+    let enc_deny_models = encode_key_scopes_json(s_deny_models)?
+    assert decode_key_scopes_json(enc_deny_models)? == s_deny_models
+
+    let s_deny_all = decode_key_scopes_json(r#"{"providers": [], "models": [], "routes": []}"#)?
+    assert s_deny_all.allowed_providers == .Some([])
+    assert s_deny_all.allowed_models == .Some([])
+    assert s_deny_all.allowed_routes == .Some([])
+    assert decode_key_scopes_json(encode_key_scopes_json(s_deny_all)?)? == s_deny_all
+
+    // Full structured scope round-trip
+    let s_full = KeyScopes {
+        allowed_providers: .Some([prov_oai, prov_anth]),
+        allowed_models: .Some(["gpt-4o", "claude-sonnet-4"]),
+        allowed_routes: .Some([route_chat]),
+    }
+    let encoded_full = encode_key_scopes_json(s_full)?
+    assert decode_key_scopes_json(encoded_full)? == s_full
+
+    // Fail-closed negative cases: NEVER fall back to unrestricted!
+    let malformed_inputs = [
+        "",
+        "   ",
+        "{",
+        "[1",
+        "[] trailing",
+        "{} {}",
+        "null",
+        "true",
+        "42",
+        r#""gpt-4o""#,
+        r#"{"models": ["gpt-4o"], "unknown_field": true}"#,
+        r#"{"models": ["gpt-4o"], "models": null}"#,
+        r#"{"providers": ["openai"], "providers": []}"#,
+        r#"{"routes": ["route-chat"], "routes": null}"#,
+        r#"[123]"#,
+        r#"["gpt-4o", null]"#,
+        r#"{"models": "gpt-4o"}"#,
+        r#"{"providers": {}}"#,
+        r#"{"providers": [true]}"#,
+        r#"{"routes": [{}]}"#,
+        r#"[""]"#,
+        r#"["   "]"#,
+        r#"{"models": ["gpt-4o\u0000evil"]}"#,
+        r#"{"providers": ["bad provider id"]}"#,
+        r#"{"providers": [" openai "]}"#,
+        r#"{"providers": ["../evil"]}"#,
+        r#"{"routes": ["bad/route"]}"#,
+        r#"{"routes": [""]}"#,
+    ]
+    for bad in malformed_inputs {
+        let res = try decode_key_scopes_json(bad)
+        assert res.err() is .Some(.AuthFailed { .. })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. AuthMode.LocalOpen loopback & proxy-header safety
+// ---------------------------------------------------------------------------
+
+test "AuthMode.LocalOpen enforces loopback-only, scans all proxy headers, and rejects spoofed proxy bypasses" {
+    let cfg = gw.config.AuthConfig { mode: .LocalOpen }
+
+    // Clean loopback without proxy headers -> Developer in default local org
+    let res_ok = authenticate_local_open(cfg, mk_req([], [], true, false))?
+    assert res_ok.passthrough is .None
+    assert res_ok.context.role == .Developer
+    assert res_ok.context.tenant.auth_mode == .LocalOpen
+    assert res_ok.context.tenant.org_id == .Some(gw.core.OrgId.from_str(DEFAULT_LOCAL_OPEN_ORG_ID)?)
+    assert res_ok.context.tenant.project_id is .None
+    assert res_ok.context.tenant.user_id is .None
+
+    // Validated tenant headers honored cleanly in LocalOpen
+    let res_tenant = authenticate_local_open(
+        cfg,
+        mk_req([
+            hdr("X-Blood-Tenant-Org", "org-dev"),
+            hdr("X-Blood-Tenant-Project", "proj-dev"),
+            hdr("X-Blood-Tenant-User", "user-dev"),
+            hdr("X-Blood-Tenant-Session", "sess-dev-1"),
+        ]),
+    )?
+    assert res_tenant.context.tenant.org_id == .Some(gw.core.OrgId.from_str("org-dev")?)
+    assert res_tenant.context.tenant.project_id == .Some(gw.core.ProjectId.from_str("proj-dev")?)
+    assert res_tenant.context.tenant.user_id == .Some(gw.core.UserId.from_str("user-dev")?)
+    assert res_tenant.context.tenant.session_id == .Some("sess-dev-1")
+    assert res_tenant.context.role == .Developer
+
+    // Non-loopback client MUST be rejected by default
+    assert (try authenticate_local_open(cfg, mk_req([], [], false, false))).err()
+        is .Some(.AuthFailed { .. })
+
+    // Spoofed proxy headers claiming 127.0.0.1 MUST NEVER bypass non-loopback rejection,
+    // EVEN when allow_proxy_headers_with_local_open == true!
+    let cfg_allow_proxy = gw.config.AuthConfig {
+        mode: .LocalOpen,
+        allow_proxy_headers_with_local_open: true,
+    }
+    assert (try authenticate_local_open(
+        cfg_allow_proxy,
+        mk_req([
+            hdr("X-Forwarded-For", "127.0.0.1"),
+            hdr("Forwarded", "for=127.0.0.1"),
+            hdr("X-Real-IP", "127.0.0.1"),
+        ], [], false, true),
+    )).err() is .Some(.AuthFailed { .. })
+
+    // Explicit non-loopback opt-in allows non-loopback when no proxy headers present
+    let cfg_allow_non_loopback = gw.config.AuthConfig {
+        mode: .LocalOpen,
+        allow_non_loopback_local_open: true,
+    }
+    assert (try authenticate_local_open(cfg_allow_non_loopback, mk_req([], [], false, false))).is_ok()
+    // Still rejects proxy headers when allow_proxy_headers_with_local_open == false
+    assert (try authenticate_local_open(cfg_allow_non_loopback, mk_req([], [], false, true))).err()
+        is .Some(.AuthFailed { .. })
+
+    // proxy_headers_present == true on loopback rejected by default
+    assert (try authenticate_local_open(cfg, mk_req([], [], true, true))).err()
+        is .Some(.AuthFailed { .. })
+
+    // Defensive header scan catches ALL proxy headers even when proxy_headers_present == false
+    let proxy_hdr_names = [
+        "Forwarded",
+        "forwarded",
+        "X-Forwarded-For",
+        "x-forwarded-for",
+        "X-Forwarded-Host",
+        "X-Forwarded-Proto",
+        "X-Real-IP",
+        "Via",
+        "True-Client-IP",
+        "CF-Connecting-IP",
+    ]
+    for pname in proxy_hdr_names {
+        assert is_proxy_header_name(pname)
+        assert (try authenticate_local_open(cfg, mk_req([hdr(pname, "10.0.0.1")], [], true, false))).err()
+            is .Some(.AuthFailed { .. })
+    }
+
+    // Opt-in allow_proxy_headers_with_local_open permits loopback with proxy headers
+    assert (try authenticate_local_open(
+        cfg_allow_proxy,
+        mk_req([hdr("X-Forwarded-For", "203.0.113.5")], [], true, true),
+    )).is_ok()
+
+    // Calling authenticate_local_open under VirtualKey config fails closed
+    assert (try authenticate_local_open(gw.config.AuthConfig { mode: .VirtualKey }, mk_req([]))).err()
+        is .Some(.AuthFailed { .. })
+}
+
+// ---------------------------------------------------------------------------
+// 4. AuthMode.Passthrough extraction, conflicts, & MANDATORY cross-provider isolation
+// ---------------------------------------------------------------------------
+
+test "AuthMode.Passthrough extracts provider-pinned credentials and fails closed on missing, malformed, or conflicting creds" {
+    let cfg = gw.config.AuthConfig { mode: .Passthrough }
+    let prov_oai = gw.core.ProviderId.from_str("openai-primary")?
+    let prov_anth = gw.core.ProviderId.from_str("anthropic-primary")?
+    let prov_gem = gw.core.ProviderId.from_str("gemini-primary")?
+    let prov_ollama = gw.core.ProviderId.from_str("ollama-primary")?
+    let prov_custom = gw.core.ProviderId.from_str("acme-custom")?
+
+    let entry_oai = PassthroughTarget { provider_id: prov_oai.clone(), provider_kind: .OpenAi }
+    let entry_anth = PassthroughTarget { provider_id: prov_anth.clone(), provider_kind: .Anthropic }
+    let entry_gem = PassthroughTarget { provider_id: prov_gem.clone(), provider_kind: .Gemini }
+    let entry_ollama = PassthroughTarget { provider_id: prov_ollama.clone(), provider_kind: .Ollama }
+    let entry_custom = PassthroughTarget.from_provider_config(gw.config.ProviderConfig {
+        id: prov_custom.clone(),
+        kind: .Custom { adapter_name: "acme" },
+        base_url: "https://acme.example.test",
+        custom_adapter: .Some(gw.config.CustomAdapterConfig {
+            chat_path: "/v1/chat",
+            auth_header: "X-Acme-Token",
+            auth_prefix: "Token ",
+        }),
+    })
+
+    // Missing credential -> MissingPassthroughCredential (NEVER spends operator key!)
+    assert (try authenticate_passthrough(cfg, mk_req([]), entry_oai)).err()
+        is .Some(.MissingPassthroughCredential { .. })
+    assert (try authenticate_passthrough(cfg, mk_req([]), entry_anth)).err()
+        is .Some(.MissingPassthroughCredential { .. })
+    assert (try authenticate_passthrough(cfg, mk_req([]), entry_gem)).err()
+        is .Some(.MissingPassthroughCredential { .. })
+    assert (try authenticate_passthrough(cfg, mk_req([]), entry_ollama)).err()
+        is .Some(.MissingPassthroughCredential { .. })
+    assert (try authenticate_passthrough(cfg, mk_req([]), entry_custom)).err()
+        is .Some(.MissingPassthroughCredential { .. })
+
+    // OpenAI Bearer (case-insensitive scheme) + default org + non-admin Developer role
+    let oai_res = authenticate_passthrough(
+        cfg,
+        mk_req([hdr("authorization", "bearer   sk-oai-caller-secret-01")]),
+        entry_oai,
+    )?
+    assert oai_res.context.role == .Developer
+    assert oai_res.context.tenant.auth_mode == .Passthrough
+    assert oai_res.context.tenant.org_id == .Some(gw.core.OrgId.from_str(DEFAULT_PASSTHROUGH_ORG_ID)?)
+    assert oai_res.context.passthrough_provider_kind == .Some(.OpenAi)
+    let .Some(oai_pc) = oai_res.passthrough else { assert false; return }
+    assert oai_pc.pinned_provider_id() == prov_oai
+    assert oai_pc.provider_kind() == .OpenAi
+    assert oai_pc.expose() == "sk-oai-caller-secret-01"
+
+    // Azure/OpenAI `api-key` header works on OpenAI target
+    let azure_res = authenticate_passthrough(
+        cfg,
+        mk_req([hdr("api-key", "az-oai-caller-secret-02")]),
+        entry_oai,
+    )?
+    let .Some(az_pc) = azure_res.passthrough else { assert false; return }
+    assert az_pc.expose() == "az-oai-caller-secret-02"
+
+    // Custom provider auth header with prefix stripping works
+    let custom_res = authenticate_passthrough(
+        cfg,
+        mk_req([hdr("x-acme-token", "Token acme-secret-99")]),
+        entry_custom,
+    )?
+    let .Some(custom_pc) = custom_res.passthrough else { assert false; return }
+    assert custom_pc.expose() == "acme-secret-99"
+    assert custom_pc.pinned_provider_id() == prov_custom
+
+    // Malformed / CRLF-injected Bearer or custom header -> AuthFailed
+    assert (try authenticate_passthrough(cfg, mk_req([hdr("Authorization", "Basic abc")]), entry_oai)).err()
+        is .Some(.AuthFailed { .. })
+    assert (try authenticate_passthrough(cfg, mk_req([hdr("Authorization", "Bearer   ")]), entry_oai)).err()
+        is .Some(.AuthFailed { .. })
+    assert (try authenticate_passthrough(cfg, mk_req([hdr("Authorization", "Bearer tok1 tok2")]), entry_oai)).err()
+        is .Some(.AuthFailed { .. })
+    assert (try authenticate_passthrough(cfg, mk_req([hdr("Authorization", "Bearer tok\r\nEvil: 1")]), entry_oai)).err()
+        is .Some(.AuthFailed { .. })
+    assert (try authenticate_passthrough(cfg, mk_req([hdr("X-Acme-Token", "WrongPrefix secret")]), entry_custom)).err()
+        is .Some(.AuthFailed { .. })
+    // Mixing custom_auth_header with Authorization fails closed as ambiguous even if secrets match
+    assert (try authenticate_passthrough(
+        cfg,
+        mk_req([
+            hdr("X-Acme-Token", "Token acme-secret-99"),
+            hdr("Authorization", "Bearer acme-secret-99"),
+        ]),
+        entry_custom,
+    )).err() is .Some(.AuthFailed { .. })
+
+    // Ambiguous / conflicting credentials across headers or query params -> FAIL CLOSED AuthFailed!
+    assert (try authenticate_passthrough(
+        cfg,
+        mk_req([
+            hdr("Authorization", "Bearer oai_fake_tok_1"),
+            hdr("x-api-key", "anth_fake_tok_2"),
+        ]),
+        entry_oai,
+    )).err() is .Some(.AuthFailed { .. })
+
+    assert (try authenticate_passthrough(
+        cfg,
+        mk_req([
+            hdr("Authorization", "Bearer sk-oai-1"),
+            hdr("api-key", "sk-oai-different"),
+        ]),
+        entry_oai,
+    )).err() is .Some(.AuthFailed { .. })
+
+    assert (try authenticate_passthrough(
+        cfg,
+        mk_req([hdr("Authorization", "Bearer sk-oai-1")], [qp("key", "AIzaCrossProvider")]),
+        entry_oai,
+    )).err() is .Some(.AuthFailed { .. })
+
+    // Wrong-provider-only credential on entry target -> FAIL CLOSED AuthFailed!
+    assert (try authenticate_passthrough(cfg, mk_req([hdr("x-goog-api-key", "AIzaOnlyGem")]), entry_oai)).err()
+        is .Some(.AuthFailed { .. })
+    assert (try authenticate_passthrough(cfg, mk_req([], [qp("key", "AIzaOnlyGem")]), entry_anth)).err()
+        is .Some(.AuthFailed { .. })
+    assert (try authenticate_passthrough(cfg, mk_req([hdr("x-api-key", "anth_fake_only")]), entry_gem)).err()
+        is .Some(.AuthFailed { .. })
+
+    // Conflicting Gemini header + ?key= query param -> FAIL CLOSED AuthFailed!
+    assert (try authenticate_passthrough(
+        cfg,
+        mk_req([hdr("x-goog-api-key", "AIzaHeader1")], [qp("key", "AIzaQuery2")]),
+        entry_gem,
+    )).err() is .Some(.AuthFailed { .. })
+
+    // Identical Gemini header + ?key= succeeds cleanly
+    let gem_same = authenticate_passthrough(
+        cfg,
+        mk_req([hdr("x-goog-api-key", "AIzaSameKey")], [qp("key", "AIzaSameKey")]),
+        entry_gem,
+    )?
+    assert gem_same.passthrough is .Some(gpc) && gpc.expose() == "AIzaSameKey"
+}
+
+test "MANDATORY cross-provider passthrough leak prevention across OpenAI->Anthropic, Anthropic->Gemini, Gemini(?key=)->OpenAI, and vendor-a->vendor-b/Vendor-A" {
+    let cfg = gw.config.AuthConfig { mode: .Passthrough }
+    let now_ms: i64 = 1_767_225_600_000i64
+    let route = gw.core.RouteId.from_str("route-failover")?
+
+    let prov_oai = gw.core.ProviderId.from_str("openai-primary")?
+    let prov_anth = gw.core.ProviderId.from_str("anthropic-fallback")?
+    let prov_gem = gw.core.ProviderId.from_str("gemini-fallback")?
+    let prov_oai_fb = gw.core.ProviderId.from_str("openai-fallback")?
+    let prov_va = gw.core.ProviderId.from_str("vendor-a")?
+    let prov_vb = gw.core.ProviderId.from_str("vendor-b")?
+    let prov_va_case = gw.core.ProviderId.from_str("Vendor-A")?
+
+    // ------------------------------------------------------------------
+    // Scenario 1: OpenAI primary -> Anthropic fallback
+    // ------------------------------------------------------------------
+    let oai_secret = "oai_caller_secret_alpha_111"
+    let op_anth_key = gw.config.SecretString.from_str("anth_operator_must_not_spend")
+    let auth_1 = authenticate_passthrough(
+        cfg,
+        mk_req([
+            hdr("Authorization", "Bearer $oai_secret"),
+            hdr("Content-Type", "application/json"),
+            hdr("X-Trace-Tag", "trace-1"),
+        ]),
+        PassthroughTarget { provider_id: prov_oai.clone(), provider_kind: .OpenAi },
+    )?
+    let inbound_hdrs_1: Vec<gw.core.DispatchHeader> = [
+        gw.core.DispatchHeader.new("Authorization", "Bearer $oai_secret"),
+        gw.core.DispatchHeader.new("Content-Type", "application/json"),
+        gw.core.DispatchHeader.new("X-Trace-Tag", "trace-1"),
+    ]
+    // Primary OpenAI dispatch succeeds with CallerPassthrough
+    let prep_1_primary = authorize_and_prepare_target_dispatch(
+        cfg,
+        auth_1,
+        TargetDispatchSpec {
+            route_id: route.clone(),
+            provider_id: prov_oai.clone(),
+            provider_kind: .OpenAi,
+            model: "gpt-4o",
+            auth_header_name: "Authorization",
+            auth_header_prefix: "Bearer ",
+            configured_api_key: .Some(gw.config.SecretString.from_str("sk-oai-operator-ignored")),
+        },
+        inbound_hdrs_1.view_of(),
+        [],
+        now_ms,
+    )?
+    assert prep_1_primary.credential_binding == .CallerPassthrough { provider_kind: .OpenAi }
+    assert headers_contain_secret(prep_1_primary.headers.view_of(), oai_secret)
+    assert !headers_contain_secret(prep_1_primary.headers.view_of(), "sk-oai-operator-ignored")
+
+    // Anthropic fallback MUST fail closed Forbidden (both without and with operator key!)
+    let fb_1_no_key = try authorize_and_prepare_target_dispatch(
+        cfg,
+        auth_1,
+        TargetDispatchSpec {
+            route_id: route.clone(),
+            provider_id: prov_anth.clone(),
+            provider_kind: .Anthropic,
+            model: "claude-sonnet-4",
+            auth_header_name: "x-api-key",
+            configured_api_key: .None,
+        },
+        inbound_hdrs_1.view_of(),
+        [],
+        now_ms,
+    )
+    assert fb_1_no_key.err() is .Some(.Forbidden { .. })
+
+    let fb_1_with_op_key = try authorize_and_prepare_target_dispatch(
+        cfg,
+        auth_1,
+        TargetDispatchSpec {
+            route_id: route.clone(),
+            provider_id: prov_anth.clone(),
+            provider_kind: .Anthropic,
+            model: "claude-sonnet-4",
+            auth_header_name: "x-api-key",
+            configured_api_key: .Some(op_anth_key.clone()),
+        },
+        inbound_hdrs_1.view_of(),
+        [],
+        now_ms,
+    )
+    assert fb_1_with_op_key.err() is .Some(.Forbidden { .. })
+
+    // Inbound sanitization strips OpenAI Bearer completely
+    let (san_h1, _) = sanitize_inbound_dispatch_inputs(cfg, inbound_hdrs_1.view_of(), [], [])
+    assert !headers_contain_secret(san_h1.view_of(), oai_secret)
+    assert san_h1.len() == 2u64
+
+    // ------------------------------------------------------------------
+    // Scenario 2: Anthropic primary (x-api-key) -> Gemini fallback (x-goog-api-key / ?key=)
+    // ------------------------------------------------------------------
+    let anth_secret = "anth_caller_secret_beta_222"
+    let auth_2 = authenticate_passthrough(
+        cfg,
+        mk_req([
+            hdr("x-api-key", anth_secret),
+            hdr("Content-Type", "application/json"),
+        ]),
+        PassthroughTarget { provider_id: prov_anth.clone(), provider_kind: .Anthropic },
+    )?
+    let inbound_hdrs_2: Vec<gw.core.DispatchHeader> = [
+        gw.core.DispatchHeader.new("x-api-key", anth_secret),
+        gw.core.DispatchHeader.new("Content-Type", "application/json"),
+    ]
+    let prep_2_primary = authorize_and_prepare_target_dispatch(
+        cfg,
+        auth_2,
+        TargetDispatchSpec {
+            route_id: route.clone(),
+            provider_id: prov_anth.clone(),
+            provider_kind: .Anthropic,
+            model: "claude-sonnet-4",
+            auth_header_name: "x-api-key",
+        },
+        inbound_hdrs_2.view_of(),
+        [],
+        now_ms,
+    )?
+    assert prep_2_primary.credential_binding == .CallerPassthrough { provider_kind: .Anthropic }
+    assert headers_contain_secret(prep_2_primary.headers.view_of(), anth_secret)
+
+    // Gemini fallback MUST fail closed Forbidden and stripped headers carry zero trace of x-api-key
+    let fb_2_gem = try authorize_and_prepare_target_dispatch(
+        cfg,
+        auth_2,
+        TargetDispatchSpec {
+            route_id: route.clone(),
+            provider_id: prov_gem.clone(),
+            provider_kind: .Gemini,
+            model: "gemini-2.5-pro",
+            auth_header_name: "x-goog-api-key",
+            configured_api_key: .Some(gw.config.SecretString.from_str("AIzaOperatorMustNotSpend")),
+        },
+        inbound_hdrs_2.view_of(),
+        [],
+        now_ms,
+    )
+    assert fb_2_gem.err() is .Some(.Forbidden { .. })
+    let (san_h2, _) = sanitize_inbound_dispatch_inputs(cfg, inbound_hdrs_2.view_of(), [], [])
+    assert !headers_contain_secret(san_h2.view_of(), anth_secret)
+
+    // ------------------------------------------------------------------
+    // Scenario 3: Gemini query ?key=AIza... -> OpenAI fallback
+    // ------------------------------------------------------------------
+    let gem_secret = "AIzaCallerQuerySecretGamma333"
+    let auth_3 = authenticate_passthrough(
+        cfg,
+        mk_req([hdr("Content-Type", "application/json")], [qp("key", gem_secret), qp("alt", "sse")]),
+        PassthroughTarget { provider_id: prov_gem.clone(), provider_kind: .Gemini },
+    )?
+    let inbound_hdrs_3: Vec<gw.core.DispatchHeader> = [
+        gw.core.DispatchHeader.new("Content-Type", "application/json"),
+    ]
+    let inbound_q_3: Vec<gw.core.DispatchQueryParam> = [
+        gw.core.DispatchQueryParam.new("key", gem_secret),
+        gw.core.DispatchQueryParam.new("alt", "sse"),
+    ]
+    // Gemini primary succeeds with ?key= STRIPPED from outbound query params (only alt=sse remains)
+    // and caller secret isolated inside sensitive x-goog-api-key header.
+    let prep_3_primary = authorize_and_prepare_target_dispatch(
+        cfg,
+        auth_3,
+        TargetDispatchSpec {
+            route_id: route.clone(),
+            provider_id: prov_gem.clone(),
+            provider_kind: .Gemini,
+            model: "gemini-2.5-pro",
+            auth_header_name: "x-goog-api-key",
+        },
+        inbound_hdrs_3.view_of(),
+        inbound_q_3.view_of(),
+        now_ms,
+    )?
+    assert prep_3_primary.credential_binding == .CallerPassthrough { provider_kind: .Gemini }
+    assert !query_contains_secret(prep_3_primary.query_params.view_of(), gem_secret)
+    assert prep_3_primary.query_params.len() == 1u64
+    assert prep_3_primary.query_params[0u64].name == "alt"
+    assert prep_3_primary.query_params[0u64].expose_value() == "sse"
+    assert headers_contain_secret(prep_3_primary.headers.view_of(), gem_secret)
+
+    // OpenAI fallback MUST fail closed Forbidden and query ?key= MUST be stripped with zero leak!
+    let fb_3_oai = try authorize_and_prepare_target_dispatch(
+        cfg,
+        auth_3,
+        TargetDispatchSpec {
+            route_id: route.clone(),
+            provider_id: prov_oai_fb.clone(),
+            provider_kind: .OpenAi,
+            model: "gpt-4o",
+            auth_header_name: "Authorization",
+            auth_header_prefix: "Bearer ",
+        },
+        inbound_hdrs_3.view_of(),
+        inbound_q_3.view_of(),
+        now_ms,
+    )
+    assert fb_3_oai.err() is .Some(.Forbidden { .. })
+    let (_, san_q3) = sanitize_inbound_dispatch_inputs(cfg, inbound_hdrs_3.view_of(), inbound_q_3.view_of(), [])
+    assert !query_contains_secret(san_q3.view_of(), gem_secret)
+    assert san_q3.len() == 1u64 && san_q3[0u64].name == "alt"
+
+    // ------------------------------------------------------------------
+    // Scenario 4: vendor-a (OpenAiCompatible) -> vendor-b AND Vendor-A (case variant)
+    // ------------------------------------------------------------------
+    let va_secret = "vendor_a_caller_secret_delta_444"
+    let auth_4 = authenticate_passthrough(
+        cfg,
+        mk_req([hdr("Authorization", "Bearer $va_secret")]),
+        PassthroughTarget { provider_id: prov_va.clone(), provider_kind: .OpenAiCompatible },
+    )?
+    let inbound_hdrs_4: Vec<gw.core.DispatchHeader> = [
+        gw.core.DispatchHeader.new("Authorization", "Bearer $va_secret"),
+    ]
+    let prep_4_primary = authorize_and_prepare_target_dispatch(
+        cfg,
+        auth_4,
+        TargetDispatchSpec {
+            route_id: route.clone(),
+            provider_id: prov_va.clone(),
+            provider_kind: .OpenAiCompatible,
+            model: "llama-3.3-70b",
+            auth_header_name: "Authorization",
+            auth_header_prefix: "Bearer ",
+        },
+        inbound_hdrs_4.view_of(),
+        [],
+        now_ms,
+    )?
+    assert prep_4_primary.credential_binding == .CallerPassthrough { provider_kind: .OpenAiCompatible }
+    assert headers_contain_secret(prep_4_primary.headers.view_of(), va_secret)
+
+    // vendor-b MUST fail closed Forbidden
+    assert (try authorize_and_prepare_target_dispatch(
+        cfg,
+        auth_4,
+        TargetDispatchSpec {
+            route_id: route.clone(),
+            provider_id: prov_vb,
+            provider_kind: .OpenAiCompatible,
+            model: "llama-3.3-70b",
+            auth_header_name: "Authorization",
+            auth_header_prefix: "Bearer ",
+        },
+        inbound_hdrs_4.view_of(),
+        [],
+        now_ms,
+    )).err() is .Some(.Forbidden { .. })
+
+    // Distinct-case Vendor-A MUST ALSO fail closed Forbidden!
+    assert (try authorize_and_prepare_target_dispatch(
+        cfg,
+        auth_4,
+        TargetDispatchSpec {
+            route_id: route.clone(),
+            provider_id: prov_va_case,
+            provider_kind: .OpenAiCompatible,
+            model: "llama-3.3-70b",
+            auth_header_name: "Authorization",
+            auth_header_prefix: "Bearer ",
+        },
+        inbound_hdrs_4.view_of(),
+        [],
+        now_ms,
+    )).err() is .Some(.Forbidden { .. })
+
+    // ------------------------------------------------------------------
+    // Scenario 5: Custom provider header isolation & VirtualKey/LocalOpen never forward passthrough
+    // ------------------------------------------------------------------
+    let custom_secret = "acme-custom-secret-eps-555"
+    let prov_custom = gw.core.ProviderId.from_str("custom-acme")?
+    let auth_5 = authenticate_passthrough(
+        cfg,
+        mk_req([hdr("X-Acme-Auth", custom_secret), hdr("X-Safe", "yes")]),
+        PassthroughTarget {
+            provider_id: prov_custom.clone(),
+            provider_kind: .Custom { adapter_name: "acme" },
+            custom_auth_header: .Some("X-Acme-Auth"),
+        },
+    )?
+    let inbound_hdrs_5: Vec<gw.core.DispatchHeader> = [
+        gw.core.DispatchHeader.new("X-Acme-Auth", custom_secret),
+        gw.core.DispatchHeader.new("X-Safe", "yes"),
+    ]
+    assert (try authorize_and_prepare_target_dispatch(
+        cfg,
+        auth_5,
+        TargetDispatchSpec {
+            route_id: route.clone(),
+            provider_id: prov_oai_fb,
+            provider_kind: .OpenAi,
+            model: "gpt-4o",
+            auth_header_name: "Authorization",
+            auth_header_prefix: "Bearer ",
+        },
+        inbound_hdrs_5.view_of(),
+        [],
+        now_ms,
+    )).err() is .Some(.Forbidden { .. })
+    let (san_h5, _) = sanitize_inbound_dispatch_inputs(
+        cfg,
+        inbound_hdrs_5.view_of(),
+        [],
+        ["X-Acme-Auth"],
+    )
+    assert !headers_contain_secret(san_h5.view_of(), custom_secret)
+    assert san_h5.len() == 1u64 && san_h5[0u64].name == "X-Safe"
+
+    // LocalOpen mode uses ONLY configured operator key (or None for Ollama) and strips inbound secrets
+    let local_cfg = gw.config.AuthConfig { mode: .LocalOpen }
+    let local_auth = authenticate_local_open(local_cfg, mk_req([]))?
+    let op_key = "op_local_upstream_key_666"
+    let prep_local = authorize_and_prepare_target_dispatch(
+        local_cfg,
+        local_auth,
+        TargetDispatchSpec {
+            route_id: route,
+            provider_id: prov_oai.clone(),
+            provider_kind: .OpenAi,
+            model: "gpt-4o",
+            auth_header_name: "Authorization",
+            auth_header_prefix: "Bearer ",
+            configured_api_key: .Some(gw.config.SecretString.from_str(op_key)),
+        },
+        inbound_hdrs_1.view_of(),
+        inbound_q_3.view_of(),
+        now_ms,
+    )?
+    assert prep_local.credential_binding == .ProviderConfigured { provider_id: prov_oai }
+    assert headers_contain_secret(prep_local.headers.view_of(), op_key)
+    assert !headers_contain_secret(prep_local.headers.view_of(), oai_secret)
+    assert !query_contains_secret(prep_local.query_params.view_of(), gem_secret)
+}
+
+// ---------------------------------------------------------------------------
+// 5. Comprehensive RBAC matrix (org / project / user / admin)
+// ---------------------------------------------------------------------------
+
+test "RBAC enforces 4-tier Role hierarchy and strict org/project/user boundary isolation" {
+    let org_a = gw.core.OrgId.from_str("org-a")?
+    let org_b = gw.core.OrgId.from_str("org-b")?
+    let proj_1 = gw.core.ProjectId.from_str("proj-1")?
+    let proj_2 = gw.core.ProjectId.from_str("proj-2")?
+    let user_1 = gw.core.UserId.from_str("user-1")?
+    let user_2 = gw.core.UserId.from_str("user-2")?
+    let key_id = gw.core.VirtualKeyId.from_str("vk-rbac-1")?
+    let prov = gw.core.ProviderId.from_str("openai")?
+    let route = gw.core.RouteId.from_str("route-chat")?
+    let now_ms: i64 = 5_000i64
+
+    let scope_org_a = ResourceScope.for_org(org_a)
+    let scope_org_b = ResourceScope.for_org(org_b)
+    let scope_p1 = ResourceScope.for_project(org_a, proj_1)
+    let scope_p2 = ResourceScope.for_project(org_a, proj_2)
+    let scope_u1 = ResourceScope.for_user(org_a, .Some(proj_1.clone()), user_1)
+    let scope_u2 = ResourceScope.for_user(org_a, .Some(proj_1.clone()), user_2)
+    let scope_global = ResourceScope.global()
+
+    // 1. User-scoped Viewer in (org-a, proj-1, user-1)
+    let viewer_ctx = gw.core.AuthContext {
+        tenant: gw.core.TenantContext.virtual_key(org_a, .Some(proj_1.clone()), .Some(user_1.clone()), key_id, .None),
+        role: .Viewer,
+    }
+    // Allowed: read own telemetry
+    authorize_action(viewer_ctx, .ReadTelemetry, scope_u1, now_ms)?
+    // Forbidden: read another user, project-wide, org-wide, or other org telemetry
+    assert (try authorize_action(viewer_ctx, .ReadTelemetry, scope_u2, now_ms)).err() is .Some(.Forbidden { .. })
+    assert (try authorize_action(viewer_ctx, .ReadTelemetry, scope_p1, now_ms)).err() is .Some(.Forbidden { .. })
+    assert (try authorize_action(viewer_ctx, .ReadTelemetry, scope_org_a, now_ms)).err() is .Some(.Forbidden { .. })
+    assert (try authorize_action(viewer_ctx, .ReadTelemetry, scope_org_b, now_ms)).err() is .Some(.Forbidden { .. })
+    // Forbidden: invoke models, evals, or any management action
+    assert (try authorize_action(viewer_ctx, .InvokeModel, scope_u1, now_ms)).err() is .Some(.Forbidden { .. })
+    assert (try authorize_model_invocation(viewer_ctx, prov, "gpt-4o", route, now_ms)).err() is .Some(.Forbidden { .. })
+    assert (try authorize_action(viewer_ctx, .ManageEvals, scope_u1, now_ms)).err() is .Some(.Forbidden { .. })
+    assert (try authorize_action(viewer_ctx, .ManageKeys, scope_p1, now_ms)).err() is .Some(.Forbidden { .. })
+    assert (try authorize_action(viewer_ctx, .ManageBudgets, scope_p1, now_ms)).err() is .Some(.Forbidden { .. })
+    assert (try authorize_action(viewer_ctx, .ManageRoutes, scope_p1, now_ms)).err() is .Some(.Forbidden { .. })
+    assert (try authorize_action(viewer_ctx, .ManageProviders, scope_org_a, now_ms)).err() is .Some(.Forbidden { .. })
+    assert (try authorize_action(viewer_ctx, .AdminConfig, scope_org_a, now_ms)).err() is .Some(.Forbidden { .. })
+
+    // 2. User-scoped Developer in (org-a, proj-1, user-1)
+    let dev_ctx = gw.core.AuthContext {
+        tenant: gw.core.TenantContext.virtual_key(org_a, .Some(proj_1.clone()), .Some(user_1.clone()), key_id, .None),
+        role: .Developer,
+    }
+    authorize_action(dev_ctx, .ReadTelemetry, scope_u1, now_ms)?
+    authorize_action(dev_ctx, .InvokeModel, scope_u1, now_ms)?
+    authorize_action(dev_ctx, .InvokeModel, scope_p1, now_ms)?
+    authorize_scoped_model_invocation(dev_ctx, scope_u1, prov, "gpt-4o", route, now_ms)?
+    authorize_action(dev_ctx, .ManageEvals, scope_u1, now_ms)?
+    // Forbidden: cross-user, cross-project, cross-org, or shared eval/telemetry escalation
+    assert (try authorize_action(dev_ctx, .ReadTelemetry, scope_u2, now_ms)).err() is .Some(.Forbidden { .. })
+    assert (try authorize_action(dev_ctx, .ReadTelemetry, scope_p1, now_ms)).err() is .Some(.Forbidden { .. })
+    assert (try authorize_action(dev_ctx, .ManageEvals, scope_u2, now_ms)).err() is .Some(.Forbidden { .. })
+    assert (try authorize_action(dev_ctx, .ManageEvals, scope_p1, now_ms)).err() is .Some(.Forbidden { .. })
+    assert (try authorize_action(dev_ctx, .InvokeModel, scope_u2, now_ms)).err() is .Some(.Forbidden { .. })
+    assert (try authorize_action(dev_ctx, .InvokeModel, scope_p2, now_ms)).err() is .Some(.Forbidden { .. })
+    assert (try authorize_action(dev_ctx, .InvokeModel, scope_org_a, now_ms)).err() is .Some(.Forbidden { .. })
+    assert (try authorize_action(dev_ctx, .InvokeModel, scope_org_b, now_ms)).err() is .Some(.Forbidden { .. })
+    // Forbidden: ALL admin mutations
+    assert (try authorize_action(dev_ctx, .ManageKeys, scope_p1, now_ms)).err() is .Some(.Forbidden { .. })
+    assert (try authorize_action(dev_ctx, .ManageBudgets, scope_p1, now_ms)).err() is .Some(.Forbidden { .. })
+    assert (try authorize_action(dev_ctx, .ManageRoutes, scope_p1, now_ms)).err() is .Some(.Forbidden { .. })
+    assert (try authorize_action(dev_ctx, .ManageProviders, scope_org_a, now_ms)).err() is .Some(.Forbidden { .. })
+    assert (try authorize_action(dev_ctx, .AdminConfig, scope_org_a, now_ms)).err() is .Some(.Forbidden { .. })
+
+    // 3. ProjectAdmin pinned to (org-a, proj-1)
+    let padmin_ctx = gw.core.AuthContext {
+        tenant: gw.core.TenantContext.virtual_key(org_a, .Some(proj_1.clone()), .Some(user_1.clone()), key_id, .None),
+        role: .ProjectAdmin,
+    }
+    // Allowed within (org-a, proj-1) for any user in proj-1
+    authorize_action(padmin_ctx, .ReadTelemetry, scope_p1, now_ms)?
+    authorize_action(padmin_ctx, .ReadTelemetry, scope_u2, now_ms)?
+    authorize_action(padmin_ctx, .InvokeModel, scope_p1, now_ms)?
+    authorize_action(padmin_ctx, .ManageEvals, scope_p1, now_ms)?
+    authorize_action(padmin_ctx, .ManageKeys, scope_p1, now_ms)?
+    authorize_action(padmin_ctx, .ManageKeys, scope_u2, now_ms)?
+    authorize_action(padmin_ctx, .ManageBudgets, scope_p1, now_ms)?
+    authorize_action(padmin_ctx, .ManageRoutes, scope_p1, now_ms)?
+    // Forbidden: proj-2, org-wide, org-b, ManageProviders, AdminConfig
+    assert (try authorize_action(padmin_ctx, .ManageKeys, scope_p2, now_ms)).err() is .Some(.Forbidden { .. })
+    assert (try authorize_action(padmin_ctx, .ManageKeys, scope_org_a, now_ms)).err() is .Some(.Forbidden { .. })
+    assert (try authorize_action(padmin_ctx, .ManageBudgets, scope_org_a, now_ms)).err() is .Some(.Forbidden { .. })
+    assert (try authorize_action(padmin_ctx, .ManageRoutes, scope_org_a, now_ms)).err() is .Some(.Forbidden { .. })
+    assert (try authorize_action(padmin_ctx, .ManageProviders, scope_org_a, now_ms)).err() is .Some(.Forbidden { .. })
+    assert (try authorize_action(padmin_ctx, .AdminConfig, scope_org_a, now_ms)).err() is .Some(.Forbidden { .. })
+    assert (try authorize_action(padmin_ctx, .ReadTelemetry, scope_org_b, now_ms)).err() is .Some(.Forbidden { .. })
+
+    // 4. OrgAdmin for org-a (org-wide key, project_id: .None)
+    let oadmin_ctx = gw.core.AuthContext {
+        tenant: gw.core.TenantContext.virtual_key(org_a, .None, .Some(user_1.clone()), key_id, .None),
+        role: .OrgAdmin,
+    }
+    authorize_action(oadmin_ctx, .ReadTelemetry, scope_org_a, now_ms)?
+    authorize_action(oadmin_ctx, .ReadTelemetry, scope_p2, now_ms)?
+    authorize_action(oadmin_ctx, .ReadTelemetry, scope_u2, now_ms)?
+    authorize_action(oadmin_ctx, .InvokeModel, scope_org_a, now_ms)?
+    authorize_action(oadmin_ctx, .ManageEvals, scope_p2, now_ms)?
+    authorize_action(oadmin_ctx, .ManageKeys, scope_org_a, now_ms)?
+    authorize_action(oadmin_ctx, .ManageKeys, scope_p2, now_ms)?
+    authorize_action(oadmin_ctx, .ManageBudgets, scope_org_a, now_ms)?
+    authorize_action(oadmin_ctx, .ManageRoutes, scope_org_a, now_ms)?
+    authorize_action(oadmin_ctx, .ManageProviders, scope_org_a, now_ms)?
+    authorize_action(oadmin_ctx, .AdminConfig, scope_org_a, now_ms)?
+    // B3: Global resource scope is DENIED even for OrgAdmin (no cross-org shared provider/config hijack!)
+    assert (try authorize_action(oadmin_ctx, .ManageProviders, scope_global, now_ms)).err() is .Some(.Forbidden { .. })
+    assert (try authorize_action(oadmin_ctx, .AdminConfig, scope_global, now_ms)).err() is .Some(.Forbidden { .. })
+    // NEVER cross-org!
+    assert (try authorize_action(oadmin_ctx, .ReadTelemetry, scope_org_b, now_ms)).err() is .Some(.Forbidden { .. })
+    assert (try authorize_action(oadmin_ctx, .ManageKeys, scope_org_b, now_ms)).err() is .Some(.Forbidden { .. })
+    assert (try authorize_action(oadmin_ctx, .ManageBudgets, scope_org_b, now_ms)).err() is .Some(.Forbidden { .. })
+    assert (try authorize_action(oadmin_ctx, .ManageProviders, scope_org_b, now_ms)).err() is .Some(.Forbidden { .. })
+    assert (try authorize_action(oadmin_ctx, .AdminConfig, scope_org_b, now_ms)).err() is .Some(.Forbidden { .. })
+    // Tenant-scoped management actions reject global (.None) org scope
+    assert (try authorize_action(oadmin_ctx, .ManageKeys, scope_global, now_ms)).err() is .Some(.Forbidden { .. })
+    assert (try authorize_action(oadmin_ctx, .ManageBudgets, scope_global, now_ms)).err() is .Some(.Forbidden { .. })
+
+    // Project-pinned key with OrgAdmin role CANNOT escape project or manage providers/config
+    let pinned_oadmin = gw.core.AuthContext {
+        tenant: gw.core.TenantContext.virtual_key(org_a, .Some(proj_1.clone()), .None, key_id, .None),
+        role: .OrgAdmin,
+    }
+    assert (try authorize_action(pinned_oadmin, .ManageProviders, scope_org_a, now_ms)).err() is .Some(.Forbidden { .. })
+    assert (try authorize_action(pinned_oadmin, .AdminConfig, scope_global, now_ms)).err() is .Some(.Forbidden { .. })
+    assert (try authorize_action(pinned_oadmin, .ManageKeys, scope_p2, now_ms)).err() is .Some(.Forbidden { .. })
+
+    // 5. Non-VirtualKey modes (Passthrough / LocalOpen) NEVER allowed to run admin mutations
+    let synth_pt_admin = gw.core.AuthContext {
+        tenant: gw.core.TenantContext.passthrough(.Some(org_a.clone()), .None, .None, .None),
+        role: .OrgAdmin,
+    }
+    assert (try authorize_action(synth_pt_admin, .ManageKeys, scope_org_a, now_ms)).err() is .Some(.Forbidden { .. })
+    assert (try authorize_action(synth_pt_admin, .ManageBudgets, scope_org_a, now_ms)).err() is .Some(.Forbidden { .. })
+    assert (try authorize_action(synth_pt_admin, .ManageProviders, scope_org_a, now_ms)).err() is .Some(.Forbidden { .. })
+    assert (try authorize_action(synth_pt_admin, .AdminConfig, scope_global, now_ms)).err() is .Some(.Forbidden { .. })
+
+    // 6. Revoked or expired context fails AuthFailed on ALL actions (even ReadTelemetry)
+    let revoked_ctx = gw.core.AuthContext { key_revoked: true, ..oadmin_ctx.clone() }
+    assert (try authorize_action(revoked_ctx, .ReadTelemetry, scope_org_a, now_ms)).err() is .Some(.AuthFailed { .. })
+    assert (try authorize_model_invocation(revoked_ctx, prov, "   ", route, now_ms)).err() is .Some(.AuthFailed { .. })
+    let expired_ctx = gw.core.AuthContext { expires_at_ms: .Some(5_000i64), ..oadmin_ctx.clone() }
+    assert (try authorize_action(expired_ctx, .ReadTelemetry, scope_org_a, now_ms)).err() is .Some(.AuthFailed { .. })
+
+    // 7. Empty/whitespace model rejected as InvalidRequest even for unrestricted active context
+    assert (try authorize_model_invocation(oadmin_ctx, prov, "   ", route, now_ms)).err()
+        is .Some(.InvalidRequest { .. })
+
+    // 8. default_provider_auth_header and TargetDispatchSpec.from_provider_config cover all ProviderKinds
+    assert default_provider_auth_header(.OpenAi) == ("Authorization", "Bearer ")
+    assert default_provider_auth_header(.Anthropic) == ("x-api-key", "")
+    assert default_provider_auth_header(.Gemini) == ("x-goog-api-key", "")
+    assert default_provider_auth_header(.Ollama) == ("Authorization", "Bearer ")
+    assert default_provider_auth_header(.OpenAiCompatible) == ("Authorization", "Bearer ")
+    let custom_spec = TargetDispatchSpec.from_provider_config(
+        route,
+        gw.config.ProviderConfig {
+            id: prov.clone(),
+            kind: .Custom { adapter_name: "acme" },
+            base_url: "https://acme.example.test",
+            api_key: .Some(gw.config.SecretString.from_str("op_acme_secret")),
+            custom_adapter: .Some(gw.config.CustomAdapterConfig {
+                chat_path: "/chat",
+                auth_header: "X-Acme-Key",
+                auth_prefix: "Key ",
+            }),
+        },
+        "acme-v1",
+    )
+    assert custom_spec.auth_header_name == "X-Acme-Key"
+    assert custom_spec.auth_header_prefix == "Key "
+    assert custom_spec.model == "acme-v1"
+    assert !"$custom_spec".contains("op_acme_secret")
+}
+
+// ---------------------------------------------------------------------------
+// 6. Secret hygiene on Show & GatewayError messages
+// ---------------------------------------------------------------------------
+
+test "Show and GatewayError diagnostics never leak raw bearer tokens, virtual keys, or provider secrets" {
+    let secret_vk = "bgw_hygn_super_secret_virtual_key_9999"
+    let secret_pt = "pt_caller_secret_token_8888"
+    let secret_gem = "AIzaSyntheticGeminiQuery7777"
+    let secret_op = "op_upstream_secret_key_6666"
+
+    let prov_oai = gw.core.ProviderId.from_str("openai")?
+    let prov_anth = gw.core.ProviderId.from_str("anthropic")?
+    let route = gw.core.RouteId.from_str("route-chat")?
+
+    let req_pt = mk_req(
+        [hdr("Authorization", "Bearer $secret_pt")],
+        [qp("key", secret_gem)],
+    )
+    assert !"$req_pt".contains(secret_pt)
+    assert !"$req_pt".contains(secret_gem)
+
+    // Cross-provider conflict error must NOT contain either secret
+    let err_conflict = (try authenticate_passthrough(
+        gw.config.AuthConfig { mode: .Passthrough },
+        req_pt,
+        PassthroughTarget { provider_id: prov_oai.clone(), provider_kind: .OpenAi },
+    )).err()
+    let .Some(e1) = err_conflict else { assert false; return }
+    assert !"$e1".contains(secret_pt)
+    assert !"$e1".contains(secret_gem)
+    assert !e1.message().contains(secret_pt)
+    assert !e1.message().contains(secret_gem)
+
+    // Outcome, TargetDispatchSpec, and PreparedTargetAuth Show output must NEVER leak any secret
+    let auth_pt = authenticate_passthrough(
+        gw.config.AuthConfig { mode: .Passthrough },
+        mk_req([hdr("Authorization", "Bearer $secret_pt")]),
+        PassthroughTarget { provider_id: prov_oai.clone(), provider_kind: .OpenAi },
+    )?
+    assert !"$auth_pt".contains(secret_pt)
+    assert !"${auth_pt.context}".contains(secret_pt)
+
+    let spec = TargetDispatchSpec {
+        route_id: route.clone(),
+        provider_id: prov_oai.clone(),
+        provider_kind: .OpenAi,
+        model: "gpt-4o",
+        auth_header_name: "Authorization",
+        auth_header_prefix: "Bearer ",
+        configured_api_key: .Some(gw.config.SecretString.from_str(secret_op)),
+    }
+    assert !"$spec".contains(secret_op)
+
+    let prep = authorize_and_prepare_target_dispatch(
+        gw.config.AuthConfig { mode: .Passthrough },
+        auth_pt,
+        spec,
+        [gw.core.DispatchHeader.new("Authorization", "Bearer $secret_pt")],
+        [gw.core.DispatchQueryParam.new("key", secret_gem)],
+        1_000i64,
+    )?
+    assert !"$prep".contains(secret_pt)
+    assert !"$prep".contains(secret_gem)
+    assert !"$prep".contains(secret_op)
+
+    // Cross-provider Forbidden error never leaks secret
+    let err_fb = (try authorize_and_prepare_target_dispatch(
+        gw.config.AuthConfig { mode: .Passthrough },
+        auth_pt,
+        TargetDispatchSpec {
+            route_id: route,
+            provider_id: prov_anth,
+            provider_kind: .Anthropic,
+            model: "claude-sonnet-4",
+            auth_header_name: "x-api-key",
+        },
+        [],
+        [],
+        1_000i64,
+    )).err()
+    let .Some(e2) = err_fb else { assert false; return }
+    assert !"$e2".contains(secret_pt)
+    assert !e2.message().contains(secret_pt)
+
+    // Malformed virtual key error never echoes secret
+    let err_vk = (try extract_virtual_key_prefix("bad_$secret_vk")).err()
+    let .Some(e3) = err_vk else { assert false; return }
+    assert !"$e3".contains(secret_vk)
+    assert !e3.message().contains(secret_vk)
+}
+
+// ---------------------------------------------------------------------------
+// 7. Defense-in-depth stub DB checks (tampered hash / overflow max_concurrency)
+// ---------------------------------------------------------------------------
+
+priv layer StubTamperedVkDb(
+    row_prefix: str,
+    row_hash: str,
+    row_rpm: Option<i64>,
+    row_max_conc: Option<i64>,
+    row_scopes_json: str,
+): sql.Db {
+    fn dialect() -> sql.Dialect { .Sqlite }
+    fn run(_tx: sql.TxScope, _kind: sql.BatchKind, _s: str, _params: [sql.Val], _stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        let rpm_val = match row_rpm {
+            .Some(v) => sql.Val.Int(v)
+            .None => sql.Val.Null
+        }
+        let mc_val = match row_max_conc {
+            .Some(v) => sql.Val.Int(v)
+            .None => sql.Val.Null
+        }
+        .Rows {
+            rows: sql.Rows {
+                columns: [
+                    "key_id",
+                    "org_id",
+                    "project_id",
+                    "user_id",
+                    "name",
+                    "key_prefix",
+                    "key_hash_sha256",
+                    "role",
+                    "rate_limit_rpm",
+                    "rate_limit_tpm",
+                    "max_concurrency",
+                    "allowed_models_json",
+                    "expires_at_ms",
+                    "revoked_at_ms",
+                    "created_at_ms",
+                    "last_used_at_ms",
+                ],
+                items: [
+                    sql.Record {
+                        vals: [
+                            sql.Val.Text("vk-stub-1"),
+                            sql.Val.Text("org-stub"),
+                            sql.Val.Null,
+                            sql.Val.Null,
+                            sql.Val.Text("stub-key"),
+                            sql.Val.Text(row_prefix.clone()),
+                            sql.Val.Text(row_hash.clone()),
+                            sql.Val.Text("developer"),
+                            rpm_val,
+                            sql.Val.Null,
+                            mc_val,
+                            sql.Val.Text(row_scopes_json.clone()),
+                            sql.Val.Null,
+                            sql.Val.Null,
+                            sql.Val.Int(1_000i64),
+                            sql.Val.Null,
+                        ],
+                    },
+                ],
+            },
+        }
+    }
+    fn run_batch(_tx: sql.TxScope, _ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } { [] }
+    fn exec_script(_s: str) fails { sql.Error } {}
+    fn begin(_mode: sql.TxMode) -> u64 fails { sql.Error } { 1u64 }
+    fn commit(_tx_id: u64) fails { sql.Error } {}
+    fn rollback(_tx_id: u64) fails { sql.Error } {}
+    fn run_savepoint(_tx_id: u64, _op: sql.SavepointOp, _seq: u64) fails { sql.Error } {}
+}
+
+test "authenticate_virtual_key rejects tampered DB digest, zero/overflow limits, and corrupt scopes fail-closed" {
+    let cfg = gw.config.AuthConfig { mode: .VirtualKey }
+    let raw_key = "bgw_stub_0123456789abcdef01234567"
+    let good_hash = gw.store.hash_virtual_key_sha256(raw_key)
+    let wrong_hash = gw.store.hash_virtual_key_sha256("bgw_stub_ffffffffffffffffffffffff")
+    let req = mk_req([hdr("Authorization", "Bearer $raw_key")])
+
+    // Tampered hash returned by DB -> rejected by constant-time check with uniform error
+    provide { StubTamperedVkDb("bgw_stub", wrong_hash, .None, .None, "[]") } {
+        let res = try authenticate_virtual_key(cfg, req)
+        assert res.err() == .Some(gw.core.GatewayError.AuthFailed { message: "invalid virtual API key" })
+    }
+
+    // Tampered prefix returned by DB -> rejected
+    provide { StubTamperedVkDb("bgw_evil", good_hash, .None, .None, "[]") } {
+        let res = try authenticate_virtual_key(cfg, req)
+        assert res.err() == .Some(gw.core.GatewayError.AuthFailed { message: "invalid virtual API key" })
+    }
+
+    // max_concurrency = 0 -> fail closed
+    provide { StubTamperedVkDb("bgw_stub", good_hash, .None, .Some(0i64), "[]") } {
+        assert (try authenticate_virtual_key(cfg, req)).err() is .Some(.AuthFailed { .. })
+    }
+
+    // max_concurrency = u32::MAX + 1 (overflow) -> fail closed
+    provide { StubTamperedVkDb("bgw_stub", good_hash, .None, .Some(4_294_967_296i64), "[]") } {
+        assert (try authenticate_virtual_key(cfg, req)).err() is .Some(.AuthFailed { .. })
+    }
+
+    // max_concurrency = u32::MAX -> accepted cleanly
+    provide { StubTamperedVkDb("bgw_stub", good_hash, .Some(60i64), .Some(4_294_967_295i64), "[]") } {
+        let ok = authenticate_virtual_key(cfg, req)?
+        assert ok.context.max_concurrency == .Some(4_294_967_295u32)
+        assert ok.context.rate_limit_rpm == .Some(60u64)
+    }
+
+    // rate_limit_rpm = 0 -> fail closed
+    provide { StubTamperedVkDb("bgw_stub", good_hash, .Some(0i64), .None, "[]") } {
+        assert (try authenticate_virtual_key(cfg, req)).err() is .Some(.AuthFailed { .. })
+    }
+
+    // Corrupt allowed_models_json -> fail closed (NEVER falls back to unrestricted!)
+    provide { StubTamperedVkDb("bgw_stub", good_hash, .None, .None, r#"{"models": [123]}"#) } {
+        assert (try authenticate_virtual_key(cfg, req)).err() is .Some(.AuthFailed { .. })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 8. Round 1 Review TDD Regression Tests (B1, B2, B3, N1, N2)
+// ---------------------------------------------------------------------------
+
+test "B1 TDD: Passthrough and non-loopback LocalOpen deny ReadTelemetry and ManageEvals" {
+    let victim_org = gw.core.OrgId.from_str("victim-org")?
+    let default_pt_org = gw.core.OrgId.from_str(DEFAULT_PASSTHROUGH_ORG_ID)?
+    let prov_oai = gw.core.ProviderId.from_str("openai")?
+    let now_ms: i64 = 5_000i64
+
+    let pt_cfg = gw.config.AuthConfig { mode: .Passthrough }
+    // Spoofed X-Blood-Tenant-Org: victim-org in passthrough mode
+    let pt_victim = authenticate_passthrough(
+        pt_cfg,
+        mk_req([
+            hdr("Authorization", "Bearer pt_caller_key_b1"),
+            hdr("X-Blood-Tenant-Org", "victim-org"),
+        ]),
+        PassthroughTarget { provider_id: prov_oai.clone(), provider_kind: .OpenAi },
+    )?
+    // InvokeModel is allowed, but ReadTelemetry and ManageEvals MUST be Forbidden!
+    authorize_action(pt_victim.context, .InvokeModel, ResourceScope.for_org(victim_org), now_ms)?
+    assert (try authorize_action(pt_victim.context, .ReadTelemetry, ResourceScope.for_org(victim_org), now_ms)).err()
+        is .Some(.Forbidden { .. })
+    assert (try authorize_action(pt_victim.context, .ManageEvals, ResourceScope.for_org(victim_org), now_ms)).err()
+        is .Some(.Forbidden { .. })
+
+    // Default org-passthrough MUST ALSO be denied ReadTelemetry and ManageEvals!
+    let pt_default = authenticate_passthrough(
+        pt_cfg,
+        mk_req([hdr("Authorization", "Bearer pt_caller_key_b1_def")]),
+        PassthroughTarget { provider_id: prov_oai, provider_kind: .OpenAi },
+    )?
+    authorize_action(pt_default.context, .InvokeModel, ResourceScope.for_org(default_pt_org), now_ms)?
+    assert (try authorize_action(pt_default.context, .ReadTelemetry, ResourceScope.for_org(default_pt_org), now_ms)).err()
+        is .Some(.Forbidden { .. })
+    assert (try authorize_action(pt_default.context, .ManageEvals, ResourceScope.for_org(default_pt_org), now_ms)).err()
+        is .Some(.Forbidden { .. })
+
+    // Non-loopback LocalOpen MUST be denied ReadTelemetry and ManageEvals on both authorize_action
+    // and authorize_outcome_action
+    let non_lb_cfg = gw.config.AuthConfig {
+        mode: .LocalOpen,
+        allow_non_loopback_local_open: true,
+    }
+    let non_lb = authenticate_local_open(
+        non_lb_cfg,
+        mk_req([hdr("X-Blood-Tenant-Org", "victim-org")], [], false, false),
+    )?
+    assert !non_lb.is_trusted_loopback_local_open()
+    authorize_action(non_lb.context, .InvokeModel, ResourceScope.for_org(victim_org), now_ms)?
+    authorize_outcome_action(non_lb, .InvokeModel, ResourceScope.for_org(victim_org), now_ms)?
+    assert (try authorize_action(non_lb.context, .ReadTelemetry, ResourceScope.for_org(victim_org), now_ms)).err()
+        is .Some(.Forbidden { .. })
+    assert (try authorize_action(non_lb.context, .ManageEvals, ResourceScope.for_org(victim_org), now_ms)).err()
+        is .Some(.Forbidden { .. })
+    assert (try authorize_outcome_action(non_lb, .ReadTelemetry, ResourceScope.for_org(victim_org), now_ms)).err()
+        is .Some(.Forbidden { .. })
+    assert (try authorize_outcome_action(non_lb, .ManageEvals, ResourceScope.for_org(victim_org), now_ms)).err()
+        is .Some(.Forbidden { .. })
+
+    // Even loopback request when allow_non_loopback_local_open == true is denied ReadTelemetry/ManageEvals
+    let non_lb_flag_on_lb = authenticate_local_open(
+        non_lb_cfg,
+        mk_req([hdr("X-Blood-Tenant-Org", "victim-org")], [], true, false),
+    )?
+    assert !non_lb_flag_on_lb.is_trusted_loopback_local_open()
+    assert (try authorize_outcome_action(non_lb_flag_on_lb, .ReadTelemetry, ResourceScope.for_org(victim_org), now_ms)).err()
+        is .Some(.Forbidden { .. })
+    assert (try authorize_outcome_action(non_lb_flag_on_lb, .ManageEvals, ResourceScope.for_org(victim_org), now_ms)).err()
+        is .Some(.Forbidden { .. })
+
+    // Proxied loopback LocalOpen (allow_proxy_headers_with_local_open == true) is also denied ReadTelemetry/ManageEvals
+    let proxied_lb = authenticate_local_open(
+        gw.config.AuthConfig { mode: .LocalOpen, allow_proxy_headers_with_local_open: true },
+        mk_req([hdr("X-Forwarded-For", "198.51.100.2")], [], true, true),
+    )?
+    assert !proxied_lb.is_trusted_loopback_local_open()
+    let local_org = gw.core.OrgId.from_str(DEFAULT_LOCAL_OPEN_ORG_ID)?
+    assert (try authorize_outcome_action(proxied_lb, .ReadTelemetry, ResourceScope.for_org(local_org), now_ms)).err()
+        is .Some(.Forbidden { .. })
+    assert (try authorize_outcome_action(proxied_lb, .ManageEvals, ResourceScope.for_org(local_org), now_ms)).err()
+        is .Some(.Forbidden { .. })
+
+    // Direct non-proxied loopback LocalOpen (default safe config) MAY ReadTelemetry/ManageEvals
+    // via authorize_outcome_action, while bare authorize_action still fails closed!
+    let trusted_lb = authenticate_local_open(
+        gw.config.AuthConfig { mode: .LocalOpen },
+        mk_req([], [], true, false),
+    )?
+    assert trusted_lb.is_trusted_loopback_local_open()
+    authorize_outcome_action(trusted_lb, .InvokeModel, ResourceScope.for_org(local_org), now_ms)?
+    authorize_outcome_action(trusted_lb, .ReadTelemetry, ResourceScope.for_org(local_org), now_ms)?
+    authorize_outcome_action(trusted_lb, .ManageEvals, ResourceScope.for_org(local_org), now_ms)?
+    assert (try authorize_outcome_action(trusted_lb, .ManageKeys, ResourceScope.for_org(local_org), now_ms)).err()
+        is .Some(.Forbidden { .. })
+    assert (try authorize_action(trusted_lb.context, .ReadTelemetry, ResourceScope.for_org(local_org), now_ms)).err()
+        is .Some(.Forbidden { .. })
+
+    // Passthrough outcome is STILL denied ReadTelemetry/ManageEvals via authorize_outcome_action
+    assert (try authorize_outcome_action(pt_victim, .ReadTelemetry, ResourceScope.for_org(victim_org), now_ms)).err()
+        is .Some(.Forbidden { .. })
+    assert (try authorize_outcome_action(pt_victim, .ManageEvals, ResourceScope.for_org(victim_org), now_ms)).err()
+        is .Some(.Forbidden { .. })
+    assert (try authorize_outcome_action(pt_default, .ReadTelemetry, ResourceScope.for_org(default_pt_org), now_ms)).err()
+        is .Some(.Forbidden { .. })
+    assert (try authorize_outcome_action(pt_default, .ManageEvals, ResourceScope.for_org(default_pt_org), now_ms)).err()
+        is .Some(.Forbidden { .. })
+}
+
+test "B2 TDD: all configured custom provider auth headers are stripped on acme->openai fallback across LocalOpen, VirtualKey, and Passthrough modes and rejected as foreign in Passthrough" {
+    let now_ms: i64 = 5_000i64
+    let route = gw.core.RouteId.from_str("route-acme-fallback")?
+    let prov_acme = gw.core.ProviderId.from_str("acme")?
+    let prov_oai = gw.core.ProviderId.from_str("openai")?
+    let org = gw.core.OrgId.from_str("org-b2")?
+    let vk_id = gw.core.VirtualKeyId.from_str("vk-b2")?
+
+    let providers: Vec<gw.config.ProviderConfig> = [
+        gw.config.ProviderConfig {
+            id: prov_acme.clone(),
+            kind: .Custom { adapter_name: "acme" },
+            base_url: "https://acme.example.test",
+            api_key: .Some(gw.config.SecretString.from_str("op_acme_secret")),
+            custom_adapter: .Some(gw.config.CustomAdapterConfig {
+                chat_path: "/v1/chat",
+                auth_header: "X-Acme-Token",
+                auth_prefix: "Token ",
+            }),
+        },
+        gw.config.ProviderConfig {
+            id: prov_oai.clone(),
+            kind: .OpenAi,
+            base_url: "https://openai.example.test/v1",
+            api_key: .Some(gw.config.SecretString.from_str("op_openai_secret")),
+        },
+        gw.config.ProviderConfig {
+            id: gw.core.ProviderId.from_str("beta-custom")?,
+            kind: .Custom { adapter_name: "beta" },
+            base_url: "https://beta.example.test",
+            custom_adapter: .Some(gw.config.CustomAdapterConfig {
+                chat_path: "/v1/chat",
+                auth_header: "X-Beta-Key",
+                auth_prefix: "",
+            }),
+        },
+        gw.config.ProviderConfig {
+            id: gw.core.ProviderId.from_str("bearer-custom")?,
+            kind: .Custom { adapter_name: "bearer-custom" },
+            base_url: "https://bearer-custom.example.test",
+            custom_adapter: .Some(gw.config.CustomAdapterConfig {
+                chat_path: "/v1/chat",
+                auth_header: "Authorization",
+                auth_prefix: "Bearer ",
+            }),
+        },
+    ]
+    let configured_custom_hdrs = collect_configured_auth_headers(providers.view_of())
+    assert configured_custom_hdrs == ["X-Acme-Token", "X-Beta-Key", "Authorization"]
+
+    let acme_caller_secret = "caller_acme_secret_b2_999"
+    let oai_caller_secret = "caller_oai_secret_b2_888"
+    let oai_spec = TargetDispatchSpec.from_provider_config(route, providers[1u64], "gpt-4o")
+    let inbound_with_acme: Vec<gw.core.DispatchHeader> = [
+        gw.core.DispatchHeader.new("Content-Type", "application/json"),
+        gw.core.DispatchHeader.new("X-Acme-Token", "Token $acme_caller_secret"),
+        gw.core.DispatchHeader.new("X_Acme_Token", "Token $acme_caller_secret"),
+        gw.core.DispatchHeader.new("X-Blood-Tenant-Org", "org-b2"),
+        gw.core.DispatchHeader.new("X-Safe-Trace", "ok"),
+    ]
+
+    // 1. LocalOpen mode: fallback acme -> openai strips X-Acme-Token (and underscore variant + tenant headers)
+    let local_cfg = gw.config.AuthConfig { mode: .LocalOpen }
+    let local_auth = authenticate_local_open(local_cfg, mk_req([]))?
+    let prep_local = authorize_and_prepare_target_dispatch(
+        local_cfg,
+        local_auth,
+        oai_spec,
+        inbound_with_acme.view_of(),
+        [],
+        now_ms,
+        configured_custom_hdrs,
+    )?
+    assert prep_local.credential_binding == .ProviderConfigured { provider_id: prov_oai.clone() }
+    assert !headers_contain_secret(prep_local.headers.view_of(), acme_caller_secret)
+    assert !headers_contain_secret(prep_local.headers.view_of(), "X-Acme-Token")
+    assert !headers_contain_secret(prep_local.headers.view_of(), "X_Acme_Token")
+    assert !headers_contain_secret(prep_local.headers.view_of(), "org-b2")
+    assert headers_contain_secret(prep_local.headers.view_of(), "op_openai_secret")
+
+    // 2. VirtualKey mode: fallback acme -> openai strips X-Acme-Token and inbound virtual key
+    let vk_cfg = gw.config.AuthConfig { mode: .VirtualKey }
+    let vk_auth = Outcome.from_context(gw.core.AuthContext {
+        tenant: gw.core.TenantContext.virtual_key(org, .None, .None, vk_id, .None),
+        role: .Developer,
+    })
+    let inbound_vk: Vec<gw.core.DispatchHeader> = [
+        gw.core.DispatchHeader.new("Authorization", "Bearer bgw_test_0123456789abcdef"),
+        gw.core.DispatchHeader.new("X-Acme-Token", "Token $acme_caller_secret"),
+        gw.core.DispatchHeader.new("X-Blood-Tenant-Org", "org-b2"),
+        gw.core.DispatchHeader.new("Content-Type", "application/json"),
+    ]
+    let prep_vk = authorize_and_prepare_target_dispatch(
+        vk_cfg,
+        vk_auth,
+        oai_spec,
+        inbound_vk.view_of(),
+        [],
+        now_ms,
+        configured_custom_hdrs,
+    )?
+    assert prep_vk.credential_binding == .ProviderConfigured { provider_id: prov_oai.clone() }
+    assert !headers_contain_secret(prep_vk.headers.view_of(), acme_caller_secret)
+    assert !headers_contain_secret(prep_vk.headers.view_of(), "X-Acme-Token")
+    assert !headers_contain_secret(prep_vk.headers.view_of(), "bgw_test_0123456789abcdef")
+    assert !headers_contain_secret(prep_vk.headers.view_of(), "org-b2")
+    assert headers_contain_secret(prep_vk.headers.view_of(), "op_openai_secret")
+
+    // 3. Passthrough mode:
+    //    (a) Presenting foreign custom header X-Acme-Token alongside or instead of OpenAI Bearer FAILS CLOSED!
+    let pt_cfg = gw.config.AuthConfig { mode: .Passthrough }
+    let entry_oai = PassthroughTarget.from_provider_config(providers[1u64])
+    let entry_acme = PassthroughTarget.from_provider_config(providers[0u64])
+    assert (try authenticate_passthrough(
+        pt_cfg,
+        mk_req([
+            hdr("Authorization", "Bearer $oai_caller_secret"),
+            hdr("X-Acme-Token", "Token $acme_caller_secret"),
+        ]),
+        entry_oai,
+        configured_custom_hdrs,
+    )).err() is .Some(.AuthFailed { .. })
+    assert (try authenticate_passthrough(
+        pt_cfg,
+        mk_req([
+            hdr("Authorization", "Bearer $oai_caller_secret"),
+            hdr("X_Acme_Token", "Token $acme_caller_secret"),
+        ]),
+        entry_oai,
+        configured_custom_hdrs,
+    )).err() is .Some(.AuthFailed { .. })
+    assert (try authenticate_passthrough(
+        pt_cfg,
+        mk_req([hdr("X-Acme-Token", "Token $acme_caller_secret")]),
+        entry_oai,
+        configured_custom_hdrs,
+    )).err() is .Some(.AuthFailed { .. })
+    // Mixing two different configured custom provider headers (X-Acme-Token + X-Beta-Key) ALSO FAILS CLOSED!
+    assert (try authenticate_passthrough(
+        pt_cfg,
+        mk_req([
+            hdr("X-Acme-Token", "Token $acme_caller_secret"),
+            hdr("X-Beta-Key", "caller_beta_secret_777"),
+        ]),
+        entry_acme,
+        configured_custom_hdrs,
+    )).err() is .Some(.AuthFailed { .. })
+
+    //    (b) Valid OpenAI passthrough succeeds even with acme & bearer-custom configured;
+    //        acme->openai fallback through authorize_and_prepare_target_dispatch FAILS CLOSED Forbidden!
+    let pt_acme = authenticate_passthrough(
+        pt_cfg,
+        mk_req([hdr("X-Acme-Token", "Token $acme_caller_secret")]),
+        entry_acme,
+        configured_custom_hdrs,
+    )?
+    let fb_pt = try authorize_and_prepare_target_dispatch(
+        pt_cfg,
+        pt_acme,
+        oai_spec,
+        inbound_with_acme.view_of(),
+        [],
+        now_ms,
+        configured_custom_hdrs,
+    )
+    assert fb_pt.err() is .Some(.Forbidden { .. })
+
+    let pt_oai = authenticate_passthrough(
+        pt_cfg,
+        mk_req([hdr("Authorization", "Bearer $oai_caller_secret")]),
+        entry_oai,
+        configured_custom_hdrs,
+    )?
+    let prep_pt_oai = authorize_and_prepare_target_dispatch(
+        pt_cfg,
+        pt_oai,
+        oai_spec,
+        inbound_with_acme.view_of(),
+        [],
+        now_ms,
+        configured_custom_hdrs,
+    )?
+    assert prep_pt_oai.credential_binding == .CallerPassthrough { provider_kind: .OpenAi }
+    assert !headers_contain_secret(prep_pt_oai.headers.view_of(), acme_caller_secret)
+    assert !headers_contain_secret(prep_pt_oai.headers.view_of(), "X-Acme-Token")
+    assert !headers_contain_secret(prep_pt_oai.headers.view_of(), "org-b2")
+    assert headers_contain_secret(prep_pt_oai.headers.view_of(), oai_caller_secret)
+}
+
+test "B3 TDD: ResourceScope.global() is denied for all org-scoped roles including OrgAdmin" {
+    let org_a = gw.core.OrgId.from_str("org-a")?
+    let key_id = gw.core.VirtualKeyId.from_str("vk-oadmin-b3")?
+    let oadmin_ctx = gw.core.AuthContext {
+        tenant: gw.core.TenantContext.virtual_key(org_a, .None, .None, key_id, .None),
+        role: .OrgAdmin,
+    }
+    let scope_global = ResourceScope.global()
+    let now_ms: i64 = 5_000i64
+
+    assert (try authorize_action(oadmin_ctx, .ManageProviders, scope_global, now_ms)).err()
+        is .Some(.Forbidden { .. })
+    assert (try authorize_action(oadmin_ctx, .AdminConfig, scope_global, now_ms)).err()
+        is .Some(.Forbidden { .. })
+    // Org-scoped ManageProviders / AdminConfig within own org still permitted
+    authorize_action(oadmin_ctx, .ManageProviders, ResourceScope.for_org(org_a), now_ms)?
+    authorize_action(oadmin_ctx, .AdminConfig, ResourceScope.for_org(org_a), now_ms)?
+}
+
+test "N1 TDD: is_proxy_header_name normalizes underscores and catches x-forwarded-* and extended proxy headers" {
+    let cfg = gw.config.AuthConfig { mode: .LocalOpen }
+    let extra_proxy_headers = [
+        "X-Forwarded-Server",
+        "X-Forwarded-By",
+        "X-Forwarded-Uri",
+        "X-Forwarded-Ssl",
+        "X-Forwarded-Scheme",
+        "X_Forwarded_For",
+        "X_Forwarded_Host",
+        "X-Original-Forwarded-For",
+        "X_Original_Forwarded_For",
+        "X-Client-IP",
+        "X_Client_IP",
+        "Fly-Client-IP",
+        "X-Envoy-External-Address",
+    ]
+    for pname in extra_proxy_headers {
+        assert is_proxy_header_name(pname)
+        assert (try authenticate_local_open(cfg, mk_req([hdr(pname, "198.51.100.7")], [], true, false))).err()
+            is .Some(.AuthFailed { .. })
+    }
+}
+
+test "N2 TDD: outbound dispatch strips configured gateway tenant headers" {
+    let cfg = gw.config.AuthConfig { mode: .LocalOpen }
+    let inbound: Vec<gw.core.DispatchHeader> = [
+        gw.core.DispatchHeader.new("Content-Type", "application/json"),
+        gw.core.DispatchHeader.new("X-Blood-Tenant-Org", "org-secret-internal"),
+        gw.core.DispatchHeader.new("x-blood-tenant-project", "proj-secret-internal"),
+        gw.core.DispatchHeader.new("X-Blood-Tenant-User", "user-secret-internal"),
+        gw.core.DispatchHeader.new("X-Blood-Tenant-Session", "sess-secret-internal"),
+        gw.core.DispatchHeader.new("X-Safe-Header", "keep-me"),
+    ]
+    let (cleaned, _) = sanitize_inbound_dispatch_inputs(cfg, inbound.view_of(), [], [])
+    assert cleaned.len() == 2u64
+    assert !headers_contain_secret(cleaned.view_of(), "org-secret-internal")
+    assert !headers_contain_secret(cleaned.view_of(), "proj-secret-internal")
+    assert !headers_contain_secret(cleaned.view_of(), "user-secret-internal")
+    assert !headers_contain_secret(cleaned.view_of(), "sess-secret-internal")
+
+    // Custom configured tenant header names are also stripped in authorize_and_prepare_target_dispatch
+    let custom_cfg = gw.config.AuthConfig {
+        mode: .LocalOpen,
+        tenant_org_header: "X-Corp-Org",
+        tenant_project_header: "X-Corp-Project",
+        tenant_user_header: "X-Corp-User",
+        tenant_session_header: "X-Corp-Session",
+    }
+    let custom_auth = authenticate_local_open(
+        custom_cfg,
+        mk_req([
+            hdr("X-Corp-Org", "corp-org-1"),
+            hdr("X-Corp-Project", "corp-proj-1"),
+        ]),
+    )?
+    let prep = authorize_and_prepare_target_dispatch(
+        custom_cfg,
+        custom_auth,
+        TargetDispatchSpec {
+            route_id: gw.core.RouteId.from_str("route-n2")?,
+            provider_id: gw.core.ProviderId.from_str("openai")?,
+            provider_kind: .OpenAi,
+            model: "gpt-4o",
+            auth_header_name: "Authorization",
+            auth_header_prefix: "Bearer ",
+            configured_api_key: .Some(gw.config.SecretString.from_str("op_n2_key")),
+        },
+        [
+            gw.core.DispatchHeader.new("Content-Type", "application/json"),
+            gw.core.DispatchHeader.new("X-Corp-Org", "corp-org-1"),
+            gw.core.DispatchHeader.new("x-corp-project", "corp-proj-1"),
+            gw.core.DispatchHeader.new("X-Corp-User", "corp-user-1"),
+            gw.core.DispatchHeader.new("X-Corp-Session", "corp-sess-1"),
+            gw.core.DispatchHeader.new("X-Blood-Tenant-Org", "default-leak-attempt"),
+        ],
+        [],
+        5_000i64,
+    )?
+    assert !headers_contain_secret(prep.headers.view_of(), "corp-org-1")
+    assert !headers_contain_secret(prep.headers.view_of(), "corp-proj-1")
+    assert !headers_contain_secret(prep.headers.view_of(), "corp-user-1")
+    assert !headers_contain_secret(prep.headers.view_of(), "corp-sess-1")
+    assert !headers_contain_secret(prep.headers.view_of(), "default-leak-attempt")
+    assert headers_contain_secret(prep.headers.view_of(), "op_n2_key")
+}

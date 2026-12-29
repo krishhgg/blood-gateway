@@ -1,0 +1,1211 @@
+/// Authentication boundary, mode handlers (`VirtualKey`, `Passthrough`, `LocalOpen`),
+/// and cross-provider credential-isolated dispatch helpers for `gw.auth`.
+namespace gw.auth
+
+/// Deterministic default organization identifier assigned in `AuthMode.Passthrough` when the
+/// caller omits the configured `tenant_org_header`.
+pub const DEFAULT_PASSTHROUGH_ORG_ID: str = "org-passthrough"
+
+/// Deterministic default organization identifier assigned in `AuthMode.LocalOpen` when the
+/// caller omits the configured `tenant_org_header`.
+pub const DEFAULT_LOCAL_OPEN_ORG_ID: str = "org-local"
+
+/// Result returned by gateway authentication entry points.
+///
+/// Both `context` (`gw.core.AuthContext`) and `passthrough` (`Option<gw.core.PassthroughCredential>`)
+/// are completely secret-free in `Show` output. `local_open_trusted_loopback` is private so
+/// external packages cannot forge verified loopback provenance for `LocalOpen` RBAC decisions.
+@derive(Eq, Show)
+pub struct Outcome {
+    pub context: gw.core.AuthContext
+    pub passthrough: Option<gw.core.PassthroughCredential> = .None
+    priv local_open_trusted_loopback: bool = false
+}
+
+/// Constructs an `Outcome` from an existing `gw.core.AuthContext` without granting trusted
+/// loopback `LocalOpen` provenance.
+pub fn Outcome.from_context(
+    context: gw.core.AuthContext,
+    passthrough: Option<gw.core.PassthroughCredential> = .None,
+) -> Outcome {
+    Outcome {
+        context: context.clone(),
+        passthrough: passthrough.clone(),
+        local_open_trusted_loopback: false,
+    }
+}
+
+/// Returns true only when this outcome was produced by `authenticate_local_open` for a direct
+/// non-proxied loopback connection with `allow_non_loopback_local_open == false`.
+pub fn Outcome.is_trusted_loopback_local_open(outcome: Outcome) -> bool {
+    outcome.local_open_trusted_loopback
+}
+
+/// Entry provider binding used in `AuthMode.Passthrough` to pin caller credentials to the exact
+/// case-sensitive `ProviderId` and `ProviderKind` that received the request.
+@derive(Eq, Show)
+pub struct PassthroughTarget {
+    pub provider_id: gw.core.ProviderId
+    pub provider_kind: gw.core.ProviderKind
+    pub custom_auth_header: Option<str> = .None
+    pub custom_auth_prefix: str = ""
+}
+
+/// Derives a `PassthroughTarget` directly from a `gw.config.ProviderConfig`.
+pub fn PassthroughTarget.from_provider_config(
+    provider: gw.config.ProviderConfig,
+) -> PassthroughTarget {
+    let (custom_hdr, custom_pfx): (Option<str>, str) = match provider.custom_adapter {
+        .Some(adapter) => (.Some(adapter.auth_header.clone()), adapter.auth_prefix.clone())
+        .None => (.None, "")
+    }
+    PassthroughTarget {
+        provider_id: provider.id.clone(),
+        provider_kind: provider.kind.clone(),
+        custom_auth_header: custom_hdr,
+        custom_auth_prefix: custom_pfx,
+    }
+}
+
+/// Per-target upstream specification passed to `authorize_and_prepare_target_dispatch`.
+/// `configured_api_key` uses `gw.config.SecretString` so `Show` never leaks secrets.
+@derive(Eq, Show)
+pub struct TargetDispatchSpec {
+    pub route_id: gw.core.RouteId
+    pub provider_id: gw.core.ProviderId
+    pub provider_kind: gw.core.ProviderKind
+    pub model: str
+    pub auth_header_name: str
+    pub auth_header_prefix: str = ""
+    pub configured_api_key: Option<gw.config.SecretString> = .None
+}
+
+/// Returns the default outbound `(header_name, header_prefix)` for `kind` (and optional custom adapter).
+pub fn default_provider_auth_header(
+    kind: gw.core.ProviderKind,
+    custom_adapter: Option<gw.config.CustomAdapterConfig> = .None,
+) -> (str, str) {
+    match kind {
+        .OpenAi | .OpenAiCompatible | .Ollama => ("Authorization", "Bearer ")
+        .Anthropic => ("x-api-key", "")
+        .Gemini => ("x-goog-api-key", "")
+        .Custom { .. } => {
+            match custom_adapter {
+                .Some(adapter) => (adapter.auth_header.clone(), adapter.auth_prefix.clone())
+                .None => ("Authorization", "Bearer ")
+            }
+        }
+    }
+}
+
+/// Builds a `TargetDispatchSpec` directly from a `gw.config.ProviderConfig`, `route_id`, and `model`.
+pub fn TargetDispatchSpec.from_provider_config(
+    route_id: gw.core.RouteId,
+    provider: gw.config.ProviderConfig,
+    model: str,
+) -> TargetDispatchSpec {
+    let (hdr_name, hdr_prefix) = default_provider_auth_header(provider.kind, provider.custom_adapter)
+    TargetDispatchSpec {
+        route_id: route_id.clone(),
+        provider_id: provider.id.clone(),
+        provider_kind: provider.kind.clone(),
+        model: model.clone(),
+        auth_header_name: hdr_name,
+        auth_header_prefix: hdr_prefix,
+        configured_api_key: provider.api_key.clone(),
+    }
+}
+
+/// Sanitized, credential-isolated outbound headers, query parameters, and binding provenance
+/// returned by `authorize_and_prepare_target_dispatch`.
+///
+/// Every `DispatchHeader` and `DispatchQueryParam` redacts its value in `Show` output.
+@derive(Eq, Show)
+pub struct PreparedTargetAuth {
+    pub credential_binding: gw.core.CredentialBinding
+    pub headers: Vec<gw.core.DispatchHeader>
+    pub query_params: Vec<gw.core.DispatchQueryParam>
+}
+
+// ---------------------------------------------------------------------------
+// Header / query normalization, validation, and proxy-header detection helpers
+// ---------------------------------------------------------------------------
+
+priv fn is_ows(b: u8) -> bool {
+    b == ' ' || b == '\t'
+}
+
+/// Trims RFC 9110 optional horizontal whitespace (`SP` / `HTAB`) only; leaves CR/LF intact so
+/// header-injection control bytes are caught and rejected.
+priv fn trim_ows(s: str) -> str {
+    let n = s.len()
+    let start: u64 = 0u64
+    let end: u64 = n
+    while start < end && is_ows(s.byte(start)) {
+        start += 1u64
+    }
+    while end > start && is_ows(s.byte(end - 1u64)) {
+        end -= 1u64
+    }
+    s[start..end].clone()
+}
+
+/// Normalizes an HTTP header name by trimming, converting ASCII uppercase to lowercase, and
+/// stripping both `_` and `-` (matching `gw.core` credential-key normalization).
+priv fn normalize_header_key(name: str) -> str {
+    let trimmed = name.trim()
+    let out = std.bytes.Bytes.with_capacity(trimmed.len())
+    for i in 0u64..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b == '_' || b == '-' {
+            continue
+        }
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Normalizes an HTTP header name by trimming, converting ASCII uppercase to lowercase, and
+/// converting `_` to `-` so prefix checks catch underscore-encoded proxy header variants.
+priv fn normalize_header_hyphen_lower(name: str) -> str {
+    let trimmed = name.trim()
+    let out = std.bytes.Bytes.with_capacity(trimmed.len())
+    for i in 0u64..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b == '_' {
+            out.push_byte('-')
+        } else if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Returns true when two HTTP header names match case-insensitively with `_` and `-` normalized.
+priv fn header_key_matches(lhs: str, rhs: str) -> bool {
+    let a = normalize_header_key(lhs)
+    if a.is_empty() {
+        return false
+    }
+    let b = normalize_header_key(rhs)
+    !b.is_empty() && a == b
+}
+
+priv fn matches_any_header_key(name: str, candidates: [str]) -> bool {
+    let norm = normalize_header_key(name)
+    if norm.is_empty() {
+        return false
+    }
+    for cand in candidates {
+        let cn = normalize_header_key(cand)
+        if !cn.is_empty() && cn == norm {
+            return true
+        }
+    }
+    false
+}
+
+/// Collects every configured custom provider `auth_header` across `providers` (deduplicated by
+/// case-insensitive `_`/`-` normalized key) so both `authenticate_passthrough` and
+/// `authorize_and_prepare_target_dispatch` can reject foreign custom credentials and strip them
+/// unconditionally on every outbound dispatch attempt.
+pub fn collect_configured_auth_headers(providers: [gw.config.ProviderConfig]) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in providers {
+        if p.custom_adapter is .Some(adapter) {
+            let trimmed = adapter.auth_header.trim()
+            if !trimmed.is_empty() && !matches_any_header_key(trimmed, out.view_of()) {
+                out.push(trimmed)
+            }
+        }
+    }
+    out
+}
+
+/// Returns true when every byte of `s` is a visible ASCII token character (`0x21..=0x7E`, no
+/// whitespace, CR/LF, NUL, or non-ASCII bytes).
+priv fn is_clean_secret_token(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < 0x21u8 || b > 0x7eu8 {
+            return false
+        }
+    }
+    true
+}
+
+/// Parses an HTTP `Authorization` header value requiring case-insensitive `Bearer` scheme
+/// followed by horizontal whitespace and a single clean non-empty token.
+priv fn parse_bearer_token(raw_value: str) -> str fails { gw.core.GatewayError } {
+    let trimmed = trim_ows(raw_value)
+    if trimmed.len() <= 6u64 {
+        fail gw.core.GatewayError.AuthFailed {
+            message: "invalid authorization header format",
+        }
+    }
+    let scheme = trimmed[0u64..6u64].clone()
+    if !std.text.eq_ignore_ascii_case(scheme, "bearer") || !is_ows(trimmed.byte(6u64)) {
+        fail gw.core.GatewayError.AuthFailed {
+            message: "invalid authorization header format",
+        }
+    }
+    let pos: u64 = 6u64
+    while pos < trimmed.len() && is_ows(trimmed.byte(pos)) {
+        pos += 1u64
+    }
+    if pos >= trimmed.len() {
+        fail gw.core.GatewayError.AuthFailed {
+            message: "invalid authorization header format",
+        }
+    }
+    let token = trimmed[pos..trimmed.len()].clone()
+    if !is_clean_secret_token(token) {
+        fail gw.core.GatewayError.AuthFailed {
+            message: "invalid authorization header format",
+        }
+    }
+    token
+}
+
+/// Parses a raw header/query API key token, trimming only OWS and rejecting empty/control/whitespace bytes.
+priv fn parse_raw_secret_token(raw_value: str) -> str fails { gw.core.GatewayError } {
+    let trimmed = trim_ows(raw_value)
+    if !is_clean_secret_token(trimmed) {
+        fail gw.core.GatewayError.AuthFailed {
+            message: "invalid credential value",
+        }
+    }
+    trimmed
+}
+
+/// Parses a custom provider auth header value using `prefix` (case-insensitive `"bearer "` scheme
+/// handling when `prefix` trims to `"bearer"`, exact prefix stripping otherwise).
+priv fn parse_custom_header_secret(
+    raw_value: str,
+    prefix: str,
+) -> str fails { gw.core.GatewayError } {
+    let pfx_trim = trim_ows(prefix)
+    if pfx_trim.is_empty() {
+        return parse_raw_secret_token(raw_value)?
+    }
+    if std.text.eq_ignore_ascii_case(pfx_trim, "bearer") {
+        return parse_bearer_token(raw_value)?
+    }
+    let trimmed = trim_ows(raw_value)
+    if !trimmed.starts_with(prefix) {
+        fail gw.core.GatewayError.AuthFailed {
+            message: "invalid custom authorization header format",
+        }
+    }
+    let rest = trimmed[prefix.len()..trimmed.len()].clone()
+    parse_raw_secret_token(rest)?
+}
+
+/// Returns true when `name` matches a reverse-proxy forwarding header (ASCII case-insensitive
+/// with `_` normalized to `-`, prefix-matching `x-forwarded-*` and covering standard/CDN/mesh
+/// forwarding headers).
+pub fn is_proxy_header_name(name: str) -> bool {
+    let norm = normalize_header_hyphen_lower(name)
+    if norm.is_empty() {
+        return false
+    }
+    if norm.starts_with("x-forwarded-") {
+        return true
+    }
+    norm == "forwarded"
+        || norm == "x-forwarded"
+        || norm == "x-original-forwarded-for"
+        || norm == "x-real-ip"
+        || norm == "x-client-ip"
+        || norm == "fly-client-ip"
+        || norm == "x-envoy-external-address"
+        || norm == "via"
+        || norm == "true-client-ip"
+        || norm == "cf-connecting-ip"
+        || norm == "x-cluster-client-ip"
+}
+
+priv fn request_has_proxy_headers(headers: [gw.core.InboundAuthHeader]) -> bool {
+    for h in headers {
+        if is_proxy_header_name(h.name) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn extract_single_header_value(
+    headers: [gw.core.InboundAuthHeader],
+    header_name: str,
+    param_label: str,
+) -> Option<str> fails { gw.core.GatewayError } {
+    let target = header_name.trim()
+    if target.is_empty() {
+        return .None
+    }
+    let found: Option<str> = .None
+    for h in headers {
+        if std.text.eq_ignore_ascii_case(h.name.trim(), target) {
+            let v = trim_ows(h.value)
+            if v.is_empty() {
+                fail gw.core.GatewayError.InvalidRequest {
+                    message: "header '$param_label' must not be empty",
+                    param: .Some(param_label.clone()),
+                }
+            }
+            match found {
+                .None => found = .Some(v)
+                .Some(prev) => {
+                    if prev != v {
+                        fail gw.core.GatewayError.InvalidRequest {
+                            message: "conflicting duplicate '$param_label' headers",
+                            param: .Some(param_label.clone()),
+                        }
+                    }
+                }
+            }
+        }
+    }
+    found
+}
+
+priv fn validate_header_config(config: gw.config.AuthConfig) fails { gw.core.GatewayError } {
+    if !gw.config.is_valid_header_name(config.authorization_header)
+        || !gw.config.is_valid_header_name(config.api_key_header)
+        || !gw.config.is_valid_header_name(config.tenant_org_header)
+        || !gw.config.is_valid_header_name(config.tenant_project_header)
+        || !gw.config.is_valid_header_name(config.tenant_user_header)
+        || !gw.config.is_valid_header_name(config.tenant_session_header)
+    {
+        fail gw.core.GatewayError.InternalError {
+            message: "invalid header name in auth configuration",
+        }
+    }
+}
+
+priv fn extract_validated_session_id(
+    config: gw.config.AuthConfig,
+    headers: [gw.core.InboundAuthHeader],
+) -> Option<str> fails { gw.core.GatewayError } {
+    let maybe = extract_single_header_value(headers, config.tenant_session_header, "session_id")?
+    match maybe {
+        .None => .None
+        .Some(raw) => {
+            gw.core.validate_id("session_id", raw) catch {
+                _ => fail gw.core.GatewayError.InvalidRequest {
+                    message: "invalid session identifier header",
+                    param: .Some("session_id"),
+                }
+            }
+            .Some(raw)
+        }
+    }
+}
+
+priv fn extract_untrusted_tenant_headers(
+    config: gw.config.AuthConfig,
+    headers: [gw.core.InboundAuthHeader],
+    default_org: str,
+) -> (gw.core.OrgId, Option<gw.core.ProjectId>, Option<gw.core.UserId>, Option<str>) fails { gw.core.GatewayError } {
+    let org_id = match extract_single_header_value(headers, config.tenant_org_header, "org_id")? {
+        .Some(raw) => gw.core.OrgId.from_str(raw) catch {
+            _ => fail gw.core.GatewayError.InvalidRequest {
+                message: "invalid organization identifier header",
+                param: .Some("org_id"),
+            }
+        }
+        .None => gw.core.OrgId.from_str(default_org) catch {
+            _ => fail gw.core.GatewayError.InternalError {
+                message: "invalid default organization identifier",
+            }
+        }
+    }
+    let project_id: Option<gw.core.ProjectId> = match extract_single_header_value(
+        headers,
+        config.tenant_project_header,
+        "project_id",
+    )? {
+        .Some(raw) => .Some(gw.core.ProjectId.from_str(raw) catch {
+            _ => fail gw.core.GatewayError.InvalidRequest {
+                message: "invalid project identifier header",
+                param: .Some("project_id"),
+            }
+        })
+        .None => .None
+    }
+    let user_id: Option<gw.core.UserId> = match extract_single_header_value(
+        headers,
+        config.tenant_user_header,
+        "user_id",
+    )? {
+        .Some(raw) => .Some(gw.core.UserId.from_str(raw) catch {
+            _ => fail gw.core.GatewayError.InvalidRequest {
+                message: "invalid user identifier header",
+                param: .Some("user_id"),
+            }
+        })
+        .None => .None
+    }
+    let session_id = extract_validated_session_id(config, headers)?
+    (org_id, project_id, user_id, session_id)
+}
+
+// ---------------------------------------------------------------------------
+// Mode 1: AuthMode.VirtualKey
+// ---------------------------------------------------------------------------
+
+priv fn extract_virtual_key_from_headers(
+    config: gw.config.AuthConfig,
+    headers: [gw.core.InboundAuthHeader],
+) -> str fails { gw.core.GatewayError } {
+    let auth_hdr = config.authorization_header.trim()
+    let api_hdr = config.api_key_header.trim()
+    let same_header_name = std.text.eq_ignore_ascii_case(auth_hdr, api_hdr)
+
+    let extracted: Option<str> = .None
+    for h in headers {
+        let name = h.name.trim()
+        if std.text.eq_ignore_ascii_case(name, auth_hdr) {
+            let tok = parse_bearer_token(h.value)?
+            match extracted {
+                .None => extracted = .Some(tok)
+                .Some(prev) => {
+                    if !constant_time_eq_str(prev, tok) {
+                        fail gw.core.GatewayError.AuthFailed {
+                            message: "conflicting authentication credentials",
+                        }
+                    }
+                }
+            }
+        } else if !same_header_name && std.text.eq_ignore_ascii_case(name, api_hdr) {
+            let tok = parse_raw_secret_token(h.value)?
+            match extracted {
+                .None => extracted = .Some(tok)
+                .Some(prev) => {
+                    if !constant_time_eq_str(prev, tok) {
+                        fail gw.core.GatewayError.AuthFailed {
+                            message: "conflicting authentication credentials",
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    match extracted {
+        .Some(tok) => tok
+        .None => fail gw.core.GatewayError.AuthFailed {
+            message: "missing virtual API key",
+        }
+    }
+}
+
+/// Rejects any inbound tenant identity header (`X-Blood-Tenant-Org` / `Project` / `User`) that
+/// attempts to override or spoof the authenticated virtual key's authoritative stored tenant.
+priv fn reject_spoofed_virtual_key_tenant_headers(
+    config: gw.config.AuthConfig,
+    headers: [gw.core.InboundAuthHeader],
+    rec: gw.store.VirtualKeyRecord,
+) fails { gw.core.GatewayError } {
+    if extract_single_header_value(headers, config.tenant_org_header, "org_id")? is .Some(hdr_org) {
+        if hdr_org != rec.org_id.value() {
+            fail gw.core.GatewayError.Forbidden {
+                message: "tenant org header does not match authenticated virtual key",
+            }
+        }
+    }
+    if extract_single_header_value(headers, config.tenant_project_header, "project_id")? is .Some(hdr_proj) {
+        match rec.project_id {
+            .Some(rec_proj) => {
+                if hdr_proj != rec_proj.value() {
+                    fail gw.core.GatewayError.Forbidden {
+                        message: "tenant project header does not match authenticated virtual key",
+                    }
+                }
+            }
+            .None => fail gw.core.GatewayError.Forbidden {
+                message: "tenant project header cannot override virtual key tenant scope",
+            }
+        }
+    }
+    if extract_single_header_value(headers, config.tenant_user_header, "user_id")? is .Some(hdr_user) {
+        match rec.user_id {
+            .Some(rec_user) => {
+                if hdr_user != rec_user.value() {
+                    fail gw.core.GatewayError.Forbidden {
+                        message: "tenant user header does not match authenticated virtual key",
+                    }
+                }
+            }
+            .None => fail gw.core.GatewayError.Forbidden {
+                message: "tenant user header cannot override virtual key tenant scope",
+            }
+        }
+    }
+}
+
+priv fn convert_rate_limits(
+    rec: gw.store.VirtualKeyRecord,
+) -> (Option<u64>, Option<u64>, Option<u32>) fails { gw.core.GatewayError } {
+    if rec.rate_limit_rpm is .Some(rpm) && rpm == 0u64 {
+        fail gw.core.GatewayError.AuthFailed {
+            message: "virtual key has invalid rate_limit_rpm configuration",
+        }
+    }
+    if rec.rate_limit_tpm is .Some(tpm) && tpm == 0u64 {
+        fail gw.core.GatewayError.AuthFailed {
+            message: "virtual key has invalid rate_limit_tpm configuration",
+        }
+    }
+    let max_conc: Option<u32> = match rec.max_concurrency {
+        .None => .None
+        .Some(v) => {
+            if v == 0u64 || v > std.u32.MAX.to_u64() {
+                fail gw.core.GatewayError.AuthFailed {
+                    message: "virtual key has invalid max_concurrency configuration",
+                }
+            }
+            .Some(v.to_u32())
+        }
+    }
+    (rec.rate_limit_rpm, rec.rate_limit_tpm, max_conc)
+}
+
+/// Updates `last_used_at_ms` for an authenticated virtual key in `gw.store`.
+pub fn touch_virtual_key_last_used(
+    key_id: gw.core.VirtualKeyId,
+    used_at_ms: i64,
+) -> bool needs { sql.Db } fails { gw.core.GatewayError } {
+    gw.store.touch_virtual_key_last_used(key_id, used_at_ms) catch {
+        err => fail err.to_gateway_error()
+    }
+}
+
+/// Authenticates an inbound request in `AuthMode.VirtualKey` against `gw.store` (`sql.Db`).
+///
+/// Security invariants:
+/// - Extracts key from configured `authorization_header` (`Bearer <token>`) or `api_key_header`;
+///   fails closed on missing, malformed, empty, or conflicting credentials.
+/// - Looks up by `(key_prefix, sha256)` and verifies both prefix and SHA-256 hex digest with
+///   constant-time byte comparison (`constant_time_eq_str`). Never leaks prefix existence.
+/// - Rejects revoked (`revoked_at_ms is .Some(_)`) and expired (`now_ms >= expires_at_ms`) keys.
+/// - Populates `TenantContext` strictly from the stored `VirtualKeyRecord` and rejects spoofed
+///   conflicting `X-Blood-Tenant-Org` / `Project` / `User` headers (`GatewayError.Forbidden`).
+/// - Decodes provider/model/route scopes from `allowed_models_json` fail-closed.
+/// - Leaves `passthrough: .None` unconditionally so caller credentials are never forwarded.
+/// - Routine reads never open a write transaction unless `touch_last_used` is explicitly `true`.
+pub fn authenticate_virtual_key(
+    config: gw.config.AuthConfig,
+    req: gw.core.InboundAuthRequest,
+    touch_last_used: bool = false,
+) -> Outcome needs { sql.Db } fails { gw.core.GatewayError } {
+    if !(config.mode is .VirtualKey) {
+        fail gw.core.GatewayError.AuthFailed {
+            message: "virtual key authentication called outside VirtualKey mode",
+        }
+    }
+    validate_header_config(config)?
+
+    let raw_key = extract_virtual_key_from_headers(config, req.headers.view_of())?
+    let prefix = extract_virtual_key_prefix(raw_key)?
+    let computed_hash = gw.store.hash_virtual_key_sha256(raw_key)
+
+    let maybe_rec = gw.store.lookup_virtual_key_by_prefix_hash(prefix, computed_hash) catch {
+        err => fail err.to_gateway_error()
+    }
+    let .Some(rec) = maybe_rec else {
+        fail gw.core.GatewayError.AuthFailed {
+            message: "invalid virtual API key",
+        }
+    }
+
+    // Defense-in-depth constant-time verification of both stored prefix and SHA-256 hex digest.
+    if !constant_time_eq_str(rec.key_prefix, prefix)
+        || !constant_time_eq_str(rec.key_hash_sha256, computed_hash)
+    {
+        fail gw.core.GatewayError.AuthFailed {
+            message: "invalid virtual API key",
+        }
+    }
+
+    if rec.revoked_at_ms is .Some(_) {
+        fail gw.core.GatewayError.AuthFailed {
+            message: "virtual key has been revoked",
+        }
+    }
+    if rec.expires_at_ms is .Some(exp) && req.now_ms >= exp {
+        fail gw.core.GatewayError.AuthFailed {
+            message: "virtual key has expired",
+        }
+    }
+
+    reject_spoofed_virtual_key_tenant_headers(config, req.headers.view_of(), rec)?
+    let session_id = extract_validated_session_id(config, req.headers.view_of())?
+    let (rpm, tpm, max_conc) = convert_rate_limits(rec)?
+    let scopes = decode_key_scopes_json(rec.allowed_models_json)?
+
+    if touch_last_used {
+        let _ = touch_virtual_key_last_used(rec.key_id, req.now_ms)?
+    }
+
+    let tenant = gw.core.TenantContext.virtual_key(
+        rec.org_id,
+        rec.project_id,
+        rec.user_id,
+        rec.key_id,
+        session_id,
+    )
+    let context = gw.core.AuthContext {
+        tenant,
+        role: rec.role,
+        allowed_providers: scopes.allowed_providers,
+        allowed_models: scopes.allowed_models,
+        allowed_routes: scopes.allowed_routes,
+        key_revoked: false,
+        expires_at_ms: rec.expires_at_ms,
+        rate_limit_rpm: rpm,
+        rate_limit_tpm: tpm,
+        max_concurrency: max_conc,
+        passthrough_provider_kind: .None,
+    }
+    Outcome {
+        context,
+        passthrough: .None,
+        local_open_trusted_loopback: false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Mode 2: AuthMode.Passthrough
+// ---------------------------------------------------------------------------
+
+priv enum HeaderCredentialDisposition {
+    Ignore
+    AcceptBearer
+    AcceptRaw
+    AcceptCustom { prefix: str }
+    DisallowedProviderCredential
+}
+
+priv fn classify_passthrough_header(
+    header_name: str,
+    config: gw.config.AuthConfig,
+    entry: PassthroughTarget,
+    configured_custom_auth_headers: [str],
+) -> HeaderCredentialDisposition {
+    let n = header_name.trim()
+    if n.is_empty() {
+        return .Ignore
+    }
+
+    let is_auth_hdr = std.text.eq_ignore_ascii_case(n, "Authorization")
+        || std.text.eq_ignore_ascii_case(n, config.authorization_header.trim())
+    let is_x_api_key = std.text.eq_ignore_ascii_case(n, "x-api-key")
+    let is_api_key = std.text.eq_ignore_ascii_case(n, "api-key")
+    let is_goog_key = std.text.eq_ignore_ascii_case(n, "x-goog-api-key")
+    let is_anth_token = std.text.eq_ignore_ascii_case(n, "anthropic-auth-token")
+    let is_cfg_api_key = std.text.eq_ignore_ascii_case(n, config.api_key_header.trim())
+    let is_foreign_custom = matches_any_header_key(n, configured_custom_auth_headers)
+
+    // Explicit custom provider auth header takes exclusive precedence for its bound entry target
+    // so a caller cannot mix an unstripped custom header with standard or foreign provider headers.
+    if entry.custom_auth_header is .Some(custom_hdr) {
+        let ct = custom_hdr.trim()
+        if !ct.is_empty() && std.text.eq_ignore_ascii_case(n, ct) {
+            return .AcceptCustom { prefix: entry.custom_auth_prefix.clone() }
+        }
+        let is_underscore_variant = !ct.is_empty() && header_key_matches(n, ct)
+        if is_underscore_variant
+            || is_auth_hdr
+            || is_x_api_key
+            || is_api_key
+            || is_goog_key
+            || is_anth_token
+            || is_cfg_api_key
+            || is_foreign_custom
+        {
+            return .DisallowedProviderCredential
+        }
+        return .Ignore
+    }
+
+    match entry.provider_kind {
+        .OpenAi | .OpenAiCompatible | .Ollama => {
+            if is_auth_hdr {
+                .AcceptBearer
+            } else if is_api_key {
+                .AcceptRaw
+            } else if is_x_api_key || is_goog_key || is_anth_token {
+                .DisallowedProviderCredential
+            } else if is_cfg_api_key {
+                // Non-default custom configured api_key_header explicitly opted in by config.
+                .AcceptRaw
+            } else if is_foreign_custom {
+                .DisallowedProviderCredential
+            } else {
+                .Ignore
+            }
+        }
+        .Anthropic => {
+            if is_x_api_key || is_anth_token {
+                .AcceptRaw
+            } else if is_auth_hdr {
+                .AcceptBearer
+            } else if is_goog_key || is_api_key {
+                .DisallowedProviderCredential
+            } else if is_cfg_api_key {
+                .AcceptRaw
+            } else if is_foreign_custom {
+                .DisallowedProviderCredential
+            } else {
+                .Ignore
+            }
+        }
+        .Gemini => {
+            if is_goog_key {
+                .AcceptRaw
+            } else if is_auth_hdr {
+                .AcceptBearer
+            } else if is_x_api_key || is_api_key || is_anth_token {
+                .DisallowedProviderCredential
+            } else if is_cfg_api_key {
+                .AcceptRaw
+            } else if is_foreign_custom {
+                .DisallowedProviderCredential
+            } else {
+                .Ignore
+            }
+        }
+        .Custom { .. } => {
+            if is_auth_hdr {
+                .AcceptBearer
+            } else if is_x_api_key || is_api_key || is_goog_key || is_anth_token {
+                .DisallowedProviderCredential
+            } else if is_cfg_api_key {
+                .AcceptRaw
+            } else if is_foreign_custom {
+                .DisallowedProviderCredential
+            } else {
+                .Ignore
+            }
+        }
+    }
+}
+
+/// Authenticates an inbound request in `AuthMode.Passthrough`, extracting the caller's upstream
+/// provider credential and pinning it into a sealed `gw.core.PassthroughCredential` bound to the
+/// exact case-sensitive `entry.provider_id` and `entry.provider_kind`.
+///
+/// Pass `configured_custom_auth_headers` (derived via `collect_configured_auth_headers`) so any
+/// foreign custom provider auth header presented on the request fails closed as ambiguous/foreign.
+///
+/// Security invariants:
+/// - Rejects missing caller credentials with `GatewayError.MissingPassthroughCredential` (NEVER
+///   silently falling back to operator configured keys).
+/// - Fails closed with `GatewayError.AuthFailed` on malformed credentials, conflicting credentials
+///   across headers/query parameters, or cross-provider / foreign custom credential headers.
+/// - Always assigns non-admin `Role.Developer` (model invocation only; RBAC denies telemetry and evals).
+pub fn authenticate_passthrough(
+    config: gw.config.AuthConfig,
+    req: gw.core.InboundAuthRequest,
+    entry: PassthroughTarget,
+    configured_custom_auth_headers: Vec<str> = [],
+) -> Outcome fails { gw.core.GatewayError } {
+    if !(config.mode is .Passthrough) {
+        fail gw.core.GatewayError.AuthFailed {
+            message: "passthrough authentication called outside Passthrough mode",
+        }
+    }
+    validate_header_config(config)?
+    if entry.custom_auth_header is .Some(ch) && !gw.config.is_valid_header_name(ch) {
+        fail gw.core.GatewayError.InternalError {
+            message: "invalid custom_auth_header on passthrough target",
+        }
+    }
+    if has_ascii_control_or_del(entry.custom_auth_prefix) {
+        fail gw.core.GatewayError.InternalError {
+            message: "invalid custom_auth_prefix on passthrough target",
+        }
+    }
+
+    let extracted_secret: Option<str> = .None
+    let extracted_header: Option<str> = .None
+    let saw_disallowed_provider_cred = false
+
+    for h in req.headers {
+        let disp = classify_passthrough_header(
+            h.name,
+            config,
+            entry,
+            configured_custom_auth_headers.view_of(),
+        )
+        match disp {
+            .Ignore => ()
+            .DisallowedProviderCredential => {
+                saw_disallowed_provider_cred = true
+            }
+            .AcceptBearer => {
+                let tok = parse_bearer_token(h.value)?
+                match extracted_secret {
+                    .None => {
+                        extracted_secret = .Some(tok)
+                        extracted_header = .Some(h.name.trim())
+                    }
+                    .Some(prev) => {
+                        if !constant_time_eq_str(prev, tok) {
+                            fail gw.core.GatewayError.AuthFailed {
+                                message: "conflicting passthrough credentials across headers",
+                            }
+                        }
+                    }
+                }
+            }
+            .AcceptRaw => {
+                let tok = parse_raw_secret_token(h.value)?
+                match extracted_secret {
+                    .None => {
+                        extracted_secret = .Some(tok)
+                        extracted_header = .Some(h.name.trim())
+                    }
+                    .Some(prev) => {
+                        if !constant_time_eq_str(prev, tok) {
+                            fail gw.core.GatewayError.AuthFailed {
+                                message: "conflicting passthrough credentials across headers",
+                            }
+                        }
+                    }
+                }
+            }
+            .AcceptCustom { prefix } => {
+                let tok = parse_custom_header_secret(h.value, prefix)?
+                match extracted_secret {
+                    .None => {
+                        extracted_secret = .Some(tok)
+                        extracted_header = .Some(h.name.trim())
+                    }
+                    .Some(prev) => {
+                        if !constant_time_eq_str(prev, tok) {
+                            fail gw.core.GatewayError.AuthFailed {
+                                message: "conflicting passthrough credentials across headers",
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Inspect inbound query parameters (`?key=` accepted ONLY for Gemini; any other credential query
+    // parameter or `?key=` on a non-Gemini target fails closed as cross-provider ambiguity).
+    for qp in req.query_params {
+        let qname = qp.name.trim()
+        if std.text.eq_ignore_ascii_case(qname, "key") && (entry.provider_kind is .Gemini) {
+            let tok = parse_raw_secret_token(qp.value)?
+            match extracted_secret {
+                .None => {
+                    extracted_secret = .Some(tok)
+                    extracted_header = .None
+                }
+                .Some(prev) => {
+                    if !constant_time_eq_str(prev, tok) {
+                        fail gw.core.GatewayError.AuthFailed {
+                            message: "conflicting passthrough credentials between header and query parameter",
+                        }
+                    }
+                }
+            }
+        } else if gw.core.is_inbound_credential_query_param(qname) {
+            saw_disallowed_provider_cred = true
+        }
+    }
+
+    if saw_disallowed_provider_cred {
+        fail gw.core.GatewayError.AuthFailed {
+            message: "ambiguous or cross-provider credential presented in passthrough mode",
+        }
+    }
+
+    let .Some(secret) = extracted_secret else {
+        fail gw.core.GatewayError.MissingPassthroughCredential {
+            message: "missing caller provider credential in passthrough mode",
+        }
+    }
+
+    let (org_id, project_id, user_id, session_id) = extract_untrusted_tenant_headers(
+        config,
+        req.headers.view_of(),
+        DEFAULT_PASSTHROUGH_ORG_ID,
+    )?
+
+    let sealed_cred = gw.core.PassthroughCredential.new(
+        entry.provider_kind,
+        entry.provider_id,
+        secret,
+        extracted_header,
+    )
+    let tenant = gw.core.TenantContext.passthrough(
+        .Some(org_id),
+        project_id,
+        user_id,
+        session_id,
+    )
+    let context = gw.core.AuthContext {
+        tenant,
+        role: .Developer,
+        allowed_providers: .None,
+        allowed_models: .None,
+        allowed_routes: .None,
+        key_revoked: false,
+        expires_at_ms: .None,
+        rate_limit_rpm: .None,
+        rate_limit_tpm: .None,
+        max_concurrency: .None,
+        passthrough_provider_kind: .Some(entry.provider_kind.clone()),
+    }
+    Outcome {
+        context,
+        passthrough: .Some(sealed_cred),
+        local_open_trusted_loopback: false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Mode 3: AuthMode.LocalOpen
+// ---------------------------------------------------------------------------
+
+/// Authenticates an inbound request in `AuthMode.LocalOpen` (loopback-only local development).
+///
+/// Security invariants:
+/// - Rejects `remote_is_loopback == false` with `GatewayError.AuthFailed` unless
+///   `config.allow_non_loopback_local_open == true` (spoofed proxy headers can NEVER bypass this).
+/// - Rejects `proxy_headers_present == true` OR any detected forwarding header in `req.headers`
+///   (`forwarded`, `x-forwarded-*` / `x_forwarded_*`, `x-original-forwarded-for`, `x-real-ip`,
+///   `x-client-ip`, `fly-client-ip`, `x-envoy-external-address`, `via`, `true-client-ip`,
+///   `cf-connecting-ip`, `x-cluster-client-ip`) unless `config.allow_proxy_headers_with_local_open == true`.
+/// - Marks `local_open_trusted_loopback = true` ONLY when `remote_is_loopback && !allow_non_loopback_local_open && !has_proxy_headers`;
+///   non-loopback or proxied `LocalOpen` outcomes are restricted to `GatewayAction.InvokeModel` only.
+/// - Assigns deterministic local tenant context (`DEFAULT_LOCAL_OPEN_ORG_ID` when header omitted)
+///   and non-admin `Role.Developer` policy. Never returns a passthrough credential.
+pub fn authenticate_local_open(
+    config: gw.config.AuthConfig,
+    req: gw.core.InboundAuthRequest,
+) -> Outcome fails { gw.core.GatewayError } {
+    if !(config.mode is .LocalOpen) {
+        fail gw.core.GatewayError.AuthFailed {
+            message: "local_open authentication called outside LocalOpen mode",
+        }
+    }
+    validate_header_config(config)?
+
+    if !req.remote_is_loopback && !config.allow_non_loopback_local_open {
+        fail gw.core.GatewayError.AuthFailed {
+            message: "local_open authentication requires a loopback client address",
+        }
+    }
+
+    let has_proxy_headers = req.proxy_headers_present
+        || request_has_proxy_headers(req.headers.view_of())
+    if has_proxy_headers && !config.allow_proxy_headers_with_local_open {
+        fail gw.core.GatewayError.AuthFailed {
+            message: "local_open authentication rejected proxied request headers",
+        }
+    }
+
+    let (org_id, project_id, user_id, session_id) = extract_untrusted_tenant_headers(
+        config,
+        req.headers.view_of(),
+        DEFAULT_LOCAL_OPEN_ORG_ID,
+    )?
+
+    let trusted_loopback = req.remote_is_loopback
+        && !config.allow_non_loopback_local_open
+        && !has_proxy_headers
+
+    let tenant = gw.core.TenantContext {
+        org_id: .Some(org_id),
+        project_id,
+        user_id,
+        key_id: .None,
+        session_id,
+        auth_mode: .LocalOpen,
+    }
+    let context = gw.core.AuthContext {
+        tenant,
+        role: .Developer,
+        allowed_providers: .None,
+        allowed_models: .None,
+        allowed_routes: .None,
+        key_revoked: false,
+        expires_at_ms: .None,
+        rate_limit_rpm: .None,
+        rate_limit_tpm: .None,
+        max_concurrency: .None,
+        passthrough_provider_kind: .None,
+    }
+    Outcome {
+        context,
+        passthrough: .None,
+        local_open_trusted_loopback: trusted_loopback,
+    }
+}
+
+/// Unified entry point dispatching across all three `gw.core.AuthMode` variants (`VirtualKey`,
+/// `Passthrough`, `LocalOpen`).
+pub fn authenticate_request(
+    config: gw.config.AuthConfig,
+    req: gw.core.InboundAuthRequest,
+    passthrough_entry: Option<PassthroughTarget> = .None,
+    touch_last_used: bool = false,
+    configured_custom_auth_headers: Vec<str> = [],
+) -> Outcome needs { sql.Db } fails { gw.core.GatewayError } {
+    match config.mode {
+        .VirtualKey => authenticate_virtual_key(config, req, touch_last_used)?
+        .Passthrough => {
+            let .Some(entry) = passthrough_entry else {
+                fail gw.core.GatewayError.AuthFailed {
+                    message: "passthrough authentication requires an entry provider binding",
+                }
+            }
+            authenticate_passthrough(config, req, entry, configured_custom_auth_headers)?
+        }
+        .LocalOpen => authenticate_local_open(config, req)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Per-target authorization, credential stripping, and isolated dispatch helper
+// ---------------------------------------------------------------------------
+
+priv fn is_gateway_tenant_header(config: gw.config.AuthConfig, name: str) -> bool {
+    header_key_matches(name, config.tenant_org_header)
+        || header_key_matches(name, config.tenant_project_header)
+        || header_key_matches(name, config.tenant_user_header)
+        || header_key_matches(name, config.tenant_session_header)
+        || header_key_matches(name, "X-Blood-Tenant-Org")
+        || header_key_matches(name, "X-Blood-Tenant-Project")
+        || header_key_matches(name, "X-Blood-Tenant-User")
+        || header_key_matches(name, "X-Blood-Tenant-Session")
+}
+
+/// Strips all inbound credential headers (default + configured auth headers + all configured
+/// custom provider auth headers + target auth header, matched case-insensitively with `_`/`-`
+/// normalization), all configured gateway tenant headers (`X-Blood-Tenant-Org`/`Project`/`User`/
+/// `Session`), and all credential-bearing query parameters (`?key=`, `?api_key=`, `?token=`, etc.).
+pub fn sanitize_inbound_dispatch_inputs(
+    config: gw.config.AuthConfig,
+    inbound_headers: [gw.core.DispatchHeader],
+    inbound_query_params: [gw.core.DispatchQueryParam],
+    extra_strip_headers: [str],
+) -> (Vec<gw.core.DispatchHeader>, Vec<gw.core.DispatchQueryParam>) {
+    let base_headers = gw.core.strip_inbound_credential_headers(
+        inbound_headers,
+        config.authorization_header,
+        config.api_key_header,
+    )
+    let clean_headers: Vec<gw.core.DispatchHeader> = Vec.with_capacity(base_headers.len())
+    for h in base_headers {
+        if is_gateway_tenant_header(config, h.name) {
+            continue
+        }
+        let should_strip = for ex in extra_strip_headers {
+            if header_key_matches(h.name, ex) {
+                break true
+            }
+        } else {
+            false
+        }
+        if !should_strip {
+            clean_headers.push(h.clone())
+        }
+    }
+    let clean_query = gw.core.strip_inbound_credential_query_params(inbound_query_params)
+    (clean_headers, clean_query)
+}
+
+/// Composes `AuthContext.authorize_request`, `gw.core.strip_inbound_credential_headers`,
+/// `gw.core.strip_inbound_credential_query_params`, and `gw.core.resolve_target_credential_header`
+/// for a single upstream attempt.
+///
+/// Pass `configured_custom_auth_headers` (from `collect_configured_auth_headers(config.providers)`)
+/// so every configured custom provider auth header is unconditionally stripped regardless of which
+/// provider the current attempt targets.
+///
+/// Guarantees:
+/// 1. Enforces key revocation/expiry, RBAC model-invocation role, and provider/model/route scopes.
+/// 2. Strips every inbound credential header (default + configured + all configured custom
+///    provider auth headers + extracted passthrough header + target auth header, `_`/`-` normalized),
+///    every configured gateway tenant header, and every inbound credential query parameter (`?key=`,
+///    etc.) before attaching the resolved target credential.
+/// 3. In `Passthrough` mode, rejects any cross-provider or case-mismatched `ProviderId` failover
+///    with `GatewayError.Forbidden` and NEVER spends `spec.configured_api_key`.
+/// 4. In `VirtualKey` / `LocalOpen` modes, NEVER forwards caller passthrough credentials.
+pub fn authorize_and_prepare_target_dispatch(
+    config: gw.config.AuthConfig,
+    auth: Outcome,
+    spec: TargetDispatchSpec,
+    inbound_headers: [gw.core.DispatchHeader],
+    inbound_query_params: [gw.core.DispatchQueryParam],
+    now_ms: i64,
+    configured_custom_auth_headers: Vec<str> = [],
+) -> PreparedTargetAuth fails { gw.core.GatewayError } {
+    authorize_model_invocation(
+        auth.context,
+        spec.provider_id,
+        spec.model,
+        spec.route_id,
+        now_ms,
+    )?
+    if !gw.config.is_valid_header_name(spec.auth_header_name) {
+        fail gw.core.GatewayError.InternalError {
+            message: "invalid upstream auth_header_name on target dispatch spec",
+        }
+    }
+
+    let extra_strip: Vec<str> = configured_custom_auth_headers.clone()
+    extra_strip.push(spec.auth_header_name.clone())
+    if auth.passthrough is .Some(pc) {
+        if pc.header_name() is .Some(ph) {
+            extra_strip.push(ph.clone())
+        }
+    }
+    let (clean_headers, clean_query) = sanitize_inbound_dispatch_inputs(
+        config,
+        inbound_headers,
+        inbound_query_params,
+        extra_strip.view_of(),
+    )
+
+    let configured_key_opt: Option<str> = match spec.configured_api_key {
+        .Some(sec) => .Some(sec.expose().to_owned())
+        .None => .None
+    }
+
+    let (binding, resolved_hdr) = gw.core.resolve_target_credential_header(
+        auth.context,
+        spec.provider_id,
+        spec.provider_kind,
+        spec.auth_header_name,
+        spec.auth_header_prefix,
+        configured_key_opt,
+        auth.passthrough,
+    )?
+
+    if resolved_hdr is .Some(cred_hdr) {
+        clean_headers.push(cred_hdr)
+    }
+
+    PreparedTargetAuth {
+        credential_binding: binding,
+        headers: clean_headers,
+        query_params: clean_query,
+    }
+}
