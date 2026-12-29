@@ -1,0 +1,838 @@
+/// Unit, hierarchy, post-debit debt, eviction, bounded TPM overshoot, and multi-shard
+/// concurrency tests for `gw.limits`.
+namespace gw.limits
+
+priv fn make_test_org(raw: str) -> gw.core.OrgId fails { gw.core.InvalidIdError } {
+    gw.core.OrgId.from_str(raw)?
+}
+
+priv fn make_test_proj(raw: str) -> gw.core.ProjectId fails { gw.core.InvalidIdError } {
+    gw.core.ProjectId.from_str(raw)?
+}
+
+priv fn make_test_user(raw: str) -> gw.core.UserId fails { gw.core.InvalidIdError } {
+    gw.core.UserId.from_str(raw)?
+}
+
+priv fn make_test_key(raw: str) -> gw.core.VirtualKeyId fails { gw.core.InvalidIdError } {
+    gw.core.VirtualKeyId.from_str(raw)?
+}
+
+test "LimitScope canonical keys isolate tenants and never collide across orgs or colons" {
+    let org_a = make_test_org("org-a")?
+    let org_b = make_test_org("org-b")?
+    let proj = make_test_proj("proj-shared")?
+    let user = make_test_user("user-1")?
+    let vk = make_test_key("vk-1")?
+
+    let pa = LimitScope.Project { org_id: .Some(org_a.clone()), project_id: proj.clone() }
+    let pb = LimitScope.Project { org_id: .Some(org_b.clone()), project_id: proj.clone() }
+    assert pa != pb
+    assert pa.canonical_key() == "project/org-a/proj-shared"
+    assert pb.canonical_key() == "project/org-b/proj-shared"
+
+    let ka = LimitScope.VirtualKey { org_id: .Some(org_a.clone()), key_id: vk.clone() }
+    let kb = LimitScope.VirtualKey { org_id: .Some(org_b.clone()), key_id: vk.clone() }
+    assert ka != kb
+    assert ka.canonical_key() == "org_key/org-a/vk-1"
+    assert kb.canonical_key() == "org_key/org-b/vk-1"
+
+    let ua = LimitScope.User {
+        org_id: .Some(org_a.clone()),
+        project_id: .Some(proj.clone()),
+        user_id: user.clone(),
+    }
+    let ub = LimitScope.User {
+        org_id: .Some(org_b),
+        project_id: .Some(proj),
+        user_id: user,
+    }
+    assert ua.canonical_key() != ub.canonical_key()
+    assert ua.org_id() == .Some(org_a)
+
+    // Colon-containing IDs stay injective because '/' is forbidden in gw.core IDs.
+    let left = LimitScope.Project {
+        org_id: .Some(make_test_org("a:b")?),
+        project_id: make_test_proj("c")?,
+    }
+    let right = LimitScope.Project {
+        org_id: .Some(make_test_org("a")?),
+        project_id: make_test_proj("b:c")?,
+    }
+    assert left.canonical_key() == "project/a:b/c"
+    assert right.canonical_key() == "project/a/b:c"
+    assert left.canonical_key() != right.canonical_key()
+}
+
+test "policy validation fails closed on TPM without finite concurrency, zero burst, overflow, and duplicates" {
+    // 1. Active TPM with max_concurrency == 0 MUST fail closed.
+    let tpm_no_conc = ScopePolicy {
+        rpm: 60,
+        rpm_burst: 60,
+        tpm: 10_000,
+        tpm_burst: 10_000,
+        max_concurrency: 0u32,
+    }
+    assert (try tpm_no_conc.validate("key/vk-1")).err()
+        is .Some(.FiniteConcurrencyRequiredForTpm { tpm: 10_000, .. })
+
+    // AuthContext explicitly setting max_concurrency = Some(0) with active TPM fails closed.
+    let auth_bad = gw.core.AuthContext {
+        tenant: gw.core.TenantContext.virtual_key(
+            make_test_org("org-1")?,
+            .None,
+            .None,
+            make_test_key("vk-bad")?,
+            .None,
+        ),
+        role: .Developer,
+        rate_limit_rpm: .Some(60),
+        rate_limit_tpm: .Some(10_000),
+        max_concurrency: .Some(0u32),
+    }
+    assert (try ResolvedHierarchy.for_auth(auth_bad, gw.config.RateLimitDefaults {})).err()
+        is .Some(.FiniteConcurrencyRequiredForTpm { .. })
+
+    // RateLimitDefaults with max_concurrency == 0 and active TPM fails closed.
+    let auth_defaults = gw.core.AuthContext {
+        tenant: gw.core.TenantContext.local_open(),
+        role: .Developer,
+    }
+    let bad_defaults = gw.config.RateLimitDefaults { rpm: 60, tpm: 10_000, max_concurrency: 0u32 }
+    assert (try ResolvedHierarchy.for_auth(auth_defaults, bad_defaults)).err()
+        is .Some(.FiniteConcurrencyRequiredForTpm { .. })
+
+    // 2. Zero burst with positive rate fails closed.
+    assert (try ScopePolicy { rpm: 60, rpm_burst: 0, max_concurrency: 2u32 }.validate("s")).err()
+        is .Some(.ZeroBurst { dimension: "rpm", .. })
+    assert (try ScopePolicy { tpm: 1_000, tpm_burst: 0, max_concurrency: 2u32 }.validate("s")).err()
+        is .Some(.ZeroBurst { dimension: "tpm", .. })
+
+    // 3. Burst without rate and all-zero policy fail closed.
+    assert (try ScopePolicy { rpm: 0, rpm_burst: 10, max_concurrency: 2u32 }.validate("s")).err()
+        is .Some(.BurstWithoutRate { dimension: "rpm", .. })
+    assert (try ScopePolicy { tpm: 0, tpm_burst: 10, max_concurrency: 2u32 }.validate("s")).err()
+        is .Some(.BurstWithoutRate { dimension: "tpm", .. })
+    assert (try ScopePolicy {}.validate("s")).err() is .Some(.NoLimitsConfigured { .. })
+
+    // 4. Overflowing full-burst refill duration (> u64.MAX ns) fails closed.
+    assert (try ScopePolicy {
+        tpm: 1,
+        tpm_burst: std.u64.MAX,
+        max_concurrency: 1u32,
+    }.validate("s")).err() is .Some(.Overflow { field: "tpm_burst", .. })
+
+    // 5. Table capacity 0, empty scopes, duplicate scopes, negative/overflow ms fail closed.
+    match try RateLimiter.new(RateLimiterConfig { max_keys: 0u64 }) {
+        .Ok(bad_lim) => {
+            bad_lim.release()
+            assert false
+        }
+        .Err(.InvalidTableCapacity { .. }) => ()
+        .Err(_) => assert false,
+    }
+    let empty: Vec<ScopedLimit> = []
+    assert (try ResolvedHierarchy.from_scopes(empty.view_of())).err() is .Some(.EmptyScopes)
+    let p_ok = ScopePolicy.per_minute(60, 1_000, 4u32)
+    let dup = [
+        ScopedLimit { scope: .Global, policy: p_ok },
+        ScopedLimit { scope: .Global, policy: p_ok },
+    ]
+    assert (try ResolvedHierarchy.from_scopes(dup)).err()
+        is .Some(.DuplicateScope { scope_key: "global" })
+    assert (try ms_to_ns(-1)).err() is .Some(.InvalidTimestamp { .. })
+    assert (try ms_to_ns(std.i64.MAX)).err() is .Some(.Overflow { .. })
+    assert (try max_tpm_overshoot_tokens(0u32, 100)).err()
+        is .Some(.FiniteConcurrencyRequiredForTpm { .. })
+    assert (try max_tpm_overshoot_tokens(4u32, std.u64.MAX)).err()
+        is .Some(.Overflow { .. })
+
+    // 6. RPM-only (no TPM) with max_concurrency == 0 is valid, and error conversions work.
+    ScopePolicy { rpm: 60, rpm_burst: 10, tpm: 0, tpm_burst: 0, max_concurrency: 0u32 }.validate("rpm_only")?
+    let err_gw = LimitPolicyError.FiniteConcurrencyRequiredForTpm { scope: "k", tpm: 100 }.to_gateway_error()
+    assert err_gw.http_status() == 500u16
+}
+
+test "ResolvedHierarchy resolves key, user, project, org, global tiers with AuthContext and defaults fallback" {
+    let org = make_test_org("org-acme")?
+    let proj = make_test_proj("proj-ml")?
+    let user = make_test_user("u-alice")?
+    let key = make_test_key("vk-dev")?
+
+    let auth = gw.core.AuthContext {
+        tenant: gw.core.TenantContext.virtual_key(org, .Some(proj.clone()), .Some(user.clone()), key, .None),
+        role: .Developer,
+        rate_limit_rpm: .Some(30),
+        rate_limit_tpm: .None,
+        max_concurrency: .Some(3u32),
+    }
+    let defaults = gw.config.RateLimitDefaults { rpm: 600, tpm: 120_000, max_concurrency: 32u32 }
+    let overrides = HierarchyOverrides {
+        global: .Some(ScopePolicy.per_minute(10_000, 5_000_000, 500u32)),
+        org: .Some(ScopePolicy.per_minute(2_000, 1_000_000, 100u32)),
+        ..HierarchyOverrides {}
+    }
+
+    let h = ResolvedHierarchy.for_auth(auth, defaults, overrides)?
+    assert h.len() == 5u64
+    let sc = h.scopes()
+    assert sc[0].scope == .Global && sc[0].policy.rpm == 10_000 && sc[0].policy.max_concurrency == 500u32
+    assert sc[1].scope == .Org { org_id: org.clone() } && sc[1].policy.rpm == 2_000
+    assert sc[2].scope == .Project { org_id: .Some(org.clone()), project_id: proj.clone() }
+        && sc[2].policy.rpm == 600 && sc[2].policy.tpm == 120_000
+    assert sc[3].scope == .User { org_id: .Some(org.clone()), project_id: .Some(proj), user_id: user }
+        && sc[3].policy.rpm == 600
+    // Leaf VirtualKey combines AuthContext overrides (rpm=30, max_concurrency=3) with defaults fallback (tpm=120_000).
+    assert sc[4].scope == .VirtualKey { org_id: .Some(org), key_id: key }
+        && sc[4].policy.rpm == 30
+        && sc[4].policy.tpm == 120_000
+        && sc[4].policy.max_concurrency == 3u32
+}
+
+test "permanent HTTP 400 when prompt_tokens > tpm_burst never mutates buckets or returns 429" {
+    let lim = RateLimiter.new(RateLimiterConfig { max_keys: 4u64 })?
+    defer lim.release()
+
+    let org = make_test_org("org-400")?
+    let key = make_test_key("vk-400")?
+    let org_scope = LimitScope.Org { org_id: org.clone() }
+    let key_scope = LimitScope.VirtualKey { org_id: .Some(org), key_id: key }
+    let h = ResolvedHierarchy.from_scopes([
+        ScopedLimit {
+            scope: org_scope.clone(),
+            policy: ScopePolicy { rpm: 60, rpm_burst: 1, tpm: 60_000, tpm_burst: 10_000, max_concurrency: 4u32 },
+        },
+        ScopedLimit {
+            scope: key_scope.clone(),
+            policy: ScopePolicy { rpm: 60, rpm_burst: 5, tpm: 6_000, tpm_burst: 500, max_concurrency: 2u32 },
+        },
+    ])?
+
+    let t0: u64 = 100 * ratelimit.NS_PER_SEC
+    // First, exhaust org RPM (1/1) so a normal retryable request would get 429!
+    let _r0 = lim.check_and_reserve_rate(h, 100, t0)?
+    assert lim.available_rpm_tokens(org_scope, t0) == .Some(0u64)
+    assert lim.available_tpm_tokens(key_scope, t0) == .Some(400u64)
+
+    // Even while org RPM is exhausted, prompt_tokens (501) > key tpm_burst (500) MUST return
+    // permanent HTTP 400 (InvalidRequest), NEVER retryable 429, and MUST NOT mutate buckets!
+    let err400 = (try lim.check_and_reserve_rate(h, 501, t0)).err()
+    match err400 {
+        .Some(gw.core.GatewayError.InvalidRequest { param, .. }) => {
+            assert param == .Some("prompt_tokens")
+            assert gw.core.GatewayError.http_status(err400 ?? gw.core.GatewayError.InternalError { message: "" }) == 400u16
+        }
+        _ => assert false,
+    }
+    assert lim.available_rpm_tokens(org_scope, t0) == .Some(0u64)
+    assert lim.available_tpm_tokens(key_scope, t0) == .Some(400u64)
+    assert lim.stats().total_rejected_exceeds_burst == 1u64
+
+    // On a fresh key not yet in table, prompt_tokens > tpm_burst MUST NOT even insert a key entry.
+    let fresh_key = LimitScope.VirtualKey { org_id: .None, key_id: make_test_key("vk-fresh")? }
+    let h_fresh = ResolvedHierarchy.from_scopes([
+        ScopedLimit {
+            scope: fresh_key.clone(),
+            policy: ScopePolicy { rpm: 60, rpm_burst: 5, tpm: 600, tpm_burst: 100, max_concurrency: 1u32 },
+        },
+    ])?
+    assert (try lim.check_and_reserve_rate(h_fresh, 101, t0)).err() is .Some(.InvalidRequest { .. })
+    assert !lim.contains_scope(fresh_key)
+}
+
+test "hierarchical admission is strictly all-or-nothing across org and key scopes" {
+    let lim = RateLimiter.new(RateLimiterConfig { max_keys: 16u64 })?
+    defer lim.release()
+
+    let org = make_test_org("org-atomic")?
+    let org_scope = LimitScope.Org { org_id: org.clone() }
+    let key_scope = LimitScope.VirtualKey { org_id: .Some(org), key_id: make_test_key("vk-tight")? }
+    let h = ResolvedHierarchy.from_scopes([
+        ScopedLimit {
+            scope: org_scope.clone(),
+            policy: ScopePolicy { rpm: 60, rpm_burst: 10, tpm: 60_000, tpm_burst: 10_000, max_concurrency: 10u32 },
+        },
+        ScopedLimit {
+            scope: key_scope.clone(),
+            policy: ScopePolicy { rpm: 60, rpm_burst: 10, tpm: 600, tpm_burst: 100, max_concurrency: 2u32 },
+        },
+    ])?
+
+    let t0: u64 = 50 * ratelimit.NS_PER_SEC
+    // First request consumes 1 RPM and 80 TPM on both org and key.
+    let _r1 = lim.check_and_reserve_rate(h, 80, t0)?
+    assert lim.available_rpm_tokens(org_scope, t0) == .Some(9u64)
+    assert lim.available_tpm_tokens(org_scope, t0) == .Some(9_920u64)
+    assert lim.available_rpm_tokens(key_scope, t0) == .Some(9u64)
+    assert lim.available_tpm_tokens(key_scope, t0) == .Some(20u64)
+
+    // Second request needs 50 TPM: org has 9_920 (would succeed!), but key only has 20 (fails!).
+    // Org MUST NOT lose RPM or TPM tokens, and retry_after_ms MUST reflect key's exact 3_000ms wait
+    // (30 missing tokens at 600 TPM = 10 tok/s => 3.0s).
+    match (try lim.check_and_reserve_rate(h, 50, t0)).err() {
+        .Some(gw.core.GatewayError.RateLimited { retry_after_ms, .. }) => {
+            assert retry_after_ms == .Some(3_000u64)
+        }
+        _ => assert false,
+    }
+    // Verify ZERO rollback leak on org or key!
+    assert lim.available_rpm_tokens(org_scope, t0) == .Some(9u64)
+    assert lim.available_tpm_tokens(org_scope, t0) == .Some(9_920u64)
+    assert lim.available_rpm_tokens(key_scope, t0) == .Some(9u64)
+    assert lim.available_tpm_tokens(key_scope, t0) == .Some(20u64)
+
+    // 1 ms before retry_after_ms still denies; at exact retry_after_ms succeeds!
+    assert (try lim.check_and_reserve_rate(h, 50, t0 + 2_999 * NS_PER_MS)).err()
+        is .Some(.RateLimited { retry_after_ms: .Some(1u64), .. })
+    let _r2 = lim.check_and_reserve_rate(h, 50, t0 + 3_000 * NS_PER_MS)?
+    assert lim.available_tpm_tokens(key_scope, t0 + 3_000 * NS_PER_MS) == .Some(0u64)
+}
+
+test "chunked post-response TPM debit handles delta > burst and huge overflow debt accurately without double-replenishment" {
+    let lim = RateLimiter.new(RateLimiterConfig { max_keys: 8u64 })?
+    defer lim.release()
+
+    let scope = LimitScope.VirtualKey { org_id: .None, key_id: make_test_key("vk-chunk")? }
+    // Rate: 60 TPM = 1 token/sec, burst = 10 tokens.
+    let h = ResolvedHierarchy.from_scopes([
+        ScopedLimit {
+            scope: scope.clone(),
+            policy: ScopePolicy { rpm: 600, rpm_burst: 600, tpm: 60, tpm_burst: 10, max_concurrency: 4u32 },
+        },
+    ])?
+
+    let t0: u64 = 1_000 * ratelimit.NS_PER_SEC
+    // Pre-charge 4 prompt tokens (avail = 6) via injected millisecond timestamp wrapper.
+    let receipt = lim.check_and_reserve_rate_ms(h, 4, 1_000_000)?
+    assert lim.available_tpm_tokens(scope, t0) == .Some(6u64)
+
+    // Response completes with actual_total = 30 -> delta = 26 (> burst = 10!).
+    // Net balance = 10 - 30 = -20 tokens -> 20s debt to reach 0, 21s to admit 1 token.
+    let rep = lim.record_completion_tokens(receipt, 30, t0)?
+    assert rep.debited_tokens == 26u64
+    assert rep.max_debt_tokens == 20u64
+    assert rep.max_retry_after_ms == 20_000u64
+    assert rep.chunks_applied == 3u64
+    assert lim.debt_tokens(scope, t0) == 20u64
+
+    // Immediately blocked with exact retry_after_ms = 21_000ms for prompt_tokens = 1 (and 20_000ms for prompt_tokens = 0).
+    assert (try lim.check_and_reserve_rate(h, 0, t0)).err()
+        is .Some(.RateLimited { retry_after_ms: .Some(20_000u64), .. })
+    assert (try lim.check_and_reserve_rate(h, 1, t0)).err()
+        is .Some(.RateLimited { retry_after_ms: .Some(21_000u64), .. })
+
+    // At t0 + 19s: debt = 1 token; 1-token prompt still needs 2s.
+    assert lim.debt_tokens(scope, t0 + 19 * ratelimit.NS_PER_SEC) == 1u64
+    assert (try lim.check_and_reserve_rate(h, 1, t0 + 19 * ratelimit.NS_PER_SEC)).err()
+        is .Some(.RateLimited { retry_after_ms: .Some(2_000u64), .. })
+
+    // At t0 + 20s: debt is 0, bucket is EMPTY (0 tokens, NOT refilled!). 1-token prompt still needs 1s.
+    assert lim.debt_tokens(scope, t0 + 20 * ratelimit.NS_PER_SEC) == 0u64
+    assert lim.available_tpm_tokens(scope, t0 + 20 * ratelimit.NS_PER_SEC) == .Some(0u64)
+    assert (try lim.check_and_reserve_rate(h, 1, t0 + 20 * ratelimit.NS_PER_SEC)).err()
+        is .Some(.RateLimited { retry_after_ms: .Some(1_000u64), .. })
+
+    // At t0 + 21s: 1 token is available and admitted!
+    let _r2 = lim.admit_request(h, 1, t0 + 21 * ratelimit.NS_PER_SEC)?
+
+    // Now test HUGE post-debit exceeding MAX_POST_DEBIT_CHUNKS * burst (64 * 10 = 640):
+    // At t1 = t0 + 100s, bucket is full (10 tokens). Debit delta = 1_000 tokens -> net balance = -990 tokens!
+    let t1: u64 = t0 + 100 * ratelimit.NS_PER_SEC
+    assert lim.available_tpm_tokens(scope, t1) == .Some(10u64)
+    let big = lim.debit_post_response(h, 1_000, t1)?
+    assert big.debited_tokens == 1_000u64
+    assert big.max_debt_tokens == 990u64
+    assert big.max_retry_after_ms == 990_000u64
+    assert big.chunks_applied == MAX_POST_DEBIT_CHUNKS + 1u64
+
+    // Verify exact retry_after_ms across GCRA phase, overflow phase, zero crossing, and recovery!
+    assert (try lim.check_and_reserve_rate(h, 1, t1)).err()
+        is .Some(.RateLimited { retry_after_ms: .Some(991_000u64), .. })
+    assert (try lim.check_and_reserve_rate(h, 1, t1 + 500 * ratelimit.NS_PER_SEC)).err()
+        is .Some(.RateLimited { retry_after_ms: .Some(491_000u64), .. })
+    assert (try lim.check_and_reserve_rate(h, 1, t1 + 989 * ratelimit.NS_PER_SEC)).err()
+        is .Some(.RateLimited { retry_after_ms: .Some(2_000u64), .. })
+    // At t1 + 990s, bucket is exactly EMPTY (zero double-replenishment!), so 1 token needs 1s!
+    assert (try lim.check_and_reserve_rate(h, 1, t1 + 990 * ratelimit.NS_PER_SEC)).err()
+        is .Some(.RateLimited { retry_after_ms: .Some(1_000u64), .. })
+    let _r3 = lim.check_and_reserve_rate(h, 1, t1 + 991 * ratelimit.NS_PER_SEC)?
+    // And backwards clock jitter never underflows or forgives debt.
+    let _ = lim.debit_post_response(h, 50, t1 + 991 * ratelimit.NS_PER_SEC)?
+    assert (try lim.check_and_reserve_rate(h, 1, t1)).err() is .Some(.RateLimited { .. })
+}
+
+test "bounded key table preserves active debt and non-full penalties under key flooding" {
+    let lim = RateLimiter.new(RateLimiterConfig { max_keys: 2u64 })?
+    defer lim.release()
+
+    let pol = ScopePolicy { rpm: 60, rpm_burst: 2, tpm: 60, tpm_burst: 2, max_concurrency: 2u32 }
+    let s0 = LimitScope.VirtualKey { org_id: .None, key_id: make_test_key("vk-indebted")? }
+    let s1 = LimitScope.VirtualKey { org_id: .None, key_id: make_test_key("vk-idle-soon")? }
+    let s2 = LimitScope.VirtualKey { org_id: .None, key_id: make_test_key("vk-flood-1")? }
+    let s3 = LimitScope.VirtualKey { org_id: .None, key_id: make_test_key("vk-flood-2")? }
+
+    let h0 = ResolvedHierarchy.from_scopes([ScopedLimit { scope: s0.clone(), policy: pol }])?
+    let h1 = ResolvedHierarchy.from_scopes([ScopedLimit { scope: s1.clone(), policy: pol }])?
+    let h2 = ResolvedHierarchy.from_scopes([ScopedLimit { scope: s2.clone(), policy: pol }])?
+    let h3 = ResolvedHierarchy.from_scopes([ScopedLimit { scope: s3.clone(), policy: pol }])?
+
+    let t0: u64 = 10 * ratelimit.NS_PER_SEC
+    // s0 is inserted FIRST (oldest LRU!), then takes heavy post-debit debt (delta = 10 -> debt = 9s).
+    let r0 = lim.check_and_reserve_rate(h0, 1, t0)?
+    let _ = lim.record_completion_tokens(r0, 11, t0)?
+    assert lim.debt_tokens(s0, t0) == 9u64
+
+    // s1 is inserted SECOND (newer LRU!), consumes 1 token (settles back to full after 1s).
+    let _r1 = lim.check_and_reserve_rate(h1, 1, t0)?
+    assert lim.tracked_key_count() == 2u64
+
+    // At t0: BOTH s0 (debt=9) and s1 (non-full) are active. Flooding s2 MUST fail closed with 429
+    // and MUST NOT evict s0 or s1!
+    assert (try lim.check_and_reserve_rate(h2, 1, t0)).err()
+        is .Some(.RateLimited { retry_after_ms: .Some(1_000u64), .. })
+    assert lim.contains_scope(s0) && lim.contains_scope(s1) && !lim.contains_scope(s2)
+    assert lim.debt_tokens(s0, t0) == 9u64
+
+    // At t0 + 2s: s1 is now 100% settled/idle (full), while s0 (older LRU!) STILL has 7 tokens of debt!
+    // Admitting s2 MUST skip older indebted s0, evict settled s1, and preserve s0's exact debt!
+    let t2 = t0 + 2 * ratelimit.NS_PER_SEC
+    let _r2 = lim.check_and_reserve_rate(h2, 1, t2)?
+    assert lim.tracked_key_count() == 2u64
+    assert lim.contains_scope(s0)
+    assert !lim.contains_scope(s1)
+    assert lim.contains_scope(s2)
+    assert lim.debt_tokens(s0, t2) == 7u64
+    assert lim.stats().total_evicted_idle == 1u64
+
+    // Flooding s3 at t2 fails closed (s0 has debt, s2 is non-full).
+    assert (try lim.check_and_reserve_rate(h3, 1, t2)).err() is .Some(.RateLimited { .. })
+    assert lim.contains_scope(s0) && lim.debt_tokens(s0, t2) == 7u64
+
+    // Even prune_idle at t2 removes 0 entries while both are active/indebted.
+    assert lim.prune_idle(t2) == 0u64
+
+    // At t0 + 20s: both s0 (debt cleared + full) and s2 (full) are completely settled; prune_idle clears both.
+    assert lim.prune_idle(t0 + 20 * ratelimit.NS_PER_SEC) == 2u64
+    assert lim.tracked_key_count() == 0u64
+}
+
+test "ConcurrencyLimiter enforces hierarchical rollback and single-use linear ConcurrencyPermit" {
+    let lim = ConcurrencyLimiter.new()
+    defer lim.release_handle()
+
+    let org = make_test_org("org-conc")?
+    let proj = make_test_proj("proj-conc")?
+    let user = make_test_user("u-conc")?
+    let k1 = make_test_key("vk-c1")?
+    let k2 = make_test_key("vk-c2")?
+
+    let org_scope = LimitScope.Org { org_id: org.clone() }
+    let proj_scope = LimitScope.Project { org_id: .Some(org.clone()), project_id: proj.clone() }
+    let user_scope = LimitScope.User { org_id: .Some(org.clone()), project_id: .Some(proj.clone()), user_id: user.clone() }
+    let k1_scope = LimitScope.VirtualKey { org_id: .Some(org.clone()), key_id: k1 }
+    let k2_scope = LimitScope.VirtualKey { org_id: .Some(org), key_id: k2 }
+
+    let h1 = ResolvedHierarchy.from_scopes([
+        ScopedLimit { scope: .Global, policy: ScopePolicy.per_minute(1_000, 100_000, 4u32) },
+        ScopedLimit { scope: org_scope.clone(), policy: ScopePolicy.per_minute(1_000, 100_000, 2u32) },
+        ScopedLimit { scope: proj_scope.clone(), policy: ScopePolicy.per_minute(1_000, 100_000, 2u32) },
+        ScopedLimit { scope: user_scope.clone(), policy: ScopePolicy.per_minute(1_000, 100_000, 2u32) },
+        ScopedLimit { scope: k1_scope.clone(), policy: ScopePolicy.per_minute(1_000, 100_000, 1u32) },
+    ])?
+    let h2 = ResolvedHierarchy.from_scopes([
+        ScopedLimit { scope: .Global, policy: ScopePolicy.per_minute(1_000, 100_000, 4u32) },
+        ScopedLimit { scope: org_scope.clone(), policy: ScopePolicy.per_minute(1_000, 100_000, 2u32) },
+        ScopedLimit { scope: k2_scope.clone(), policy: ScopePolicy.per_minute(1_000, 100_000, 2u32) },
+    ])?
+
+    {
+        let p1 = lim.acquire(h1)?
+        defer lim.release(move p1)
+        assert p1.scope_count() == 5u64
+        assert lim.inflight(.Global) == 1u32
+        assert lim.inflight(org_scope) == 1u32
+        assert lim.inflight(proj_scope) == 1u32
+        assert lim.inflight(user_scope) == 1u32
+        assert lim.inflight(k1_scope) == 1u32
+
+        // Second acquire on h1: Global(1<4), Org(1<2), Project(1<2), User(1<2) all pass,
+        // then k1(1>=1) saturates! ALL 4 ancestor scopes MUST roll back cleanly!
+        match try lim.acquire(h1) {
+            .Ok(leaked) => {
+                lim.release(move leaked)
+                assert false
+            }
+            .Err(gw.core.GatewayError.ConcurrencyLimited { .. }) => ()
+            .Err(_) => assert false,
+        }
+        assert lim.inflight(.Global) == 1u32
+        assert lim.inflight(org_scope) == 1u32
+        assert lim.inflight(proj_scope) == 1u32
+        assert lim.inflight(user_scope) == 1u32
+        assert lim.inflight(k1_scope) == 1u32
+        // Rolled-back acquire MUST NOT inflate peak_inflight!
+        assert lim.peak_inflight(org_scope) == 1u32
+
+        // Sibling key k2 can still take the 2nd org slot.
+        let p2 = lim.acquire(h2)?
+        defer lim.release(move p2)
+        assert lim.inflight(.Global) == 2u32
+        assert lim.inflight(org_scope) == 2u32
+        assert lim.inflight(k2_scope) == 1u32
+
+        // Third acquire via k2 saturates Org(2>=2) and rolls back Global!
+        match try lim.acquire(h2) {
+            .Ok(leaked) => {
+                lim.release(move leaked)
+                assert false
+            }
+            .Err(gw.core.GatewayError.ConcurrencyLimited { .. }) => ()
+            .Err(_) => assert false,
+        }
+        assert lim.inflight(.Global) == 2u32
+        assert lim.inflight(org_scope) == 2u32
+    }
+    // Both permits released by scope exit; every counter MUST return to exactly 0.
+    assert lim.inflight(.Global) == 0u32
+    assert lim.inflight(org_scope) == 0u32
+    assert lim.inflight(proj_scope) == 0u32
+    assert lim.inflight(user_scope) == 0u32
+    assert lim.inflight(k1_scope) == 0u32
+    assert lim.inflight(k2_scope) == 0u32
+    assert lim.live_permit_count() == 0u64
+    let st = lim.stats()
+    assert st.total_acquired == 2u64 && st.total_released == 2u64 && st.total_rejected == 2u64
+}
+
+test "bounded TPM overshoot invariant <= C * O holds across concurrent requests and chunked post-debit" {
+    let rate_lim = RateLimiter.new(RateLimiterConfig { max_keys: 8u64 })?
+    defer rate_lim.release()
+    let conc_lim = ConcurrencyLimiter.new()
+    defer conc_lim.release_handle()
+
+    let scope = LimitScope.VirtualKey { org_id: .None, key_id: make_test_key("vk-overshoot")? }
+    // C = 3 concurrent permits, O = 2_500 max output tokens (> tpm_burst = 1_000!).
+    // Rate = 6_000 TPM (100 tok/sec), tpm_burst = 1_000.
+    let c: u32 = 3u32
+    let max_out: u64 = 2_500u64
+    let bound = max_tpm_overshoot_tokens(c, max_out)?
+    assert bound == 7_500u64
+
+    let h = ResolvedHierarchy.from_scopes([
+        ScopedLimit {
+            scope: scope.clone(),
+            policy: ScopePolicy { rpm: 600, rpm_burst: 600, tpm: 6_000, tpm_burst: 1_000, max_concurrency: c },
+        },
+    ])?
+
+    let t0: u64 = 100 * ratelimit.NS_PER_SEC
+    {
+        // Admit C = 3 simultaneous requests consuming 300 prompt tokens each (900 / 1_000 burst).
+        let p1 = conc_lim.acquire(h)?
+        defer conc_lim.release(move p1)
+        let r1 = rate_lim.check_and_reserve_rate(h, 300, t0)?
+        let p2 = conc_lim.acquire(h)?
+        defer conc_lim.release(move p2)
+        let r2 = rate_lim.check_and_reserve_rate(h, 300, t0)?
+        let p3 = conc_lim.acquire(h)?
+        defer conc_lim.release(move p3)
+        let r3 = rate_lim.check_and_reserve_rate(h, 300, t0)?
+
+        // 4th concurrent request is blocked by ConcurrencyLimiter (cannot amplify overshoot past C!).
+        match try conc_lim.acquire(h) {
+            .Ok(extra) => {
+                conc_lim.release(move extra)
+                assert false
+            }
+            .Err(gw.core.GatewayError.ConcurrencyLimited { .. }) => ()
+            .Err(_) => assert false,
+        }
+
+        // All C = 3 requests generate O = 2_500 completion tokens (actual_total = 2_800, delta = 2_500 > burst!).
+        let _d1 = rate_lim.record_completion_tokens(r1, 2_800, t0)?
+        let _d2 = rate_lim.record_completion_tokens(r2, 2_800, t0)?
+        let _d3 = rate_lim.record_completion_tokens(r3, 2_800, t0)?
+    }
+
+    // Total consumed = 3 * 2_800 = 8_400; initial burst = 1_000 -> overshoot debt = 7_400 <= C * O (7_500)!
+    let debt = rate_lim.debt_tokens(scope, t0)
+    assert debt == 7_400u64
+    assert debt <= bound
+
+    // Subsequent requests are strictly blocked until all 7_400 debt tokens + next prompt (100) repay
+    // at 100 tok/sec => 75_000 ms!
+    assert (try rate_lim.check_and_reserve_rate(h, 100, t0)).err()
+        is .Some(.RateLimited { retry_after_ms: .Some(75_000u64), .. })
+    assert (try rate_lim.check_and_reserve_rate(h, 100, t0 + 74_999 * NS_PER_MS)).err()
+        is .Some(.RateLimited { retry_after_ms: .Some(1u64), .. })
+    let _r4 = rate_lim.check_and_reserve_rate(h, 100, t0 + 75_000 * NS_PER_MS)?
+    assert conc_lim.inflight(scope) == 0u32
+}
+
+priv fn rate_shard_worker(
+    move lim: RateLimiter,
+    h: ResolvedHierarchy,
+    attempts: u64,
+    t0: u64,
+) -> u64 {
+    defer lim.release()
+    let admitted: u64 = 0u64
+    for _: u64 in 0u64..attempts {
+        if (try lim.check_and_reserve_rate(h, 10, t0)).is_ok() {
+            admitted += 1u64
+        }
+    }
+    admitted
+}
+
+test "multi-shard RateLimiter shares one per-process RPM/TPM budget across 4 threads without exceeding limits" {
+    let lim = RateLimiter.new(RateLimiterConfig { max_keys: 64u64 })?
+    defer lim.release()
+
+    let org = make_test_org("org-mt-rate")?
+    let key = make_test_key("vk-mt-rate")?
+    let org_scope = LimitScope.Org { org_id: org.clone() }
+    let key_scope = LimitScope.VirtualKey { org_id: .Some(org), key_id: key }
+    // Org RPM burst = 120, Key TPM burst = 1_000 (at 10 tokens/req -> exact 100 requests allowed across all shards!).
+    let h = ResolvedHierarchy.from_scopes([
+        ScopedLimit {
+            scope: org_scope.clone(),
+            policy: ScopePolicy { rpm: 120, rpm_burst: 120, tpm: 50_000, tpm_burst: 50_000, max_concurrency: 16u32 },
+        },
+        ScopedLimit {
+            scope: key_scope.clone(),
+            policy: ScopePolicy { rpm: 200, rpm_burst: 200, tpm: 1_000, tpm_burst: 1_000, max_concurrency: 16u32 },
+        },
+    ])?
+
+    let t0: u64 = 500 * ratelimit.NS_PER_SEC
+    let total_admitted: u64 = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let f1 = fork {
+                let s = lim.share()
+                rate_shard_worker(move s, h.clone(), 80u64, t0)
+            }
+            let f2 = fork {
+                let s = lim.share()
+                rate_shard_worker(move s, h.clone(), 80u64, t0)
+            }
+            let f3 = fork {
+                let s = lim.share()
+                rate_shard_worker(move s, h.clone(), 80u64, t0)
+            }
+            let f4 = fork {
+                let s = lim.share()
+                rate_shard_worker(move s, h.clone(), 80u64, t0)
+            }
+            let r1: u64 = std.tasks.Task.join<u64, std.tasks.NoError>(move f1).ok() ?? 0u64
+            let r2: u64 = std.tasks.Task.join<u64, std.tasks.NoError>(move f2).ok() ?? 0u64
+            let r3: u64 = std.tasks.Task.join<u64, std.tasks.NoError>(move f3).ok() ?? 0u64
+            let r4: u64 = std.tasks.Task.join<u64, std.tasks.NoError>(move f4).ok() ?? 0u64
+            r1 + r2 + r3 + r4
+        }
+    }
+
+    assert total_admitted == 100u64
+    assert lim.available_tpm_tokens(key_scope, t0) == .Some(0u64)
+    assert lim.available_rpm_tokens(org_scope, t0) == .Some(20u64)
+    let st = lim.stats()
+    assert st.total_admitted == 100u64
+    assert st.total_denied_rate_limit == 220u64
+}
+
+priv struct ConcShardCounters {
+    priv active: std.sync.Atomic<u64>
+    priv peak_observed: std.sync.Atomic<u64>
+}
+
+priv fn atomic_max_u64(target: std.sync.Atomic<u64>, val: u64) {
+    let cur = target.load(std.sync.Ordering.Acquire)
+    loop {
+        if val <= cur { break }
+        let (prev, won) = target.compare_exchange(
+            cur,
+            val,
+            std.sync.Ordering.AcqRel,
+            std.sync.Ordering.Acquire,
+        )
+        if won { break }
+        cur = prev
+    }
+}
+
+priv fn conc_shard_worker(
+    move lim: ConcurrencyLimiter,
+    h: ResolvedHierarchy,
+    move counters: std.sync.Shared<ConcShardCounters>,
+    iterations: u64,
+    max_cap: u64,
+) -> (u64, bool) {
+    defer lim.release_handle()
+    defer std.sync.Shared.release<ConcShardCounters>(move counters)
+
+    let acquired: u64 = 0u64
+    let ok: bool = true
+    for _: u64 in 0u64..iterations {
+        match try lim.acquire(h) {
+            .Ok(permit) => {
+                acquired += 1u64
+                let live = std.sync.Shared.with<ConcShardCounters, u64>(counters) { c =>
+                    let now_live = c.active.fetch_add(1u64, std.sync.Ordering.AcqRel) + 1u64
+                    atomic_max_u64(c.peak_observed, now_live)
+                    now_live
+                }
+                if live > max_cap {
+                    ok = false
+                }
+                // Brief deterministic work to overlap shards under contention.
+                let spin: u64 = 0u64
+                for k: u64 in 0u64..64u64 {
+                    spin = spin.wrapping_add(k)
+                }
+                if spin == 0u64 {
+                    ok = false
+                }
+                std.sync.Shared.with<ConcShardCounters, ()>(counters) { c =>
+                    let _ = c.active.fetch_sub(1u64, std.sync.Ordering.AcqRel)
+                }
+                lim.release(move permit)
+            }
+            .Err(_) => ()
+        }
+    }
+    (acquired, ok)
+}
+
+test "multi-shard ConcurrencyLimiter maintains peak_inflight <= max_concurrency and final inflight == 0 across 4 threads" {
+    let lim = ConcurrencyLimiter.new()
+    defer lim.release_handle()
+
+    let org = make_test_org("org-mt-conc")?
+    let key = make_test_key("vk-mt-conc")?
+    let org_scope = LimitScope.Org { org_id: org.clone() }
+    let key_scope = LimitScope.VirtualKey { org_id: .Some(org), key_id: key }
+    let h = ResolvedHierarchy.from_scopes([
+        ScopedLimit { scope: org_scope.clone(), policy: ScopePolicy.per_minute(1_000, 100_000, 6u32) },
+        ScopedLimit { scope: key_scope.clone(), policy: ScopePolicy.per_minute(1_000, 100_000, 2u32) },
+    ])?
+
+    let counters = std.sync.Shared.new<ConcShardCounters>(ConcShardCounters {
+        active: std.sync.Atomic.new<u64>(0u64),
+        peak_observed: std.sync.Atomic.new<u64>(0u64),
+    })
+    defer std.sync.Shared.release<ConcShardCounters>(move counters)
+
+    let (total_acq, all_ok): (u64, bool) = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let f1 = fork {
+                let l = lim.share()
+                let c = std.sync.Shared.share<ConcShardCounters>(counters)
+                conc_shard_worker(move l, h.clone(), move c, 200u64, 2u64)
+            }
+            let f2 = fork {
+                let l = lim.share()
+                let c = std.sync.Shared.share<ConcShardCounters>(counters)
+                conc_shard_worker(move l, h.clone(), move c, 200u64, 2u64)
+            }
+            let f3 = fork {
+                let l = lim.share()
+                let c = std.sync.Shared.share<ConcShardCounters>(counters)
+                conc_shard_worker(move l, h.clone(), move c, 200u64, 2u64)
+            }
+            let f4 = fork {
+                let l = lim.share()
+                let c = std.sync.Shared.share<ConcShardCounters>(counters)
+                conc_shard_worker(move l, h.clone(), move c, 200u64, 2u64)
+            }
+            let (a1, ok1) = std.tasks.Task.join<(u64, bool), std.tasks.NoError>(move f1).ok() ?? (0u64, false)
+            let (a2, ok2) = std.tasks.Task.join<(u64, bool), std.tasks.NoError>(move f2).ok() ?? (0u64, false)
+            let (a3, ok3) = std.tasks.Task.join<(u64, bool), std.tasks.NoError>(move f3).ok() ?? (0u64, false)
+            let (a4, ok4) = std.tasks.Task.join<(u64, bool), std.tasks.NoError>(move f4).ok() ?? (0u64, false)
+            (a1 + a2 + a3 + a4, ok1 && ok2 && ok3 && ok4)
+        }
+    }
+
+    assert all_ok
+    assert total_acq > 0u64
+    let ext_peak = std.sync.Shared.with<ConcShardCounters, u64>(counters) { c =>
+        assert c.active.load(std.sync.Ordering.Acquire) == 0u64
+        c.peak_observed.load(std.sync.Ordering.Acquire)
+    }
+    assert ext_peak <= 2u64
+    assert lim.peak_inflight(key_scope) <= 2u32
+    assert lim.peak_inflight(org_scope) <= 2u32
+    assert lim.inflight(key_scope) == 0u32
+    assert lim.inflight(org_scope) == 0u32
+    assert lim.live_permit_count() == 0u64
+    let st = lim.stats()
+    assert st.total_acquired == total_acq
+    assert st.total_released == total_acq
+}
+
+test "live policy reload preserves active debt and pipeline stage ordering integrates cleanly" {
+    let rate_lim = RateLimiter.new(RateLimiterConfig { max_keys: 8u64 })?
+    defer rate_lim.release()
+    let conc_lim = ConcurrencyLimiter.new()
+    defer conc_lim.release_handle()
+
+    let scope = LimitScope.VirtualKey { org_id: .None, key_id: make_test_key("vk-reload")? }
+    // Initial policy: 60 TPM (1 tok/s), burst 10, concurrency 2.
+    let h_v1 = ResolvedHierarchy.from_scopes([
+        ScopedLimit {
+            scope: scope.clone(),
+            policy: ScopePolicy { rpm: 60, rpm_burst: 10, tpm: 60, tpm_burst: 10, max_concurrency: 2u32 },
+        },
+    ])?
+    // Reloaded policy: 120 TPM (2 tok/s), burst 20, concurrency 4.
+    let h_v2 = ResolvedHierarchy.from_scopes([
+        ScopedLimit {
+            scope: scope.clone(),
+            policy: ScopePolicy { rpm: 120, rpm_burst: 20, tpm: 120, tpm_burst: 20, max_concurrency: 4u32 },
+        },
+    ])?
+
+    let t0: u64 = 200 * ratelimit.NS_PER_SEC
+    // Full AttemptPipelineState integration: Routed -> RateLimited -> PermitAcquired -> ... -> Released.
+    let pipe = gw.core.AttemptPipelineState.new()
+        .on_authenticated()?
+        .on_routed()?
+    let r_res = try rate_lim.check_and_reserve_rate(h_v1, 5, t0)
+    let .Ok(receipt) = r_res else {
+        let _ = pipe.on_aborted_before_dispatch()?.finish()?
+        assert false
+        return
+    }
+    let pipe = pipe.on_rate_limited()?
+    let p_res = try conc_lim.acquire(h_v1)
+    let .Ok(permit) = p_res else {
+        let _ = pipe.on_aborted_before_dispatch()?.finish()?
+        assert false
+        return
+    }
+    let settled_pipe = {
+        defer permit.release()
+        assert permit.permit_id() == 1u64
+        assert permit.scope_keys().len() == 1u64
+        let p_next = pipe
+            .on_permit_acquired()?
+            .on_encoded()?
+            .on_reserved()?
+            .on_dispatched()?
+            .on_committed()?
+            .on_settled()?
+        // Overshoot by 15 tokens (total 20, delta 15 -> 10 tokens of debt at t0 under v1).
+        let d_res = try rate_lim.record_completion_tokens(receipt, 20, t0)
+        assert d_res.is_ok()
+        move p_next
+    }
+    let done = settled_pipe.on_released()?.finish()?
+    assert done.is_released() && done.is_billed()
+    assert conc_lim.inflight(scope) == 0u32
+    assert rate_lim.debt_tokens(scope, t0) == 10u64
+
+    // After hot reload to h_v2 (120 TPM = 2 tok/s) at t0, the 10-token debt MUST still block at t0
+    // (taking 5s at 2 tok/s + 0.5s for 1 prompt token = 5_500ms, never erased by reload!).
+    assert (try rate_lim.check_and_reserve_rate(h_v2, 1, t0)).err()
+        is .Some(.RateLimited { retry_after_ms: .Some(5_500u64), .. })
+    let _r_ok = rate_lim.check_and_reserve_rate(h_v2, 1, t0 + 5_500 * NS_PER_MS)?
+}

@@ -1,2 +1,601 @@
-/// Rate-limiting and concurrency guard package for Blood Gateway.
+/// In-process per-process RPM/TPM rate limiting and atomic hierarchical concurrency permits
+/// for Blood Gateway (`caps: []`, explicit injected timestamps, built on Blood `ratelimit`).
 namespace gw.limits
+
+/// Default maximum number of distinct scope entries retained in a `RateLimiter` key table.
+pub const DEFAULT_MAX_KEYS: u64 = 16_384u64
+
+/// Maximum number of burst-sized chunks drained directly through `ratelimit.Limiter.reserve_n`
+/// during a single post-response TPM debit before spilling remaining debt into exact 128-bit
+/// overflow debt accounting (prevents O(delta / burst) DoS loops on tiny bursts).
+pub const MAX_POST_DEBIT_CHUNKS: u64 = 64u64
+
+/// Nanoseconds per millisecond (`1_000_000`).
+pub const NS_PER_MS: u64 = ratelimit.NS_PER_MS
+
+/// Nanoseconds per minute (`60_000_000_000`).
+pub const NS_PER_MIN: u64 = ratelimit.NS_PER_MIN
+
+/// Typed configuration or policy validation error returned fail-closed by `gw.limits`.
+@derive(Eq, Show)
+pub enum LimitPolicyError {
+    /// Active TPM limiting (`tpm > 0`) requires a finite positive `max_concurrency` so transient
+    /// post-response TPM overshoot across simultaneous in-flight requests remains strictly bounded
+    /// by `max_concurrency * max_output_tokens`.
+    FiniteConcurrencyRequiredForTpm { scope: str, tpm: u64 }
+    /// A positive RPM or TPM rate was paired with a zero burst capacity.
+    ZeroBurst { scope: str, dimension: str }
+    /// A positive burst capacity was supplied with a disabled (`0`) rate.
+    BurstWithoutRate { scope: str, dimension: str }
+    /// A scope policy disabled RPM, TPM, and concurrency simultaneously.
+    NoLimitsConfigured { scope: str }
+    /// Arithmetic or refill duration overflowed representable `u64` bounds.
+    Overflow { field: str, message: str }
+    /// Key-table capacity configuration was zero or invalid.
+    InvalidTableCapacity { message: str }
+    /// Duplicate canonical scope appeared more than once in a single hierarchy.
+    DuplicateScope { scope_key: str }
+    /// A hierarchy was constructed with zero active scopes.
+    EmptyScopes
+    /// An injected millisecond timestamp was negative or overflowed nanoseconds.
+    InvalidTimestamp { message: str }
+}
+
+/// Converts a `LimitPolicyError` into a `gw.core.InvalidPolicyError`.
+pub fn LimitPolicyError.to_invalid_policy_error(err: LimitPolicyError) -> gw.core.InvalidPolicyError {
+    match err {
+        .FiniteConcurrencyRequiredForTpm { scope, tpm } => gw.core.InvalidPolicyError {
+            field: "max_concurrency",
+            message: "scope '$scope' enables tpm=$tpm and requires finite max_concurrency > 0",
+        }
+        .ZeroBurst { scope, dimension } => gw.core.InvalidPolicyError {
+            field: "${dimension}_burst",
+            message: "scope '$scope' requires positive ${dimension}_burst when $dimension > 0",
+        }
+        .BurstWithoutRate { scope, dimension } => gw.core.InvalidPolicyError {
+            field: dimension.clone(),
+            message: "scope '$scope' sets ${dimension}_burst > 0 with $dimension == 0",
+        }
+        .NoLimitsConfigured { scope } => gw.core.InvalidPolicyError {
+            field: "policy",
+            message: "scope '$scope' must configure at least one of rpm, tpm, or max_concurrency",
+        }
+        .Overflow { field, message } => gw.core.InvalidPolicyError {
+            field: field.clone(),
+            message: message.clone(),
+        }
+        .InvalidTableCapacity { message } => gw.core.InvalidPolicyError {
+            field: "max_keys",
+            message: message.clone(),
+        }
+        .DuplicateScope { scope_key } => gw.core.InvalidPolicyError {
+            field: "scopes",
+            message: "duplicate scope '$scope_key' in limit hierarchy",
+        }
+        .EmptyScopes => gw.core.InvalidPolicyError {
+            field: "scopes",
+            message: "limit hierarchy must contain at least one scope",
+        }
+        .InvalidTimestamp { message } => gw.core.InvalidPolicyError {
+            field: "now_ms",
+            message: message.clone(),
+        }
+    }
+}
+
+/// Converts a `LimitPolicyError` into a fail-closed `gw.core.GatewayError.InternalError`.
+pub fn LimitPolicyError.to_gateway_error(err: LimitPolicyError) -> gw.core.GatewayError {
+    let pe = err.to_invalid_policy_error()
+    gw.core.GatewayError.InternalError {
+        message: "invalid rate-limit policy (${pe.field}): ${pe.message}",
+    }
+}
+
+/// Hierarchical scope level for rate limiting and concurrency control.
+///
+/// Subordinate scopes carry their owning `org_id` (and optional `project_id`) and encode
+/// `canonical_key()` with `/` delimiters (forbidden by `gw.core.validate_id`) so distinct
+/// organizations reusing identical project, user, or virtual-key identifiers never collide.
+@derive(Eq, Hash, Show)
+pub enum LimitScope {
+    Global
+    Org { org_id: gw.core.OrgId }
+    Project { org_id: Option<gw.core.OrgId> = .None, project_id: gw.core.ProjectId }
+    User {
+        org_id: Option<gw.core.OrgId> = .None,
+        project_id: Option<gw.core.ProjectId> = .None,
+        user_id: gw.core.UserId,
+    }
+    VirtualKey { org_id: Option<gw.core.OrgId> = .None, key_id: gw.core.VirtualKeyId }
+    Anonymous { auth_mode: gw.core.AuthMode }
+}
+
+/// Returns a stable lowercase kind label for `scope`.
+pub fn LimitScope.kind_name(scope: LimitScope) -> str {
+    match scope {
+        .Global => "global"
+        .Org { .. } => "org"
+        .Project { .. } => "project"
+        .User { .. } => "user"
+        .VirtualKey { .. } => "virtual_key"
+        .Anonymous { .. } => "anonymous"
+    }
+}
+
+/// Returns the owning `OrgId` when `scope` is bound to an organization.
+pub fn LimitScope.org_id(scope: LimitScope) -> Option<gw.core.OrgId> {
+    match scope {
+        .Global => .None
+        .Org { org_id } => .Some(org_id.clone())
+        .Project { org_id, .. } => org_id.clone()
+        .User { org_id, .. } => org_id.clone()
+        .VirtualKey { org_id, .. } => org_id.clone()
+        .Anonymous { .. } => .None
+    }
+}
+
+/// Encodes `scope` into an injective, tenant-isolated canonical map key string.
+/// Uses `/` as the separator because `gw.core.validate_id` forbids `/` in all identifier
+/// components, eliminating cross-tenant key collisions even when IDs contain `:`.
+pub fn LimitScope.canonical_key(scope: LimitScope) -> str {
+    match scope {
+        .Global => "global"
+        .Org { org_id } => "org/${org_id.value()}"
+        .Project { org_id: .Some(o), project_id } => "project/${o.value()}/${project_id.value()}"
+        .Project { org_id: .None, project_id } => "anon_project/${project_id.value()}"
+        .User { org_id: .Some(o), project_id: .Some(p), user_id } => {
+            "project_user/${o.value()}/${p.value()}/${user_id.value()}"
+        }
+        .User { org_id: .Some(o), project_id: .None, user_id } => {
+            "org_user/${o.value()}/${user_id.value()}"
+        }
+        .User { org_id: .None, project_id: .Some(p), user_id } => {
+            "anon_project_user/${p.value()}/${user_id.value()}"
+        }
+        .User { org_id: .None, project_id: .None, user_id } => "user/${user_id.value()}"
+        .VirtualKey { org_id: .Some(o), key_id } => "org_key/${o.value()}/${key_id.value()}"
+        .VirtualKey { org_id: .None, key_id } => "key/${key_id.value()}"
+        .Anonymous { auth_mode: .LocalOpen } => "anon/local_open"
+        .Anonymous { auth_mode: .Passthrough } => "anon/passthrough"
+        .Anonymous { auth_mode: .VirtualKey } => "anon/virtual_key"
+    }
+}
+
+/// Per-scope RPM, TPM, and concurrency limit policy.
+///
+/// Bounded TPM overshoot invariant:
+/// Whenever TPM limiting is active (`tpm > 0`), `ScopePolicy.validate` REQUIRES finite
+/// `max_concurrency > 0`. With at most `C = max_concurrency` simultaneous in-flight requests
+/// and per-request maximum output `O` tokens, at most `C` requests can simultaneously pass the
+/// pre-dispatch prompt-token check and later report completion deltas `<= O`, bounding transient
+/// overshoot above `tpm_burst` strictly by `<= C * O` tokens before post-debit debt blocks all
+/// further admission until repaid.
+@derive(Copy, Eq, Show)
+pub struct ScopePolicy {
+    /// Requests per minute (`0` disables RPM limiting on this scope).
+    pub rpm: u64 = 0u64
+    /// Maximum RPM burst capacity (must be `> 0` iff `rpm > 0`).
+    pub rpm_burst: u64 = 0u64
+    /// Tokens per minute (`0` disables TPM limiting on this scope).
+    pub tpm: u64 = 0u64
+    /// Maximum TPM burst capacity (must be `> 0` iff `tpm > 0`).
+    pub tpm_burst: u64 = 0u64
+    /// Maximum simultaneous in-flight requests (`0` disables concurrency limiting; FORBIDDEN when `tpm > 0`).
+    pub max_concurrency: u32 = 0u32
+}
+
+/// Builds a `ScopePolicy` from `gw.config.RateLimitDefaults` with 1-minute burst capacities
+/// (`rpm_burst = defaults.rpm`, `tpm_burst = defaults.tpm`).
+pub fn ScopePolicy.from_defaults(defaults: gw.config.RateLimitDefaults) -> ScopePolicy {
+    ScopePolicy {
+        rpm: defaults.rpm,
+        rpm_burst: defaults.rpm,
+        tpm: defaults.tpm,
+        tpm_burst: defaults.tpm,
+        max_concurrency: defaults.max_concurrency,
+    }
+}
+
+/// Builds a `ScopePolicy` with explicit RPM/TPM rates (using 1x rate as burst when positive)
+/// and finite concurrency limit.
+pub fn ScopePolicy.per_minute(rpm: u64, tpm: u64, max_concurrency: u32) -> ScopePolicy {
+    ScopePolicy {
+        rpm,
+        rpm_burst: rpm,
+        tpm,
+        tpm_burst: tpm,
+        max_concurrency,
+    }
+}
+
+/// Validates fail-closed policy invariants for `policy`:
+/// 1. At least one of `rpm`, `tpm`, or `max_concurrency` must be positive.
+/// 2. Whenever `tpm > 0`, `max_concurrency` MUST be positive (bounded TPM overshoot invariant).
+/// 3. Positive rates require positive bursts (`ZeroBurst`), and zero rates forbid positive bursts.
+/// 4. Full-burst refill duration (`ceil(burst * NS_PER_MIN / rate)`) must fit in `u64` nanoseconds
+///    without overflowing (`Overflow`).
+pub fn ScopePolicy.validate(policy: ScopePolicy, scope_label: str) fails { LimitPolicyError } {
+    if policy.rpm == 0u64 && policy.tpm == 0u64 && policy.max_concurrency == 0u32 {
+        fail LimitPolicyError.NoLimitsConfigured { scope: scope_label.clone() }
+    }
+    if policy.rpm > 0u64 && policy.rpm_burst == 0u64 {
+        fail LimitPolicyError.ZeroBurst { scope: scope_label.clone(), dimension: "rpm" }
+    }
+    if policy.rpm == 0u64 && policy.rpm_burst > 0u64 {
+        fail LimitPolicyError.BurstWithoutRate { scope: scope_label.clone(), dimension: "rpm" }
+    }
+    if policy.tpm > 0u64 && policy.tpm_burst == 0u64 {
+        fail LimitPolicyError.ZeroBurst { scope: scope_label.clone(), dimension: "tpm" }
+    }
+    if policy.tpm == 0u64 && policy.tpm_burst > 0u64 {
+        fail LimitPolicyError.BurstWithoutRate { scope: scope_label.clone(), dimension: "tpm" }
+    }
+    if policy.tpm > 0u64 && policy.max_concurrency == 0u32 {
+        fail LimitPolicyError.FiniteConcurrencyRequiredForTpm {
+            scope: scope_label.clone(),
+            tpm: policy.tpm,
+        }
+    }
+    if policy.rpm > 0u64 {
+        let (_, ovf) = tokens_to_ns_ceil_checked(policy.rpm_burst, policy.rpm, 0u64)
+        if ovf {
+            fail LimitPolicyError.Overflow {
+                field: "rpm_burst",
+                message: "scope '$scope_label' rpm_burst refill duration overflows u64 nanoseconds",
+            }
+        }
+    }
+    if policy.tpm > 0u64 {
+        let (_, ovf) = tokens_to_ns_ceil_checked(policy.tpm_burst, policy.tpm, 0u64)
+        if ovf {
+            fail LimitPolicyError.Overflow {
+                field: "tpm_burst",
+                message: "scope '$scope_label' tpm_burst refill duration overflows u64 nanoseconds",
+            }
+        }
+    }
+}
+
+/// Computes the worst-case transient TPM overshoot bound `C * O` (in tokens) for finite
+/// concurrency `max_concurrency = C` and per-request maximum output `max_output_tokens = O`.
+/// Fails closed if `max_concurrency == 0` or if multiplication overflows `u64`.
+pub fn max_tpm_overshoot_tokens(
+    max_concurrency: u32,
+    max_output_tokens: u64,
+) -> u64 fails { LimitPolicyError } {
+    if max_concurrency == 0u32 {
+        fail LimitPolicyError.FiniteConcurrencyRequiredForTpm {
+            scope: "overshoot_bound",
+            tpm: 1u64,
+        }
+    }
+    std.u64.checked_mul(max_concurrency.to_u64(), max_output_tokens) catch {
+        std.Overflow => {
+            fail LimitPolicyError.Overflow {
+                field: "max_tpm_overshoot_tokens",
+                message: "max_concurrency * max_output_tokens overflows u64",
+            }
+        }
+    }
+}
+
+/// Converts a non-negative injected millisecond timestamp to monotonic nanoseconds.
+/// Fails closed on negative values or `u64` multiplication overflow.
+pub fn ms_to_ns(now_ms: i64) -> u64 fails { LimitPolicyError } {
+    if now_ms < 0 {
+        fail LimitPolicyError.InvalidTimestamp {
+            message: "timestamp now_ms must be non-negative",
+        }
+    }
+    std.u64.checked_mul(now_ms.to_u64(), NS_PER_MS) catch {
+        std.Overflow => {
+            fail LimitPolicyError.Overflow {
+                field: "now_ms",
+                message: "timestamp conversion from milliseconds to nanoseconds overflows u64",
+            }
+        }
+    }
+}
+
+/// Converts nanoseconds to ceiling milliseconds without overflowing even at `std.u64.MAX`.
+pub fn ns_to_ms_ceil(ns: u64) -> u64 {
+    if ns == 0u64 {
+        0u64
+    } else {
+        ((ns - 1u64) / NS_PER_MS) + 1u64
+    }
+}
+
+/// Single scope paired with its RPM, TPM, and concurrency policy.
+@derive(Eq, Show)
+pub struct ScopedLimit {
+    pub scope: LimitScope
+    pub policy: ScopePolicy
+}
+
+/// Optional per-tier policy overrides applied when resolving a `ResolvedHierarchy` from an
+/// `AuthContext` and `RateLimitDefaults`.
+@derive(Eq, Show)
+pub struct HierarchyOverrides {
+    pub global: Option<ScopePolicy> = .None
+    pub org: Option<ScopePolicy> = .None
+    pub project: Option<ScopePolicy> = .None
+    pub user: Option<ScopePolicy> = .None
+    pub key: Option<ScopePolicy> = .None
+}
+
+/// Resolves the effective principal `ScopePolicy` from `auth` (`rate_limit_rpm`, `rate_limit_tpm`,
+/// `max_concurrency`) with fallback to `defaults`, then validates all fail-closed invariants.
+pub fn resolve_auth_policy(
+    auth: gw.core.AuthContext,
+    defaults: gw.config.RateLimitDefaults,
+) -> ScopePolicy fails { LimitPolicyError } {
+    let eff_rpm = auth.rate_limit_rpm ?? defaults.rpm
+    let eff_tpm = auth.rate_limit_tpm ?? defaults.tpm
+    let eff_conc = auth.max_concurrency ?? defaults.max_concurrency
+    let policy = ScopePolicy {
+        rpm: eff_rpm,
+        rpm_burst: eff_rpm,
+        tpm: eff_tpm,
+        tpm_burst: eff_tpm,
+        max_concurrency: eff_conc,
+    }
+    policy.validate("auth_principal")?
+    policy
+}
+
+/// Validated, duplicate-free ordered hierarchy of `ScopedLimit` entries ready for enforcement by
+/// both `RateLimiter` and `ConcurrencyLimiter`.
+///
+/// Fields are private so callers must construct via `ResolvedHierarchy.for_auth` or
+/// `ResolvedHierarchy.from_scopes`, ensuring fail-closed validation (including finite concurrency
+/// whenever TPM is active, non-zero bursts, overflow bounds, and unique canonical scope keys).
+@derive(Eq, Show)
+pub struct ResolvedHierarchy {
+    priv entries: Vec<ScopedLimit>
+}
+
+/// Validates and builds a `ResolvedHierarchy` from an explicit slice of `ScopedLimit` entries.
+pub fn ResolvedHierarchy.from_scopes(
+    scopes: [ScopedLimit],
+) -> ResolvedHierarchy fails { LimitPolicyError } {
+    if scopes.is_empty() {
+        fail LimitPolicyError.EmptyScopes
+    }
+    let seen: Set<str> = Set.new()
+    let validated: Vec<ScopedLimit> = Vec.with_capacity(scopes.len())
+    for i in 0u64..scopes.len() {
+        let item = scopes[i]
+        let key = item.scope.canonical_key()
+        if !seen.insert(key.clone()) {
+            fail LimitPolicyError.DuplicateScope { scope_key: key }
+        }
+        item.policy.validate(key)?
+        validated.push(item.clone())
+    }
+    ResolvedHierarchy { entries: validated }
+}
+
+/// Resolves and validates the full hierarchical enforcement list (`Global -> Org -> Project ->
+/// User -> VirtualKey`, or `Anonymous` when no tenant IDs are set) from `auth`, `defaults`, and
+/// optional per-tier `overrides`.
+///
+/// Policy assignment rule:
+/// - Explicit `overrides.<tier>` always wins for that tier (validated fail-closed).
+/// - The narrowest present principal scope (`VirtualKey`, or else `User`, `Project`, `Org`, or
+///   `Anonymous`) resolves `AuthContext.{rate_limit_rpm, rate_limit_tpm, max_concurrency}` with
+///   fallback to `defaults`.
+/// - Broader ancestor scopes without an explicit override inherit `ScopePolicy.from_defaults(defaults)`.
+pub fn ResolvedHierarchy.for_auth(
+    auth: gw.core.AuthContext,
+    defaults: gw.config.RateLimitDefaults,
+    overrides: HierarchyOverrides = HierarchyOverrides {},
+) -> ResolvedHierarchy fails { LimitPolicyError } {
+    let auth_policy = resolve_auth_policy(auth, defaults)?
+    let default_policy = ScopePolicy.from_defaults(defaults)
+    let tenant = auth.tenant
+    let has_org = tenant.org_id.is_some()
+    let has_project = tenant.project_id.is_some()
+    let has_user = tenant.user_id.is_some()
+    let has_key = tenant.key_id.is_some()
+
+    let raw: Vec<ScopedLimit> = []
+    if overrides.global is .Some(gp) {
+        raw.push(ScopedLimit { scope: .Global, policy: gp })
+    }
+    if tenant.org_id is .Some(org_id) {
+        let p = match overrides.org {
+            .Some(ov) => ov
+            .None => if !has_project && !has_user && !has_key { auth_policy } else { default_policy }
+        }
+        raw.push(ScopedLimit { scope: .Org { org_id: org_id.clone() }, policy: p })
+    }
+    if tenant.project_id is .Some(project_id) {
+        let p = match overrides.project {
+            .Some(ov) => ov
+            .None => if !has_user && !has_key { auth_policy } else { default_policy }
+        }
+        raw.push(ScopedLimit {
+            scope: .Project { org_id: tenant.org_id.clone(), project_id: project_id.clone() },
+            policy: p,
+        })
+    }
+    if tenant.user_id is .Some(user_id) {
+        let p = match overrides.user {
+            .Some(ov) => ov
+            .None => if !has_key { auth_policy } else { default_policy }
+        }
+        raw.push(ScopedLimit {
+            scope: .User {
+                org_id: tenant.org_id.clone(),
+                project_id: tenant.project_id.clone(),
+                user_id: user_id.clone(),
+            },
+            policy: p,
+        })
+    }
+    if tenant.key_id is .Some(key_id) {
+        let p = overrides.key ?? auth_policy
+        raw.push(ScopedLimit {
+            scope: .VirtualKey { org_id: tenant.org_id.clone(), key_id: key_id.clone() },
+            policy: p,
+        })
+    }
+    if !has_org && !has_project && !has_user && !has_key {
+        raw.push(ScopedLimit {
+            scope: .Anonymous { auth_mode: tenant.auth_mode },
+            policy: auth_policy,
+        })
+    }
+    ResolvedHierarchy.from_scopes(raw.view_of())?
+}
+
+/// Borrows the validated ordered scopes in `hierarchy`.
+pub fn ResolvedHierarchy.scopes(hierarchy: ResolvedHierarchy) -> view Vec<ScopedLimit> {
+    hierarchy.entries
+}
+
+/// Returns the number of scopes in `hierarchy`.
+pub fn ResolvedHierarchy.len(hierarchy: ResolvedHierarchy) -> u64 {
+    hierarchy.entries.len()
+}
+
+/// Configuration for `RateLimiter`.
+@derive(Copy, Eq, Show)
+pub struct RateLimiterConfig {
+    /// Strict upper bound on simultaneously tracked scope entries in the per-process key table.
+    pub max_keys: u64 = DEFAULT_MAX_KEYS
+}
+
+/// Validates `config`, rejecting zero `max_keys`.
+pub fn RateLimiterConfig.validate(config: RateLimiterConfig) fails { LimitPolicyError } {
+    if config.max_keys == 0u64 {
+        fail LimitPolicyError.InvalidTableCapacity {
+            message: "max_keys must be positive",
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Exact 128-bit integer rate/debt arithmetic (zero floats, zero overflow traps)
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn div_u128_by_u64_slow(hi: u64, lo: u64, den: u64) -> (u64, u64) requires den > 0u64 && hi < den {
+    let rem: u64 = hi
+    let q: u64 = 0u64
+    for i: u64 in 0u64..64u64 {
+        let top: u64 = rem >> 63u64
+        let bit: u64 = (lo >> (63u64 - i)) & 1u64
+        let shifted: u64 = (rem << 1u64) | bit
+        if top != 0u64 || shifted >= den {
+            rem = shifted.wrapping_sub(den)
+            q = (q << 1u64) | 1u64
+        } else {
+            rem = shifted
+            q = q << 1u64
+        }
+    }
+    (q, rem)
+}
+
+/// Exact `(quotient, remainder)` for `(hi * 2^64 + lo) / den` when `den > 0` and `hi < den`.
+priv fn div_u128_by_u64(hi: u64, lo: u64, den: u64) -> (u64, u64) requires den > 0u64 && hi < den {
+    if hi == 0u64 {
+        let q: u64 = lo / den
+        return (q, lo - q * den)
+    }
+    if den <= 0x1_0000_0000u64 {
+        let d1: u64 = (hi << 32u64) | (lo >> 32u64)
+        let q1: u64 = d1 / den
+        let r1: u64 = d1 - q1 * den
+        let d0: u64 = (r1 << 32u64) | (lo & 0xffff_ffffu64)
+        let q0: u64 = d0 / den
+        let r0: u64 = d0 - q0 * den
+        return ((q1 << 32u64) | q0, r0)
+    }
+    div_u128_by_u64_slow(hi, lo, den)
+}
+
+/// Computes exact `(ceil(max(0, tokens * NS_PER_MIN - credit_num) / rate_per_min), overflowed)`.
+/// Saturates at `(std.u64.MAX, true)` if the nanosecond result exceeds `std.u64.MAX`.
+priv fn tokens_to_ns_ceil_checked(tokens: u64, rate_per_min: u64, credit_num: u64) -> (u64, bool) {
+    if tokens == 0u64 || rate_per_min == 0u64 {
+        return (0u64, false)
+    }
+    let w: std.u64.Wide = tokens.mul_wide(NS_PER_MIN)
+    let (sub_lo, borrow): (u64, bool) = w.lo.borrowing_sub(credit_num, false)
+    let (sub_hi, underflow): (u64, bool) = w.hi.borrowing_sub(0u64, borrow)
+    if underflow {
+        return (0u64, false)
+    }
+    if sub_hi >= rate_per_min {
+        return (std.u64.MAX, true)
+    }
+    let (q, rem) = div_u128_by_u64(sub_hi, sub_lo, rate_per_min)
+    if rem == 0u64 {
+        (q, false)
+    } else if q == std.u64.MAX {
+        (std.u64.MAX, true)
+    } else {
+        (q + 1u64, false)
+    }
+}
+
+/// Computes saturating `ceil(max(0, tokens * NS_PER_MIN - credit_num) / rate_per_min)`.
+priv fn tokens_to_ns_ceil_sat(tokens: u64, rate_per_min: u64, credit_num: u64) -> u64 {
+    let (ns, _) = tokens_to_ns_ceil_checked(tokens, rate_per_min, credit_num)
+    ns
+}
+
+/// Computes saturating `ceil(duration_ns * rate_per_min / NS_PER_MIN)` for debt token reporting.
+priv fn ns_to_tokens_ceil_sat(duration_ns: u64, rate_per_min: u64) -> u64 {
+    if duration_ns == 0u64 || rate_per_min == 0u64 {
+        return 0u64
+    }
+    let w: std.u64.Wide = duration_ns.mul_wide(rate_per_min)
+    if w.hi >= NS_PER_MIN {
+        return std.u64.MAX
+    }
+    let (q, rem) = div_u128_by_u64(w.hi, w.lo, NS_PER_MIN)
+    if rem == 0u64 {
+        q
+    } else {
+        std.u64.saturating_add(q, 1u64)
+    }
+}
+
+/// Advances overflow debt `(debt_tokens, rem_num)` by `elapsed_ns` at `tpm` tokens/min.
+/// Returns `(new_debt_tokens, new_rem_num, consumed_ns)` where:
+/// - If all debt is repaid (`new_debt_tokens == 0`), `consumed_ns <= elapsed_ns` is the exact
+///   ceiling nanosecond offset at which debt hit zero.
+/// - Otherwise `consumed_ns == elapsed_ns` and `0 <= new_rem_num < NS_PER_MIN`.
+priv fn repay_overflow_debt(
+    debt_tokens: u64,
+    rem_num: u64,
+    elapsed_ns: u64,
+    tpm: u64,
+) -> (u64, u64, u64) {
+    if debt_tokens == 0u64 || elapsed_ns == 0u64 || tpm == 0u64 {
+        return (debt_tokens, rem_num, 0u64)
+    }
+    let (needed_ns, needed_ovf) = tokens_to_ns_ceil_checked(debt_tokens, tpm, rem_num)
+    if !needed_ovf && elapsed_ns >= needed_ns {
+        return (0u64, 0u64, needed_ns)
+    }
+    // Partial repayment: elapsed_ns < needed_ns guarantees total credit < debt_tokens * NS_PER_MIN,
+    // so quotient < debt_tokens <= u64.MAX and credit_hi < NS_PER_MIN.
+    let w: std.u64.Wide = elapsed_ns.mul_wide(tpm)
+    let (c_lo, carry): (u64, bool) = w.lo.carrying_add(rem_num, false)
+    let (c_hi, ovf): (u64, bool) = w.hi.carrying_add(0u64, carry)
+    if ovf || c_hi >= NS_PER_MIN {
+        return (0u64, 0u64, elapsed_ns)
+    }
+    let (repaid, new_rem) = div_u128_by_u64(c_hi, c_lo, NS_PER_MIN)
+    let next_debt = std.u64.saturating_sub(debt_tokens, repaid)
+    if next_debt == 0u64 {
+        (0u64, 0u64, elapsed_ns)
+    } else {
+        (next_debt, new_rem, elapsed_ns)
+    }
+}

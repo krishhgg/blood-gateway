@@ -1,0 +1,1183 @@
+/// Exhaustive formal verification (`verify.Proof.assert_proved`) and real-implementation
+/// conformance (`verify.Sut`) for `gw.limits` concurrency permit conservation/rollback and
+/// rate-limiter debt-preserving eviction / permanent 400 non-mutation / chunked post-debit.
+namespace gw.limits
+
+// ===========================================================================
+// Formal Model 1: Hierarchical Concurrency Permit Conservation & Rollback
+// ===========================================================================
+//
+// Topology (real canonical keys):
+// - Parent Org `"org/org-formal"` with limit 2
+// - Child Key 1 `"org_key/org-formal/vk-1"` with limit 1 (tighter than parent -> exercises parent rollback!)
+// - Child Key 2 `"org_key/org-formal/vk-2"` with limit 2 (exercises parent saturation!)
+//
+// Every step constructs the REAL `ConcurrencyState` matching `ConcModelState` and executes the
+// REAL production functions `concurrency_state_acquire` and `concurrency_state_release`.
+// In addition, `RealConcurrencySut` replays EVERY reachable edge end-to-end against a REAL
+// `ConcurrencyLimiter` + `pub linear struct ConcurrencyPermit`.
+
+priv const FORMAL_ORG_KEY: str = "org/org-formal"
+priv const FORMAL_VK1_KEY: str = "org_key/org-formal/vk-1"
+priv const FORMAL_VK2_KEY: str = "org_key/org-formal/vk-2"
+
+priv const FORMAL_ORG_LIMIT: u32 = 2u32
+priv const FORMAL_VK1_LIMIT: u32 = 1u32
+priv const FORMAL_VK2_LIMIT: u32 = 2u32
+
+@derive(Copy, Eq, Ord, Hash, Show)
+priv enum PermitSlotKind {
+    Empty
+    OrgOnly
+    OrgAndVk1
+    OrgAndVk2
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv struct ConcModelState {
+    pub slot0: PermitSlotKind
+    pub slot1: PermitSlotKind
+    pub slot2: PermitSlotKind
+    pub inflight_org: u32
+    pub inflight_vk1: u32
+    pub inflight_vk2: u32
+    pub live_count: u64
+    pub double_release_accepted: bool
+    pub valid_release_rejected: bool
+    pub acquire_fail_mutated: bool
+    pub slot_overflow: bool
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum ConcAction {
+    AcquireOrgOnly
+    AcquireVk1
+    AcquireVk2
+    ReleaseSlot0
+    ReleaseSlot1
+    ReleaseSlot2
+    DoubleReleaseStale
+}
+
+@derive(Copy)
+priv struct ConcurrencyFormalModel {}
+
+priv fn slot_caps(kind: PermitSlotKind) -> Vec<ConcurrencyScopeCap> {
+    match kind {
+        .Empty => []
+        .OrgOnly => [ConcurrencyScopeCap { key: FORMAL_ORG_KEY, limit: FORMAL_ORG_LIMIT }]
+        .OrgAndVk1 => [
+            ConcurrencyScopeCap { key: FORMAL_ORG_KEY, limit: FORMAL_ORG_LIMIT },
+            ConcurrencyScopeCap { key: FORMAL_VK1_KEY, limit: FORMAL_VK1_LIMIT },
+        ]
+        .OrgAndVk2 => [
+            ConcurrencyScopeCap { key: FORMAL_ORG_KEY, limit: FORMAL_ORG_LIMIT },
+            ConcurrencyScopeCap { key: FORMAL_VK2_KEY, limit: FORMAL_VK2_LIMIT },
+        ]
+    }
+}
+
+priv fn slot_keys_for_kind(kind: PermitSlotKind) -> Vec<str> {
+    match kind {
+        .Empty => []
+        .OrgOnly => [FORMAL_ORG_KEY]
+        .OrgAndVk1 => [FORMAL_ORG_KEY, FORMAL_VK1_KEY]
+        .OrgAndVk2 => [FORMAL_ORG_KEY, FORMAL_VK2_KEY]
+    }
+}
+
+priv fn count_live_for_org(s: ConcModelState) -> u32 {
+    let n: u32 = 0u32
+    if !(s.slot0 is .Empty) { n += 1u32 }
+    if !(s.slot1 is .Empty) { n += 1u32 }
+    if !(s.slot2 is .Empty) { n += 1u32 }
+    n
+}
+
+priv fn count_live_for_vk1(s: ConcModelState) -> u32 {
+    let n: u32 = 0u32
+    if s.slot0 is .OrgAndVk1 { n += 1u32 }
+    if s.slot1 is .OrgAndVk1 { n += 1u32 }
+    if s.slot2 is .OrgAndVk1 { n += 1u32 }
+    n
+}
+
+priv fn count_live_for_vk2(s: ConcModelState) -> u32 {
+    let n: u32 = 0u32
+    if s.slot0 is .OrgAndVk2 { n += 1u32 }
+    if s.slot1 is .OrgAndVk2 { n += 1u32 }
+    if s.slot2 is .OrgAndVk2 { n += 1u32 }
+    n
+}
+
+/// Reconstructs the real `ConcurrencyState` corresponding exactly to `s` (using permit IDs 1, 2, 3
+/// for occupied slots 0, 1, 2 and `next_permit_id = 10` for any newly minted permit).
+priv fn rebuild_real_concurrency_state(s: ConcModelState) -> ConcurrencyState {
+    let st = concurrency_state_new()
+    st.next_permit_id = 10u64
+    if s.inflight_org > 0u32 {
+        let _ = st.inflight.put(FORMAL_ORG_KEY.clone(), s.inflight_org)
+    }
+    if s.inflight_vk1 > 0u32 {
+        let _ = st.inflight.put(FORMAL_VK1_KEY.clone(), s.inflight_vk1)
+    }
+    if s.inflight_vk2 > 0u32 {
+        let _ = st.inflight.put(FORMAL_VK2_KEY.clone(), s.inflight_vk2)
+    }
+    if !(s.slot0 is .Empty) {
+        let _ = st.live_permits.put(1u64, slot_keys_for_kind(s.slot0))
+    }
+    if !(s.slot1 is .Empty) {
+        let _ = st.live_permits.put(2u64, slot_keys_for_kind(s.slot1))
+    }
+    if !(s.slot2 is .Empty) {
+        let _ = st.live_permits.put(3u64, slot_keys_for_kind(s.slot2))
+    }
+    st
+}
+
+priv fn place_in_first_empty_slot(
+    s: ConcModelState,
+    kind: PermitSlotKind,
+) -> (PermitSlotKind, PermitSlotKind, PermitSlotKind, bool) {
+    if s.slot0 is .Empty {
+        (kind, s.slot1, s.slot2, false)
+    } else if s.slot1 is .Empty {
+        (s.slot0, kind, s.slot2, false)
+    } else if s.slot2 is .Empty {
+        (s.slot0, s.slot1, kind, false)
+    } else {
+        (s.slot0, s.slot1, s.slot2, true)
+    }
+}
+
+impl verify.Named<ConcAction> for ConcurrencyFormalModel {
+    fn action_name(_m: Self, a: ConcAction) -> str {
+        match a {
+            .AcquireOrgOnly => "acquire_org_only"
+            .AcquireVk1 => "acquire_org_vk1"
+            .AcquireVk2 => "acquire_org_vk2"
+            .ReleaseSlot0 => "release_slot0"
+            .ReleaseSlot1 => "release_slot1"
+            .ReleaseSlot2 => "release_slot2"
+            .DoubleReleaseStale => "double_release_stale"
+        }
+    }
+}
+
+impl verify.Model<ConcModelState, ConcAction> for ConcurrencyFormalModel {
+    fn init(_m: Self, mut out: Vec<ConcModelState>) {
+        let init_st = concurrency_state_new()
+        out.push(ConcModelState {
+            slot0: .Empty,
+            slot1: .Empty,
+            slot2: .Empty,
+            inflight_org: concurrency_state_inflight(init_st, FORMAL_ORG_KEY),
+            inflight_vk1: concurrency_state_inflight(init_st, FORMAL_VK1_KEY),
+            inflight_vk2: concurrency_state_inflight(init_st, FORMAL_VK2_KEY),
+            live_count: init_st.live_permits.len(),
+            double_release_accepted: false,
+            valid_release_rejected: false,
+            acquire_fail_mutated: false,
+            slot_overflow: false,
+        })
+    }
+
+    fn actions(_m: Self, s: ConcModelState, mut out: Vec<ConcAction>) {
+        out.push(.AcquireOrgOnly)
+        out.push(.AcquireVk1)
+        out.push(.AcquireVk2)
+        if !(s.slot0 is .Empty) { out.push(.ReleaseSlot0) }
+        if !(s.slot1 is .Empty) { out.push(.ReleaseSlot1) }
+        if !(s.slot2 is .Empty) { out.push(.ReleaseSlot2) }
+        out.push(.DoubleReleaseStale)
+    }
+
+    fn step(_m: Self, s: ConcModelState, a: ConcAction) -> Option<ConcModelState> {
+        let real_st = rebuild_real_concurrency_state(s)
+        match a {
+            .AcquireOrgOnly | .AcquireVk1 | .AcquireVk2 => {
+                let kind = match a {
+                    .AcquireOrgOnly => PermitSlotKind.OrgOnly
+                    .AcquireVk1 => PermitSlotKind.OrgAndVk1
+                    _ => PermitSlotKind.OrgAndVk2
+                }
+                let caps = slot_caps(kind)
+                match try concurrency_state_acquire(mut real_st, caps.view_of()) {
+                    .Ok(_) => {
+                        let (n0, n1, n2, ovf) = place_in_first_empty_slot(s, kind)
+                        .Some(ConcModelState {
+                            slot0: n0,
+                            slot1: n1,
+                            slot2: n2,
+                            inflight_org: concurrency_state_inflight(real_st, FORMAL_ORG_KEY),
+                            inflight_vk1: concurrency_state_inflight(real_st, FORMAL_VK1_KEY),
+                            inflight_vk2: concurrency_state_inflight(real_st, FORMAL_VK2_KEY),
+                            live_count: real_st.live_permits.len(),
+                            double_release_accepted: s.double_release_accepted,
+                            valid_release_rejected: s.valid_release_rejected,
+                            acquire_fail_mutated: s.acquire_fail_mutated,
+                            slot_overflow: s.slot_overflow || ovf,
+                        })
+                    }
+                    .Err(_) => {
+                        let post_org = concurrency_state_inflight(real_st, FORMAL_ORG_KEY)
+                        let post_vk1 = concurrency_state_inflight(real_st, FORMAL_VK1_KEY)
+                        let post_vk2 = concurrency_state_inflight(real_st, FORMAL_VK2_KEY)
+                        let mutated = post_org != s.inflight_org
+                            || post_vk1 != s.inflight_vk1
+                            || post_vk2 != s.inflight_vk2
+                            || real_st.live_permits.len() != s.live_count
+                        .Some(ConcModelState {
+                            inflight_org: post_org,
+                            inflight_vk1: post_vk1,
+                            inflight_vk2: post_vk2,
+                            live_count: real_st.live_permits.len(),
+                            acquire_fail_mutated: s.acquire_fail_mutated || mutated,
+                            ..s
+                        })
+                    }
+                }
+            }
+            .ReleaseSlot0 | .ReleaseSlot1 | .ReleaseSlot2 => {
+                let (pid, n0, n1, n2) = match a {
+                    .ReleaseSlot0 => (1u64, PermitSlotKind.Empty, s.slot1, s.slot2)
+                    .ReleaseSlot1 => (2u64, s.slot0, PermitSlotKind.Empty, s.slot2)
+                    _ => (3u64, s.slot0, s.slot1, PermitSlotKind.Empty)
+                }
+                let first_ok = concurrency_state_release(mut real_st, pid)
+                let after_first_org = concurrency_state_inflight(real_st, FORMAL_ORG_KEY)
+                let after_first_vk1 = concurrency_state_inflight(real_st, FORMAL_VK1_KEY)
+                let after_first_vk2 = concurrency_state_inflight(real_st, FORMAL_VK2_KEY)
+                // Immediately verify double-release of the SAME permit_id is rejected with zero mutation!
+                let second_ok = concurrency_state_release(mut real_st, pid)
+                let after_second_org = concurrency_state_inflight(real_st, FORMAL_ORG_KEY)
+                let after_second_vk1 = concurrency_state_inflight(real_st, FORMAL_VK1_KEY)
+                let after_second_vk2 = concurrency_state_inflight(real_st, FORMAL_VK2_KEY)
+                let double_bug = second_ok
+                    || after_second_org != after_first_org
+                    || after_second_vk1 != after_first_vk1
+                    || after_second_vk2 != after_first_vk2
+                .Some(ConcModelState {
+                    slot0: n0,
+                    slot1: n1,
+                    slot2: n2,
+                    inflight_org: after_second_org,
+                    inflight_vk1: after_second_vk1,
+                    inflight_vk2: after_second_vk2,
+                    live_count: real_st.live_permits.len(),
+                    double_release_accepted: s.double_release_accepted || double_bug,
+                    valid_release_rejected: s.valid_release_rejected || !first_ok,
+                    acquire_fail_mutated: s.acquire_fail_mutated,
+                    slot_overflow: s.slot_overflow,
+                })
+            }
+            .DoubleReleaseStale => {
+                // Permit ID 99 is never in `live_permits`; release MUST return false with zero mutation.
+                let accepted = concurrency_state_release(mut real_st, 99u64)
+                let post_org = concurrency_state_inflight(real_st, FORMAL_ORG_KEY)
+                let post_vk1 = concurrency_state_inflight(real_st, FORMAL_VK1_KEY)
+                let post_vk2 = concurrency_state_inflight(real_st, FORMAL_VK2_KEY)
+                let mutated = post_org != s.inflight_org
+                    || post_vk1 != s.inflight_vk1
+                    || post_vk2 != s.inflight_vk2
+                .Some(ConcModelState {
+                    inflight_org: post_org,
+                    inflight_vk1: post_vk1,
+                    inflight_vk2: post_vk2,
+                    live_count: real_st.live_permits.len(),
+                    double_release_accepted: s.double_release_accepted || accepted || mutated,
+                    ..s
+                })
+            }
+        }
+    }
+
+    fn check(_m: Self, s: ConcModelState, mut broken: Vec<verify.FailureId>) {
+        // 1. Bounds invariant: 0 <= inflight(s) <= limit(s)
+        if s.inflight_org > FORMAL_ORG_LIMIT {
+            broken.push(verify.FailureId.invariant("bounds", .Custom("inflight_org_exceeded_limit")))
+        }
+        if s.inflight_vk1 > FORMAL_VK1_LIMIT {
+            broken.push(verify.FailureId.invariant("bounds", .Custom("inflight_vk1_exceeded_limit")))
+        }
+        if s.inflight_vk2 > FORMAL_VK2_LIMIT {
+            broken.push(verify.FailureId.invariant("bounds", .Custom("inflight_vk2_exceeded_limit")))
+        }
+        if s.slot_overflow {
+            broken.push(verify.FailureId.invariant("bounds", .Custom("more_live_permits_than_capacity")))
+        }
+        // 2. Exact permit conservation: sum of live permits covering scope == inflight(scope)
+        let exp_org = count_live_for_org(s)
+        let exp_vk1 = count_live_for_vk1(s)
+        let exp_vk2 = count_live_for_vk2(s)
+        if s.inflight_org != exp_org {
+            broken.push(verify.FailureId.invariant("conservation", .Custom("org_permit_conservation_violated")))
+        }
+        if s.inflight_vk1 != exp_vk1 {
+            broken.push(verify.FailureId.invariant("conservation", .Custom("vk1_permit_conservation_violated")))
+        }
+        if s.inflight_vk2 != exp_vk2 {
+            broken.push(verify.FailureId.invariant("conservation", .Custom("vk2_permit_conservation_violated")))
+        }
+        if s.live_count != exp_org.to_u64() {
+            broken.push(verify.FailureId.invariant("conservation", .Custom("live_permit_table_mismatch")))
+        }
+        // 3. When all permits are released, every scope inflight MUST equal 0.
+        if (s.slot0 is .Empty) && (s.slot1 is .Empty) && (s.slot2 is .Empty) {
+            if s.inflight_org != 0u32 || s.inflight_vk1 != 0u32 || s.inflight_vk2 != 0u32 {
+                broken.push(verify.FailureId.invariant("clean_drain", .Custom("nonzero_inflight_after_all_released")))
+            }
+        }
+        // 4. Rollback & double-release guards.
+        if s.acquire_fail_mutated {
+            broken.push(verify.FailureId.invariant("rollback", .Custom("failed_acquire_leaked_parent_scope")))
+        }
+        if s.double_release_accepted {
+            broken.push(verify.FailureId.invariant("double_release", .Custom("stale_or_double_release_accepted")))
+        }
+        if s.valid_release_rejected {
+            broken.push(verify.FailureId.invariant("release", .Custom("valid_live_permit_release_rejected")))
+        }
+    }
+}
+
+/// Real `ConcurrencyState` conformance SUT (`Discard`) replaying every reachable edge of
+/// `ConcurrencyFormalModel` end-to-end against `concurrency_state_acquire` and
+/// `concurrency_state_release` without state reconstruction.
+priv struct RealConcurrencyStateSut {
+    priv st: ConcurrencyState
+    priv pid0: Option<u64>
+    priv pid1: Option<u64>
+    priv pid2: Option<u64>
+    priv k0: PermitSlotKind
+    priv k1: PermitSlotKind
+    priv k2: PermitSlotKind
+}
+
+priv fn make_real_concurrency_state_sut() -> RealConcurrencyStateSut {
+    RealConcurrencyStateSut {
+        st: concurrency_state_new(),
+        pid0: .None,
+        pid1: .None,
+        pid2: .None,
+        k0: .Empty,
+        k1: .Empty,
+        k2: .Empty,
+    }
+}
+
+impl verify.Sut<ConcModelState, ConcAction> for RealConcurrencyStateSut {
+    fn reset(mut sut: Self) {
+        sut.st = concurrency_state_new()
+        sut.pid0 = .None
+        sut.pid1 = .None
+        sut.pid2 = .None
+        sut.k0 = .Empty
+        sut.k1 = .Empty
+        sut.k2 = .Empty
+    }
+
+    fn observe(sut: Self) -> ConcModelState {
+        ConcModelState {
+            slot0: sut.k0,
+            slot1: sut.k1,
+            slot2: sut.k2,
+            inflight_org: concurrency_state_inflight(sut.st, FORMAL_ORG_KEY),
+            inflight_vk1: concurrency_state_inflight(sut.st, FORMAL_VK1_KEY),
+            inflight_vk2: concurrency_state_inflight(sut.st, FORMAL_VK2_KEY),
+            live_count: sut.st.live_permits.len(),
+            double_release_accepted: false,
+            valid_release_rejected: false,
+            acquire_fail_mutated: false,
+            slot_overflow: false,
+        }
+    }
+
+    fn apply(mut sut: Self, a: ConcAction) fails { verify.Refused } {
+        match a {
+            .AcquireOrgOnly | .AcquireVk1 | .AcquireVk2 => {
+                let kind = match a {
+                    .AcquireOrgOnly => PermitSlotKind.OrgOnly
+                    .AcquireVk1 => PermitSlotKind.OrgAndVk1
+                    _ => PermitSlotKind.OrgAndVk2
+                }
+                let caps = slot_caps(kind)
+                match try concurrency_state_acquire(mut sut.st, caps.view_of()) {
+                    .Ok((pid, _)) => {
+                        if sut.k0 is .Empty {
+                            sut.pid0 = .Some(pid)
+                            sut.k0 = kind
+                        } else if sut.k1 is .Empty {
+                            sut.pid1 = .Some(pid)
+                            sut.k1 = kind
+                        } else if sut.k2 is .Empty {
+                            sut.pid2 = .Some(pid)
+                            sut.k2 = kind
+                        } else {
+                            assert false
+                        }
+                    }
+                    .Err(_) => ()
+                }
+            }
+            .ReleaseSlot0 => {
+                if sut.pid0 is .Some(pid) {
+                    assert concurrency_state_release(mut sut.st, pid)
+                    assert !concurrency_state_release(mut sut.st, pid)
+                    sut.pid0 = .None
+                    sut.k0 = .Empty
+                }
+            }
+            .ReleaseSlot1 => {
+                if sut.pid1 is .Some(pid) {
+                    assert concurrency_state_release(mut sut.st, pid)
+                    assert !concurrency_state_release(mut sut.st, pid)
+                    sut.pid1 = .None
+                    sut.k1 = .Empty
+                }
+            }
+            .ReleaseSlot2 => {
+                if sut.pid2 is .Some(pid) {
+                    assert concurrency_state_release(mut sut.st, pid)
+                    assert !concurrency_state_release(mut sut.st, pid)
+                    sut.pid2 = .None
+                    sut.k2 = .Empty
+                }
+            }
+            .DoubleReleaseStale => {
+                assert !concurrency_state_release(mut sut.st, 99_999u64)
+            }
+        }
+    }
+}
+
+/// Replays a concrete action trace from `explored.space` end-to-end against a real mutex-protected
+/// `ConcurrencyLimiter` + `pub linear struct ConcurrencyPermit` and asserts exact state equality.
+priv fn replay_conc_trace_on_live_limiter(
+    trace: [ConcAction],
+    expected: ConcModelState,
+) fails { gw.core.InvalidIdError, LimitPolicyError } {
+    let org = gw.core.OrgId.from_str("org-formal")?
+    let vk1 = gw.core.VirtualKeyId.from_str("vk-1")?
+    let vk2 = gw.core.VirtualKeyId.from_str("vk-2")?
+    let org_scope = LimitScope.Org { org_id: org.clone() }
+    let vk1_scope = LimitScope.VirtualKey { org_id: .Some(org.clone()), key_id: vk1 }
+    let vk2_scope = LimitScope.VirtualKey { org_id: .Some(org), key_id: vk2 }
+    let p_org = ScopePolicy.per_minute(600, 100_000, FORMAL_ORG_LIMIT)
+    let p_vk1 = ScopePolicy.per_minute(600, 100_000, FORMAL_VK1_LIMIT)
+    let p_vk2 = ScopePolicy.per_minute(600, 100_000, FORMAL_VK2_LIMIT)
+    let h_org = ResolvedHierarchy.from_scopes([
+        ScopedLimit { scope: org_scope.clone(), policy: p_org },
+    ])?
+    let h_vk1 = ResolvedHierarchy.from_scopes([
+        ScopedLimit { scope: org_scope.clone(), policy: p_org },
+        ScopedLimit { scope: vk1_scope.clone(), policy: p_vk1 },
+    ])?
+    let h_vk2 = ResolvedHierarchy.from_scopes([
+        ScopedLimit { scope: org_scope.clone(), policy: p_org },
+        ScopedLimit { scope: vk2_scope.clone(), policy: p_vk2 },
+    ])?
+
+    let lim = ConcurrencyLimiter.new()
+    defer lim.release_handle()
+    let p0: Option<ConcurrencyPermit> = .None
+    let p1: Option<ConcurrencyPermit> = .None
+    let p2: Option<ConcurrencyPermit> = .None
+    let k0: PermitSlotKind = .Empty
+    let k1: PermitSlotKind = .Empty
+    let k2: PermitSlotKind = .Empty
+
+    for i in 0u64..trace.len() {
+        let a = trace[i]
+        match a {
+            .AcquireOrgOnly | .AcquireVk1 | .AcquireVk2 => {
+                let (h, kind) = match a {
+                    .AcquireOrgOnly => (h_org.clone(), PermitSlotKind.OrgOnly)
+                    .AcquireVk1 => (h_vk1.clone(), PermitSlotKind.OrgAndVk1)
+                    _ => (h_vk2.clone(), PermitSlotKind.OrgAndVk2)
+                }
+                match try lim.acquire(h) {
+                    .Ok(permit) => {
+                        if k0 is .Empty {
+                            let old = std.mem.replace<Option<ConcurrencyPermit>>(mut p0, .Some(move permit))
+                            if move old is .Some(o) { o.release() }
+                            k0 = kind
+                        } else if k1 is .Empty {
+                            let old = std.mem.replace<Option<ConcurrencyPermit>>(mut p1, .Some(move permit))
+                            if move old is .Some(o) { o.release() }
+                            k1 = kind
+                        } else {
+                            let old = std.mem.replace<Option<ConcurrencyPermit>>(mut p2, .Some(move permit))
+                            if move old is .Some(o) { o.release() }
+                            k2 = kind
+                        }
+                    }
+                    .Err(_) => ()
+                }
+            }
+            .ReleaseSlot0 => {
+                if std.mem.replace<Option<ConcurrencyPermit>>(mut p0, .None) is .Some(p) {
+                    lim.release(move p)
+                    k0 = .Empty
+                }
+            }
+            .ReleaseSlot1 => {
+                if std.mem.replace<Option<ConcurrencyPermit>>(mut p1, .None) is .Some(p) {
+                    lim.release(move p)
+                    k1 = .Empty
+                }
+            }
+            .ReleaseSlot2 => {
+                if std.mem.replace<Option<ConcurrencyPermit>>(mut p2, .None) is .Some(p) {
+                    lim.release(move p)
+                    k2 = .Empty
+                }
+            }
+            .DoubleReleaseStale => ()
+        }
+    }
+
+    assert k0 == expected.slot0 && k1 == expected.slot1 && k2 == expected.slot2
+    assert lim.inflight(org_scope) == expected.inflight_org
+    assert lim.inflight(vk1_scope) == expected.inflight_vk1
+    assert lim.inflight(vk2_scope) == expected.inflight_vk2
+    assert lim.live_permit_count() == expected.live_count
+
+    if move p0 is .Some(p) { lim.release(move p) }
+    if move p1 is .Some(p) { lim.release(move p) }
+    if move p2 is .Some(p) { lim.release(move p) }
+    assert lim.inflight(org_scope) == 0u32
+    assert lim.inflight(vk1_scope) == 0u32
+    assert lim.inflight(vk2_scope) == 0u32
+    assert lim.live_permit_count() == 0u64
+}
+
+test "verify exhaustively proves ConcurrencyLimiter permit conservation, rollback, and zero double-release with real conformance" {
+    let sp = verify.spec<ConcurrencyFormalModel, ConcModelState, ConcAction>(ConcurrencyFormalModel {})
+    let explored = sp.try_explore(.{
+        name: "concurrency_permit_conservation_and_rollback",
+        deadlock: true,
+    })
+    verify.Proof.assert_proved(explored.verdict)
+    assert explored.space.is_exhausted()
+    match explored.verdict {
+        .Proved { stats: .Graph { states, edges, .. } } => {
+            assert states >= 15u64
+            assert edges >= states * 4u64
+        }
+        _ => assert false,
+    }
+
+    let sut = make_real_concurrency_state_sut()
+    let conf = sp.try_conform(explored.space, mut sut, .{
+        name: "concurrency_state_real_conformance",
+    })
+    verify.Proof.assert_proved(conf)
+
+    // Also replay every single reachable state trace end-to-end against live ConcurrencyLimiter + linear ConcurrencyPermit!
+    for sid_raw in 0u64..explored.space.states_len() {
+        let sid: verify.StateId = std.arena.Ordinal.of<verify.StateId>(sid_raw)
+        if explored.space.get_cloned(sid_raw) is .Some(expected) {
+            let trace = explored.space.trace(sid)
+            replay_conc_trace_on_live_limiter(trace.view_of(), expected)?
+        }
+    }
+}
+
+// ===========================================================================
+// Formal Model 2: RateLimiter Debt-Preserving Eviction, Permanent 400 Non-Mutation
+//                 & Chunked Post-Debit (`delta > burst`)
+// ===========================================================================
+//
+// Parameters (exact 1 token/sec discrete grid matching real `ratelimit.Limiter` at 1s steps):
+// - `max_keys = 2` with 3 competing keys (`k0, k1, k2`) to force LRU eviction under pressure!
+// - Policy per key: `rpm = 60` (`1/s`, burst `2`), `tpm = 60` (`1/s`, burst `2`), `max_concurrency = 2`.
+// - Every transition builds the REAL `RateLimiterState` and executes the REAL production functions:
+//   - `rate_limiter_state_check_and_reserve` (normal prompt=1 AND permanent-400 prompt=3 > burst=2)
+//   - `rate_limiter_state_debit_post_response` (chunked `delta = 3 > burst = 2`)
+//   - 1-second time advancement (`Tick1s`)
+// - In addition, `RealRateLimiterSut` runs `sp.try_conform` directly against a REAL `RateLimiter`!
+
+priv const FORMAL_RATE_BASE_NS: u64 = 100 * ratelimit.NS_PER_SEC
+priv const FORMAL_RATE_MAX_KEYS: u64 = 2u64
+priv const FORMAL_RATE_BURST: u8 = 2u8
+priv const FORMAL_MAX_DEBT: u8 = 3u8
+
+/// Compact exact snapshot of one key slot (`rpm_used` in `0..=2`, `tpm_used` in `0..=5` where
+/// `0..=2` is bucket consumption and `3..=5` represents `1..=3` tokens of active post-debit debt).
+@derive(Copy, Eq, Hash, Show)
+priv struct KeySlotSnap {
+    pub present: bool
+    /// Normalized LRU rank (`0` = absent, `1` = oldest, `2` = newest).
+    pub rank: u8
+    pub rpm_used: u8
+    pub tpm_used: u8
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv struct RateModelState {
+    pub k0: KeySlotSnap
+    pub k1: KeySlotSnap
+    pub k2: KeySlotSnap
+    pub table_len: u64
+    pub debt_key_evicted: bool
+    pub invalid_400_bug: bool
+    pub chunked_debit_bug: bool
+    pub admitted_while_in_debt: bool
+    pub capacity_exceeded: bool
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum RateAction {
+    AdmitK0
+    AdmitK1
+    AdmitK2
+    RejectTooLargeK0
+    PostDebitK0
+    PostDebitK1
+    Tick1s
+}
+
+priv struct RateFormalModel {
+    priv key0: str
+    priv key1: str
+    priv key2: str
+    priv h0: ResolvedHierarchy
+    priv h1: ResolvedHierarchy
+    priv h2: ResolvedHierarchy
+}
+
+priv fn make_rate_formal_model() -> RateFormalModel fails { gw.core.InvalidIdError, LimitPolicyError } {
+    let pol = formal_rate_policy()
+    let s0 = LimitScope.VirtualKey { org_id: .None, key_id: gw.core.VirtualKeyId.from_str("vk-f0")? }
+    let s1 = LimitScope.VirtualKey { org_id: .None, key_id: gw.core.VirtualKeyId.from_str("vk-f1")? }
+    let s2 = LimitScope.VirtualKey { org_id: .None, key_id: gw.core.VirtualKeyId.from_str("vk-f2")? }
+    let h0 = ResolvedHierarchy.from_scopes([ScopedLimit { scope: s0.clone(), policy: pol }])?
+    let h1 = ResolvedHierarchy.from_scopes([ScopedLimit { scope: s1.clone(), policy: pol }])?
+    let h2 = ResolvedHierarchy.from_scopes([ScopedLimit { scope: s2.clone(), policy: pol }])?
+    RateFormalModel {
+        key0: s0.canonical_key(),
+        key1: s1.canonical_key(),
+        key2: s2.canonical_key(),
+        h0,
+        h1,
+        h2,
+    }
+}
+
+priv fn empty_key_snap() -> KeySlotSnap {
+    KeySlotSnap { present: false, rank: 0u8, rpm_used: 0u8, tpm_used: 0u8 }
+}
+
+priv fn key_snap_debt(k: KeySlotSnap) -> u8 {
+    if k.present && k.tpm_used > FORMAL_RATE_BURST {
+        k.tpm_used - FORMAL_RATE_BURST
+    } else {
+        0u8
+    }
+}
+
+priv fn formal_rate_policy() -> ScopePolicy {
+    ScopePolicy {
+        rpm: 60u64,
+        rpm_burst: 2u64,
+        tpm: 60u64,
+        tpm_burst: 2u64,
+        max_concurrency: 2u32,
+    }
+}
+
+/// Reconstructs an exact `ScopeEntry` at `FORMAL_RATE_BASE_NS` from a `KeySlotSnap` using the
+/// real `ratelimit.Limiter` and real `scope_entry_debit_tpm`.
+priv fn rebuild_scope_entry(snap: KeySlotSnap) -> ScopeEntry {
+    let pol = formal_rate_policy()
+    let entry = scope_entry_new(pol, FORMAL_RATE_BASE_NS, snap.rank.to_u64())
+    if snap.rpm_used > 0u8 {
+        if entry.rpm_limiter is .Some(rl) {
+            let mut_rl = rl.clone()
+            let _ = mut_rl.check_n(FORMAL_RATE_BASE_NS, snap.rpm_used.to_u64())
+            entry.rpm_limiter = .Some(mut_rl)
+        }
+    }
+    let in_bucket = if snap.tpm_used > FORMAL_RATE_BURST { FORMAL_RATE_BURST } else { snap.tpm_used }
+    if in_bucket > 0u8 {
+        if entry.tpm_limiter is .Some(tl) {
+            let mut_tl = tl.clone()
+            let _ = mut_tl.check_n(FORMAL_RATE_BASE_NS, in_bucket.to_u64())
+            entry.tpm_limiter = .Some(mut_tl)
+        }
+    }
+    if snap.tpm_used > FORMAL_RATE_BURST {
+        let debt = (snap.tpm_used - FORMAL_RATE_BURST).to_u64()
+        let _ = scope_entry_debit_tpm(mut entry, pol, debt, FORMAL_RATE_BASE_NS, snap.rank.to_u64())
+    }
+    entry.last_touch_seq = snap.rank.to_u64()
+    entry
+}
+
+priv fn rebuild_real_rate_state(m: RateFormalModel, s: RateModelState) -> RateLimiterState {
+    let st = rate_limiter_state_new(FORMAL_RATE_MAX_KEYS)
+    let max_rank: u64 = 0u64
+    if s.k0.present {
+        let _ = st.entries.put(m.key0.clone(), rebuild_scope_entry(s.k0))
+        if s.k0.rank.to_u64() > max_rank { max_rank = s.k0.rank.to_u64() }
+    }
+    if s.k1.present {
+        let _ = st.entries.put(m.key1.clone(), rebuild_scope_entry(s.k1))
+        if s.k1.rank.to_u64() > max_rank { max_rank = s.k1.rank.to_u64() }
+    }
+    if s.k2.present {
+        let _ = st.entries.put(m.key2.clone(), rebuild_scope_entry(s.k2))
+        if s.k2.rank.to_u64() > max_rank { max_rank = s.k2.rank.to_u64() }
+    }
+    st.touch_seq = max_rank
+    st
+}
+
+priv fn extract_key_snap_raw(st: RateLimiterState, key: str, now_ns: u64) -> (KeySlotSnap, u64) {
+    match st.entries.index_of_opt(key) {
+        .None => (empty_key_snap(), 0u64)
+        .Some(pos) => {
+            let entry = st.entries.values_view()[pos]
+            let rpm_avail = match entry.rpm_limiter {
+                .Some(rl) => rl.available_tokens(now_ns)
+                .None => 2u64
+            }
+            let rpm_used = std.u64.saturating_sub(2u64, rpm_avail).to_u8()
+            let debt = scope_entry_debt_tokens_at(entry, now_ns)
+            let tpm_used: u8 = if debt > 0u64 {
+                let clamped = if debt > 200u64 { 200u64 } else { debt }
+                (2u64 + clamped).to_u8()
+            } else {
+                let tpm_avail = match entry.tpm_limiter {
+                    .Some(tl) => tl.available_tokens(now_ns)
+                    .None => 2u64
+                }
+                std.u64.saturating_sub(2u64, tpm_avail).to_u8()
+            }
+            (
+                KeySlotSnap {
+                    present: true,
+                    rank: 0u8,
+                    rpm_used,
+                    tpm_used,
+                },
+                entry.last_touch_seq,
+            )
+        }
+    }
+}
+
+/// Normalizes `(k0, k1, k2)` LRU `touch_seq` values to canonical ranks (`0` = absent, `1` = oldest,
+/// `2` = newest) so the state space stays strictly finite and translation-invariant!
+priv fn extract_normalized_snaps(
+    st: RateLimiterState,
+    key0: str,
+    key1: str,
+    key2: str,
+    now_ns: u64,
+) -> (KeySlotSnap, KeySlotSnap, KeySlotSnap) {
+    let (s0, q0) = extract_key_snap_raw(st, key0, now_ns)
+    let (s1, q1) = extract_key_snap_raw(st, key1, now_ns)
+    let (s2, q2) = extract_key_snap_raw(st, key2, now_ns)
+
+    let r0: u8 = if !s0.present {
+        0u8
+    } else {
+        let r: u8 = 1u8
+        if s1.present && q1 < q0 { r += 1u8 }
+        if s2.present && q2 < q0 { r += 1u8 }
+        r
+    }
+    let r1: u8 = if !s1.present {
+        0u8
+    } else {
+        let r: u8 = 1u8
+        if s0.present && q0 < q1 { r += 1u8 }
+        if s2.present && q2 < q1 { r += 1u8 }
+        r
+    }
+    let r2: u8 = if !s2.present {
+        0u8
+    } else {
+        let r: u8 = 1u8
+        if s0.present && q0 < q2 { r += 1u8 }
+        if s1.present && q1 < q2 { r += 1u8 }
+        r
+    }
+    (
+        KeySlotSnap { rank: r0, ..s0 },
+        KeySlotSnap { rank: r1, ..s1 },
+        KeySlotSnap { rank: r2, ..s2 },
+    )
+}
+
+impl verify.Named<RateAction> for RateFormalModel {
+    fn action_name(_m: Self, a: RateAction) -> str {
+        match a {
+            .AdmitK0 => "admit_k0_prompt1"
+            .AdmitK1 => "admit_k1_prompt1"
+            .AdmitK2 => "admit_k2_prompt1"
+            .RejectTooLargeK0 => "reject_400_k0_prompt3"
+            .PostDebitK0 => "chunked_post_debit_k0_delta3"
+            .PostDebitK1 => "chunked_post_debit_k1_delta3"
+            .Tick1s => "tick_1s"
+        }
+    }
+}
+
+impl verify.Model<RateModelState, RateAction> for RateFormalModel {
+    fn init(_m: Self, mut out: Vec<RateModelState>) {
+        out.push(RateModelState {
+            k0: empty_key_snap(),
+            k1: empty_key_snap(),
+            k2: empty_key_snap(),
+            table_len: 0u64,
+            debt_key_evicted: false,
+            invalid_400_bug: false,
+            chunked_debit_bug: false,
+            admitted_while_in_debt: false,
+            capacity_exceeded: false,
+        })
+    }
+
+    fn actions(_m: Self, s: RateModelState, mut out: Vec<RateAction>) {
+        out.push(.AdmitK0)
+        out.push(.AdmitK1)
+        out.push(.AdmitK2)
+        out.push(.RejectTooLargeK0)
+        // Offer chunked post-debit (delta = 3 > burst = 2) whenever key is present and has no debt yet
+        // (keeps debt bounded in `0..=3` for exhaustive exploration while exercising full eviction pressure!).
+        if s.k0.present && key_snap_debt(s.k0) == 0u8 {
+            out.push(.PostDebitK0)
+        }
+        if s.k1.present && key_snap_debt(s.k1) == 0u8 {
+            out.push(.PostDebitK1)
+        }
+        out.push(.Tick1s)
+    }
+
+    fn step(m: Self, s: RateModelState, a: RateAction) -> Option<RateModelState> {
+        let real_st = rebuild_real_rate_state(m, s)
+        let before_debt0 = key_snap_debt(s.k0)
+        let before_debt1 = key_snap_debt(s.k1)
+        let before_debt2 = key_snap_debt(s.k2)
+
+        match a {
+            .AdmitK0 | .AdmitK1 | .AdmitK2 => {
+                let (h, prior_debt) = match a {
+                    .AdmitK0 => (m.h0.clone(), before_debt0)
+                    .AdmitK1 => (m.h1.clone(), before_debt1)
+                    _ => (m.h2.clone(), before_debt2)
+                }
+                let res = try rate_limiter_state_check_and_reserve(
+                    mut real_st,
+                    h,
+                    1u64,
+                    FORMAL_RATE_BASE_NS,
+                )
+                let admitted_in_debt = res.is_ok() && prior_debt > 0u8
+                let (n0, n1, n2) = extract_normalized_snaps(
+                    real_st,
+                    m.key0,
+                    m.key1,
+                    m.key2,
+                    FORMAL_RATE_BASE_NS,
+                )
+                let evicted_debt = (before_debt0 > 0u8 && (!n0.present || key_snap_debt(n0) < before_debt0))
+                    || (before_debt1 > 0u8 && (!n1.present || key_snap_debt(n1) < before_debt1))
+                    || (before_debt2 > 0u8 && (!n2.present || key_snap_debt(n2) < before_debt2))
+                .Some(RateModelState {
+                    k0: n0,
+                    k1: n1,
+                    k2: n2,
+                    table_len: real_st.entries.len(),
+                    debt_key_evicted: s.debt_key_evicted || evicted_debt,
+                    invalid_400_bug: s.invalid_400_bug,
+                    chunked_debit_bug: s.chunked_debit_bug,
+                    admitted_while_in_debt: s.admitted_while_in_debt || admitted_in_debt,
+                    capacity_exceeded: s.capacity_exceeded || real_st.entries.len() > FORMAL_RATE_MAX_KEYS,
+                })
+            }
+            .RejectTooLargeK0 => {
+                // prompt_tokens = 3 > tpm_burst = 2 MUST return permanent 400 (InvalidRequest)
+                // and MUST NOT mutate ANY bucket, debt, presence, or rank!
+                let res = try rate_limiter_state_check_and_reserve(
+                    mut real_st,
+                    m.h0,
+                    3u64,
+                    FORMAL_RATE_BASE_NS,
+                )
+                let is_400 = res.err() is .Some(.InvalidRequest { .. })
+                let (n0, n1, n2) = extract_normalized_snaps(
+                    real_st,
+                    m.key0,
+                    m.key1,
+                    m.key2,
+                    FORMAL_RATE_BASE_NS,
+                )
+                let unchanged = n0 == s.k0
+                    && n1 == s.k1
+                    && n2 == s.k2
+                    && real_st.entries.len() == s.table_len
+                .Some(RateModelState {
+                    k0: n0,
+                    k1: n1,
+                    k2: n2,
+                    table_len: real_st.entries.len(),
+                    debt_key_evicted: s.debt_key_evicted,
+                    invalid_400_bug: s.invalid_400_bug || !is_400 || !unchanged,
+                    chunked_debit_bug: s.chunked_debit_bug,
+                    admitted_while_in_debt: s.admitted_while_in_debt,
+                    capacity_exceeded: s.capacity_exceeded || real_st.entries.len() > FORMAL_RATE_MAX_KEYS,
+                })
+            }
+            .PostDebitK0 | .PostDebitK1 => {
+                let is_k0 = a is .PostDebitK0
+                let h = if is_k0 { m.h0.clone() } else { m.h1.clone() }
+                let before_debt = if is_k0 { before_debt0 } else { before_debt1 }
+                let rep_res = try rate_limiter_state_debit_post_response(
+                    mut real_st,
+                    h,
+                    3u64,
+                    FORMAL_RATE_BASE_NS,
+                )
+                let (n0, n1, n2) = extract_normalized_snaps(
+                    real_st,
+                    m.key0,
+                    m.key1,
+                    m.key2,
+                    FORMAL_RATE_BASE_NS,
+                )
+                let after_debt = if is_k0 { key_snap_debt(n0) } else { key_snap_debt(n1) }
+                // Because delta = 3 > burst = 2, debt MUST strictly increase (> before_debt)
+                // AND immediate admission probe MUST be denied with 429 RateLimited!
+                let probe_blocked = match try rate_limiter_state_check_and_reserve(
+                    mut real_st,
+                    h,
+                    1u64,
+                    FORMAL_RATE_BASE_NS,
+                ) {
+                    .Err(gw.core.GatewayError.RateLimited { retry_after_ms: .Some(ms), .. }) => ms > 0u64
+                    _ => false
+                }
+                let debit_ok = match rep_res {
+                    .Ok(rep) => rep.max_debt_tokens > before_debt.to_u64()
+                        && after_debt > before_debt
+                        && after_debt <= FORMAL_MAX_DEBT
+                        && probe_blocked
+                    .Err(_) => false
+                }
+                let evicted_debt = (before_debt0 > 0u8 && (!n0.present || key_snap_debt(n0) < before_debt0))
+                    || (before_debt1 > 0u8 && (!n1.present || key_snap_debt(n1) < before_debt1))
+                    || (before_debt2 > 0u8 && (!n2.present || key_snap_debt(n2) < before_debt2))
+                .Some(RateModelState {
+                    k0: n0,
+                    k1: n1,
+                    k2: n2,
+                    table_len: real_st.entries.len(),
+                    debt_key_evicted: s.debt_key_evicted || evicted_debt,
+                    invalid_400_bug: s.invalid_400_bug,
+                    chunked_debit_bug: s.chunked_debit_bug || !debit_ok,
+                    admitted_while_in_debt: s.admitted_while_in_debt,
+                    capacity_exceeded: s.capacity_exceeded || real_st.entries.len() > FORMAL_RATE_MAX_KEYS,
+                })
+            }
+            .Tick1s => {
+                let next_ns = FORMAL_RATE_BASE_NS + ratelimit.NS_PER_SEC
+                let (n0, n1, n2) = extract_normalized_snaps(real_st, m.key0, m.key1, m.key2, next_ns)
+                .Some(RateModelState {
+                    k0: n0,
+                    k1: n1,
+                    k2: n2,
+                    table_len: real_st.entries.len(),
+                    debt_key_evicted: s.debt_key_evicted,
+                    invalid_400_bug: s.invalid_400_bug,
+                    chunked_debit_bug: s.chunked_debit_bug,
+                    admitted_while_in_debt: s.admitted_while_in_debt,
+                    capacity_exceeded: s.capacity_exceeded || real_st.entries.len() > FORMAL_RATE_MAX_KEYS,
+                })
+            }
+        }
+    }
+
+    fn check(_m: Self, s: RateModelState, mut broken: Vec<verify.FailureId>) {
+        if s.debt_key_evicted {
+            broken.push(verify.FailureId.invariant("eviction", .Custom("evicted_key_with_active_debt")))
+        }
+        if s.invalid_400_bug {
+            broken.push(verify.FailureId.invariant("permanent_400", .Custom("prompt_exceeds_burst_not_400_or_mutated")))
+        }
+        if s.chunked_debit_bug {
+            broken.push(verify.FailureId.invariant("post_debit", .Custom("chunked_post_debit_did_not_block_or_increase_debt")))
+        }
+        if s.admitted_while_in_debt {
+            broken.push(verify.FailureId.invariant("debt_gate", .Custom("admitted_key_with_active_debt")))
+        }
+        if s.capacity_exceeded || s.table_len > FORMAL_RATE_MAX_KEYS {
+            broken.push(verify.FailureId.invariant("table_bound", .Custom("tracked_keys_exceeded_max_keys")))
+        }
+    }
+}
+
+/// Real `RateLimiterState` conformance SUT (`Discard`) running live monotonic timestamps across
+/// every reachable path of `RateFormalModel` without state reconstruction.
+priv struct RealRateStateSut {
+    priv st: RateLimiterState
+    priv now_ns: u64
+    priv key0: str
+    priv key1: str
+    priv key2: str
+    priv h0: ResolvedHierarchy
+    priv h1: ResolvedHierarchy
+    priv h2: ResolvedHierarchy
+}
+
+priv fn make_real_rate_state_sut(m: RateFormalModel) -> RealRateStateSut {
+    RealRateStateSut {
+        st: rate_limiter_state_new(FORMAL_RATE_MAX_KEYS),
+        now_ns: FORMAL_RATE_BASE_NS,
+        key0: m.key0.clone(),
+        key1: m.key1.clone(),
+        key2: m.key2.clone(),
+        h0: m.h0.clone(),
+        h1: m.h1.clone(),
+        h2: m.h2.clone(),
+    }
+}
+
+impl verify.Sut<RateModelState, RateAction> for RealRateStateSut {
+    fn reset(mut sut: Self) {
+        sut.now_ns = FORMAL_RATE_BASE_NS
+        sut.st = rate_limiter_state_new(FORMAL_RATE_MAX_KEYS)
+    }
+
+    fn observe(sut: Self) -> RateModelState {
+        let (k0, k1, k2) = extract_normalized_snaps(sut.st, sut.key0, sut.key1, sut.key2, sut.now_ns)
+        RateModelState {
+            k0,
+            k1,
+            k2,
+            table_len: sut.st.entries.len(),
+            debt_key_evicted: false,
+            invalid_400_bug: false,
+            chunked_debit_bug: false,
+            admitted_while_in_debt: false,
+            capacity_exceeded: sut.st.entries.len() > FORMAL_RATE_MAX_KEYS,
+        }
+    }
+
+    fn apply(mut sut: Self, a: RateAction) fails { verify.Refused } {
+        match a {
+            .AdmitK0 => { let _ = try rate_limiter_state_check_and_reserve(mut sut.st, sut.h0, 1u64, sut.now_ns) }
+            .AdmitK1 => { let _ = try rate_limiter_state_check_and_reserve(mut sut.st, sut.h1, 1u64, sut.now_ns) }
+            .AdmitK2 => { let _ = try rate_limiter_state_check_and_reserve(mut sut.st, sut.h2, 1u64, sut.now_ns) }
+            .RejectTooLargeK0 => {
+                let res = try rate_limiter_state_check_and_reserve(mut sut.st, sut.h0, 3u64, sut.now_ns)
+                assert res.err() is .Some(.InvalidRequest { .. })
+            }
+            .PostDebitK0 => { let _ = try rate_limiter_state_debit_post_response(mut sut.st, sut.h0, 3u64, sut.now_ns) }
+            .PostDebitK1 => { let _ = try rate_limiter_state_debit_post_response(mut sut.st, sut.h1, 3u64, sut.now_ns) }
+            .Tick1s => { sut.now_ns += ratelimit.NS_PER_SEC }
+        }
+    }
+}
+
+/// Replays a concrete action trace end-to-end against a live mutex-protected `RateLimiter`.
+priv fn replay_rate_trace_on_live_limiter(
+    trace: [RateAction],
+    expected: RateModelState,
+    h0: ResolvedHierarchy,
+    h1: ResolvedHierarchy,
+    h2: ResolvedHierarchy,
+    key0: str,
+    key1: str,
+    key2: str,
+) fails { LimitPolicyError } {
+    let lim = RateLimiter.new(RateLimiterConfig { max_keys: FORMAL_RATE_MAX_KEYS })?
+    defer lim.release()
+    let now_ns = FORMAL_RATE_BASE_NS
+    for i in 0u64..trace.len() {
+        match trace[i] {
+            .AdmitK0 => { let _ = try lim.check_and_reserve_rate(h0, 1u64, now_ns) }
+            .AdmitK1 => { let _ = try lim.check_and_reserve_rate(h1, 1u64, now_ns) }
+            .AdmitK2 => { let _ = try lim.check_and_reserve_rate(h2, 1u64, now_ns) }
+            .RejectTooLargeK0 => {
+                let res = try lim.check_and_reserve_rate(h0, 3u64, now_ns)
+                assert res.err() is .Some(.InvalidRequest { .. })
+            }
+            .PostDebitK0 => { let _ = try lim.debit_post_response(h0, 3u64, now_ns) }
+            .PostDebitK1 => { let _ = try lim.debit_post_response(h1, 3u64, now_ns) }
+            .Tick1s => { now_ns += ratelimit.NS_PER_SEC }
+        }
+    }
+    let observed = std.sync.Shared.with<std.sync.Mutex<RateLimiterState>, RateModelState>(lim.inner) { m =>
+        std.sync.Mutex.with<RateLimiterState, RateModelState>(m) { st =>
+            let (k0, k1, k2) = extract_normalized_snaps(st, key0, key1, key2, now_ns)
+            RateModelState {
+                k0,
+                k1,
+                k2,
+                table_len: st.entries.len(),
+                debt_key_evicted: false,
+                invalid_400_bug: false,
+                chunked_debit_bug: false,
+                admitted_while_in_debt: false,
+                capacity_exceeded: st.entries.len() > FORMAL_RATE_MAX_KEYS,
+            }
+        }
+    }
+    assert observed == expected
+}
+
+test "verify exhaustively proves RateLimiter debt-preserving eviction, 400 non-mutation, and chunked post-debit with real conformance" {
+    let model = make_rate_formal_model()?
+    let sut = make_real_rate_state_sut(model)
+    let h0 = model.h0.clone()
+    let h1 = model.h1.clone()
+    let h2 = model.h2.clone()
+    let key0 = model.key0.clone()
+    let key1 = model.key1.clone()
+    let key2 = model.key2.clone()
+    let sp = verify.spec<RateFormalModel, RateModelState, RateAction>(move model)
+    let explored = sp.try_explore(.{
+        name: "rate_limiter_debt_eviction_and_400_invariants",
+        deadlock: true,
+    })
+    verify.Proof.assert_proved(explored.verdict)
+    assert explored.space.is_exhausted()
+    match explored.verdict {
+        .Proved { stats: .Graph { states, edges, .. } } => {
+            assert states >= 100u64
+            assert edges >= states * 5u64
+        }
+        _ => assert false,
+    }
+
+    let conf = sp.try_conform(explored.space, mut sut, .{
+        name: "rate_limiter_state_real_conformance",
+    })
+    verify.Proof.assert_proved(conf)
+
+    // Spot-check live mutex-wrapped RateLimiter across a sample of deep reachable traces.
+    let stride = if explored.space.states_len() > 40u64 { explored.space.states_len() / 40u64 } else { 1u64 }
+    let idx: u64 = 0u64
+    while idx < explored.space.states_len() {
+        let sid: verify.StateId = std.arena.Ordinal.of<verify.StateId>(idx)
+        if explored.space.get_cloned(idx) is .Some(expected) {
+            let trace = explored.space.trace(sid)
+            replay_rate_trace_on_live_limiter(
+                trace.view_of(),
+                expected,
+                h0,
+                h1,
+                h2,
+                key0,
+                key1,
+                key2,
+            )?
+        }
+        idx += stride
+    }
+}
