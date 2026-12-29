@@ -800,6 +800,18 @@ priv fn is_passthrough_caller_account_outcome(completion: AttemptCompletion) -> 
     }
 }
 
+/// Returns true when `completion` is a malformed/oversized/unprocessable request-payload client
+/// error (`400`, `413`, `422`) caused by caller input rather than a broken/retired target.
+priv fn is_payload_client_error(completion: AttemptCompletion) -> bool {
+    if !(completion.breaker_outcome is .ClientError) {
+        return false
+    }
+    match completion.http_status {
+        .Some(st) => st == 400u16 || st == 413u16 || st == 422u16
+        .None => !completion.demotes_target_health
+    }
+}
+
 priv fn anchor_ewma_clock(mut rt: TargetRuntime, now_ns: u64) {
     if now_ns >= rt.ewma_last_updated_ns {
         rt.ewma_backwards_anchor_ns = .None
@@ -844,8 +856,13 @@ priv fn anchor_explore_clock(mut rt: TargetRuntime, now_ns: u64) {
     )
     if now_ns >= last_touch {
         rt.explore_backwards_anchor_ns = .None
-    } else if rt.explore_backwards_anchor_ns is .None {
-        rt.explore_backwards_anchor_ns = .Some(now_ns)
+    } else {
+        match rt.explore_backwards_anchor_ns {
+            .None => { rt.explore_backwards_anchor_ns = .Some(now_ns) }
+            .Some(anchor) => if now_ns < anchor {
+                rt.explore_backwards_anchor_ns = .Some(now_ns)
+            }
+        }
     }
 }
 
@@ -1947,16 +1964,22 @@ priv fn evaluate_route_candidates(
         })
 
         // Anchor exploration clocks on LeastLatencyEwma targets after a forward-then-back clock
-        // spike so demoted or slow targets never starve of exploration probes.
+        // spike (including successive backward jumps) so demoted or slow targets never starve.
         if (route.strategy is .LeastLatencyEwma) && rt.ever_attempted {
             let last_touch = target_last_touch_ns(
                 rt.ewma_last_probe_ns,
                 rt.ewma_last_updated_ns,
                 rt.last_attempt_ns,
             )
-            if (req.now_ns < last_touch && rt.explore_backwards_anchor_ns is .None)
-                || (req.now_ns >= last_touch && rt.explore_backwards_anchor_ns.is_some())
-            {
+            let needs_explore_anchor = if req.now_ns < last_touch {
+                match rt.explore_backwards_anchor_ns {
+                    .None => true
+                    .Some(anchor) => req.now_ns < anchor
+                }
+            } else {
+                rt.explore_backwards_anchor_ns.is_some()
+            }
+            if needs_explore_anchor {
                 explore_anchor_keys.push(tkey.clone())
             }
         }
@@ -2535,7 +2558,7 @@ priv fn acquire_grant_locked(
     let chosen_configured_timeout = eval.admissible[chosen_pos].configured_timeout
     let chosen_timeout = eval.admissible[chosen_pos].attempt_timeout
     let chosen_has_deadline = eval.admissible[chosen_pos].has_caller_deadline
-    let chosen_is_ewma_probe = strategy_ewma_probe || eval.admissible[chosen_pos].needs_exclusive_probe
+    let chosen_needs_exclusive_probe = eval.admissible[chosen_pos].needs_exclusive_probe
     let chosen_retry = eval.admissible[chosen_pos].retry_config.clone()
 
     let .Some(rt) = (try st.targets.get(chosen_key)).ok() else {
@@ -2571,22 +2594,44 @@ priv fn acquire_grant_locked(
         }
     }
 
-    // Increment inflight counter, stamp EWMA attempt/probe tracking, and commit target runtime.
-    let caller_owned_credential = (req.auth.tenant.auth_mode is .Passthrough) || req.passthrough.is_some()
-    let next_ewma_seq = if route_ewma_seq < std.u64.MAX { route_ewma_seq + 1u64 } else { route_ewma_seq }
+    // Increment inflight counter and update EWMA exploration tracking.
+    // Derive `caller_owned_credential` strictly from `auth_mode` so a stray passthrough field on
+    // a virtual-key request cannot mask a revoked managed key. Refresh exploration timers ONLY on
+    // non-passthrough cross-target exploration probes, healthy dispatches, or true cold starts so
+    // a looping pinned client can never reset recovery timers and starve other tenants.
+    let caller_owned_credential = req.auth.tenant.auth_mode is .Passthrough
+    let is_cross_target_explore_probe = strategy_ewma_probe
+        && eval.admissible.len() > 1u64
+        && !caller_owned_credential
+    let chosen_is_ewma_probe = chosen_needs_exclusive_probe
+        || (strategy_ewma_probe && (!rt.ever_attempted || is_cross_target_explore_probe))
+    let refresh_explore_window = is_cross_target_explore_probe
+        || rt.last_attempt_succeeded
+        || !rt.ever_attempted
+    let advance_route_ewma_seq = refresh_explore_window
+        || (eval.admissible.len() > 1u64 && !caller_owned_credential)
+    let next_ewma_seq = if advance_route_ewma_seq && route_ewma_seq < std.u64.MAX {
+        route_ewma_seq + 1u64
+    } else {
+        route_ewma_seq
+    }
     rt.inflight += 1u64
     rt.ever_attempted = true
-    rt.ewma_last_dispatch_seq = next_ewma_seq
-    if req.now_ns > rt.ewma_last_probe_ns {
-        rt.ewma_last_probe_ns = req.now_ns
+    if refresh_explore_window {
+        rt.ewma_last_dispatch_seq = next_ewma_seq
+        if req.now_ns > rt.ewma_last_probe_ns {
+            rt.ewma_last_probe_ns = req.now_ns
+        }
+        record_explore_touch(mut rt, req.now_ns)
     }
-    record_explore_touch(mut rt, req.now_ns)
     if chosen_is_ewma_probe {
         rt.probe_in_flight = true
     }
     let runtime_id = rt.runtime_id
     st.targets.insert(chosen_key.clone(), rt)
-    st.ewma_dispatch_seq.insert(eval.route_id.clone(), next_ewma_seq)
+    if advance_route_ewma_seq {
+        st.ewma_dispatch_seq.insert(eval.route_id.clone(), next_ewma_seq)
+    }
 
     // Advance RoundRobin cursor ONLY on actual RoundRobin admission (never on sticky hit or failure).
     if !used_sticky && (eval.strategy is .RoundRobin) && eval.total_targets > 0u64 {
@@ -2707,24 +2752,32 @@ priv fn release_lease_locked(
                     if now_ns > rt.last_attempt_ns {
                         rt.last_attempt_ns = now_ns
                     }
+                    if (try st.ewma_dispatch_seq.get(rt.route_id)).ok() is .Some(cur_seq) {
+                        rt.ewma_last_dispatch_seq = cur_seq
+                    }
                     record_explore_touch(mut rt, now_ns)
                 } else if caller_timeout || (effective_outcome is .ClientError) || completion.sent_to_upstream {
                     // Request-specific 4xx (400/402/404/413/422), caller-tightened deadline, or
-                    // CancelledAfterSend: isolated occurrences NEVER demote an already-healthy
-                    // measured target and NEVER reset `ever_attempted`; however, sustained
-                    // consecutive sent non-successes (>= NON_SUCCESS_DEMOTE_THRESHOLD) indicate a
-                    // broken/hung/retired target and demote it until an exploration probe succeeds.
-                    if now_ns > rt.last_attempt_ns {
-                        rt.last_attempt_ns = now_ns
+                    // CancelledAfterSend: refresh exploration timestamps ONLY on explicit probes,
+                    // healthy targets, or first-ever attempts so a looping scoped client cannot
+                    // starve recovery of a demoted target. Exclude malformed-payload 400/413/422
+                    // from `consecutive_non_success_sent` while still demoting sustained hangs,
+                    // disconnects, retired-model 404s, or managed out-of-credit 402s.
+                    if is_ewma_probe || rt.last_attempt_succeeded || rt.last_attempt_ns == 0u64 {
+                        if now_ns > rt.last_attempt_ns {
+                            rt.last_attempt_ns = now_ns
+                        }
+                        record_explore_touch(mut rt, now_ns)
                     }
-                    record_explore_touch(mut rt, now_ns)
-                    if rt.consecutive_non_success_sent < std.u32.MAX {
-                        rt.consecutive_non_success_sent += 1u32
-                    }
-                    if rt.consecutive_non_success_sent >= NON_SUCCESS_DEMOTE_THRESHOLD {
-                        rt.last_attempt_succeeded = false
-                        if rt.consecutive_target_errors < std.u32.MAX {
-                            rt.consecutive_target_errors += 1u32
+                    if !is_payload_client_error(completion) {
+                        if rt.consecutive_non_success_sent < std.u32.MAX {
+                            rt.consecutive_non_success_sent += 1u32
+                        }
+                        if rt.consecutive_non_success_sent >= NON_SUCCESS_DEMOTE_THRESHOLD {
+                            rt.last_attempt_succeeded = false
+                            if rt.consecutive_target_errors < std.u32.MAX {
+                                rt.consecutive_target_errors += 1u32
+                            }
                         }
                     }
                 } else if is_ewma_probe && rt.ewma_samples == 0u64 && rt.last_attempt_ns == 0u64 && rt.inflight == 0u64 {
