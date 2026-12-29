@@ -1273,3 +1273,212 @@ test "live policy reload preserves active debt and pipeline stage ordering integ
     let r_ok = rate_lim.check_and_reserve_rate(h_v2, 1, t0 + 5_500 * NS_PER_MS)?
     rate_lim.settle_no_extra_tokens(move r_ok, t0 + 5_500 * NS_PER_MS)
 }
+
+// ===========================================================================
+// H1 Regression Tests: Single policy authority (Option A)
+// ===========================================================================
+
+test "H1 regression: stale ResolvedHierarchy after update_scope_policy never reverts reloaded policy or burst" {
+    let lim = RateLimiter.new(RateLimiterConfig { max_keys: 8u64 })?
+    defer lim.release()
+
+    let scope = LimitScope.VirtualKey { org_id: .None, key_id: make_test_key("vk-h1-stale")? }
+    let p_fast = ScopePolicy { rpm: 600, rpm_burst: 600, tpm: 60_000, tpm_burst: 10_000, max_concurrency: 4u32 }
+    let p_slow = ScopePolicy { rpm: 600, rpm_burst: 600, tpm: 60, tpm_burst: 10, max_concurrency: 2u32 }
+    let h_stale_fast = ResolvedHierarchy.from_scopes([ScopedLimit { scope: scope.clone(), policy: p_fast }])?
+
+    let t0: u64 = 100 * ratelimit.NS_PER_SEC
+    // First admission tracks `scope` at 60,000 TPM (policy_version == 1).
+    let r0 = lim.check_and_reserve_rate(h_stale_fast, 5, t0)?
+    lim.settle_no_extra_tokens(move r0, t0)
+    assert lim.policy_version(scope) == .Some(1u64)
+
+    // Authoritative reload down to 60 TPM (burst = 10, policy_version == 2).
+    assert lim.update_scope_policy(scope, p_slow, t0)?
+    assert lim.policy_version(scope) == .Some(2u64)
+    assert lim.available_tpm_tokens(scope, t0) == .Some(10u64)
+
+    // A stale request carrying the old 60,000 TPM hierarchy with prompt=50 (> stored burst=10)
+    // MUST fail permanent HTTP 400 and NEVER revert the stored 60 TPM policy!
+    expect_invalid_request_400(try lim.check_and_reserve_rate(h_stale_fast, 50, t0), t0)
+    assert lim.policy_version(scope) == .Some(2u64)
+
+    // Even when a stale 60,000 TPM request SUCCEEDS (prompt=4 <= stored burst=10), it MUST
+    // enforce the stored 60 TPM policy (leaving 6/10 avail, NOT reverting to 60,000 TPM / 10,000)!
+    let r1 = lim.check_and_reserve_rate(h_stale_fast, 4, t0)?
+    lim.settle_no_extra_tokens(move r1, t0)
+    assert lim.policy_version(scope) == .Some(2u64)
+    assert lim.available_tpm_tokens(scope, t0) == .Some(6u64)
+
+    // Next request needing 7 tokens fails 429 with exact 1,000ms wait under stored 60 TPM (1 tok/s),
+    // and succeeds at t0 + 1,000ms (proving stored 60 TPM stayed authoritative!).
+    expect_rate_limited_ms(try lim.check_and_reserve_rate(h_stale_fast, 7, t0), .Some(1_000u64), t0)
+    let r2 = lim.check_and_reserve_rate(h_stale_fast, 7, t0 + 1_000 * NS_PER_MS)?
+    lim.settle_no_extra_tokens(move r2, t0 + 1_000 * NS_PER_MS)
+    assert lim.policy_version(scope) == .Some(2u64)
+}
+
+test "H1 regression: denied 429 with differing ResolvedHierarchy reports exact stored-policy retry_after_ms and admits at that exact timestamp" {
+    let lim = RateLimiter.new(RateLimiterConfig { max_keys: 8u64 })?
+    defer lim.release()
+
+    let scope = LimitScope.VirtualKey { org_id: .None, key_id: make_test_key("vk-h1-retry")? }
+    let p_60 = ScopePolicy { rpm: 600, rpm_burst: 600, tpm: 60, tpm_burst: 10, max_concurrency: 2u32 }
+    let p_6000 = ScopePolicy { rpm: 600, rpm_burst: 600, tpm: 6_000, tpm_burst: 10, max_concurrency: 2u32 }
+    let p_6 = ScopePolicy { rpm: 600, rpm_burst: 600, tpm: 6, tpm_burst: 10, max_concurrency: 2u32 }
+    let h_60 = ResolvedHierarchy.from_scopes([ScopedLimit { scope: scope.clone(), policy: p_60 }])?
+    let h_6000 = ResolvedHierarchy.from_scopes([ScopedLimit { scope: scope.clone(), policy: p_6000 }])?
+    let h_6 = ResolvedHierarchy.from_scopes([ScopedLimit { scope: scope.clone(), policy: p_6 }])?
+
+    let t0: u64 = 1_000 * ratelimit.NS_PER_SEC
+    // Track scope at 60 TPM with 990 tokens of overflow debt (debit 1,000, burst 10).
+    let _ = lim.debit_post_response(h_60, 1_000, t0)?
+    assert lim.debt_tokens(scope, t0) == 990u64
+
+    // Calling check_and_reserve_rate with h_6000 WITHOUT update_scope_policy MUST NOT advertise a
+    // contradictory 9,910 ms retry_after_ms — it MUST advertise stored 60 TPM's exact 991,000 ms!
+    expect_rate_limited_ms(try lim.check_and_reserve_rate(h_6000, 1, t0), .Some(991_000u64), t0)
+    // At t0 + 990,999ms: still denied (1 ms left); at t0 + 991,000ms: admitted!
+    expect_rate_limited_ms(
+        try lim.check_and_reserve_rate(h_6000, 1, t0 + 990_999 * NS_PER_MS),
+        .Some(1u64),
+        t0 + 990_999 * NS_PER_MS,
+    )
+    let r_exact = lim.check_and_reserve_rate(h_6000, 1, t0 + 991_000 * NS_PER_MS)?
+    lim.settle_no_extra_tokens(move r_exact, t0 + 991_000 * NS_PER_MS)
+
+    // Now test explicit update_hierarchy_policies across 60 -> 6,000 -> 6 -> 60 TPM cleanly!
+    let t1 = t0 + 2_000 * ratelimit.NS_PER_SEC
+    let _ = lim.debit_post_response(h_60, 1_000, t1)?
+    assert lim.debt_tokens(scope, t1) == 990u64
+    // 60 -> 6,000 TPM via update_hierarchy_policies: exact 9,910 ms wait and exact admission!
+    assert lim.update_hierarchy_policies(h_6000, t1) == 1u64
+    expect_rate_limited_ms(try lim.check_and_reserve_rate(h_6000, 1, t1), .Some(9_910u64), t1)
+    // 6,000 -> 6 TPM at t1 + 5,000ms (500 tokens repaid -> 490 debt left -> 4,910,000ms wait!):
+    let t2 = t1 + 5_000 * NS_PER_MS
+    assert lim.update_hierarchy_policies(h_6, t2) == 1u64
+    assert lim.debt_tokens(scope, t2) == 490u64
+    expect_rate_limited_ms(try lim.check_and_reserve_rate(h_6, 1, t2), .Some(4_910_000u64), t2)
+    // 6 -> 60 TPM at t2 + 100s (10 tokens repaid -> 480 debt left -> 481,000ms wait and exact admission!):
+    let t3 = t2 + 100 * ratelimit.NS_PER_SEC
+    assert lim.update_hierarchy_policies(h_60, t3) == 1u64
+    assert lim.debt_tokens(scope, t3) == 480u64
+    expect_rate_limited_ms(try lim.check_and_reserve_rate(h_60, 1, t3), .Some(481_000u64), t3)
+    let r_final = lim.check_and_reserve_rate(h_60, 1, t3 + 481_000 * NS_PER_MS)?
+    lim.settle_no_extra_tokens(move r_final, t3 + 481_000 * NS_PER_MS)
+}
+
+// ===========================================================================
+// H2 Regression Test: Backwards-clock after unchanged-policy sync never forgives debt
+// ===========================================================================
+
+test "H2 regression: unchanged-policy refresh followed by earlier-timestamp post-debit never rewinds debt_last_ns or forgives debt" {
+    let lim = RateLimiter.new(RateLimiterConfig { max_keys: 8u64 })?
+    defer lim.release()
+
+    let scope = LimitScope.VirtualKey { org_id: .None, key_id: make_test_key("vk-h2-clock")? }
+    let pol = ScopePolicy { rpm: 600, rpm_burst: 600, tpm: 60, tpm_burst: 10, max_concurrency: 2u32 }
+    let h = ResolvedHierarchy.from_scopes([ScopedLimit { scope: scope.clone(), policy: pol }])?
+
+    let t0: u64 = 1_000 * ratelimit.NS_PER_SEC
+    // Accumulate 990 tokens of debt at t0 (at 60 TPM = 1 tok/s).
+    let _ = lim.debit_post_response(h, 1_000, t0)?
+    assert lim.debt_tokens(scope, t0) == 990u64
+
+    // Call update_scope_policy with the EXACT SAME unchanged policy at t1 = t0 + 500s:
+    // settles debt 990 -> 490 and advances BOTH debt_last_ns and last_seen_ns to t1!
+    let t1 = t0 + 500 * ratelimit.NS_PER_SEC
+    assert lim.update_scope_policy(scope, pol, t1)?
+    assert lim.debt_tokens(scope, t1) == 490u64
+
+    // Now a late/jittered post-debit arrives with an EARLIER timestamp t0 (< t1) adding +1 token:
+    // MUST clamp effective time to t1 (NEVER rewinding debt_last_ns to t0 and forgiving 491 -> 0)!
+    let rep = lim.debit_post_response(h, 1, t0)?
+    assert rep.max_debt_tokens == 491u64
+    assert lim.debt_tokens(scope, t1) == 491u64
+    // And at t1 + 10s, exactly 10 tokens repaid (481 left, NOT 0!).
+    assert lim.debt_tokens(scope, t1 + 10 * ratelimit.NS_PER_SEC) == 481u64
+    expect_rate_limited_ms(try lim.check_and_reserve_rate(h, 1, t1), .Some(492_000u64), t1)
+}
+
+// ===========================================================================
+// Non-blocking Polishes: hierarchy > max_keys & post-debit while tpm == 0
+// ===========================================================================
+
+test "hierarchy exceeding max_keys fails permanently with HTTP 400 InvalidRequest and zero mutation" {
+    let lim = RateLimiter.new(RateLimiterConfig { max_keys: 1u64 })?
+    defer lim.release()
+
+    let org = make_test_org("org-wide")?
+    let org_scope = LimitScope.Org { org_id: org.clone() }
+    let key_scope = LimitScope.VirtualKey { org_id: .Some(org), key_id: make_test_key("vk-wide")? }
+    let pol = ScopePolicy { rpm: 60, rpm_burst: 10, tpm: 600, tpm_burst: 100, max_concurrency: 2u32 }
+    let h_two = ResolvedHierarchy.from_scopes([
+        ScopedLimit { scope: org_scope, policy: pol },
+        ScopedLimit { scope: key_scope, policy: pol },
+    ])?
+
+    let t0: u64 = 100 * ratelimit.NS_PER_SEC
+    // 2 scopes > max_keys (1) MUST return permanent HTTP 400 (NOT retryable 429 retry_after_ms=1ms)!
+    match try lim.check_and_reserve_rate(h_two, 10, t0) {
+        .Ok(r) => {
+            r.settle_no_extra_tokens(t0)
+            assert false
+        }
+        .Err(err) => {
+            assert err.http_status() == 400u16
+            match err {
+                gw.core.GatewayError.InvalidRequest { param, .. } => {
+                    assert param == .Some("hierarchy")
+                }
+                _ => assert false,
+            }
+        }
+    }
+    assert lim.tracked_key_count() == 0u64
+
+    // Direct debit_post_response with 2 missing scopes > max_keys (1) also fails permanent 400!
+    match try lim.debit_post_response(h_two, 50, t0) {
+        .Ok(_) => assert false
+        .Err(err) => assert err.http_status() == 400u16,
+    }
+    assert lim.tracked_key_count() == 0u64
+}
+
+test "post-debit while tpm == 0 accumulates frozen debt, stays non-evictable, and enforces once re-enabled" {
+    let lim = RateLimiter.new(RateLimiterConfig { max_keys: 8u64 })?
+    defer lim.release()
+
+    let scope = LimitScope.VirtualKey { org_id: .None, key_id: make_test_key("vk-tpm0-debit")? }
+    let p_tpm = ScopePolicy { rpm: 600, rpm_burst: 600, tpm: 60, tpm_burst: 10, max_concurrency: 2u32 }
+    let p_no_tpm = ScopePolicy { rpm: 600, rpm_burst: 600, tpm: 0, tpm_burst: 0, max_concurrency: 2u32 }
+    let h_tpm = ResolvedHierarchy.from_scopes([ScopedLimit { scope: scope.clone(), policy: p_tpm }])?
+
+    let t0: u64 = 100 * ratelimit.NS_PER_SEC
+    // Admit request while TPM is enabled (precharge = 5).
+    let inflight_receipt = lim.check_and_reserve_rate(h_tpm, 5, t0)?
+    // Temporarily disable TPM before the in-flight request completes!
+    match try lim.update_scope_policy(scope, p_no_tpm, t0) {
+        .Ok(updated) => assert updated
+        .Err(err) => {
+            inflight_receipt.settle_no_extra_tokens(t0)
+            fail err
+        }
+    }
+
+    // Settle in-flight request with 505 total tokens (delta = 500): MUST record into frozen debt!
+    let rep = lim.record_completion_tokens(move inflight_receipt, 505, t0)
+    assert rep.debited_tokens == 500u64
+    assert rep.max_debt_tokens == 500u64
+    assert lim.debt_tokens(scope, t0) == 500u64
+    // Frozen debt stays non-evictable even 120s later!
+    assert lim.prune_idle(t0 + 120 * ratelimit.NS_PER_SEC) == 0u64
+    assert lim.debt_tokens(scope, t0 + 120 * ratelimit.NS_PER_SEC) == 500u64
+
+    // Re-enable TPM at t1 = t0 + 120s: full 500 frozen debt MUST immediately block admission!
+    let t1 = t0 + 120 * ratelimit.NS_PER_SEC
+    assert lim.update_scope_policy(scope, p_tpm, t1)?
+    assert lim.debt_tokens(scope, t1) == 500u64
+    assert lim.available_tpm_tokens(scope, t1) == .Some(0u64)
+    expect_rate_limited_ms(try lim.check_and_reserve_rate(h_tpm, 1, t1), .Some(501_000u64), t1)
+}

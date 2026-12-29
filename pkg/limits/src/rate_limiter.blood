@@ -168,15 +168,26 @@ priv fn scope_entry_settle_debt(mut entry: ScopeEntry, now_ns: u64) {
 }
 
 /// Reconciles `entry` with an updated `policy` at `now_ns`:
-/// 1. Settles any elapsed debt up to `eff_now` under the OLD rate first so rate changes never
-///    retroactively distort past repayment.
-/// 2. Preserves BOTH whole `debt_tokens` and rate-independent fractional `debt_rem_num` across
+/// 1. Advances effective time monotonically (`eff_now = max(now_ns, max(last_seen_ns, debt_last_ns))`)
+///    and settles any elapsed debt under the OLD rate first so rate changes never retroactively
+///    distort past repayment and backwards timestamps can NEVER rewind `debt_last_ns`.
+/// 2. Updates `last_seen_ns` even when the policy is unchanged so subsequent earlier timestamps
+///    cannot rewind `debt_last_ns` or forgive debt.
+/// 3. Preserves BOTH whole `debt_tokens` and rate-independent fractional `debt_rem_num` across
 ///    rate increases, rate decreases, and temporary `tpm = 0` disables/re-enables.
-/// 3. Pins `tpm_limiter` empty at `eff_now` whenever `debt_tokens > 0` so re-enabling or
+/// 4. Pins `tpm_limiter` empty at `eff_now` whenever `debt_tokens > 0` so re-enabling or
 ///    changing TPM rates can NEVER grant free burst tokens while indebted.
 priv fn scope_entry_sync_policy(mut entry: ScopeEntry, policy: ScopePolicy, now_ns: u64) {
-    let eff_now = if now_ns > entry.last_seen_ns { now_ns } else { entry.last_seen_ns }
+    let max_seen = if entry.last_seen_ns > entry.debt_last_ns {
+        entry.last_seen_ns
+    } else {
+        entry.debt_last_ns
+    }
+    let eff_now = if now_ns > max_seen { now_ns } else { max_seen }
     scope_entry_settle_debt(mut entry, eff_now)
+    if eff_now > entry.last_seen_ns {
+        entry.last_seen_ns = eff_now
+    }
 
     let rpm_changed = entry.rpm != policy.rpm || entry.rpm_burst != policy.rpm_burst
     let tpm_changed = entry.tpm != policy.tpm || entry.tpm_burst != policy.tpm_burst
@@ -363,19 +374,23 @@ priv fn scope_entry_is_idle_and_settled(entry: ScopeEntry, now_ns: u64) -> bool 
 }
 
 /// Dry-run admission probe on a single stack-local `ScopeEntry` clone for `prompt_tokens` at
-/// `now_ns`. Never touches the table directly; returns `Option.None` on admission (with `entry`
-/// mutated to its post-charge state) or `Option.Some(retry_after_ns)` on denial (`> 0`).
+/// `now_ns` against `entry`'s OWN stored authoritative policy (never mutating `entry`'s policy or
+/// `policy_version`). Returns `Option.None` on admission (with `entry` mutated to its post-charge
+/// state) or `Option.Some(retry_after_ns)` on denial (`> 0`).
 priv fn scope_entry_try_admit(
     mut entry: ScopeEntry,
-    policy: ScopePolicy,
     prompt_tokens: u64,
     now_ns: u64,
     touch_seq: u64,
 ) -> Option<u64> {
-    scope_entry_sync_policy(mut entry, policy, now_ns)
     scope_entry_settle_debt(mut entry, now_ns)
 
-    let eff_now = if now_ns > entry.last_seen_ns { now_ns } else { entry.last_seen_ns }
+    let max_seen = if entry.last_seen_ns > entry.debt_last_ns {
+        entry.last_seen_ns
+    } else {
+        entry.debt_last_ns
+    }
+    let eff_now = if now_ns > max_seen { now_ns } else { max_seen }
     let deny_wait_ns: u64 = 0u64
 
     // 1. Check active post-debit TPM debt first (blocks even prompt_tokens == 0 until debt repaid).
@@ -475,8 +490,13 @@ priv fn capture_bucket_fractional_credit(lim: ratelimit.Limiter, tpm: u64, at_ns
 
 /// Applies post-response TPM debit (`delta_tokens`) to `entry` at `now_ns` against `entry`'s
 /// **CURRENT active policy** (NEVER overwriting or downgrading `entry`'s policy from a receipt).
-/// Safely handles `delta_tokens > tpm_burst` in O(1) exact 128-bit arithmetic without panic,
-/// overflow, truncation, or double-replenishment.
+/// - Clamps effective time monotonically to `max(now_ns, max(last_seen_ns, debt_last_ns))` so
+///   earlier timestamps can never rewind `debt_last_ns` or forgive debt.
+/// - When `entry.tpm == 0` (TPM temporarily disabled) and `delta_tokens > 0`, accumulates
+///   `delta_tokens` into frozen `entry.debt_tokens` (kept non-evictable until TPM is re-enabled)
+///   so completion tokens from in-flight requests are never silently lost.
+/// - Safely handles `delta_tokens > tpm_burst` in O(1) exact 128-bit arithmetic without panic,
+///   overflow, truncation, or double-replenishment.
 /// Returns `(chunks_applied, current_debt_tokens, retry_after_ns_for_debt_clear)`.
 priv fn scope_entry_debit_current_policy_tpm(
     mut entry: ScopeEntry,
@@ -484,15 +504,26 @@ priv fn scope_entry_debit_current_policy_tpm(
     now_ns: u64,
     touch_seq: u64,
 ) -> (u64, u64, u64) {
-    let eff_now = if now_ns > entry.last_seen_ns { now_ns } else { entry.last_seen_ns }
+    let max_seen = if entry.last_seen_ns > entry.debt_last_ns {
+        entry.last_seen_ns
+    } else {
+        entry.debt_last_ns
+    }
+    let eff_now = if now_ns > max_seen { now_ns } else { max_seen }
     scope_entry_settle_debt(mut entry, eff_now)
     entry.last_seen_ns = eff_now
     entry.last_touch_seq = touch_seq
 
-    if delta_tokens == 0u64 || entry.tpm == 0u64 {
+    if delta_tokens == 0u64 {
         let debt = scope_entry_debt_tokens_at(entry, eff_now)
         let retry_ns = scope_entry_debt_wait_ns(entry, 0u64, eff_now)
         return (0u64, debt, retry_ns)
+    }
+
+    if entry.tpm == 0u64 {
+        entry.debt_tokens = std.u64.saturating_add(entry.debt_tokens, delta_tokens)
+        entry.debt_last_ns = eff_now
+        return (1u64, entry.debt_tokens, 0u64)
     }
 
     let chunks_applied = logical_debit_chunks(delta_tokens, entry.tpm_burst)
@@ -651,11 +682,17 @@ priv fn rate_limiter_state_update_scope_policy(
     false
 }
 
-/// Two-phase atomic hierarchical admission on `state`:
-/// 1. Permanent HTTP 400 (`GatewayError.InvalidRequest`) if `prompt_tokens > tpm_burst` on ANY
-///    scope (checked BEFORE rate checks, evictions, or ANY state mutation!).
+/// Two-phase atomic hierarchical admission on `state` (single-policy-authority model):
+/// - `update_scope_policy` / `update_hierarchy_policies` is the sole authoritative writer for
+///   changing an already-tracked scope's policy. Admission enforces the stored entry's policy for
+///   every already-tracked scope and uses `hierarchy`'s policy ONLY when inserting a brand-new
+///   untracked scope on admission.
+/// 1. Permanent HTTP 400 (`GatewayError.InvalidRequest`) if `hierarchy.len() > max_keys` or if
+///    `prompt_tokens > effective tpm_burst` on ANY scope (checked BEFORE rate checks, evictions,
+///    or ANY state mutation!).
 /// 2. Dry-run RPM + TPM + debt check on stack-local clones across ALL scopes; on ANY 429 denial,
-///    **ZERO** bucket state, policy, pin, or key-table state is mutated!
+///    **ZERO** bucket state, policy, pin, or key-table state is mutated, and `retry_after_ms`
+///    matches the stored authoritative policy's exact admission time.
 /// 3. Key-table capacity planning with strictly debt- and pin-preserving eviction; fails closed
 ///    with HTTP 429 (ZERO mutation!) if not enough settled unpinned entries can be reclaimed.
 /// 4. Atomic commit: evict only proven-settled unpinned keys, install all staged buckets with
@@ -668,31 +705,43 @@ priv fn rate_limiter_state_check_and_reserve(
 ) -> (u64, Vec<str>) fails { gw.core.GatewayError } {
     let scopes = hierarchy.scopes()
 
-    // Phase 1a: Permanent HTTP 400 check across ALL scopes before ANY mutation or 429 decision.
-    for i in 0u64..scopes.len() {
-        let sc = scopes[i]
-        if sc.policy.tpm > 0u64 && prompt_tokens > sc.policy.tpm_burst {
-            state.total_rejected_exceeds_burst += 1u64
-            let key = sc.scope.canonical_key()
-            fail gw.core.GatewayError.InvalidRequest {
-                message: "prompt_tokens ($prompt_tokens) exceeds configured tpm_burst (${sc.policy.tpm_burst}) for scope '$key'",
-                param: .Some("prompt_tokens"),
-            }
+    // Phase 1a-0: A hierarchy wider than `max_keys` can never fit — reject permanently with HTTP 400.
+    if scopes.len() > state.max_keys {
+        fail gw.core.GatewayError.InvalidRequest {
+            message: "limit hierarchy scope count (${scopes.len()}) exceeds rate limiter max_keys (${state.max_keys})",
+            param: .Some("hierarchy"),
         }
     }
 
-    // Collect canonical keys and count how many are not yet tracked in the table.
+    // Collect canonical keys, count untracked scopes, and enforce permanent HTTP 400 check
+    // against each scope's authoritative effective policy (stored policy if tracked, else incoming).
     let scope_keys: Vec<str> = Vec.with_capacity(scopes.len())
     let missing_count: u64 = 0u64
     for i in 0u64..scopes.len() {
-        let key = scopes[i].scope.canonical_key()
-        if state.entries.index_of_opt(key) is .None {
-            missing_count += 1u64
+        let sc = scopes[i]
+        let key = sc.scope.canonical_key()
+        let (eff_tpm, eff_tpm_burst) = match state.entries.index_of_opt(key) {
+            .Some(idx) => {
+                let existing = state.entries.values_view()[idx]
+                (existing.tpm, existing.tpm_burst)
+            }
+            .None => {
+                missing_count += 1u64
+                (sc.policy.tpm, sc.policy.tpm_burst)
+            }
+        }
+        if eff_tpm > 0u64 && prompt_tokens > eff_tpm_burst {
+            state.total_rejected_exceeds_burst += 1u64
+            fail gw.core.GatewayError.InvalidRequest {
+                message: "prompt_tokens ($prompt_tokens) exceeds configured tpm_burst ($eff_tpm_burst) for scope '$key'",
+                param: .Some("prompt_tokens"),
+            }
         }
         scope_keys.push(key)
     }
 
     // Phase 1b: Dry-run RPM/TPM/debt checks strictly on stack-local clones (ZERO state mutation!).
+    // Tracked scopes strictly enforce their stored authoritative policy (never overwritten here).
     let next_touch = std.u64.saturating_add(state.touch_seq, 1u64)
     let staged: Vec<ScopeEntry> = Vec.with_capacity(scopes.len())
     let max_deny_ns: u64 = 0u64
@@ -704,7 +753,7 @@ priv fn rate_limiter_state_check_and_reserve(
             .Some(idx) => state.entries.values_view()[idx].clone()
             .None => scope_entry_new(sc.policy, now_ns, next_touch)
         }
-        match scope_entry_try_admit(mut candidate, sc.policy, prompt_tokens, now_ns, next_touch) {
+        match scope_entry_try_admit(mut candidate, prompt_tokens, now_ns, next_touch) {
             .None => staged.push(candidate)
             .Some(wait_ns) => {
                 if wait_ns > max_deny_ns {
@@ -884,6 +933,12 @@ priv fn rate_limiter_state_debit_post_response(
 
     // Attempt to insert any missing TPM-active scopes using strictly debt- and pin-preserving eviction.
     if !missing_indices.is_empty() {
+        if missing_indices.len() > state.max_keys {
+            fail gw.core.GatewayError.InvalidRequest {
+                message: "post-debit missing scope count (${missing_indices.len()}) exceeds rate limiter max_keys (${state.max_keys})",
+                param: .Some("hierarchy"),
+            }
+        }
         let free_slots = std.u64.saturating_sub(state.max_keys, state.entries.len())
         let needed_evictions = std.u64.saturating_sub(missing_indices.len(), free_slots)
         let evict_keys: Vec<str> = if needed_evictions > 0u64 {
@@ -1072,9 +1127,13 @@ pub fn RateLimiter.release(move lim: RateLimiter) {
     std.sync.Shared.release_mutex<RateLimiterState>(move inner)
 }
 
-/// Explicitly applies a validated live policy update to `scope` at `now_ns`, preserving exact
-/// token balance and debt across rate increases, rate decreases, and `tpm = 0` disables.
-/// Returns `true` when `scope` was currently tracked and updated in place.
+/// Single authoritative writer for live policy changes on an already-tracked `scope` at `now_ns`.
+/// Preserves exact token balance and debt across rate increases, rate decreases, and `tpm = 0`
+/// disables/re-enables, and increments `policy_version` when the policy changes.
+///
+/// Admission (`check_and_reserve_rate` / `admit_request`) never overwrites a tracked scope's
+/// policy; live configuration reloads MUST be applied via `update_scope_policy` or
+/// `update_hierarchy_policies`. Returns `true` when `scope` was currently tracked.
 pub fn RateLimiter.update_scope_policy(
     lim: RateLimiter,
     scope: LimitScope,
@@ -1090,8 +1149,8 @@ pub fn RateLimiter.update_scope_policy(
     }
 }
 
-/// Explicitly applies live policy updates for every already-tracked scope in `hierarchy` at
-/// `now_ns`, preserving exact token balance and debt. Returns the count of updated scopes.
+/// Authoritatively applies live policy updates for every already-tracked scope in `hierarchy` at
+/// `now_ns`, preserving exact token balance and debt. Returns the count of tracked scopes updated.
 pub fn RateLimiter.update_hierarchy_policies(
     lim: RateLimiter,
     hierarchy: ResolvedHierarchy,
@@ -1117,12 +1176,18 @@ pub fn RateLimiter.update_hierarchy_policies(
 /// scopes in `hierarchy` at monotonic timestamp `now_ns`, returning a single-use linear
 /// `RateAdmissionReceipt` pinning every admitted scope until settled.
 ///
-/// Guarantees:
-/// - Returns permanent HTTP 400 (`GatewayError.InvalidRequest`) whenever `prompt_tokens > tpm_burst`
-///   on ANY scope, with ZERO token consumption, ZERO policy overwrite, and ZERO table mutation.
+/// Single-policy-authority contract:
+/// - For every scope ALREADY tracked in the limiter, admission strictly enforces that scope's
+///   stored authoritative policy (live policy updates MUST go through `update_scope_policy` or
+///   `update_hierarchy_policies`). Incoming policies from `hierarchy` are used ONLY when
+///   inserting a brand-new untracked scope on admission.
+/// - Returns permanent HTTP 400 (`GatewayError.InvalidRequest`) whenever `hierarchy.len() > max_keys`
+///   or `prompt_tokens > effective tpm_burst` on ANY scope, with ZERO token consumption, ZERO
+///   policy overwrite, and ZERO table mutation.
 /// - All-or-nothing across the entire hierarchy: if any scope denies (RPM, TPM, active post-debit
 ///   debt, or debt/pin-saturated key table), ZERO scopes are mutated and HTTP 429
-///   (`GatewayError.RateLimited`) includes the exact `retry_after_ms`.
+///   (`GatewayError.RateLimited`) includes the exact `retry_after_ms` matching when the stored
+///   authoritative policy will actually admit.
 pub fn RateLimiter.check_and_reserve_rate(
     lim: RateLimiter,
     hierarchy: ResolvedHierarchy,
@@ -1203,9 +1268,15 @@ pub fn RateLimiter.settle_no_extra_tokens(
 }
 
 /// Direct non-receipt post-response debit of `delta_tokens` across every TPM-active scope in
-/// `hierarchy` at `now_ns`. Always charges every already-tracked scope against its current active
-/// policy first; fails closed with `GatewayError.RateLimited` only if a missing scope cannot be
-/// inserted into a saturated key table.
+/// `hierarchy` at `now_ns`.
+///
+/// **Non-retryable on error:** Already-tracked scopes are ALWAYS debited first against their
+/// current active policy before attempting to insert any untracked scopes (so ancestor debt is
+/// never lost). Therefore, if this call returns `GatewayError.RateLimited` (or `InvalidRequest`
+/// when missing scopes exceed `max_keys`), callers MUST NOT retry this call blindly or already-
+/// tracked scopes would be double-debited. Prefer linear `RateAdmissionReceipt` settlement via
+/// `record_completion_tokens` / `debit_post_response_receipt`, which pins every admitted scope
+/// until settled and cannot fail on table saturation.
 pub fn RateLimiter.debit_post_response(
     lim: RateLimiter,
     hierarchy: ResolvedHierarchy,
@@ -1329,6 +1400,21 @@ pub fn RateLimiter.available_tpm_tokens(lim: RateLimiter, scope: LimitScope, now
                         }
                     }
                 }
+                .None => .None
+            }
+        }
+    }
+}
+
+/// Returns the monotonic policy revision counter for `scope` (incremented only by
+/// `update_scope_policy` / `update_hierarchy_policies`, never by admission), or `Option.None`
+/// when `scope` is not currently tracked.
+pub fn RateLimiter.policy_version(lim: RateLimiter, scope: LimitScope) -> Option<u64> {
+    let key = scope.canonical_key()
+    std.sync.Shared.with<std.sync.Mutex<RateLimiterState>, Option<u64>>(lim.inner) { m =>
+        std.sync.Mutex.with<RateLimiterState, Option<u64>>(m) { st =>
+            match st.entries.index_of_opt(key) {
+                .Some(idx) => .Some(st.entries.values_view()[idx].policy_version)
                 .None => .None
             }
         }

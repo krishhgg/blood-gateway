@@ -1174,12 +1174,17 @@ priv struct RateHierReloadState {
     pub deny_400_mutated: bool
     pub reload_debt_violation: bool
     pub retry_after_mismatch: bool
+    pub stale_policy_overwrote: bool
 }
 
 @derive(Copy, Eq, Hash, Show)
 priv enum RateHierReloadAction {
     /// Admits `[Org(current mode)]` alone (lets Org reach 2/2 RPM while Key stays 0/1, testing parent-blocked 429!).
     AdmitOrgOnly
+    /// Admits `[Org(differing/stale policy)]` against an already-tracked Org — proves single policy
+    /// authority (stored policy & `policy_version` NEVER overwritten on admit OR deny, and 429
+    /// `retry_after_ms` matches the exact timestamp when the stored policy admits!).
+    AdmitOrgWithDifferingPolicy
     /// Admits `[Org(current mode), Key(rpm_burst=1)]` (exercises 2-scope commit AND 429 rollback in both directions!).
     AdmitOrgAndKey
     /// Submits `[Org(clamping burst=1), Key(rpm_burst=1)]` — tests zero policy/bucket mutation on 429!
@@ -1276,6 +1281,14 @@ priv fn org_only_hier_for_mode(m: RateHierReloadModel, mode: OrgRateMode) -> Res
         .Slow60 => m.h_org_only_slow.clone()
         .Fast120 => m.h_org_only_fast.clone()
         .Disabled0 => m.h_org_only_disabled.clone()
+    }
+}
+
+priv fn differing_org_hier_for_mode(m: RateHierReloadModel, mode: OrgRateMode) -> ResolvedHierarchy {
+    match mode {
+        .Slow60 => m.h_org_only_fast.clone()
+        .Fast120 => m.h_org_only_slow.clone()
+        .Disabled0 => m.h_org_only_fast.clone()
     }
 }
 
@@ -1446,6 +1459,7 @@ impl verify.Named<RateHierReloadAction> for RateHierReloadModel {
     fn action_name(_m: Self, a: RateHierReloadAction) -> str {
         match a {
             .AdmitOrgOnly => "admit_org_only"
+            .AdmitOrgWithDifferingPolicy => "admit_org_with_differing_policy"
             .AdmitOrgAndKey => "admit_org_and_key"
             .TryClampingOrgWithKey => "try_clamping_org_with_exhausted_key"
             .Reject400OrgAndKey => "reject_400_org_and_key"
@@ -1472,11 +1486,15 @@ impl verify.Model<RateHierReloadState, RateHierReloadAction> for RateHierReloadM
             deny_400_mutated: false,
             reload_debt_violation: false,
             retry_after_mismatch: false,
+            stale_policy_overwrote: false,
         })
     }
 
     fn actions(_m: Self, s: RateHierReloadState, mut out: Vec<RateHierReloadAction>) {
         out.push(.AdmitOrgOnly)
+        if s.org_present {
+            out.push(.AdmitOrgWithDifferingPolicy)
+        }
         out.push(.AdmitOrgAndKey)
         if s.org_present && s.key_present && s.key_rpm_used >= 1u8 {
             out.push(.TryClampingOrgWithKey)
@@ -1540,6 +1558,93 @@ impl verify.Model<RateHierReloadState, RateHierReloadAction> for RateHierReloadM
                     deny_400_mutated: s.deny_400_mutated,
                     reload_debt_violation: s.reload_debt_violation,
                     retry_after_mismatch: s.retry_after_mismatch,
+                    stale_policy_overwrote: s.stale_policy_overwrote,
+                })
+            }
+            .AdmitOrgWithDifferingPolicy => {
+                // Submit a differing/stale hierarchy policy for an already-tracked Org:
+                // 1. Stored policy AND policy_version MUST NEVER change (neither on admit nor 429).
+                // 2. If denied 429, retry_after_ms MUST match the exact millisecond at which the
+                //    stored entry actually transitions from denied to admitted!
+                let before_ver = match real_st.entries.index_of_opt(m.org_key) {
+                    .Some(idx) => real_st.entries.values_view()[idx].policy_version
+                    .None => 0u64
+                }
+                let h_diff = differing_org_hier_for_mode(m, s.org_mode)
+                let res = try rate_limiter_state_check_and_reserve(
+                    mut real_st,
+                    h_diff,
+                    1u64,
+                    FORMAL_RATE_BASE_NS,
+                )
+                let denied = res.is_err()
+                let retry_bad: bool = match res {
+                    .Ok((rid, _)) => {
+                        let _ = rate_limiter_state_settle_receipt(mut real_st, rid, 0u64, FORMAL_RATE_BASE_NS)
+                        false
+                    }
+                    .Err(gw.core.GatewayError.RateLimited { retry_after_ms: .Some(ms), .. }) => {
+                        if ms == 0u64 {
+                            true
+                        } else {
+                            let before_probe = real_st.clone()
+                            let at_probe = real_st.clone()
+                            let still_denied = (try rate_limiter_state_check_and_reserve(
+                                mut before_probe,
+                                h_diff,
+                                1u64,
+                                FORMAL_RATE_BASE_NS + (ms - 1u64) * NS_PER_MS,
+                            )).is_err()
+                            let admits_exact = (try rate_limiter_state_check_and_reserve(
+                                mut at_probe,
+                                h_diff,
+                                1u64,
+                                FORMAL_RATE_BASE_NS + ms * NS_PER_MS,
+                            )).is_ok()
+                            !(still_denied && admits_exact)
+                        }
+                    }
+                    .Err(_) => true
+                }
+                let policy_preserved = match real_st.entries.index_of_opt(m.org_key) {
+                    .Some(idx) => {
+                        let e = real_st.entries.values_view()[idx]
+                        let expected_pol = org_policy_for_mode(s.org_mode)
+                        e.rpm == expected_pol.rpm
+                            && e.rpm_burst == expected_pol.rpm_burst
+                            && e.tpm == expected_pol.tpm
+                            && e.tpm_burst == expected_pol.tpm_burst
+                            && e.policy_version == before_ver
+                    }
+                    .None => false
+                }
+                let (op, om, orpm, otpm, kp, krpm, ktpm) = extract_hier_reload_snapshot(
+                    real_st,
+                    m.org_key,
+                    m.key_key,
+                    FORMAL_RATE_BASE_NS,
+                )
+                let mutated_on_429 = denied
+                    && (op != s.org_present
+                        || om != s.org_mode
+                        || orpm != s.org_rpm_used
+                        || otpm != s.org_tpm_used
+                        || kp != s.key_present
+                        || krpm != s.key_rpm_used
+                        || ktpm != s.key_tpm_used)
+                .Some(RateHierReloadState {
+                    org_present: op,
+                    org_mode: om,
+                    org_rpm_used: orpm,
+                    org_tpm_used: otpm,
+                    key_present: kp,
+                    key_rpm_used: krpm,
+                    key_tpm_used: ktpm,
+                    deny_429_mutated: s.deny_429_mutated || mutated_on_429,
+                    deny_400_mutated: s.deny_400_mutated,
+                    reload_debt_violation: s.reload_debt_violation,
+                    retry_after_mismatch: s.retry_after_mismatch || retry_bad,
+                    stale_policy_overwrote: s.stale_policy_overwrote || !policy_preserved,
                 })
             }
             .TryClampingOrgWithKey => {
@@ -1654,6 +1759,7 @@ impl verify.Model<RateHierReloadState, RateHierReloadAction> for RateHierReloadM
                     deny_400_mutated: s.deny_400_mutated,
                     reload_debt_violation: s.reload_debt_violation,
                     retry_after_mismatch: s.retry_after_mismatch || !retry_ok,
+                    stale_policy_overwrote: s.stale_policy_overwrote,
                 })
             }
             .ReloadOrgSlow60 | .ReloadOrgFast120 | .ReloadOrgDisableTpm => {
@@ -1690,6 +1796,7 @@ impl verify.Model<RateHierReloadState, RateHierReloadAction> for RateHierReloadM
                     deny_400_mutated: s.deny_400_mutated,
                     reload_debt_violation: s.reload_debt_violation || debt_bad,
                     retry_after_mismatch: s.retry_after_mismatch || !retry_ok,
+                    stale_policy_overwrote: s.stale_policy_overwrote,
                 })
             }
             .Tick1s => {
@@ -1720,6 +1827,7 @@ impl verify.Model<RateHierReloadState, RateHierReloadAction> for RateHierReloadM
                     deny_400_mutated: s.deny_400_mutated,
                     reload_debt_violation: s.reload_debt_violation || decay_bad,
                     retry_after_mismatch: s.retry_after_mismatch,
+                    stale_policy_overwrote: s.stale_policy_overwrote,
                 })
             }
         }
@@ -1737,6 +1845,9 @@ impl verify.Model<RateHierReloadState, RateHierReloadAction> for RateHierReloadM
         }
         if s.retry_after_mismatch {
             broken.push(verify.FailureId.invariant("rate_reload", .Custom("retry_after_mismatch_after_reload")))
+        }
+        if s.stale_policy_overwrote {
+            broken.push(verify.FailureId.invariant("policy_authority", .Custom("admission_overwrote_stored_policy")))
         }
     }
 }
@@ -1774,6 +1885,7 @@ impl verify.Sut<RateHierReloadState, RateHierReloadAction> for RealHierReloadSut
             deny_400_mutated: false,
             reload_debt_violation: false,
             retry_after_mismatch: false,
+            stale_policy_overwrote: false,
         }
     }
 
@@ -1781,6 +1893,12 @@ impl verify.Sut<RateHierReloadState, RateHierReloadAction> for RealHierReloadSut
         match a {
             .AdmitOrgOnly => {
                 let h = org_only_hier_for_mode(sut.m, sut.mode)
+                if (try rate_limiter_state_check_and_reserve(mut sut.st, h, 1u64, sut.now_ns)) is .Ok((rid, _)) {
+                    let _ = rate_limiter_state_settle_receipt(mut sut.st, rid, 0u64, sut.now_ns)
+                }
+            }
+            .AdmitOrgWithDifferingPolicy => {
+                let h = differing_org_hier_for_mode(sut.m, sut.mode)
                 if (try rate_limiter_state_check_and_reserve(mut sut.st, h, 1u64, sut.now_ns)) is .Ok((rid, _)) {
                     let _ = rate_limiter_state_settle_receipt(mut sut.st, rid, 0u64, sut.now_ns)
                 }
