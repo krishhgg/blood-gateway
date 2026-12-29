@@ -1,0 +1,348 @@
+namespace gw.core
+
+/// Frozen schema version for `TelemetryEventV1` and `ReplayCaptureMetadata`.
+pub const TELEMETRY_EVENT_SCHEMA_VERSION: u32 = 1u32
+
+/// Exact byte length of a W3C Trace Context Level 1 `traceparent` header
+/// (`00-<32 lower hex>-<16 lower hex>-<2 lower hex>`).
+pub const W3C_TRACEPARENT_LEN: u64 = 55u64
+
+/// W3C Trace Context propagation envelope carried on every gateway telemetry event.
+@derive(Eq, Show)
+pub struct W3cTraceContext {
+    pub trace_id: TraceId
+    pub span_id: SpanId
+    pub parent_span_id: Option<SpanId> = .None
+    pub trace_flags: u8 = 1u8
+    pub trace_state: Option<str> = .None
+}
+
+priv fn parse_lower_hex_nibble(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' {
+        return .Some(b - '0')
+    }
+    if b >= 'a' && b <= 'f' {
+        return .Some((b - 'a') + 10u8)
+    }
+    .None
+}
+
+priv fn format_lower_hex_u8(v: u8) -> str {
+    let out = std.bytes.Bytes.with_capacity(2u64)
+    let hi = (v >> 4u8) & 0x0Fu8
+    let lo = v & 0x0Fu8
+    out.push_byte(if hi < 10u8 { '0' + hi } else { 'a' + (hi - 10u8) })
+    out.push_byte(if lo < 10u8 { '0' + lo } else { 'a' + (lo - 10u8) })
+    out.to_str() ?? "00"
+}
+
+/// Strictly parses a W3C Trace Context Level 1 `traceparent` header
+/// (`00-<32 lower hex>-<16 lower hex>-<2 lower hex>`).
+///
+/// Rejects empty strings, version `ff` or any version other than `00`, uppercase hex, all-zero
+/// trace/span IDs, and malformed lengths or separators.
+pub fn parse_w3c_traceparent(header: str) -> (TraceId, SpanId, u8) fails { InvalidIdError } {
+    if header.is_empty() {
+        fail InvalidIdError { kind: "traceparent", reason: .Empty }
+    }
+    // Check version `ff` explicitly before length checks so `ff-...` reports ForbiddenSequence.
+    if header.len() >= 2 && header.byte(0) == 'f' && header.byte(1) == 'f' {
+        fail InvalidIdError { kind: "traceparent", reason: .ForbiddenSequence }
+    }
+    if header.len() != W3C_TRACEPARENT_LEN {
+        fail InvalidIdError { kind: "traceparent", reason: .InvalidHexLength }
+    }
+    if header.byte(2) != '-' || header.byte(35) != '-' || header.byte(52) != '-' {
+        fail InvalidIdError { kind: "traceparent", reason: .InvalidCharacter }
+    }
+    let version_hi = header.byte(0)
+    let version_lo = header.byte(1)
+    if parse_lower_hex_nibble(version_hi) is .None || parse_lower_hex_nibble(version_lo) is .None {
+        fail InvalidIdError { kind: "traceparent", reason: .InvalidCharacter }
+    }
+    if version_hi != '0' || version_lo != '0' {
+        fail InvalidIdError { kind: "traceparent", reason: .ForbiddenSequence }
+    }
+
+    let trace_slice: view str = header[3..35]
+    let span_slice: view str = header[36..52]
+    let trace_id = TraceId.from_w3c_hex(trace_slice.to_owned())?
+    let span_id = SpanId.from_w3c_hex(span_slice.to_owned())?
+
+    let .Some(f_hi) = parse_lower_hex_nibble(header.byte(53)) else {
+        fail InvalidIdError { kind: "trace_flags", reason: .InvalidCharacter }
+    }
+    let .Some(f_lo) = parse_lower_hex_nibble(header.byte(54)) else {
+        fail InvalidIdError { kind: "trace_flags", reason: .InvalidCharacter }
+    }
+    let flags: u8 = (f_hi << 4u8) | f_lo
+    (trace_id, span_id, flags)
+}
+
+/// Formats `ctx` as a W3C Trace Context Level 1 `traceparent` header value
+/// (`00-<trace_id>-<span_id>-<flags_hex>`).
+pub fn W3cTraceContext.format_traceparent(ctx: W3cTraceContext) -> str {
+    let flags_hex = format_lower_hex_u8(ctx.trace_flags)
+    "00-${ctx.trace_id.value()}-${ctx.span_id.value()}-$flags_hex"
+}
+
+/// Returns true when the W3C sampled bit (`0x01`) is set in `ctx.trace_flags`.
+pub fn W3cTraceContext.is_sampled(ctx: W3cTraceContext) -> bool {
+    (ctx.trace_flags & 0x01u8) != 0u8
+}
+
+/// Validates that `trace_id`, `span_id`, and any `parent_span_id` are strict W3C lowercase hex IDs.
+pub fn W3cTraceContext.validate(ctx: W3cTraceContext) fails { InvalidPolicyError } {
+    if !ctx.trace_id.is_w3c_hex() {
+        fail InvalidPolicyError {
+            field: "w3c.trace_id",
+            message: "trace_id must be a valid 32-character non-zero lowercase hex W3C TraceId",
+        }
+    }
+    if !ctx.span_id.is_w3c_hex() {
+        fail InvalidPolicyError {
+            field: "w3c.span_id",
+            message: "span_id must be a valid 16-character non-zero lowercase hex W3C SpanId",
+        }
+    }
+    if ctx.parent_span_id is .Some(parent) && !parent.is_w3c_hex() {
+        fail InvalidPolicyError {
+            field: "w3c.parent_span_id",
+            message: "parent_span_id must be a valid 16-character non-zero lowercase hex W3C SpanId",
+        }
+    }
+}
+
+/// Classification of a captured streaming chunk for Phase 4.1 deterministic replay hooks.
+@derive(Copy, Eq, Hash, Show)
+pub enum StreamChunkKind {
+    SseFrame
+    RawBodyChunk
+    ToolCallDelta
+    FinalUsage
+    StreamDone
+    StreamError
+}
+
+/// Single ordered stream chunk recorded for Phase 4.1 deterministic replay.
+/// Custom `Show` omits raw `payload` whenever `redacted == false`.
+@derive(Eq)
+pub struct CapturedStreamChunk {
+    pub seq: u64
+    pub elapsed_ns: u64
+    pub kind: StreamChunkKind
+    pub payload: str
+    pub byte_len: u64
+    pub redacted: bool
+}
+
+impl Show for CapturedStreamChunk {
+    fn show(x: CapturedStreamChunk, mut s: str) {
+        s.push("CapturedStreamChunk { seq: ${x.seq}, elapsed_ns: ${x.elapsed_ns}, kind: ${x.kind}, payload: ")
+        if x.redacted {
+            s.push(std.text.fmt_quoted(x.payload))
+        } else {
+            s.push("[UNREDACTED]")
+        }
+        s.push(", byte_len: ${x.byte_len}, redacted: ${x.redacted} }")
+    }
+}
+
+/// Metadata header anchoring a Phase 4.1 deterministic stream replay fixture.
+@derive(Eq, Show)
+pub struct ReplayCaptureMetadata {
+    pub schema_version: u32 = TELEMETRY_EVENT_SCHEMA_VERSION
+    pub request_id: RequestId
+    pub trace_id: TraceId
+    pub attempt_id: AttemptId
+    pub provider_id: ProviderId
+    pub model: str
+    pub started_wall_ms: i64
+    pub id_seed: Option<IdSeed> = .None
+}
+
+/// Validates schema version, W3C trace ID, model name, and non-negative wall timestamp on replay metadata.
+pub fn ReplayCaptureMetadata.validate(meta: ReplayCaptureMetadata) fails { InvalidPolicyError } {
+    if meta.schema_version != TELEMETRY_EVENT_SCHEMA_VERSION {
+        fail InvalidPolicyError {
+            field: "schema_version",
+            message: "unsupported replay capture schema version",
+        }
+    }
+    if !meta.trace_id.is_w3c_hex() {
+        fail InvalidPolicyError {
+            field: "trace_id",
+            message: "replay capture trace_id must be a valid W3C 32-char lowercase hex TraceId",
+        }
+    }
+    if meta.model.trim().is_empty() {
+        fail InvalidPolicyError {
+            field: "model",
+            message: "replay capture model must not be empty",
+        }
+    }
+    if meta.started_wall_ms < 0 {
+        fail InvalidPolicyError {
+            field: "started_wall_ms",
+            message: "replay capture started_wall_ms must be non-negative",
+        }
+    }
+}
+
+/// Version-1 telemetry event payload variants emitted along the request and attempt lifecycle.
+@derive(Eq, Show)
+pub enum TelemetryEventPayload {
+    RequestStarted {
+        route_id: Option<RouteId> = .None
+        model: str
+        stream: bool
+        redacted_request_preview: Option<str> = .None
+    }
+    AttemptFinished {
+        attempt: AttemptRecord
+    }
+    StreamChunk {
+        attempt_id: AttemptId
+        chunk: CapturedStreamChunk
+    }
+    RequestCompleted {
+        trace: TraceRecord
+        redacted_request: Option<str> = .None
+        redacted_response: Option<str> = .None
+    }
+    BudgetSettled {
+        reservation_id: ReservationId
+        attempt_id: AttemptId
+        estimated_max: NanoUsd
+        settled_amount: NanoUsd
+        conservative_charge: bool
+    }
+    CacheLookup {
+        cache_kind: str
+        hit: bool
+        key_hash: Option<str> = .None
+    }
+    RedactionApplied {
+        stage: str
+        modified: bool
+        finding_count: u64
+        blocked: bool
+    }
+}
+
+/// Versioned telemetry event envelope carrying W3C Trace Context, tenant attribution, timestamps,
+/// and a strongly typed lifecycle payload.
+@derive(Eq, Show)
+pub struct TelemetryEventV1 {
+    pub schema_version: u32 = TELEMETRY_EVENT_SCHEMA_VERSION
+    pub w3c: W3cTraceContext
+    pub request_id: RequestId
+    pub tenant: TenantContext
+    pub wall_ms: i64
+    pub monotonic_ns: u64
+    pub payload: TelemetryEventPayload
+}
+
+/// Validates schema version, W3C trace context, timestamps, correlation IDs, and payload invariants.
+pub fn TelemetryEventV1.validate(event: TelemetryEventV1) fails { InvalidPolicyError } {
+    if event.schema_version != TELEMETRY_EVENT_SCHEMA_VERSION {
+        fail InvalidPolicyError {
+            field: "schema_version",
+            message: "unsupported telemetry event schema version",
+        }
+    }
+    event.w3c.validate()?
+    if event.wall_ms < 0 {
+        fail InvalidPolicyError {
+            field: "wall_ms",
+            message: "wall_ms must be non-negative",
+        }
+    }
+    match event.payload {
+        .RequestStarted { model, .. } => {
+            if model.trim().is_empty() {
+                fail InvalidPolicyError {
+                    field: "payload.model",
+                    message: "RequestStarted model must not be empty",
+                }
+            }
+        }
+        .AttemptFinished { attempt } => {
+            if attempt.request_id != event.request_id {
+                fail InvalidPolicyError {
+                    field: "payload.attempt.request_id",
+                    message: "AttemptFinished request_id must match event request_id",
+                }
+            }
+            if attempt.model.trim().is_empty() {
+                fail InvalidPolicyError {
+                    field: "payload.attempt.model",
+                    message: "AttemptFinished model must not be empty",
+                }
+            }
+            if attempt.cost is .Some(cost) && cost.amount < 0 {
+                fail InvalidPolicyError {
+                    field: "payload.attempt.cost",
+                    message: "AttemptFinished cost must be non-negative",
+                }
+            }
+        }
+        .StreamChunk { .. } => ()
+        .RequestCompleted { trace, .. } => {
+            if trace.request_id != event.request_id {
+                fail InvalidPolicyError {
+                    field: "payload.trace.request_id",
+                    message: "RequestCompleted trace request_id must match event request_id",
+                }
+            }
+            if trace.trace_id != event.w3c.trace_id {
+                fail InvalidPolicyError {
+                    field: "payload.trace.trace_id",
+                    message: "RequestCompleted trace trace_id must match w3c.trace_id",
+                }
+            }
+            if trace.model.trim().is_empty() {
+                fail InvalidPolicyError {
+                    field: "payload.trace.model",
+                    message: "RequestCompleted model must not be empty",
+                }
+            }
+            if trace.cost.amount < 0 {
+                fail InvalidPolicyError {
+                    field: "payload.trace.cost",
+                    message: "RequestCompleted cost must be non-negative",
+                }
+            }
+        }
+        .BudgetSettled { estimated_max, settled_amount, .. } => {
+            if estimated_max.amount < 0 {
+                fail InvalidPolicyError {
+                    field: "payload.estimated_max",
+                    message: "BudgetSettled estimated_max must be non-negative",
+                }
+            }
+            if settled_amount.amount < 0 {
+                fail InvalidPolicyError {
+                    field: "payload.settled_amount",
+                    message: "BudgetSettled settled_amount must be non-negative",
+                }
+            }
+        }
+        .CacheLookup { cache_kind, .. } => {
+            if cache_kind.trim().is_empty() {
+                fail InvalidPolicyError {
+                    field: "payload.cache_kind",
+                    message: "CacheLookup cache_kind must not be empty",
+                }
+            }
+        }
+        .RedactionApplied { stage, .. } => {
+            if stage.trim().is_empty() {
+                fail InvalidPolicyError {
+                    field: "payload.stage",
+                    message: "RedactionApplied stage must not be empty",
+                }
+            }
+        }
+    }
+}

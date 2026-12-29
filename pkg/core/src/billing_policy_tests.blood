@@ -1,0 +1,150 @@
+namespace gw.core
+
+test "frozen upstream error cost table maps all 9 outcome classes deterministically" {
+    let ceiling = NanoUsd.from_cents(25)?
+    let actual = NanoUsd.from_cents(7)?
+    let valid_usage = TokenUsage { prompt_tokens: 1_000, completion_tokens: 200 }
+
+    // 1 & 2: Pre-send connect failure and pre-send cancellation release the full hold ($0 charge)
+    assert !UpstreamOutcomeClass.ConnectFailedBeforeSend.is_ambiguous_billing()
+    let a_conn = resolve_settlement_action(.ConnectFailedBeforeSend, ceiling, .None)?
+    assert a_conn == .ReleaseHold
+    assert a_conn.is_release_hold() && !a_conn.is_conservative_charge() && a_conn.settled_amount() is .None
+
+    assert !UpstreamOutcomeClass.CancelledBeforeSend.is_ambiguous_billing()
+    let a_cancel_pre = resolve_settlement_action(.CancelledBeforeSend, ceiling, .None)?
+    assert a_cancel_pre == .ReleaseHold
+
+    // 3: Codec-recognized zero-output error explicitly settles $0 (non-conservative)
+    let zero_err = UpstreamOutcomeClass.CodecRecognizedZeroOutputError {
+        http_status: 429u16,
+        provider_code: .Some("rate_limit_exceeded"),
+    }
+    assert !zero_err.is_ambiguous_billing()
+    let a_zero = resolve_settlement_action(zero_err, ceiling, .None)?
+    assert a_zero == .Settle { amount: NanoUsd.zero(), conservative_charge: false }
+    assert !a_zero.is_release_hold() && !a_zero.is_conservative_charge()
+    assert a_zero.settled_amount() == .Some(NanoUsd.zero())
+
+    // 4: Succeeded with final usage settles exact actual_cost (non-conservative)
+    let ok_outcome = UpstreamOutcomeClass.SucceededWithFinalUsage { usage: valid_usage }
+    assert !ok_outcome.is_ambiguous_billing()
+    let a_ok = resolve_settlement_action(ok_outcome, ceiling, .Some(actual))?
+    assert a_ok == .Settle { amount: actual, conservative_charge: false }
+    assert a_ok.settled_amount() == .Some(actual)
+
+    // 5..9: All 5 ambiguous/unknown outcomes conservatively charge estimated_max
+    let conservative_outcomes: Vec<UpstreamOutcomeClass> = [
+        .TimedOut,
+        .TransportResetAfterSend,
+        .Unrecognized5xx { http_status: 502u16 },
+        .CancelledAfterSend,
+        .StreamMissingFinalUsage,
+    ]
+    for outcome in conservative_outcomes {
+        assert outcome.is_ambiguous_billing()
+        let act = resolve_settlement_action(outcome, ceiling, .None)?
+        assert act == .Settle { amount: ceiling, conservative_charge: true }
+        assert act.is_conservative_charge()
+        assert act.settled_amount() == .Some(ceiling)
+    }
+}
+
+test "resolve_settlement_action rejects negative amounts, missing actual_cost, and invalid TokenUsage" {
+    let ceiling = NanoUsd.from_cents(10)?
+    let valid_usage = TokenUsage { prompt_tokens: 100, completion_tokens: 50 }
+
+    // Negative estimated_max fails with NegativeAmount
+    let neg_est_amt = {
+        let _ = resolve_settlement_action(.TimedOut, NanoUsd.from_nanos(-1), .None)?
+        0i64
+    } catch {
+        NegativeAmount { amount } => amount
+        InvalidPolicyError { .. } => 0i64
+    }
+    assert neg_est_amt == -1
+
+    // Negative actual_cost fails with NegativeAmount
+    let neg_act_amt = {
+        let _ = resolve_settlement_action(
+            .SucceededWithFinalUsage { usage: valid_usage.clone() },
+            ceiling,
+            .Some(NanoUsd.from_nanos(-5)),
+        )?
+        0i64
+    } catch {
+        NegativeAmount { amount } => amount
+        InvalidPolicyError { .. } => 0i64
+    }
+    assert neg_act_amt == -5
+
+    // Negative actual_cost is rejected even on non-success outcomes
+    let neg_unused_amt = {
+        let _ = resolve_settlement_action(
+            .ConnectFailedBeforeSend,
+            ceiling,
+            .Some(NanoUsd.from_nanos(-2)),
+        )?
+        0i64
+    } catch {
+        NegativeAmount { amount } => amount
+        InvalidPolicyError { .. } => 0i64
+    }
+    assert neg_unused_amt == -2
+
+    // Missing actual_cost for SucceededWithFinalUsage fails closed with InvalidPolicyError
+    let missing_actual_field = {
+        let _ = resolve_settlement_action(
+            .SucceededWithFinalUsage { usage: valid_usage },
+            ceiling,
+            .None,
+        )?
+        ""
+    } catch {
+        InvalidPolicyError { field, .. } => field
+        NegativeAmount { .. } => "negative"
+    }
+    assert missing_actual_field == "actual_cost"
+
+    // Invalid TokenUsage (cached > prompt) fails closed with InvalidPolicyError
+    let bad_usage = TokenUsage { prompt_tokens: 10, cached_prompt_tokens: 20 }
+    let bad_usage_field = {
+        let _ = resolve_settlement_action(
+            .SucceededWithFinalUsage { usage: bad_usage },
+            ceiling,
+            .Some(NanoUsd.from_nanos(100)),
+        )?
+        ""
+    } catch {
+        InvalidPolicyError { field, .. } => field
+        NegativeAmount { .. } => "negative"
+    }
+    assert bad_usage_field == "usage"
+}
+
+test "resolve_settlement_with_pricing computes exact settlement cost from PricingSnapshot" {
+    let rev = PricingRevision {
+        revision_id: "rev-2026",
+        provider: "openai",
+        model: "gpt-4o",
+        effective_from_ms: 1_000,
+        input_per_million: NanoUsd.from_dollars(2)?,
+        output_per_million: NanoUsd.from_dollars(10)?,
+    }
+    let snap = PricingSnapshot.new(rev, .Standard)?
+    let ceiling = NanoUsd.from_cents(50)?
+    let usage = TokenUsage { prompt_tokens: 1_000_000, completion_tokens: 100_000 }
+    let expected = snap.calculate_cost(usage.clone())?.total_cost
+    // 1M * $2 + 0.1M * $10 = $3.00 = 3_000_000_000 nanoUSD
+    assert expected == NanoUsd.from_dollars(3)?
+
+    let settled = resolve_settlement_with_pricing(
+        .SucceededWithFinalUsage { usage },
+        ceiling,
+        snap,
+    )?
+    assert settled == .Settle { amount: expected, conservative_charge: false }
+
+    let timed_out = resolve_settlement_with_pricing(.TimedOut, ceiling, snap)?
+    assert timed_out == .Settle { amount: ceiling, conservative_charge: true }
+}

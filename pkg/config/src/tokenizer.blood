@@ -798,14 +798,95 @@ pub fn upper_bound_nfkc_safe_json_tokens(raw_json: str) -> u64 fails { Reservati
     upper_bound_parsed_json_nfkc_tokens(raw_json, val)?
 }
 
+priv fn forbidden_static_key_kind(key: str) -> Option<str> {
+    let k = key.trim()
+    if std.text.eq_ignore_ascii_case(k, "tools")
+        || std.text.eq_ignore_ascii_case(k, "tool_choice")
+        || std.text.eq_ignore_ascii_case(k, "functions")
+        || std.text.eq_ignore_ascii_case(k, "function_call")
+    {
+        return .Some("tool-activation")
+    }
+    if std.text.eq_ignore_ascii_case(k, "web_search_options")
+        || std.text.eq_ignore_ascii_case(k, "search")
+    {
+        return .Some("web-search capability")
+    }
+    if std.text.eq_ignore_ascii_case(k, "max_tokens")
+        || std.text.eq_ignore_ascii_case(k, "max_completion_tokens")
+        || std.text.eq_ignore_ascii_case(k, "max_output_tokens")
+    {
+        return .Some("output-limit override")
+    }
+    if std.text.eq_ignore_ascii_case(k, "n")
+        || std.text.eq_ignore_ascii_case(k, "candidate_count")
+    {
+        return .Some("output-multiplier")
+    }
+    .None
+}
+
+priv fn check_forbidden_static_key(key: str) fails { ReservationBoundError } {
+    if forbidden_static_key_kind(key) is .Some(kind) {
+        fail ReservationBoundError.UnboundedPromptFraming {
+            message: "custom adapter static field contains a capability-activating or output-multiplying $kind key; supply options.max_input_tokens explicitly",
+        }
+    }
+}
+
+priv fn check_json_value_for_forbidden_static_keys(
+    val: std.json.Value,
+    depth: u64,
+) fails { ReservationBoundError } {
+    if depth > 64 {
+        fail ReservationBoundError.UnboundedPromptFraming {
+            message: "custom adapter static JSON nesting exceeds maximum depth (64) and cannot be safely inspected for capability-activating keys",
+        }
+    }
+    match val {
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } => ()
+        .List { items } => {
+            for i in 0..items.len() {
+                check_json_value_for_forbidden_static_keys(items.get(i), depth + 1)?
+            }
+        }
+        .Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                check_forbidden_static_key(keys.get(i))?
+                check_json_value_for_forbidden_static_keys(values.get(i), depth + 1)?
+            }
+        }
+    }
+}
+
+priv fn check_custom_adapter_extra_body_keys(
+    adapter: CustomAdapterConfig,
+) fails { ReservationBoundError } {
+    for k in adapter.extra_body_fields.keys_view() {
+        check_forbidden_static_key(k)?
+        if adapter.extra_body_fields.get_view(k) is .Some(v) {
+            let trimmed = v.trim()
+            if !trimmed.is_empty() {
+                if (try std.json.Value.parse(trimmed)) is .Ok(parsed_val) {
+                    check_json_value_for_forbidden_static_keys(parsed_val, 0)?
+                }
+            }
+        }
+    }
+}
+
 /// Bounds every injected key/value pair in `CustomAdapterConfig.extra_body_fields` using NFKC-safe
 /// bounds (including JSON `\uXXXX` escape decoding when a field value parses as JSON) plus `16`
-/// framing tokens per entry. Returns `0` when `extra_body_fields` is empty.
+/// framing tokens per entry. Fails closed with `ReservationBoundError.UnboundedPromptFraming`
+/// whenever any top-level or nested key is capability-activating or output-multiplying.
+/// Returns `0` when `extra_body_fields` is empty.
 pub fn upper_bound_custom_adapter_extra_tokens(
     adapter: CustomAdapterConfig,
 ) -> u64 fails { ReservationBoundError } {
     let total: u64 = 0
     for k in adapter.extra_body_fields.keys_view() {
+        check_forbidden_static_key(k)?
         total = checked_add_bound(total, 16)?
         total = checked_add_bound(total, checked_upper_bound_nfkc_safe_tokens(k)?)?
         if adapter.extra_body_fields.get_view(k) is .Some(v) {
@@ -814,6 +895,7 @@ pub fn upper_bound_custom_adapter_extra_tokens(
             let val_b = if !trimmed.is_empty() {
                 match (try std.json.Value.parse(trimmed)) {
                     .Ok(parsed_val) => {
+                        check_json_value_for_forbidden_static_keys(parsed_val, 0)?
                         let json_b = upper_bound_parsed_json_nfkc_tokens(trimmed, parsed_val)?
                         std.num.max<u64>(text_b, json_b)
                     }
@@ -830,7 +912,9 @@ pub fn upper_bound_custom_adapter_extra_tokens(
 
 /// Bounds arbitrary custom-adapter `static_defaults_json` payload text using NFKC-safe JSON
 /// bounding. Returns `0` for empty/whitespace-only text or an empty JSON object (`{}`).
-/// Fails closed with `ReservationBoundError.UnboundedTokenizerContent` on malformed JSON.
+/// Fails closed with `ReservationBoundError.UnboundedPromptFraming` on any top-level or nested
+/// capability-activating or output-multiplying key, and with `UnboundedTokenizerContent` on
+/// malformed JSON.
 pub fn upper_bound_static_defaults_json_tokens(
     static_defaults_json: str,
 ) -> u64 fails { ReservationBoundError } {
@@ -847,6 +931,7 @@ pub fn upper_bound_static_defaults_json_tokens(
     if val is .Object { keys, .. } && keys.len() == 0 {
         return 0
     }
+    check_json_value_for_forbidden_static_keys(val, 0)?
     upper_bound_parsed_json_nfkc_tokens(trimmed, val)?
 }
 
@@ -1561,25 +1646,25 @@ pub fn build_hard_cap_reservation_bounds(
 }
 
 /// Provider-aware wrapper around `build_hard_cap_reservation_bounds`: for `ProviderKind.Custom`
-/// with `options.max_input_tokens == .None` and `options.custom_adapter_extra_tokens == .None`,
-/// automatically bounds `provider.custom_adapter.extra_body_fields` using
-/// `upper_bound_custom_adapter_extra_tokens` (failing closed if `custom_adapter` is absent).
+/// with `options.max_input_tokens == .None`, enforces capability-activating/output-multiplying
+/// key checks on `provider.custom_adapter.extra_body_fields` and automatically bounds those fields
+/// when `options.custom_adapter_extra_tokens == .None` (failing closed if `custom_adapter` is absent).
 pub fn build_hard_cap_reservation_bounds_for_provider(
     req: gw.core.CanonicalChatRequest,
     provider: ProviderConfig,
     options: HardCapReservationOptions = HardCapReservationOptions {},
 ) -> gw.core.ReservationBounds fails { ReservationBoundError } {
-    if provider.kind is .Custom { .. }
-        && options.max_input_tokens is .None
-        && options.custom_adapter_extra_tokens is .None
-    {
+    if provider.kind is .Custom { .. } && options.max_input_tokens is .None {
         if provider.custom_adapter is .Some(adapter) {
-            let extra = upper_bound_custom_adapter_extra_tokens(adapter)?
-            let eff_opts = HardCapReservationOptions {
-                custom_adapter_extra_tokens: .Some(extra),
-                ..options
+            if options.custom_adapter_extra_tokens is .None {
+                let extra = upper_bound_custom_adapter_extra_tokens(adapter)?
+                let eff_opts = HardCapReservationOptions {
+                    custom_adapter_extra_tokens: .Some(extra),
+                    ..options
+                }
+                return build_hard_cap_reservation_bounds(req, provider.kind, eff_opts)?
             }
-            return build_hard_cap_reservation_bounds(req, provider.kind, eff_opts)?
+            check_custom_adapter_extra_body_keys(adapter)?
         }
     }
     build_hard_cap_reservation_bounds(req, provider.kind, options)?
@@ -1648,25 +1733,25 @@ pub fn build_hard_cap_embedding_reservation_bounds(
 }
 
 /// Provider-aware wrapper around `build_hard_cap_embedding_reservation_bounds`: for
-/// `ProviderKind.Custom` with `options.max_embedding_tokens == .None` and
-/// `options.custom_adapter_extra_tokens == .None`, automatically bounds
-/// `provider.custom_adapter.extra_body_fields` using `upper_bound_custom_adapter_extra_tokens`.
+/// `ProviderKind.Custom` with `options.max_embedding_tokens == .None`, enforces forbidden static
+/// key checks on `provider.custom_adapter.extra_body_fields` and automatically bounds them when
+/// `options.custom_adapter_extra_tokens == .None`.
 pub fn build_hard_cap_embedding_reservation_bounds_for_provider(
     req: gw.core.CanonicalEmbeddingRequest,
     provider: ProviderConfig,
     options: HardCapReservationOptions = HardCapReservationOptions {},
 ) -> gw.core.ReservationBounds fails { ReservationBoundError } {
-    if provider.kind is .Custom { .. }
-        && options.max_embedding_tokens is .None
-        && options.custom_adapter_extra_tokens is .None
-    {
+    if provider.kind is .Custom { .. } && options.max_embedding_tokens is .None {
         if provider.custom_adapter is .Some(adapter) {
-            let extra = upper_bound_custom_adapter_extra_tokens(adapter)?
-            let eff_opts = HardCapReservationOptions {
-                custom_adapter_extra_tokens: .Some(extra),
-                ..options
+            if options.custom_adapter_extra_tokens is .None {
+                let extra = upper_bound_custom_adapter_extra_tokens(adapter)?
+                let eff_opts = HardCapReservationOptions {
+                    custom_adapter_extra_tokens: .Some(extra),
+                    ..options
+                }
+                return build_hard_cap_embedding_reservation_bounds(req, provider.kind, eff_opts)?
             }
-            return build_hard_cap_embedding_reservation_bounds(req, provider.kind, eff_opts)?
+            check_custom_adapter_extra_body_keys(adapter)?
         }
     }
     build_hard_cap_embedding_reservation_bounds(req, provider.kind, options)?

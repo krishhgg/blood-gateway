@@ -1,0 +1,321 @@
+namespace gw.core
+
+/// Ordered stages of a single upstream attempt lifecycle.
+///
+/// Canonical progression:
+/// `Initialized -> Authenticated -> Routed -> RateLimited -> PermitAcquired -> Encoded -> Reserved
+/// -> Dispatched -> [Committed] -> (Settled | ConservativelyCharged) -> Released`
+///
+/// Pre-dispatch failures transition cleanly to `Released` via `on_aborted_before_dispatch`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum AttemptStage {
+    Initialized
+    Authenticated
+    Routed
+    RateLimited
+    PermitAcquired
+    Encoded
+    Reserved
+    Dispatched
+    Committed
+    Settled
+    ConservativelyCharged
+    Released
+}
+
+/// Returns the monotonic stage rank (`Settled` and `ConservativelyCharged` share rank 9).
+pub fn AttemptStage.rank(stage: AttemptStage) -> u8 {
+    match stage {
+        .Initialized => 0u8
+        .Authenticated => 1u8
+        .Routed => 2u8
+        .RateLimited => 3u8
+        .PermitAcquired => 4u8
+        .Encoded => 5u8
+        .Reserved => 6u8
+        .Dispatched => 7u8
+        .Committed => 8u8
+        .Settled => 9u8
+        .ConservativelyCharged => 9u8
+        .Released => 10u8
+    }
+}
+
+/// Returns true when the stage is terminal (`Released`).
+pub fn AttemptStage.is_terminal(stage: AttemptStage) -> bool {
+    stage is .Released
+}
+
+/// Typed state machine enforcing the frozen attempt lifecycle stage ordering and resource/billing
+/// invariants (no dispatch without permit and reservation, no commit before dispatch, no silent
+/// unbilled release of a dispatched or committed attempt, and no transition out of `Released`).
+@derive(Copy, Eq, Hash, Show)
+pub struct AttemptPipelineState {
+    pub stage: AttemptStage = .Initialized
+    pub permit_held: bool = false
+    pub reservation_held: bool = false
+    pub committed: bool = false
+    pub dispatched: bool = false
+    pub settled: bool = false
+    pub conservative_charged: bool = false
+}
+
+/// Creates a fresh attempt pipeline state in `AttemptStage.Initialized`.
+pub fn AttemptPipelineState.new() -> AttemptPipelineState {
+    AttemptPipelineState {}
+}
+
+/// Returns true when the attempt has reached the terminal `Released` stage.
+pub fn AttemptPipelineState.is_released(state: AttemptPipelineState) -> bool {
+    state.stage is .Released
+}
+
+/// Returns true when the attempt has completed explicit billing (`Settled` or `ConservativelyCharged`).
+pub fn AttemptPipelineState.is_billed(state: AttemptPipelineState) -> bool {
+    state.settled != state.conservative_charged
+}
+
+priv fn transition_err(from_stage: AttemptStage, to_state: str) -> InvalidTransitionError {
+    InvalidTransitionError {
+        entity: "attempt_pipeline",
+        from_state: "$from_stage",
+        to_state: to_state.clone(),
+    }
+}
+
+priv fn pre_permit_flags_clean(s: AttemptPipelineState) -> bool {
+    !s.permit_held
+        && !s.reservation_held
+        && !s.dispatched
+        && !s.committed
+        && !s.settled
+        && !s.conservative_charged
+}
+
+/// Advances `Initialized -> Authenticated`.
+pub fn AttemptPipelineState.on_authenticated(
+    state: AttemptPipelineState,
+) -> AttemptPipelineState fails { InvalidTransitionError } {
+    if !(state.stage is .Initialized) || !pre_permit_flags_clean(state) {
+        fail transition_err(state.stage, "Authenticated")
+    }
+    AttemptPipelineState { stage: .Authenticated, ..state }
+}
+
+/// Advances `Authenticated -> Routed`.
+pub fn AttemptPipelineState.on_routed(
+    state: AttemptPipelineState,
+) -> AttemptPipelineState fails { InvalidTransitionError } {
+    if !(state.stage is .Authenticated) || !pre_permit_flags_clean(state) {
+        fail transition_err(state.stage, "Routed")
+    }
+    AttemptPipelineState { stage: .Routed, ..state }
+}
+
+/// Advances `Routed -> RateLimited`.
+pub fn AttemptPipelineState.on_rate_limited(
+    state: AttemptPipelineState,
+) -> AttemptPipelineState fails { InvalidTransitionError } {
+    if !(state.stage is .Routed) || !pre_permit_flags_clean(state) {
+        fail transition_err(state.stage, "RateLimited")
+    }
+    AttemptPipelineState { stage: .RateLimited, ..state }
+}
+
+/// Advances `RateLimited -> PermitAcquired` and marks `permit_held = true`.
+pub fn AttemptPipelineState.on_permit_acquired(
+    state: AttemptPipelineState,
+) -> AttemptPipelineState fails { InvalidTransitionError } {
+    if !(state.stage is .RateLimited) || !pre_permit_flags_clean(state) {
+        fail transition_err(state.stage, "PermitAcquired")
+    }
+    AttemptPipelineState {
+        stage: .PermitAcquired,
+        permit_held: true,
+        ..state
+    }
+}
+
+/// Advances `PermitAcquired -> Encoded` while holding the concurrency permit.
+pub fn AttemptPipelineState.on_encoded(
+    state: AttemptPipelineState,
+) -> AttemptPipelineState fails { InvalidTransitionError } {
+    if !(state.stage is .PermitAcquired)
+        || !state.permit_held
+        || state.reservation_held
+        || state.dispatched
+        || state.committed
+        || state.settled
+        || state.conservative_charged
+    {
+        fail transition_err(state.stage, "Encoded")
+    }
+    AttemptPipelineState { stage: .Encoded, ..state }
+}
+
+/// Advances `Encoded -> Reserved` and marks `reservation_held = true`.
+pub fn AttemptPipelineState.on_reserved(
+    state: AttemptPipelineState,
+) -> AttemptPipelineState fails { InvalidTransitionError } {
+    if !(state.stage is .Encoded)
+        || !state.permit_held
+        || state.reservation_held
+        || state.dispatched
+        || state.committed
+        || state.settled
+        || state.conservative_charged
+    {
+        fail transition_err(state.stage, "Reserved")
+    }
+    AttemptPipelineState {
+        stage: .Reserved,
+        reservation_held: true,
+        ..state
+    }
+}
+
+/// Advances `Reserved -> Dispatched` only when both permit and budget reservation are held.
+pub fn AttemptPipelineState.on_dispatched(
+    state: AttemptPipelineState,
+) -> AttemptPipelineState fails { InvalidTransitionError } {
+    if !(state.stage is .Reserved)
+        || !state.permit_held
+        || !state.reservation_held
+        || state.dispatched
+        || state.committed
+        || state.settled
+        || state.conservative_charged
+    {
+        fail transition_err(state.stage, "Dispatched")
+    }
+    AttemptPipelineState {
+        stage: .Dispatched,
+        dispatched: true,
+        ..state
+    }
+}
+
+/// Advances `Dispatched -> Committed` once downstream headers or body bytes commit.
+pub fn AttemptPipelineState.on_committed(
+    state: AttemptPipelineState,
+) -> AttemptPipelineState fails { InvalidTransitionError } {
+    if !(state.stage is .Dispatched)
+        || !state.permit_held
+        || !state.reservation_held
+        || !state.dispatched
+        || state.committed
+        || state.settled
+        || state.conservative_charged
+    {
+        fail transition_err(state.stage, "Committed")
+    }
+    AttemptPipelineState {
+        stage: .Committed,
+        committed: true,
+        ..state
+    }
+}
+
+/// Advances `Dispatched | Committed -> Settled`, closing the budget reservation (`reservation_held = false`).
+pub fn AttemptPipelineState.on_settled(
+    state: AttemptPipelineState,
+) -> AttemptPipelineState fails { InvalidTransitionError } {
+    let stage_ok = match state.stage {
+        .Dispatched => !state.committed
+        .Committed => state.committed
+        _ => false
+    }
+    if !stage_ok
+        || !state.permit_held
+        || !state.reservation_held
+        || !state.dispatched
+        || state.settled
+        || state.conservative_charged
+    {
+        fail transition_err(state.stage, "Settled")
+    }
+    AttemptPipelineState {
+        stage: .Settled,
+        reservation_held: false,
+        settled: true,
+        ..state
+    }
+}
+
+/// Advances `Dispatched | Committed -> ConservativelyCharged`, closing the budget reservation
+/// (`reservation_held = false`) under ceiling settlement.
+pub fn AttemptPipelineState.on_conservative_charged(
+    state: AttemptPipelineState,
+) -> AttemptPipelineState fails { InvalidTransitionError } {
+    let stage_ok = match state.stage {
+        .Dispatched => !state.committed
+        .Committed => state.committed
+        _ => false
+    }
+    if !stage_ok
+        || !state.permit_held
+        || !state.reservation_held
+        || !state.dispatched
+        || state.settled
+        || state.conservative_charged
+    {
+        fail transition_err(state.stage, "ConservativelyCharged")
+    }
+    AttemptPipelineState {
+        stage: .ConservativelyCharged,
+        reservation_held: false,
+        conservative_charged: true,
+        ..state
+    }
+}
+
+/// Advances `Settled | ConservativelyCharged -> Released`, releasing the held concurrency permit.
+/// Rejects releasing any dispatched/committed attempt before settlement or conservative charge,
+/// rejecting any release while a reservation is still held, and rejecting any transition out of `Released`.
+pub fn AttemptPipelineState.on_released(
+    state: AttemptPipelineState,
+) -> AttemptPipelineState fails { InvalidTransitionError } {
+    let stage_ok = match state.stage {
+        .Settled => state.settled && !state.conservative_charged
+        .ConservativelyCharged => state.conservative_charged && !state.settled
+        _ => false
+    }
+    if !stage_ok || !state.dispatched || state.reservation_held || !state.permit_held {
+        fail transition_err(state.stage, "Released")
+    }
+    AttemptPipelineState {
+        stage: .Released,
+        permit_held: false,
+        reservation_held: false,
+        ..state
+    }
+}
+
+/// Clean pre-dispatch abort releasing any held permit and/or reservation only when the attempt
+/// has not been dispatched or committed (`!dispatched && !committed`), transitioning to `Released`.
+pub fn AttemptPipelineState.on_aborted_before_dispatch(
+    state: AttemptPipelineState,
+) -> AttemptPipelineState fails { InvalidTransitionError } {
+    let stage_ok = match state.stage {
+        .Initialized | .Authenticated | .Routed | .RateLimited => {
+            !state.permit_held && !state.reservation_held
+        }
+        .PermitAcquired | .Encoded => state.permit_held && !state.reservation_held
+        .Reserved => state.permit_held && state.reservation_held
+        .Dispatched | .Committed | .Settled | .ConservativelyCharged | .Released => false
+    }
+    if !stage_ok
+        || state.dispatched
+        || state.committed
+        || state.settled
+        || state.conservative_charged
+    {
+        fail transition_err(state.stage, "Released(AbortedBeforeDispatch)")
+    }
+    AttemptPipelineState {
+        stage: .Released,
+        permit_held: false,
+        reservation_held: false,
+        ..state
+    }
+}

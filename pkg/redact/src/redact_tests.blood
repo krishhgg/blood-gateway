@@ -1,0 +1,169 @@
+namespace gw.redact
+
+test "Redactor compiles pure NFA custom rules and supports Mask, Hash, Drop, and Block modes" {
+    let cfg = gw.config.RedactionConfig {
+        mode: .Mask,
+        custom_regex_rules: [
+            gw.config.CustomRegexRule {
+                name: "tok_mask",
+                pattern: "tok_[A-Za-z0-9]{8}",
+            },
+            gw.config.CustomRegexRule {
+                name: "tok_custom_repl",
+                pattern: "cust_[0-9]{4}",
+                replacement: .Some("<MASKED>"),
+                mode: .Some(.Mask),
+            },
+            gw.config.CustomRegexRule {
+                name: "tok_hash",
+                pattern: "hsh_[A-Za-z0-9]{6}",
+                mode: .Some(.Hash),
+            },
+            gw.config.CustomRegexRule {
+                name: "tok_drop",
+                pattern: "drp_[0-9]{4}",
+                mode: .Some(.Drop),
+            },
+        ],
+    }
+
+    let redactor = Redactor.compile(cfg, 7u64)?
+    assert redactor.policy_version() == 7u64
+    assert redactor.rule_count() == 4u64
+    assert redactor.stage_enabled(.Request)
+    assert redactor.stage_enabled(.Traces)
+
+    // Unmatched text returns modified=false and finding_count=0
+    let clean = redactor.redact_text("plain harmless message")?
+    assert clean.as_str() == "plain harmless message"
+    assert !clean.was_modified()
+    assert clean.finding_count() == 0u64
+    assert clean.matched_rules().is_empty()
+    assert clean.policy_version() == 7u64
+
+    // Mask, custom replacement, deterministic SHA-256 Hash, and Drop
+    let input = "a=tok_AbCd1234 b=cust_9876 c=hsh_XyZ123 d=drp_4321 e=tok_9988ZzYy"
+    let redacted = redactor.redact_text(input)?
+    assert redacted.was_modified()
+    assert redacted.finding_count() == 5u64
+    assert redacted.policy_version() == 7u64
+    assert redacted.matched_rules().len() == 4u64
+
+    let out = redacted.as_str()
+    assert !out.contains("tok_AbCd1234")
+    assert !out.contains("tok_9988ZzYy")
+    assert !out.contains("cust_9876")
+    assert !out.contains("hsh_XyZ123")
+    assert !out.contains("drp_4321")
+    assert out.contains("[REDACTED:tok_mask]")
+    assert out.contains("<MASKED>")
+    assert out.contains("[REDACTED:sha256:")
+    assert out.contains("d= e=[REDACTED:tok_mask]")
+
+    // Hash mode is deterministic across invocations
+    let redacted_again = redactor.redact_text(input)?
+    assert redacted_again.as_str() == redacted.as_str()
+
+    // Owned consumption via into_str
+    let owned = redacted.into_str()
+    assert owned.contains("[REDACTED:tok_mask]")
+
+    // Block mode fails closed without leaking the raw secret
+    let block_cfg = gw.config.RedactionConfig {
+        mode: .Block,
+        custom_regex_rules: [
+            gw.config.CustomRegexRule {
+                name: "forbidden_marker",
+                pattern: "forbid_[0-9]{4}",
+            },
+        ],
+    }
+    let blocker = Redactor.compile(block_cfg, 2u64)?
+    let block_err = (try blocker.redact_for_stage(.Response, "payload forbid_1234 and forbid_5678")).err()
+    assert block_err == .Some(RedactionError.Blocked {
+        stage: .Response,
+        rule: "forbidden_marker",
+        finding_count: 2u64,
+    })
+    let shown_err = "$block_err"
+    assert !shown_err.contains("forbid_1234")
+    assert !shown_err.contains("forbid_5678")
+}
+
+test "Redactor merges overlapping matches without leaking partial bytes and honors stage flags" {
+    let cfg = gw.config.RedactionConfig {
+        request: true,
+        logs: false,
+        mode: .Mask,
+        custom_regex_rules: [
+            gw.config.CustomRegexRule { name: "left_part", pattern: "SECRET_[0-9]{4}" },
+            gw.config.CustomRegexRule { name: "right_part", pattern: "[0-9]{4}_TAIL" },
+        ],
+    }
+    let redactor = Redactor.compile(cfg, 3u64)?
+
+    let merged = redactor.redact_text("prefix SECRET_1234_TAIL suffix")?
+    assert merged.was_modified()
+    assert merged.finding_count() == 2u64
+    assert merged.matched_rules().len() == 2u64
+    assert !merged.as_str().contains("SECRET")
+    assert !merged.as_str().contains("1234")
+    assert !merged.as_str().contains("TAIL")
+    assert merged.as_str() == "prefix [REDACTED:left_part] suffix"
+
+    // Disabled stage returns unmodified payload
+    assert !redactor.stage_enabled(.Logs)
+    let skipped = redactor.redact_for_stage(.Logs, "prefix SECRET_1234_TAIL suffix")?
+    assert !skipped.was_modified()
+    assert skipped.finding_count() == 0u64
+    assert skipped.as_str() == "prefix SECRET_1234_TAIL suffix"
+    assert skipped.policy_version() == 3u64
+}
+
+test "CompiledRedactionPolicy rejects lookaround, backreferences, invalid syntax, empty-matching, and duplicate rules" {
+    // 1. Single-symbol negative lookahead caught via PatternInfo.has_lookaround
+    let single_la = gw.config.RedactionConfig {
+        custom_regex_rules: [
+            gw.config.CustomRegexRule { name: "single_la", pattern: "a(?!b)" },
+        ],
+    }
+    assert (try Redactor.compile(single_la)).err()
+        == .Some(RedactionError.UnsupportedLookaround { rule: "single_la" })
+
+    // 2. Positive lookahead, lookbehind, and multi-symbol negative lookahead rejected as UnsupportedLookaround
+    for pat in ["(?=tok_)tok_[0-9]+", "(?<=tok_)[0-9]+", "(?<!tok_)[0-9]+", "a(?!bc)"] {
+        let cfg = gw.config.RedactionConfig {
+            custom_regex_rules: [gw.config.CustomRegexRule { name: "la_rule", pattern: pat.clone() }],
+        }
+        assert (try Redactor.compile(cfg)).err()
+            == .Some(RedactionError.UnsupportedLookaround { rule: "la_rule" })
+    }
+
+    // 3. Backreferences and invalid syntax rejected as InvalidRegex
+    for pat in ["([a-z]+)\\1", "[unclosed", "(unclosed", "*leading", "   "] {
+        let cfg = gw.config.RedactionConfig {
+            custom_regex_rules: [gw.config.CustomRegexRule { name: "bad_re", pattern: pat.clone() }],
+        }
+        assert (try Redactor.compile(cfg)).err() is .Some(RedactionError.InvalidRegex { rule: "bad_re", .. })
+    }
+
+    // 4. Empty-string matching pattern rejected at compile time
+    let empty_match = gw.config.RedactionConfig {
+        custom_regex_rules: [gw.config.CustomRegexRule { name: "empty_re", pattern: "a*" }],
+    }
+    assert (try Redactor.compile(empty_match)).err() is .Some(RedactionError.InvalidRegex { rule: "empty_re", .. })
+
+    // 5. Empty and duplicate rule names rejected
+    let empty_name = gw.config.RedactionConfig {
+        custom_regex_rules: [gw.config.CustomRegexRule { name: "  ", pattern: "tok_[0-9]+" }],
+    }
+    assert (try Redactor.compile(empty_name)).err() is .Some(RedactionError.InvalidRuleName { .. })
+
+    let dup_name = gw.config.RedactionConfig {
+        custom_regex_rules: [
+            gw.config.CustomRegexRule { name: "dup", pattern: "tok_[0-9]+" },
+            gw.config.CustomRegexRule { name: "dup", pattern: "key_[0-9]+" },
+        ],
+    }
+    assert (try Redactor.compile(dup_name)).err() == .Some(RedactionError.DuplicateRuleName { name: "dup" })
+}

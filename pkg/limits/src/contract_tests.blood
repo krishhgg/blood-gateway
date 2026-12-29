@@ -64,3 +64,209 @@ test "ratelimit Limiter and AtomicLimiter enforce exact rational rates, bursts, 
     let t2 = t0 + 2 * ratelimit.NS_PER_SEC
     assert atomic.check_n(t2, 3) == .Allowed
 }
+
+test "Phase 2.0e frozen cross-package consumer gate exercises every frozen contract boundary" {
+    let alloc = gw.core.IdAllocator.deterministic(99u64, 1u32)
+    let req_id = alloc.next_request_id()
+    let trace_id = alloc.next_trace_id()
+    let span_id = alloc.next_span_id()
+    let att_id = alloc.attempt_id(req_id, 0u32)
+    let resv_id = alloc.next_reservation_id()
+    let org_id = gw.core.OrgId.from_str("org-consumer")?
+    let key_id = gw.core.VirtualKeyId.from_str("vk-consumer")?
+    let prov_oai = gw.core.ProviderId.from_str("openai")?
+    let prov_anth = gw.core.ProviderId.from_str("anthropic")?
+    let route_id = gw.core.RouteId.from_str("route-chat")?
+
+    // 1. AuthContext + InboundAuthRequest boundary
+    let inbound_auth = gw.core.InboundAuthRequest {
+        headers: [gw.core.InboundAuthHeader { name: "Authorization", value: "Bearer hidden_consumer_token" }],
+        remote_is_loopback: true,
+        proxy_headers_present: false,
+        now_ms: 1_000,
+    }
+    assert !"$inbound_auth".contains("hidden_consumer_token")
+
+    let auth = gw.core.AuthContext {
+        tenant: gw.core.TenantContext.virtual_key(org_id, .None, .None, key_id, .None),
+        role: .Developer,
+        allowed_providers: .Some([prov_oai.clone()]),
+        allowed_models: .Some(["gpt-4o"]),
+        allowed_routes: .Some([route_id.clone()]),
+        rate_limit_rpm: .Some(60),
+        rate_limit_tpm: .Some(10_000),
+        max_concurrency: .Some(4u32),
+    }
+    assert auth.is_active_at(1_000)
+    auth.authorize_request(prov_oai, "GPT-4O", route_id, 1_000)?
+
+    // 2. Typed AttemptPipelineState lifecycle ordering
+    let pipe = gw.core.AttemptPipelineState.new()
+        .on_authenticated()?
+        .on_routed()?
+        .on_rate_limited()?
+        .on_permit_acquired()?
+        .on_encoded()?
+        .on_reserved()?
+        .on_dispatched()?
+        .on_committed()?
+        .on_settled()?
+        .on_released()?
+    assert pipe.stage == .Released && pipe.is_released() && pipe.is_billed()
+
+    let aborted = gw.core.AttemptPipelineState.new()
+        .on_authenticated()?
+        .on_aborted_before_dispatch()?
+    assert aborted.is_released() && !aborted.dispatched
+
+    // 3. Frozen upstream error cost table + resolve_settlement_action
+    let est_max = gw.core.NanoUsd.from_cents(20)?
+    let act_cost = gw.core.NanoUsd.from_cents(4)?
+    assert gw.core.resolve_settlement_action(.ConnectFailedBeforeSend, est_max, .None)? == .ReleaseHold
+    assert gw.core.resolve_settlement_action(
+        .CodecRecognizedZeroOutputError { http_status: 429u16 },
+        est_max,
+        .None,
+    )? == .Settle { amount: gw.core.NanoUsd.zero(), conservative_charge: false }
+    assert gw.core.resolve_settlement_action(
+        .SucceededWithFinalUsage { usage: gw.core.TokenUsage { prompt_tokens: 100, completion_tokens: 50 } },
+        est_max,
+        .Some(act_cost),
+    )? == .Settle { amount: act_cost, conservative_charge: false }
+    assert gw.core.resolve_settlement_action(.StreamMissingFinalUsage, est_max, .None)?
+        == .Settle { amount: est_max, conservative_charge: true }
+
+    // 4. Per-target DispatchTarget + credential stripping + cross-provider passthrough isolation
+    let raw_headers: Vec<gw.core.DispatchHeader> = [
+        gw.core.DispatchHeader.new("Content-Type", "application/json"),
+        gw.core.DispatchHeader.new("Authorization", "Bearer inbound_caller_secret"),
+        gw.core.DispatchHeader.new("x-api-key", "inbound_key_secret"),
+    ]
+    let stripped = gw.core.strip_inbound_credential_headers(raw_headers.view_of())
+    assert stripped.len() == 1 && stripped[0].name == "Content-Type"
+
+    let (binding, cred_hdr) = gw.core.resolve_target_credential_header(
+        auth,
+        prov_oai,
+        .OpenAi,
+        "Authorization",
+        "Bearer ",
+        .Some("configured_provider_key"),
+        .Some(gw.core.PassthroughCredential.new(.OpenAi, "never_forwarded_in_vk_mode")),
+    )?
+    assert binding == .ProviderConfigured { provider_id: prov_oai.clone() }
+    let .Some(auth_hdr) = cred_hdr else { assert false; return }
+    assert auth_hdr.expose_value() == "Bearer configured_provider_key"
+
+    let mut_headers = stripped
+    mut_headers.push(auth_hdr)
+    let body = std.bytes.Bytes.new()
+    body.push_str(r#"{"model":"gpt-4o"}"#)
+    let target = gw.core.DispatchTarget {
+        attempt_id: att_id.clone(),
+        attempt_index: 0u32,
+        route_id: route_id.clone(),
+        provider_id: prov_oai.clone(),
+        provider_kind: .OpenAi,
+        deployment_id: "dep-primary",
+        model: "gpt-4o",
+        method: "POST",
+        base_url: "https://api.example.test",
+        path: "/v1/chat/completions",
+        headers: mut_headers,
+        body,
+        credential_binding: binding,
+    }
+    assert !"$target".contains("configured_provider_key")
+
+    // Cross-provider passthrough fallback fails closed when no fallback key exists
+    let pt_auth = gw.core.AuthContext {
+        tenant: gw.core.TenantContext.passthrough(.Some(org_id), .None, .None, .None),
+        role: .Developer,
+        passthrough_provider_kind: .Some(.OpenAi),
+    }
+    assert (try gw.core.resolve_target_credential_header(
+        pt_auth,
+        prov_anth,
+        .Anthropic,
+        "x-api-key",
+        "",
+        .None,
+        .Some(gw.core.PassthroughCredential.new(.OpenAi, "caller_openai_secret")),
+    )).err() is .Some(.Forbidden { .. })
+
+    // 5. Sealed gw.redact.RedactedPayload via gw.redact.Redactor (read-only accessors only)
+    let redact_cfg = gw.config.RedactionConfig {
+        mode: .Mask,
+        custom_regex_rules: [
+            gw.config.CustomRegexRule {
+                name: "consumer_secret",
+                pattern: "sec_[A-Za-z0-9]{6}",
+            },
+        ],
+    }
+    let policy = gw.redact.CompiledRedactionPolicy.compile(redact_cfg, 4u64)?
+    let redactor = gw.redact.Redactor.from_policy(move policy)
+    let sealed: gw.redact.RedactedPayload = redactor.redact_for_stage(.Request, "token=sec_Ab12Cd")?
+    assert sealed.was_modified()
+    assert sealed.finding_count() == 1u64
+    assert sealed.policy_version() == 4u64
+    assert sealed.matched_rules().len() == 1u64
+    assert sealed.as_str() == "token=[REDACTED:consumer_secret]"
+    let sealed_text = sealed.into_str()
+
+    // 6. Versioned TelemetryEventV1 + W3cTraceContext + Phase 4.1 CapturedStreamChunk & ReplayCaptureMetadata
+    let w3c = gw.core.W3cTraceContext {
+        trace_id: trace_id.clone(),
+        span_id: span_id.clone(),
+        trace_flags: 1u8,
+    }
+    let tp = w3c.format_traceparent()
+    let (parsed_tid, parsed_sid, parsed_flags) = gw.core.parse_w3c_traceparent(tp)?
+    assert parsed_tid == trace_id && parsed_sid == span_id && parsed_flags == 1u8
+
+    let replay_meta = gw.core.ReplayCaptureMetadata {
+        request_id: req_id.clone(),
+        trace_id: trace_id.clone(),
+        attempt_id: att_id.clone(),
+        provider_id: prov_oai,
+        model: "gpt-4o",
+        started_wall_ms: 1_000,
+        id_seed: .Some(alloc.instance_seed()),
+    }
+    replay_meta.validate()?
+
+    let chunk = gw.core.CapturedStreamChunk {
+        seq: 0u64,
+        elapsed_ns: 1_234_567u64,
+        kind: .SseFrame,
+        payload: sealed_text.clone(),
+        byte_len: sealed_text.len(),
+        redacted: true,
+    }
+    let ev_chunk = gw.core.TelemetryEventV1 {
+        w3c: w3c.clone(),
+        request_id: req_id.clone(),
+        tenant: auth.tenant.clone(),
+        wall_ms: 1_000,
+        monotonic_ns: 1_234_567u64,
+        payload: .StreamChunk { attempt_id: att_id.clone(), chunk },
+    }
+    ev_chunk.validate()?
+
+    let ev_budget = gw.core.TelemetryEventV1 {
+        w3c,
+        request_id: req_id,
+        tenant: auth.tenant,
+        wall_ms: 1_010,
+        monotonic_ns: 2_000_000u64,
+        payload: .BudgetSettled {
+            reservation_id: resv_id,
+            attempt_id: att_id,
+            estimated_max: est_max,
+            settled_amount: act_cost,
+            conservative_charge: false,
+        },
+    }
+    ev_budget.validate()?
+}
