@@ -340,7 +340,13 @@ test "Unicode NFKC expansion (10x U+FDFA raw UTF-8 and JSON \\uFDFA escape) is s
     assert gemini_auto.max_input_tokens == .Some(32 + 16 + 360)
 
     let custom_ufdfa = gw.core.CanonicalChatRequest { model: "custom-sp-v1", ..ollama_ufdfa_req.clone() }
-    let custom_auto = build_hard_cap_reservation_bounds(custom_ufdfa, .Custom { adapter_name: "in-house" })?
+    assert (try build_hard_cap_reservation_bounds(custom_ufdfa, .Custom { adapter_name: "in-house" })).err()
+        is .Some(.UnboundedPromptFraming { .. })
+    let custom_auto = build_hard_cap_reservation_bounds(
+        custom_ufdfa,
+        .Custom { adapter_name: "in-house" },
+        HardCapReservationOptions { custom_adapter_extra_tokens: .Some(0) },
+    )?
     assert custom_auto.max_input_tokens == .Some(64 + 24 + 360)
 
     let compat_auto = build_hard_cap_reservation_bounds(custom_ufdfa, .OpenAiCompatible)?
@@ -677,7 +683,8 @@ test "out-of-the-box hard-cap reservations succeed end-to-end across OpenAI, Ant
     )?
     assert catalog.estimate_max_reservation_for("ollama", "nomic-embed-text", at_ms, "standard", ollama_emb)?.amount == 0
 
-    // 5. Custom and OpenAiCompatible: plain, tools, JsonSchema, embeddings
+    // 5. Custom (via provider-aware wrapper accounting for extra_body_fields) and OpenAiCompatible:
+    //    plain, tools, JsonSchema, embeddings
     let custom_full = gw.core.CanonicalChatRequest {
         model: "internal-v1",
         messages: [gw.core.CanonicalMessage.text(.User, "Custom query")],
@@ -686,11 +693,17 @@ test "out-of-the-box hard-cap reservations succeed end-to-end across OpenAI, Ant
         response_format: .JsonSchema { name: "reply", schema_json: r#"{"type":"object"}"#, strict: true },
         max_output_tokens: .Some(128),
     }
-    let custom_bounds = build_hard_cap_reservation_bounds(custom_full, .Custom { adapter_name: "custom-llm" })?
+    let custom_provider = ProviderConfig {
+        id: gw.core.ProviderId.from_str("custom-llm")?,
+        kind: .Custom { adapter_name: "custom-llm" },
+        base_url: "https://custom.example.test",
+        custom_adapter: .Some(CustomAdapterConfig { chat_path: "/v1/chat" }),
+    }
+    let custom_bounds = build_hard_cap_reservation_bounds_for_provider(custom_full, custom_provider)?
     assert catalog.estimate_max_reservation_for("custom-llm", "internal-v1", at_ms, "standard", custom_bounds)?.amount > 0
-    let custom_emb = build_hard_cap_embedding_reservation_bounds(
+    let custom_emb = build_hard_cap_embedding_reservation_bounds_for_provider(
         gw.core.CanonicalEmbeddingRequest { model: "internal-embed-v1", inputs: ["embed me"] },
-        .Custom { adapter_name: "custom-llm" },
+        custom_provider,
     )?
     assert catalog.estimate_max_reservation_for("custom-llm", "internal-embed-v1", at_ms, "standard", custom_emb)?.amount > 0
 
@@ -889,4 +902,292 @@ test "fallback usage tokenizer handles ASCII prose, code, CJK, emoji, tools, and
     )
     assert emb_usage.source == .Estimated
     assert emb_usage.embedding_tokens >= 5
+}
+
+priv fn build_repeat_str(unit: str, count: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(unit.len() * count)
+    for _ in 0..count {
+        out.push_str(unit)
+    }
+    out.to_str() ?? ""
+}
+
+test "B1-B4 and non-blocking hardening invariants for hard-cap token bounds" {
+    // B1: Gemini ToolResult JSON object with 1000 x \uFDFA + repeated ToolCall.name
+    let esc_1000 = build_repeat_str(r#"\ufdfa"#, 1_000)
+    let tool_res_json = "{\"r\":\"${esc_1000}\"}"
+    let b1_short_req = gw.core.CanonicalChatRequest {
+        model: "gemini-2.5-pro",
+        messages: [
+            gw.core.CanonicalMessage {
+                role: .Assistant,
+                content: [.ToolCall { id: "c1", name: "f", arguments_json: "{}" }],
+            },
+            gw.core.CanonicalMessage {
+                role: .Tool,
+                content: [.ToolResult { tool_call_id: "c1", content: tool_res_json.clone() }],
+            },
+        ],
+        max_output_tokens: .Some(64),
+        max_reasoning_tokens: .Some(0),
+    }
+    let b1_long_req = gw.core.CanonicalChatRequest {
+        model: "gemini-2.5-pro",
+        messages: [
+            gw.core.CanonicalMessage {
+                role: .Assistant,
+                content: [.ToolCall { id: "c1", name: "lookup_very_long_structured_function_name", arguments_json: "{}" }],
+            },
+            gw.core.CanonicalMessage {
+                role: .Tool,
+                content: [.ToolResult { tool_call_id: "c1", content: tool_res_json }],
+            },
+        ],
+        max_output_tokens: .Some(64),
+        max_reasoning_tokens: .Some(0),
+    }
+    let b1_short = build_hard_cap_reservation_bounds(b1_short_req, .Gemini)?
+    let b1_long = build_hard_cap_reservation_bounds(b1_long_req, .Gemini)?
+    let .Some(b1_s) = b1_short.max_input_tokens else { assert false; return }
+    let .Some(b1_l) = b1_long.max_input_tokens else { assert false; return }
+    assert b1_s >= 36_000
+    assert b1_l >= b1_s + 2 * ("lookup_very_long_structured_function_name".len() - 1)
+
+    // B2: Unmatched Claude Opus 4.7 aliases fall through to generic tool framing > 675 (auto) and > 804 (forced)
+    let b2_compat_auto = gw.core.CanonicalChatRequest {
+        model: "anthropic/claude-opus-4.7",
+        messages: [gw.core.CanonicalMessage.text(.User, "hi")],
+        tools: [gw.core.ToolDefinition { name: "f", parameters_schema_json: "{}" }],
+        tool_choice: .Some(.Auto),
+        max_output_tokens: .Some(64),
+    }
+    let b2_compat_bounds = build_hard_cap_reservation_bounds(b2_compat_auto, .OpenAiCompatible)?
+    assert b2_compat_bounds.max_input_tokens is .Some(n_ca) && n_ca > 675
+
+    let b2_anth_auto = gw.core.CanonicalChatRequest { model: "anthropic.claude-opus-4-7", ..b2_compat_auto.clone() }
+    let b2_anth_bounds = build_hard_cap_reservation_bounds(b2_anth_auto, .Anthropic)?
+    assert b2_anth_bounds.max_input_tokens is .Some(n_aa) && n_aa > 675
+
+    let b2_custom_auto = gw.core.CanonicalChatRequest { model: "claude-opus-4-7", ..b2_compat_auto.clone() }
+    let b2_custom_bounds = build_hard_cap_reservation_bounds(
+        b2_custom_auto,
+        .Custom { adapter_name: "acme" },
+        HardCapReservationOptions { custom_adapter_extra_tokens: .Some(0) },
+    )?
+    assert b2_custom_bounds.max_input_tokens is .Some(n_custa) && n_custa > 675
+
+    let b2_compat_forced = gw.core.CanonicalChatRequest { tool_choice: .Some(.Required), ..b2_compat_auto.clone() }
+    let b2_compat_forced_bounds = build_hard_cap_reservation_bounds(b2_compat_forced, .OpenAiCompatible)?
+    assert b2_compat_forced_bounds.max_input_tokens is .Some(n_cf) && n_cf > 804
+
+    let b2_anth_forced = gw.core.CanonicalChatRequest { tool_choice: .Some(.Required), ..b2_anth_auto }
+    let b2_anth_forced_bounds = build_hard_cap_reservation_bounds(b2_anth_forced, .Anthropic)?
+    assert b2_anth_forced_bounds.max_input_tokens is .Some(n_af) && n_af > 804
+
+    let b2_custom_forced = gw.core.CanonicalChatRequest { tool_choice: .Some(.Required), ..b2_custom_auto }
+    let b2_custom_forced_bounds = build_hard_cap_reservation_bounds(
+        b2_custom_forced,
+        .Custom { adapter_name: "acme" },
+        HardCapReservationOptions { custom_adapter_extra_tokens: .Some(0) },
+    )?
+    assert b2_custom_forced_bounds.max_input_tokens is .Some(n_custf) && n_custf > 804
+
+    // B3: Anthropic JsonObject and JsonSchema charge ConstrainedTool forced-tool framing (> 804 + 128)
+    let b3_json_obj = gw.core.CanonicalChatRequest {
+        model: "claude-opus-4-7",
+        messages: [gw.core.CanonicalMessage.text(.User, "hi")],
+        response_format: .JsonObject,
+        max_output_tokens: .Some(64),
+    }
+    let b3_obj_bounds = build_hard_cap_reservation_bounds(b3_json_obj, .Anthropic)?
+    assert b3_obj_bounds.max_input_tokens is .Some(n_obj) && n_obj > 804 + 128
+
+    let b3_json_schema = gw.core.CanonicalChatRequest {
+        model: "claude-opus-4-7",
+        messages: [gw.core.CanonicalMessage.text(.User, "hi")],
+        response_format: .JsonSchema { name: "out", schema_json: r#"{"type":"object"}"#, strict: true },
+        max_output_tokens: .Some(64),
+    }
+    let b3_schema_bounds = build_hard_cap_reservation_bounds(b3_json_schema, .Anthropic)?
+    assert b3_schema_bounds.max_input_tokens is .Some(n_sch) && n_sch > 804 + 256
+
+    // When tools + Auto tool_choice are combined with JsonObject on Anthropic, forced delta is added
+    let b3_auto_tools_plain = gw.core.CanonicalChatRequest {
+        model: "claude-opus-4-7",
+        messages: [gw.core.CanonicalMessage.text(.User, "hi")],
+        tools: [gw.core.ToolDefinition { name: "f", parameters_schema_json: "{}" }],
+        tool_choice: .Some(.Auto),
+        max_output_tokens: .Some(64),
+    }
+    let b3_auto_tools_json = gw.core.CanonicalChatRequest {
+        response_format: .JsonObject,
+        ..b3_auto_tools_plain.clone()
+    }
+    let b3_plain_n = build_hard_cap_reservation_bounds(b3_auto_tools_plain, .Anthropic)?.max_input_tokens ?? 0
+    let b3_json_n = build_hard_cap_reservation_bounds(b3_auto_tools_json, .Anthropic)?.max_input_tokens ?? 0
+    // Delta includes forced_base - auto_base (150) + synthetic per-tool (32) + JsonObject (128) = 310
+    assert b3_json_n == b3_plain_n + 150 + 32 + 128
+
+    // B4: Signed Reasoning blocks fail closed across allowlisted and unmatched models unless max_input_tokens is supplied
+    let big_sig = build_repeat_str("A", 40_000)
+    let b4_signed_47 = gw.core.CanonicalChatRequest {
+        model: "claude-opus-4-7",
+        messages: [
+            gw.core.CanonicalMessage {
+                role: .Assistant,
+                content: [.Reasoning { text: "", signature: .Some(big_sig) }],
+            },
+            gw.core.CanonicalMessage.text(.User, "continue"),
+        ],
+        max_output_tokens: .Some(64),
+    }
+    assert (try build_hard_cap_reservation_bounds(b4_signed_47, .Anthropic)).err()
+        is .Some(.UnboundedTokenizerContent { .. })
+    let b4_signed_5 = gw.core.CanonicalChatRequest { model: "claude-opus-5", ..b4_signed_47.clone() }
+    assert (try build_hard_cap_reservation_bounds(b4_signed_5, .Anthropic)).err()
+        is .Some(.UnboundedTokenizerContent { .. })
+    let b4_explicit_ok = build_hard_cap_reservation_bounds(
+        b4_signed_47,
+        .Anthropic,
+        HardCapReservationOptions { max_input_tokens: .Some(45_000) },
+    )?
+    assert b4_explicit_ok.max_input_tokens == .Some(45_000)
+
+    // Unsigned or empty-signature Reasoning continues to succeed normally
+    let b4_unsigned = gw.core.CanonicalChatRequest {
+        model: "claude-opus-4-7",
+        messages: [
+            gw.core.CanonicalMessage {
+                role: .Assistant,
+                content: [
+                    .Reasoning { text: "short thought", signature: .None },
+                    .Reasoning { text: "empty sig", signature: .Some("   ") },
+                ],
+            },
+        ],
+        max_output_tokens: .Some(64),
+    }
+    assert build_hard_cap_reservation_bounds(b4_unsigned, .Anthropic)?.max_input_tokens is .Some(nu) && nu > 20
+
+    // #1: -search and -deep-research models are excluded from verified allowlist and fail closed without max_input_tokens
+    let search_models: [str; 3] = ["gpt-4o-search-preview", "o3-deep-research", "o4-mini-deep-research"]
+    for sm in search_models {
+        assert verified_prompt_framing_upper_bound(.OpenAi, sm) is .None
+        let sreq = gw.core.CanonicalChatRequest {
+            model: sm.clone(),
+            messages: [gw.core.CanonicalMessage.text(.User, "latest news")],
+            max_output_tokens: .Some(64),
+        }
+        assert (try build_hard_cap_reservation_bounds(sreq, .OpenAi)).err()
+            is .Some(.UnboundedTokenizerContent { .. })
+        let sreq_ok = build_hard_cap_reservation_bounds(
+            sreq,
+            .OpenAi,
+            HardCapReservationOptions { max_input_tokens: .Some(5_000) },
+        )?
+        assert sreq_ok.max_input_tokens == .Some(5_000)
+    }
+
+    // #3: Whitespace-only ToolCall.arguments_json normalizes to "{}" (2 tokens) instead of failing closed
+    for ws_arg in ["", "   \t\n "] {
+        let ws_args_req = gw.core.CanonicalChatRequest {
+            model: "claude-opus-4-7",
+            messages: [
+                gw.core.CanonicalMessage {
+                    role: .Assistant,
+                    content: [.ToolCall { id: "c1", name: "f", arguments_json: ws_arg.clone() }],
+                },
+            ],
+            max_output_tokens: .Some(64),
+        }
+        let ws_args_bounds = build_hard_cap_reservation_bounds(ws_args_req, .Anthropic)?
+        assert ws_args_bounds.max_input_tokens == .Some(16 + 12 + 16 + 2 + 1 + 2 + 700)
+    }
+    let bad_args_req = gw.core.CanonicalChatRequest {
+        model: "claude-opus-4-7",
+        messages: [
+            gw.core.CanonicalMessage {
+                role: .Assistant,
+                content: [.ToolCall { id: "c1", name: "f", arguments_json: "{not valid json" }],
+            },
+        ],
+        max_output_tokens: .Some(64),
+    }
+    assert (try build_hard_cap_reservation_bounds(bad_args_req, .Anthropic)).err()
+        is .Some(.UnboundedTokenizerContent { .. })
+}
+
+test "Codex P1: custom providers fail closed without static-default bounds and bound extra_body_fields/static_defaults_json" {
+    let req = gw.core.CanonicalChatRequest {
+        model: "acme-chat-v1",
+        messages: [gw.core.CanonicalMessage.text(.User, "hi")],
+        max_output_tokens: .Some(64),
+    }
+
+    // 1. Direct build_hard_cap_reservation_bounds on .Custom fails closed with UnboundedPromptFraming
+    assert (try build_hard_cap_reservation_bounds(req, .Custom { adapter_name: "acme" })).err()
+        is .Some(.UnboundedPromptFraming { .. })
+
+    let emb_req = gw.core.CanonicalEmbeddingRequest {
+        model: "acme-embed-v1",
+        inputs: ["hello"],
+    }
+    assert (try build_hard_cap_embedding_reservation_bounds(emb_req, .Custom { adapter_name: "acme" })).err()
+        is .Some(.UnboundedPromptFraming { .. })
+
+    // 2. build_hard_cap_reservation_bounds_for_provider bounds extra_body_fields automatically (including NFKC / JSON escapes)
+    let long_sys = build_repeat_str("You are a strict enterprise policy assistant. ", 20)
+    let extra_fields: Map<str, str> = Map.new()
+    extra_fields.insert("system_prompt", long_sys.clone())
+    extra_fields.insert("unicode_default", "{\"hint\":\"\\ufdfa\\ufdfa\"}")
+
+    let custom_provider_with_extras = ProviderConfig {
+        id: gw.core.ProviderId.from_str("acme-custom")?,
+        kind: .Custom { adapter_name: "acme" },
+        base_url: "https://acme.example.test",
+        custom_adapter: .Some(CustomAdapterConfig {
+            chat_path: "/v1/infer",
+            extra_body_fields: extra_fields,
+        }),
+    }
+    let custom_provider_empty = ProviderConfig {
+        id: gw.core.ProviderId.from_str("acme-empty")?,
+        kind: .Custom { adapter_name: "acme" },
+        base_url: "https://acme.example.test",
+        custom_adapter: .Some(CustomAdapterConfig { chat_path: "/v1/infer" }),
+    }
+    let custom_provider_missing_adapter = ProviderConfig {
+        id: gw.core.ProviderId.from_str("acme-missing")?,
+        kind: .Custom { adapter_name: "acme" },
+        base_url: "https://acme.example.test",
+        custom_adapter: .None,
+    }
+    assert (try build_hard_cap_reservation_bounds_for_provider(req, custom_provider_missing_adapter)).err()
+        is .Some(.UnboundedPromptFraming { .. })
+
+    let empty_bound = build_hard_cap_reservation_bounds_for_provider(req, custom_provider_empty)?.max_input_tokens ?? 0
+    let with_extras_bound = build_hard_cap_reservation_bounds_for_provider(req, custom_provider_with_extras)?.max_input_tokens ?? 0
+    // Strictly includes long_sys (920 bytes) + 2x \uFDFA (72 tokens) + per-field framing
+    assert with_extras_bound >= empty_bound + long_sys.len() + 72
+
+    let emb_with_extras = build_hard_cap_embedding_reservation_bounds_for_provider(emb_req, custom_provider_with_extras)?
+    assert emb_with_extras.max_embedding_tokens is .Some(en) && en >= 5 + 32 + long_sys.len() + 72
+
+    // 3. upper_bound_static_defaults_json_tokens bounds arbitrary static_defaults_json cleanly
+    assert upper_bound_static_defaults_json_tokens("")? == 0
+    assert upper_bound_static_defaults_json_tokens("   ")? == 0
+    assert upper_bound_static_defaults_json_tokens("{}")? == 0
+    assert (try upper_bound_static_defaults_json_tokens("{broken")).err()
+        is .Some(.UnboundedTokenizerContent { .. })
+
+    let large_defaults_json = "{\"system\":\"${long_sys}\",\"extra\":\"\\ufdfa\\ufdfa\\ufdfa\"}"
+    let static_extra = upper_bound_static_defaults_json_tokens(large_defaults_json)?
+    assert static_extra >= long_sys.len() + 108
+
+    let with_static_defaults = build_hard_cap_reservation_bounds(
+        req,
+        .Custom { adapter_name: "acme" },
+        HardCapReservationOptions { custom_adapter_extra_tokens: .Some(static_extra) },
+    )?
+    assert with_static_defaults.max_input_tokens == .Some(empty_bound + static_extra)
 }
