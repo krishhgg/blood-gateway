@@ -637,3 +637,812 @@ test "resolved catalog pricing integrates end-to-end with gw.core.calculate_cost
     )?
     assert local_cost.total_cost.is_zero()
 }
+
+test "built-in defaults populate Anthropic cache-write, Gemini cached-audio, and OpenAI cached-audio rates" {
+    let now: i64 = 1_767_225_600_000
+
+    // Anthropic: cache_write_short = 1.25x input, cache_write_long = 2.0x input
+    let .Some(c37) = resolve_pricing("anthropic", "claude-3-7-sonnet", now) else { assert false; return }
+    assert c37.revision.cache_write_short_per_million.amount == 3_750_000_000
+    assert c37.revision.cache_write_long_per_million.amount == 6_000_000_000
+
+    let .Some(c35s) = resolve_pricing("anthropic", "claude-3-5-sonnet", now) else { assert false; return }
+    assert c35s.revision.cache_write_short_per_million.amount == 3_750_000_000
+    assert c35s.revision.cache_write_long_per_million.amount == 6_000_000_000
+
+    let .Some(c35h) = resolve_pricing("anthropic", "claude-3-5-haiku", now) else { assert false; return }
+    assert c35h.revision.cache_write_short_per_million.amount == 1_000_000_000
+    assert c35h.revision.cache_write_long_per_million.amount == 1_600_000_000
+
+    // Gemini 2.5: cached_audio_in = 10% of audio_in across base and high tiers
+    let .Some(gp_std) = resolve_pricing_for_prompt("gemini", "gemini-2.5-pro", now, 100_000) else { assert false; return }
+    assert gp_std.revision.audio_in_per_million.amount == 1_250_000_000
+    assert gp_std.revision.cached_audio_in_per_million.amount == 125_000_000
+
+    let .Some(gp_hi) = resolve_pricing_for_prompt("gemini", "gemini-2.5-pro", now, 250_000) else { assert false; return }
+    assert gp_hi.revision.audio_in_per_million.amount == 2_500_000_000
+    assert gp_hi.revision.cached_audio_in_per_million.amount == 250_000_000
+
+    let .Some(gflash) = resolve_pricing("gemini", "gemini-2.5-flash", now) else { assert false; return }
+    assert gflash.revision.audio_in_per_million.amount == 1_000_000_000
+    assert gflash.revision.cached_audio_in_per_million.amount == 100_000_000
+
+    let .Some(gfl) = resolve_pricing("gemini", "gemini-2.5-flash-lite", now) else { assert false; return }
+    assert gfl.revision.audio_in_per_million.amount == 300_000_000
+    assert gfl.revision.cached_audio_in_per_million.amount == 30_000_000
+
+    // OpenAI: cached_audio_in equals audio_in (never accidentally $0 on paid audio models)
+    let .Some(gpt4o) = resolve_pricing("openai", "gpt-4o", now) else { assert false; return }
+    assert gpt4o.revision.cached_audio_in_per_million == gpt4o.revision.audio_in_per_million
+    assert gpt4o.revision.cached_audio_in_per_million.amount == 40_000_000_000
+
+    let .Some(gpt4o_mini) = resolve_pricing("openai", "gpt-4o-mini", now) else { assert false; return }
+    assert gpt4o_mini.revision.cached_audio_in_per_million == gpt4o_mini.revision.audio_in_per_million
+    assert gpt4o_mini.revision.cached_audio_in_per_million.amount == 10_000_000_000
+}
+
+test "price_variant lookup matches strictly without silent fallback to standard" {
+    let catalog = PricingCatalog.with_overrides([
+        PricingOverride {
+            revision_id: "rev-fast",
+            provider: "openai",
+            model: "gpt-4o",
+            effective_from_ms: 100,
+            price_variant: "Fast",
+            input_per_million: .Some(gw.core.NanoUsd.from_dollars(5)?),
+            output_per_million: .Some(gw.core.NanoUsd.from_dollars(20)?),
+        },
+    ])
+
+    // Standard still resolves to builtin; fast matches case-insensitively and trimmed.
+    let .Some(std_r) = catalog.resolve_variant("openai", "gpt-4o", 200, "standard") else { assert false; return }
+    assert std_r.match_kind == .ExactBuiltin
+    assert std_r.revision.price_variant == "standard"
+    assert std_r.revision.input_per_million.amount == 2_500_000_000
+
+    let .Some(fast_r) = catalog.resolve_variant("openai", "gpt-4o", 200, " FAST ") else { assert false; return }
+    assert fast_r.match_kind == .ExactOverride
+    assert fast_r.revision.price_variant == "fast"
+    assert fast_r.revision.input_per_million.amount == 5_000_000_000
+    assert fast_r.revision.output_per_million.amount == 20_000_000_000
+
+    // Unconfigured variant MUST fail closed (.None), NEVER falling back to standard.
+    assert catalog.resolve_variant("openai", "gpt-4o", 200, "regional-eu") is .None
+    assert catalog.resolve_variant("anthropic", "claude-3-7-sonnet", 200, "fast") is .None
+    assert catalog.resolve_variant("ollama", "llama3.2", 200, "fast") is .None
+    assert catalog.resolve_variant("openai", "gpt-4o", 200, "") is .None
+    assert catalog.resolve_variant("openai", "gpt-4o", 200, "fast\u{0}x") is .None
+}
+
+test "catalog estimate_max_reservation_for handles decreasing tiers, Gemini 200k boundary, None bounds, and unpriced variants" {
+    // 1. Decreasing-tier edge cases:
+    //    (a) <= 100 tokens at $10/1M (100 tokens = 1,000,000 nano)
+    //        > 100 tokens at $5/1M  (101 tokens = 505,000 nano)
+    //        max_input_tokens = .Some(101) MUST reserve 1,000,000 nano (NOT 505,000)!
+    let dec_catalog = PricingCatalog.with_overrides([
+        PricingOverride {
+            revision_id: "rev-decreasing",
+            provider: "custom",
+            model: "bulk-discount",
+            effective_from_ms: 0,
+            input_per_million: .Some(gw.core.NanoUsd.from_dollars(10)?),
+            output_per_million: .Some(gw.core.NanoUsd.zero()),
+            prompt_tier_threshold: .Some(100),
+            high_tier_input_per_million: .Some(gw.core.NanoUsd.from_dollars(5)?),
+        },
+        // (b) Exact 1,000 nano vs 505 nano scale (10_000_000 nano/1M vs 5_000_000 nano/1M)
+        PricingOverride {
+            revision_id: "rev-decreasing-micro",
+            provider: "custom",
+            model: "bulk-discount-micro",
+            effective_from_ms: 0,
+            input_per_million: .Some(gw.core.NanoUsd.from_nanos(10_000_000)),
+            output_per_million: .Some(gw.core.NanoUsd.zero()),
+            prompt_tier_threshold: .Some(100),
+            high_tier_input_per_million: .Some(gw.core.NanoUsd.from_nanos(5_000_000)),
+        },
+    ])
+    let dec_res = dec_catalog.estimate_max_reservation_for(
+        "custom",
+        "bulk-discount",
+        10,
+        "standard",
+        gw.core.ReservationBounds {
+            max_input_tokens: .Some(101),
+            max_output_tokens: .Some(0),
+        },
+    )?
+    assert dec_res.amount == 1_000_000
+    let .Some(at_100) = dec_catalog.resolve_for_prompt("custom", "bulk-discount", 10, 100) else { assert false; return }
+    let cost_100 = gw.core.calculate_cost(gw.core.TokenUsage { prompt_tokens: 100 }, at_100.revision)?
+    assert cost_100.total_cost.amount == 1_000_000
+    assert dec_res.amount >= cost_100.total_cost.amount
+
+    let dec_micro_res = dec_catalog.estimate_max_reservation_for(
+        "custom",
+        "bulk-discount-micro",
+        10,
+        "standard",
+        gw.core.ReservationBounds {
+            max_input_tokens: .Some(101),
+            max_output_tokens: .Some(0),
+        },
+    )?
+    assert dec_micro_res.amount == 1_000
+    let .Some(at_100_m) = dec_catalog.resolve_for_prompt("custom", "bulk-discount-micro", 10, 100) else { assert false; return }
+    let cost_100_m = gw.core.calculate_cost(gw.core.TokenUsage { prompt_tokens: 100 }, at_100_m.revision)?
+    assert cost_100_m.total_cost.amount == 1_000
+    assert dec_micro_res.amount >= cost_100_m.total_cost.amount
+
+    // 2. Increasing-tier Gemini 2.5 Pro around 200,000 prompt boundary.
+    let def_cat = PricingCatalog.default()
+    let gem_200k = def_cat.estimate_max_reservation_for(
+        "gemini",
+        "gemini-2.5-pro",
+        10,
+        "standard",
+        gw.core.ReservationBounds {
+            max_input_tokens: .Some(200_000),
+            max_output_tokens: .Some(1_000),
+            max_reasoning_tokens: .Some(0),
+            max_audio_input_tokens: .Some(0),
+            max_audio_output_tokens: .Some(0),
+        },
+    )?
+    // Standard tier: 200k * $1.25/1M (250_000_000) + 1k * $10/1M (10_000_000) = 260_000_000
+    assert gem_200k.amount == 260_000_000
+
+    let gem_200k1 = def_cat.estimate_max_reservation_for(
+        "gemini",
+        "gemini-2.5-pro",
+        10,
+        "standard",
+        gw.core.ReservationBounds {
+            max_input_tokens: .Some(200_001),
+            max_output_tokens: .Some(1_000),
+            max_reasoning_tokens: .Some(0),
+            max_audio_input_tokens: .Some(0),
+            max_audio_output_tokens: .Some(0),
+        },
+    )?
+    // High tier: 200,001 * $2.50/1M (500_002_500) + 1k * $15/1M (15_000_000) = 515_002_500
+    assert gem_200k1.amount == 515_002_500
+
+    // 3. max_input_tokens == .None fails MissingUpperBoundError even if ONLY high tier prices input!
+    let free_base_paid_high = PricingCatalog.with_overrides([
+        PricingOverride {
+            revision_id: "rev-free-base",
+            provider: "custom",
+            model: "freemium",
+            effective_from_ms: 0,
+            input_per_million: .Some(gw.core.NanoUsd.zero()),
+            output_per_million: .Some(gw.core.NanoUsd.zero()),
+            prompt_tier_threshold: .Some(1_000),
+            high_tier_input_per_million: .Some(gw.core.NanoUsd.from_dollars(1)?),
+        },
+    ])
+    let missing_hit = {
+        let _ = free_base_paid_high.estimate_max_reservation_for(
+            "custom",
+            "freemium",
+            10,
+            "standard",
+            gw.core.ReservationBounds { max_input_tokens: .None, max_output_tokens: .Some(0) },
+        )?
+        ""
+    } catch {
+        gw.core.MissingUpperBoundError { field } => field
+        UnpricedScheduleError { .. } => "unpriced"
+        gw.core.MoneyOverflow => "overflow"
+        gw.core.NegativeAmount { .. } => "neg"
+        gw.core.InvalidPricingError { .. } => "invalid"
+    }
+    assert missing_hit == "max_input_tokens"
+
+    // 4. Unpriced model, unpriced variant, and conflicting schedule fail closed with UnpricedScheduleError.
+    let unpriced_var = {
+        let _ = def_cat.estimate_max_reservation_for(
+            "openai",
+            "gpt-4o",
+            10,
+            "regional-eu",
+            gw.core.ReservationBounds {
+                max_input_tokens: .Some(100),
+                max_output_tokens: .Some(100),
+                max_audio_input_tokens: .Some(0),
+                max_audio_output_tokens: .Some(0),
+            },
+        )?
+        false
+    } catch {
+        UnpricedScheduleError { .. } => true
+        gw.core.MissingUpperBoundError { .. } => false
+        gw.core.MoneyOverflow => false
+        gw.core.NegativeAmount { .. } => false
+        gw.core.InvalidPricingError { .. } => false
+    }
+    assert unpriced_var
+
+    let conflict_cat = PricingCatalog.with_overrides([
+        PricingOverride {
+            revision_id: "v1",
+            provider: "openai",
+            model: "gpt-4o",
+            effective_from_ms: 0,
+            input_per_million: .Some(gw.core.NanoUsd.from_dollars(5)?),
+        },
+        PricingOverride {
+            revision_id: "v1",
+            provider: "OpenAI",
+            model: "GPT-4O",
+            effective_from_ms: 0,
+            input_per_million: .Some(gw.core.NanoUsd.from_dollars(9)?),
+        },
+    ])
+    let conflict_hit = {
+        let _ = conflict_cat.estimate_max_reservation_for(
+            "openai",
+            "gpt-4o",
+            10,
+            "standard",
+            gw.core.ReservationBounds {
+                max_input_tokens: .Some(100),
+                max_output_tokens: .Some(100),
+                max_audio_input_tokens: .Some(0),
+                max_audio_output_tokens: .Some(0),
+            },
+        )?
+        false
+    } catch {
+        UnpricedScheduleError { .. } => true
+        gw.core.MissingUpperBoundError { .. } => false
+        gw.core.MoneyOverflow => false
+        gw.core.NegativeAmount { .. } => false
+        gw.core.InvalidPricingError { .. } => false
+    }
+    assert conflict_hit
+}
+
+@overflow(wrap)
+priv fn pt_rng_next(mut state: u64) -> u64 {
+    state += 0x9e37_79b9_7f4a_7c15
+    let z = state
+    let z = (z ^ (z >> 30)) * 0xbf58_476d_1ce4_e5b9
+    let z = (z ^ (z >> 27)) * 0x94d0_49bb_1331_11eb
+    z ^ (z >> 31)
+}
+
+priv fn pt_pick_rate(mut rng: u64) -> gw.core.NanoUsd {
+    let mode = pt_rng_next(mut rng) % 6
+    let nanos: i64 = match mode {
+        0 => 0
+        1 => 500_000
+        2 => (pt_rng_next(mut rng) % 2_000_000).to_i64()
+        3 => ((pt_rng_next(mut rng) % 20) * 1_000_000_000).to_i64()
+        4 => (pt_rng_next(mut rng) % 50_000_000_000).to_i64()
+        _ => (pt_rng_next(mut rng) % 5_000_000).to_i64()
+    }
+    gw.core.NanoUsd.from_nanos(nanos)
+}
+
+priv fn pt_pick_in(mut rng: u64, bound: u64) -> u64 {
+    if bound == 0 { return 0 }
+    match pt_rng_next(mut rng) % 5 {
+        0 => 0
+        1 => bound
+        2 => bound / 2
+        3 => if bound > 1 { bound - 1 } else { bound }
+        _ => pt_rng_next(mut rng) % (bound + 1)
+    }
+}
+
+test "property: catalog multi-tier estimate_max_reservation_for always dominates calculate_cost across variants, thresholds, and cache/audio buckets" {
+    let rng: u64 = 0x2026_c0de_f1e7_a55eu64
+
+    // Scenario A: 300 randomized multi-tier catalogs (both increasing and decreasing tiers,
+    // mismatched override vs builtin thresholds, 4 prompt buckets, 2 audio-in buckets,
+    // fractional sub-nanoUSD rates, and standard + non-standard price variants).
+    for iter in 0u64..300u64 {
+        let variant = if iter % 3u64 == 0u64 {
+            "standard"
+        } else if iter % 3u64 == 1u64 {
+            "fast"
+        } else {
+            "regional-eu"
+        }
+        let b_thresh: u64 = match iter % 4u64 {
+            0 => 100
+            1 => 50
+            2 => 200_000
+            _ => 1 + (pt_rng_next(mut rng) % 500)
+        }
+        let o_thresh: u64 = match (iter / 4u64) % 4u64 {
+            0 => 100
+            1 => 150
+            2 => 100_000
+            _ => 1 + (pt_rng_next(mut rng) % 500)
+        }
+
+        let b_entry = BuiltinPricingEntry {
+            base: gw.core.PricingRevision {
+                revision_id: "b-prop",
+                provider: "prop",
+                model: "tiered",
+                effective_from_ms: 0,
+                price_variant: variant.clone(),
+                input_per_million: pt_pick_rate(mut rng),
+                output_per_million: pt_pick_rate(mut rng),
+                cached_input_per_million: pt_pick_rate(mut rng),
+                cache_write_short_per_million: pt_pick_rate(mut rng),
+                cache_write_long_per_million: pt_pick_rate(mut rng),
+                reasoning_per_million: pt_pick_rate(mut rng),
+                image_per_unit: gw.core.NanoUsd.from_nanos((pt_rng_next(mut rng) % 10_000_000).to_i64()),
+                audio_in_per_million: pt_pick_rate(mut rng),
+                cached_audio_in_per_million: pt_pick_rate(mut rng),
+                audio_out_per_million: pt_pick_rate(mut rng),
+                embedding_per_million: pt_pick_rate(mut rng),
+            },
+            prompt_tier_threshold: .Some(b_thresh),
+            high_tier: .Some(gw.core.PricingRevision {
+                revision_id: "b-prop",
+                provider: "prop",
+                model: "tiered",
+                effective_from_ms: 0,
+                price_variant: variant.clone(),
+                input_per_million: pt_pick_rate(mut rng),
+                output_per_million: pt_pick_rate(mut rng),
+                cached_input_per_million: pt_pick_rate(mut rng),
+                cache_write_short_per_million: pt_pick_rate(mut rng),
+                cache_write_long_per_million: pt_pick_rate(mut rng),
+                reasoning_per_million: pt_pick_rate(mut rng),
+                image_per_unit: gw.core.NanoUsd.from_nanos((pt_rng_next(mut rng) % 10_000_000).to_i64()),
+                audio_in_per_million: pt_pick_rate(mut rng),
+                cached_audio_in_per_million: pt_pick_rate(mut rng),
+                audio_out_per_million: pt_pick_rate(mut rng),
+                embedding_per_million: pt_pick_rate(mut rng),
+            }),
+        }
+
+        let ov = PricingOverride {
+            revision_id: "ov-prop",
+            provider: "prop",
+            model: "tiered",
+            effective_from_ms: 10,
+            price_variant: variant.clone(),
+            input_per_million: if pt_rng_next(mut rng) % 2 == 0 { .Some(pt_pick_rate(mut rng)) } else { .None },
+            output_per_million: if pt_rng_next(mut rng) % 2 == 0 { .Some(pt_pick_rate(mut rng)) } else { .None },
+            cached_input_per_million: if pt_rng_next(mut rng) % 2 == 0 { .Some(pt_pick_rate(mut rng)) } else { .None },
+            cache_write_short_per_million: if pt_rng_next(mut rng) % 2 == 0 { .Some(pt_pick_rate(mut rng)) } else { .None },
+            cache_write_long_per_million: if pt_rng_next(mut rng) % 2 == 0 { .Some(pt_pick_rate(mut rng)) } else { .None },
+            cached_audio_in_per_million: if pt_rng_next(mut rng) % 2 == 0 { .Some(pt_pick_rate(mut rng)) } else { .None },
+            prompt_tier_threshold: .Some(o_thresh),
+            high_tier_input_per_million: .Some(pt_pick_rate(mut rng)),
+            high_tier_output_per_million: if pt_rng_next(mut rng) % 2 == 0 { .Some(pt_pick_rate(mut rng)) } else { .None },
+            high_tier_cached_input_per_million: if pt_rng_next(mut rng) % 2 == 0 { .Some(pt_pick_rate(mut rng)) } else { .None },
+            high_tier_cache_write_short_per_million: if pt_rng_next(mut rng) % 2 == 0 { .Some(pt_pick_rate(mut rng)) } else { .None },
+            high_tier_cache_write_long_per_million: if pt_rng_next(mut rng) % 2 == 0 { .Some(pt_pick_rate(mut rng)) } else { .None },
+            high_tier_cached_audio_in_per_million: if pt_rng_next(mut rng) % 2 == 0 { .Some(pt_pick_rate(mut rng)) } else { .None },
+        }
+
+        let catalog = PricingCatalog {
+            builtins: [b_entry],
+            overrides: if iter % 5u64 == 0u64 { [] } else { [ov] },
+        }
+
+        let max_in: u64 = match iter % 5u64 {
+            0 => b_thresh + 1
+            1 => o_thresh + 1
+            2 => (if b_thresh > o_thresh { b_thresh } else { o_thresh }) + 50
+            3 => 4
+            _ => pt_rng_next(mut rng) % 300_000
+        }
+        let max_out = pt_rng_next(mut rng) % 2_000
+        let max_reason = pt_rng_next(mut rng) % 1_000
+        let max_img = pt_rng_next(mut rng) % 8
+        let max_aud_in = match iter % 4u64 {
+            0 => b_thresh + 20
+            1 => o_thresh + 20
+            _ => pt_rng_next(mut rng) % 2_000
+        }
+        let max_aud_out = pt_rng_next(mut rng) % 1_000
+        let max_emb = pt_rng_next(mut rng) % 2_000
+
+        let bounds = gw.core.ReservationBounds {
+            max_input_tokens: .Some(max_in),
+            max_output_tokens: .Some(max_out),
+            max_reasoning_tokens: .Some(max_reason),
+            image_units: .Some(max_img),
+            max_audio_input_tokens: .Some(max_aud_in),
+            max_audio_output_tokens: .Some(max_aud_out),
+            max_embedding_tokens: .Some(max_emb),
+        }
+
+        let reserved = catalog.estimate_max_reservation_for("prop", "tiered", 50, variant, bounds)?
+
+        // Test 5 distinct actual usages per catalog: random split, threshold boundaries,
+        // max bounds, and mixed text + audio crossing b_thresh/o_thresh.
+        let half_b = b_thresh / 2
+        let cross_p = if half_b <= max_in { half_b } else { max_in }
+        let cross_a = if b_thresh + 1 > cross_p && (b_thresh + 1 - cross_p) <= max_aud_in {
+            b_thresh + 1 - cross_p
+        } else {
+            max_aud_in
+        }
+        let probe_pairs: Vec<(u64, u64)> = [
+            (pt_pick_in(mut rng, max_in), pt_pick_in(mut rng, max_aud_in)),
+            (if b_thresh <= max_in { b_thresh } else { max_in }, 0),
+            (if o_thresh <= max_in { o_thresh } else { max_in }, 0),
+            (cross_p, cross_a),
+            (max_in, max_aud_in),
+        ]
+        for (prompt, aud_in) in probe_pairs {
+            let cached = pt_pick_in(mut rng, prompt)
+            let rem1 = prompt - cached
+            let cw_s = pt_pick_in(mut rng, rem1)
+            let rem2 = rem1 - cw_s
+            let cw_l = pt_pick_in(mut rng, rem2)
+            let c_aud = pt_pick_in(mut rng, aud_in)
+            let usage = gw.core.TokenUsage {
+                prompt_tokens: prompt,
+                completion_tokens: pt_pick_in(mut rng, max_out),
+                cached_prompt_tokens: cached,
+                cache_write_short_input_tokens: cw_s,
+                cache_write_long_input_tokens: cw_l,
+                reasoning_tokens: pt_pick_in(mut rng, max_reason),
+                audio_input_tokens: aud_in,
+                cached_audio_input_tokens: c_aud,
+                audio_output_tokens: pt_pick_in(mut rng, max_aud_out),
+                image_units: pt_pick_in(mut rng, max_img),
+                embedding_tokens: pt_pick_in(mut rng, max_emb),
+            }
+            let .Some(resolved) = catalog.resolve_for_usage("prop", "tiered", 50, usage, variant) else {
+                assert false
+                return
+            }
+            let settled = gw.core.calculate_cost(usage, resolved.revision)?
+            assert settled.total_cost.amount <= reserved.amount
+        }
+    }
+}
+
+test "B1+F3: no paid built-in model silently zeros cache-write, cached-input, or cached-audio rates" {
+    let entries = default_pricing_entries()
+    assert entries.len() == 14
+    let checked_input: u64 = 0
+    let checked_audio: u64 = 0
+    let checked_high: u64 = 0
+    for entry in entries {
+        let base = entry.base
+        if base.input_per_million.amount > 0 {
+            checked_input += 1
+            assert base.cached_input_per_million.amount > 0
+            assert base.cache_write_short_per_million.amount > 0
+            assert base.cache_write_long_per_million.amount > 0
+        }
+        if base.audio_in_per_million.amount > 0 {
+            checked_audio += 1
+            assert base.cached_audio_in_per_million.amount > 0
+        }
+        if entry.high_tier is .Some(high) {
+            checked_high += 1
+            if high.input_per_million.amount > 0 {
+                assert high.cached_input_per_million.amount > 0
+                assert high.cache_write_short_per_million.amount > 0
+                assert high.cache_write_long_per_million.amount > 0
+            }
+            if high.audio_in_per_million.amount > 0 {
+                assert high.cached_audio_in_per_million.amount > 0
+            }
+        }
+    }
+    assert checked_input == 10
+    assert checked_audio == 5
+    assert checked_high == 1
+}
+
+test "B1+F3: standalone overrides inherit parent rates when omitted and honor explicit zero" {
+    let cat = PricingCatalog.with_overrides([
+        // 1. Standalone anthropic/claude-sonnet-4-5 omitting cache_write_short/long
+        PricingOverride {
+            revision_id: "rev-sonnet-4-5",
+            provider: "anthropic",
+            model: "claude-sonnet-4-5",
+            effective_from_ms: 0,
+            input_per_million: .Some(gw.core.NanoUsd.from_dollars(3)?),
+            output_per_million: .Some(gw.core.NanoUsd.from_dollars(15)?),
+            cached_input_per_million: .Some(gw.core.NanoUsd.from_cents(30)?),
+        },
+        // 2. Standalone openai/gpt-realtime omitting cached_audio_in and cached_input
+        PricingOverride {
+            revision_id: "rev-gpt-realtime",
+            provider: "openai",
+            model: "gpt-realtime",
+            effective_from_ms: 0,
+            input_per_million: .Some(gw.core.NanoUsd.from_dollars(4)?),
+            output_per_million: .Some(gw.core.NanoUsd.from_dollars(16)?),
+            audio_in_per_million: .Some(gw.core.NanoUsd.from_dollars(32)?),
+            audio_out_per_million: .Some(gw.core.NanoUsd.from_dollars(64)?),
+        },
+        // 3. Standalone batch variant with only input + output
+        PricingOverride {
+            revision_id: "rev-batch-min",
+            provider: "anthropic",
+            model: "claude-3-7-sonnet",
+            effective_from_ms: 0,
+            price_variant: "batch",
+            input_per_million: .Some(gw.core.NanoUsd.from_cents(150)?),
+            output_per_million: .Some(gw.core.NanoUsd.from_cents(750)?),
+        },
+        // 4. Standalone explicit zero sub-bucket rates stay $0
+        PricingOverride {
+            revision_id: "rev-explicit-zero",
+            provider: "custom",
+            model: "free-cache",
+            effective_from_ms: 0,
+            input_per_million: .Some(gw.core.NanoUsd.from_dollars(2)?),
+            output_per_million: .Some(gw.core.NanoUsd.from_dollars(8)?),
+            cached_input_per_million: .Some(gw.core.NanoUsd.zero()),
+            cache_write_short_per_million: .Some(gw.core.NanoUsd.zero()),
+            cache_write_long_per_million: .Some(gw.core.NanoUsd.zero()),
+            audio_in_per_million: .Some(gw.core.NanoUsd.from_dollars(10)?),
+            cached_audio_in_per_million: .Some(gw.core.NanoUsd.zero()),
+            audio_out_per_million: .Some(gw.core.NanoUsd.from_dollars(20)?),
+        },
+        // 5. Standalone high-tier override: omitted sub-buckets fall back to hi_in,
+        //    while explicitly set base sub-buckets inherit the explicit base rate.
+        PricingOverride {
+            revision_id: "rev-standalone-tiered",
+            provider: "custom",
+            model: "tiered-new",
+            effective_from_ms: 0,
+            input_per_million: .Some(gw.core.NanoUsd.from_dollars(3)?),
+            output_per_million: .Some(gw.core.NanoUsd.from_dollars(15)?),
+            cached_input_per_million: .Some(gw.core.NanoUsd.from_cents(30)?),
+            prompt_tier_threshold: .Some(100_000),
+            high_tier_input_per_million: .Some(gw.core.NanoUsd.from_dollars(6)?),
+        },
+    ])
+
+    // 1. claude-sonnet-4-5: 1M cache_write_short = $3.00, 1M cache_write_long = $3.00
+    let .Some(s45) = cat.resolve("anthropic", "claude-sonnet-4-5", 10) else { assert false; return }
+    assert s45.revision.cache_write_short_per_million.amount == 3_000_000_000
+    assert s45.revision.cache_write_long_per_million.amount == 3_000_000_000
+    assert s45.revision.cached_input_per_million.amount == 300_000_000
+    let c_s45_short = gw.core.calculate_cost(
+        gw.core.TokenUsage { prompt_tokens: 1_000_000, cache_write_short_input_tokens: 1_000_000 },
+        s45.revision,
+    )?
+    assert c_s45_short.total_cost.amount == 3_000_000_000
+    let c_s45_long = gw.core.calculate_cost(
+        gw.core.TokenUsage { prompt_tokens: 1_000_000, cache_write_long_input_tokens: 1_000_000 },
+        s45.revision,
+    )?
+    assert c_s45_long.total_cost.amount == 3_000_000_000
+
+    // 2. gpt-realtime: 1M cached_audio_in = $32.00, 1M cached_prompt = $4.00
+    let .Some(rt) = cat.resolve("openai", "gpt-realtime", 10) else { assert false; return }
+    assert rt.revision.cached_audio_in_per_million.amount == 32_000_000_000
+    assert rt.revision.cached_input_per_million.amount == 4_000_000_000
+    assert rt.revision.cache_write_short_per_million.amount == 4_000_000_000
+    assert rt.revision.cache_write_long_per_million.amount == 4_000_000_000
+    let c_rt_aud = gw.core.calculate_cost(
+        gw.core.TokenUsage { audio_input_tokens: 1_000_000, cached_audio_input_tokens: 1_000_000 },
+        rt.revision,
+    )?
+    assert c_rt_aud.total_cost.amount == 32_000_000_000
+    let c_rt_prompt = gw.core.calculate_cost(
+        gw.core.TokenUsage { prompt_tokens: 1_000_000, cached_prompt_tokens: 1_000_000 },
+        rt.revision,
+    )?
+    assert c_rt_prompt.total_cost.amount == 4_000_000_000
+
+    // 3. batch variant: omitted cached & cache-write inherit input ($1.50/1M)
+    let .Some(batch) = cat.resolve_variant("anthropic", "claude-3-7-sonnet", 10, "batch") else { assert false; return }
+    assert batch.revision.cached_input_per_million.amount == 1_500_000_000
+    assert batch.revision.cache_write_short_per_million.amount == 1_500_000_000
+    assert batch.revision.cache_write_long_per_million.amount == 1_500_000_000
+
+    // 4. explicit zero stays $0
+    let .Some(fz) = cat.resolve("custom", "free-cache", 10) else { assert false; return }
+    assert fz.revision.cached_input_per_million.is_zero()
+    assert fz.revision.cache_write_short_per_million.is_zero()
+    assert fz.revision.cache_write_long_per_million.is_zero()
+    assert fz.revision.cached_audio_in_per_million.is_zero()
+
+    // 5. standalone high tier: omitted cache_write falls back to hi_in ($6), explicit base cached ($0.30) inherited
+    let .Some(hi) = cat.resolve_for_prompt("custom", "tiered-new", 10, 100_001) else { assert false; return }
+    assert hi.tier == .HighContext
+    assert hi.revision.input_per_million.amount == 6_000_000_000
+    assert hi.revision.cached_input_per_million.amount == 300_000_000
+    assert hi.revision.cache_write_short_per_million.amount == 6_000_000_000
+    assert hi.revision.cache_write_long_per_million.amount == 6_000_000_000
+}
+
+test "F1: Gemini 2.5 Pro mixed 150k text + 100k audio crosses 200k threshold and reserves high-tier cost" {
+    let cat = PricingCatalog.default()
+    let usage = gw.core.TokenUsage {
+        prompt_tokens: 150_000,
+        audio_input_tokens: 100_000,
+    }
+    assert tier_prompt_token_count(usage) == 250_000
+    assert tier_prompt_token_count(gw.core.TokenUsage {
+        prompt_tokens: std.u64.MAX,
+        audio_input_tokens: 500,
+    }) == std.u64.MAX
+
+    let .Some(resolved) = cat.resolve_for_usage("gemini", "gemini-2.5-pro", 10, usage) else {
+        assert false
+        return
+    }
+    assert resolved.tier == .HighContext
+    let actual = gw.core.calculate_cost(usage, resolved.revision)?
+    assert actual.total_cost.amount == 625_000_000
+
+    let bounds = gw.core.ReservationBounds {
+        max_input_tokens: .Some(150_000),
+        max_output_tokens: .Some(0),
+        max_reasoning_tokens: .Some(0),
+        max_audio_input_tokens: .Some(100_000),
+        max_audio_output_tokens: .Some(0),
+    }
+    let reserved = cat.estimate_max_reservation_for("gemini", "gemini-2.5-pro", 10, "standard", bounds)?
+    assert reserved.amount == 625_000_000
+    assert reserved.amount >= actual.total_cost.amount
+
+    // When max_audio_input_tokens is .None on a tiered model whose audio is unpriced,
+    // reservation conservatively covers the high tier so unbounded audio cannot cause under-reservation.
+    let unpriced_audio_tiered = PricingCatalog.with_overrides([
+        PricingOverride {
+            revision_id: "rev-unpriced-aud-tiered",
+            provider: "custom",
+            model: "text-tiered",
+            effective_from_ms: 0,
+            input_per_million: .Some(gw.core.NanoUsd.from_dollars(1)?),
+            output_per_million: .Some(gw.core.NanoUsd.zero()),
+            prompt_tier_threshold: .Some(200_000),
+            high_tier_input_per_million: .Some(gw.core.NanoUsd.from_dollars(2)?),
+        },
+    ])
+    let unbounded_audio_res = unpriced_audio_tiered.estimate_max_reservation_for(
+        "custom",
+        "text-tiered",
+        10,
+        "standard",
+        gw.core.ReservationBounds {
+            max_input_tokens: .Some(150_000),
+            max_output_tokens: .Some(0),
+            max_audio_input_tokens: .None,
+        },
+    )?
+    // Conservatively covers 150k * $2/1M = 300_000_000 (high tier)!
+    assert unbounded_audio_res.amount == 300_000_000
+    // Explicit max_audio_input_tokens = .Some(0) stays in standard tier (150k * $1/1M = 150_000_000).
+    let zero_audio_res = unpriced_audio_tiered.estimate_max_reservation_for(
+        "custom",
+        "text-tiered",
+        10,
+        "standard",
+        gw.core.ReservationBounds {
+            max_input_tokens: .Some(150_000),
+            max_output_tokens: .Some(0),
+            max_audio_input_tokens: .Some(0),
+        },
+    )?
+    assert zero_audio_res.amount == 150_000_000
+}
+
+test "B1-R2: partial overrides of built-in models never under-bill omitted cache-write or cached-audio sub-rates" {
+    let cat = PricingCatalog.with_overrides([
+        // 1. claude-3-7-sonnet with input = $6 (omitting cache_write_short/long) -> max($3.75, $6) = $6, max($6, $6) = $6
+        PricingOverride {
+            revision_id: "rev-b1r2-c37-up",
+            provider: "anthropic",
+            model: "claude-3-7-sonnet",
+            effective_from_ms: 10,
+            input_per_million: .Some(gw.core.NanoUsd.from_dollars(6)?),
+        },
+        // 2. claude-3-5-sonnet (>200k) with high_tier_input = $6 (omitting cache_write_short/long & high_tier_*) -> $6
+        PricingOverride {
+            revision_id: "rev-b1r2-c35-hi",
+            provider: "anthropic",
+            model: "claude-3-5-sonnet",
+            effective_from_ms: 10,
+            prompt_tier_threshold: .Some(200_000),
+            high_tier_input_per_million: .Some(gw.core.NanoUsd.from_dollars(6)?),
+        },
+        // 3. gpt-4o with audio_in = $100 (omitting cached_audio_in) -> max($40, $100) = $100
+        PricingOverride {
+            revision_id: "rev-b1r2-gpt4o-aud",
+            provider: "openai",
+            model: "gpt-4o",
+            effective_from_ms: 10,
+            audio_in_per_million: .Some(gw.core.NanoUsd.from_dollars(100)?),
+        },
+        // 4. ollama/hosted (>1k) with high_tier_input = $2 (omitting cache_write_short/long & high_tier_*) -> $2
+        PricingOverride {
+            revision_id: "rev-b1r2-ollama-hi",
+            provider: "ollama",
+            model: "hosted",
+            effective_from_ms: 10,
+            prompt_tier_threshold: .Some(1_000),
+            high_tier_input_per_million: .Some(gw.core.NanoUsd.from_dollars(2)?),
+        },
+        // 5. Partial built-in override with explicit .Some($0) still bills $0
+        PricingOverride {
+            revision_id: "rev-b1r2-explicit-zero",
+            provider: "anthropic",
+            model: "claude-3-5-haiku",
+            effective_from_ms: 10,
+            input_per_million: .Some(gw.core.NanoUsd.from_dollars(2)?),
+            cache_write_short_per_million: .Some(gw.core.NanoUsd.zero()),
+            cache_write_long_per_million: .Some(gw.core.NanoUsd.zero()),
+        },
+        // 6. Discounted partial override: claude-3-7-sonnet with input = $2 -> max($3.75, $2) = $3.75
+        PricingOverride {
+            revision_id: "rev-b1r2-c37-disc",
+            provider: "anthropic",
+            model: "claude-3-7-sonnet",
+            effective_from_ms: 20,
+            input_per_million: .Some(gw.core.NanoUsd.from_dollars(2)?),
+        },
+    ])
+
+    // Repro 1: claude-3-7-sonnet input=$6 -> 1M cache_write_short = $6.00 (not $3.75)
+    let .Some(r1) = cat.resolve("anthropic", "claude-3-7-sonnet", 10) else { assert false; return }
+    assert r1.revision.input_per_million.amount == 6_000_000_000
+    assert r1.revision.cache_write_short_per_million.amount == 6_000_000_000
+    assert r1.revision.cache_write_long_per_million.amount == 6_000_000_000
+    // cached_input_per_million inheritance remains unchanged ($0.30 builtin)
+    assert r1.revision.cached_input_per_million.amount == 300_000_000
+    let c1 = gw.core.calculate_cost(
+        gw.core.TokenUsage { prompt_tokens: 1_000_000, cache_write_short_input_tokens: 1_000_000 },
+        r1.revision,
+    )?
+    assert c1.total_cost.amount == 6_000_000_000
+
+    // Repro 2: claude-3-5-sonnet (>200k) high_tier_input=$6 -> 1M cache_write_short = $6.00 (not $3.75)
+    let .Some(r2) = cat.resolve_for_prompt("anthropic", "claude-3-5-sonnet", 10, 200_001) else { assert false; return }
+    assert r2.tier == .HighContext
+    assert r2.revision.input_per_million.amount == 6_000_000_000
+    assert r2.revision.cache_write_short_per_million.amount == 6_000_000_000
+    assert r2.revision.cache_write_long_per_million.amount == 6_000_000_000
+    let c2 = gw.core.calculate_cost(
+        gw.core.TokenUsage { prompt_tokens: 1_000_000, cache_write_short_input_tokens: 1_000_000 },
+        r2.revision,
+    )?
+    assert c2.total_cost.amount == 6_000_000_000
+
+    // Repro 3: gpt-4o audio_in=$100 -> 1M cached_audio_in = $100.00 (not $40.00)
+    let .Some(r3) = cat.resolve("openai", "gpt-4o", 10) else { assert false; return }
+    assert r3.revision.audio_in_per_million.amount == 100_000_000_000
+    assert r3.revision.cached_audio_in_per_million.amount == 100_000_000_000
+    let c3 = gw.core.calculate_cost(
+        gw.core.TokenUsage { audio_input_tokens: 1_000_000, cached_audio_input_tokens: 1_000_000 },
+        r3.revision,
+    )?
+    assert c3.total_cost.amount == 100_000_000_000
+
+    // Repro 4: ollama/hosted (>1k) high_tier_input=$2 -> 1M cache_write_short = $2.00 (not $0.00)
+    let .Some(r4) = cat.resolve_for_prompt("ollama", "hosted", 10, 1_001) else { assert false; return }
+    assert r4.tier == .HighContext
+    assert r4.revision.input_per_million.amount == 2_000_000_000
+    assert r4.revision.cache_write_short_per_million.amount == 2_000_000_000
+    assert r4.revision.cache_write_long_per_million.amount == 2_000_000_000
+    let c4 = gw.core.calculate_cost(
+        gw.core.TokenUsage { prompt_tokens: 1_000_000, cache_write_short_input_tokens: 1_000_000 },
+        r4.revision,
+    )?
+    assert c4.total_cost.amount == 2_000_000_000
+
+    // Case 5: explicit .Some($0) still bills $0 on partial built-in override
+    let .Some(r5) = cat.resolve("anthropic", "claude-3-5-haiku", 10) else { assert false; return }
+    assert r5.revision.input_per_million.amount == 2_000_000_000
+    assert r5.revision.cache_write_short_per_million.is_zero()
+    assert r5.revision.cache_write_long_per_million.is_zero()
+
+    // Case 6: discounted partial override claude-3-7-sonnet input=$2 -> max($3.75, $2) = $3.75, max($6, $2) = $6
+    let .Some(r6) = cat.resolve("anthropic", "claude-3-7-sonnet", 20) else { assert false; return }
+    assert r6.revision.input_per_million.amount == 2_000_000_000
+    assert r6.revision.cache_write_short_per_million.amount == 3_750_000_000
+    assert r6.revision.cache_write_long_per_million.amount == 6_000_000_000
+}

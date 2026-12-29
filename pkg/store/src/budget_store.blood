@@ -35,6 +35,8 @@ pub struct StrictReserveRequest {
     pub amount: gw.core.NanoUsd
     pub created_at_ms: i64
     pub expires_at_ms: i64
+    pub attempt_id: Option<gw.core.AttemptId> = .None
+    pub owner_instance_id: str = ""
 }
 
 /// Persisted atomic budget reservation record.
@@ -50,6 +52,8 @@ pub struct StoredBudgetReservation {
     pub created_at_ms: i64
     pub expires_at_ms: i64
     pub settled_at_ms: Option<i64>
+    pub attempt_id: Option<gw.core.AttemptId> = .None
+    pub owner_instance_id: str = ""
 }
 
 /// Input for an idempotent `strict_tx` budget settlement against an active reservation.
@@ -133,6 +137,12 @@ priv struct BudgetAccountRow {
 }
 
 @derive(sql.Row)
+priv struct AccountModeBalanceRow {
+    priv budget_mode: str
+    priv reserved_nano: i64
+}
+
+@derive(sql.Row)
 priv struct BudgetReservationRow {
     priv reservation_id: str
     priv request_id: str
@@ -144,6 +154,8 @@ priv struct BudgetReservationRow {
     priv created_at_ms: i64
     priv expires_at_ms: i64
     priv settled_at_ms: Option<i64>
+    priv attempt_id: Option<str>
+    priv owner_instance_id: str
 }
 
 @derive(sql.Row)
@@ -367,6 +379,10 @@ priv fn decode_reservation_row(row: BudgetReservationRow) -> StoredBudgetReserva
     let reservation_id = gw.core.ReservationId.from_str(row.reservation_id) catch { err => fail map_id_error(err) }
     let request_id = gw.core.RequestId.from_str(row.request_id) catch { err => fail map_id_error(err) }
     let org_id = gw.core.OrgId.from_str(row.org_id) catch { err => fail map_id_error(err) }
+    let attempt_id: Option<gw.core.AttemptId> = match row.attempt_id {
+        .Some(a) => .Some(gw.core.AttemptId.from_str(a) catch { err => fail map_id_error(err) })
+        .None => .None
+    }
     let state = reservation_state_from_str(row.state)?
     let scope_keys: Vec<str> = if row.scope_keys.is_empty() {
         []
@@ -389,6 +405,8 @@ priv fn decode_reservation_row(row: BudgetReservationRow) -> StoredBudgetReserva
         created_at_ms: row.created_at_ms,
         expires_at_ms: row.expires_at_ms,
         settled_at_ms: row.settled_at_ms,
+        attempt_id,
+        owner_instance_id: row.owner_instance_id.clone(),
     }
 }
 
@@ -523,6 +541,12 @@ priv fn join_scope_keys(targets: Vec<NormalizedScopeTarget>) -> str {
 
 /// Creates or updates a budget account's policy caps and mode while preserving existing
 /// `spent_nano` and `reserved_nano` balances on updates.
+///
+/// Switching `budget_mode` on an existing account is rejected with `Error.BudgetConflict`
+/// whenever ANY open reservation exists (`state = 'reserved'`), `reserved_nano > 0`, OR ANY
+/// non-reconciled lease exists (`state IN ('active', 'expired')`). Mode transitions succeed
+/// only after all reservations are terminal (`settled`/`released`) and all leases are
+/// `reconciled` with `reserved_nano == 0`.
 pub fn upsert_budget_account(
     account: gw.core.BudgetAccount,
     now_ms: i64,
@@ -552,24 +576,95 @@ pub fn upsert_budget_account(
     let tx = begin_state_write_tx("upsert_budget_account")?
     defer WriteTx.finish(move tx)
     provide { sql.InTx(tx.id()) } {
-        let _ = sql"""
-            INSERT INTO budget_accounts (
-                scope_key, period_key, org_id, project_id, user_id, scope_kind,
-                budget_window, budget_mode, hard_cap_nano, soft_cap_nano,
-                spent_nano, reserved_nano, created_at_ms, updated_at_ms
-            ) VALUES (
-                $scope_key, $period_key, $org_id, $project_id, $user_id, $scope_kind,
-                $window_str, $mode_str, $hard_cap, $soft_cap,
-                $spent, $reserved, $now_ms, $now_ms
-            )
-            ON CONFLICT (scope_key, period_key) DO UPDATE SET
-                budget_window = excluded.budget_window,
-                budget_mode = excluded.budget_mode,
-                hard_cap_nano = excluded.hard_cap_nano,
-                soft_cap_nano = excluded.soft_cap_nano,
-                updated_at_ms = excluded.updated_at_ms
+        // Lock any existing account row first so concurrent reservations/leases serialize
+        // cleanly against mode-switch verification under both SQLite and PG READ COMMITTED.
+        let existed = sql"""
+            UPDATE budget_accounts
+            SET updated_at_ms = updated_at_ms
+            WHERE scope_key = $scope_key AND period_key = $period_key
             """.exec() catch {
-            err => fail map_sql_error(err, "upsert_budget_account")
+            err => fail map_sql_error(err, "upsert_budget_account lock existing")
+        }
+        if existed > 0i64 {
+            let current = sql"""
+                SELECT budget_mode, reserved_nano
+                FROM budget_accounts
+                WHERE scope_key = $scope_key AND period_key = $period_key
+                """.query_one<AccountModeBalanceRow>() catch {
+                err => fail map_sql_error(err, "upsert_budget_account inspect existing")
+            }
+            if current.budget_mode != mode_str {
+                if current.reserved_nano > 0i64 {
+                    fail Error.BudgetConflict {
+                        message: "cannot switch budget_mode from '${current.budget_mode}' to '$mode_str' for '$scope_key' period '$period_key' while reserved_nano (${current.reserved_nano}) > 0",
+                    }
+                }
+                let open_reservations = sql"""
+                    SELECT COUNT(*)
+                    FROM budget_reservation_scopes s
+                    INNER JOIN budget_reservations r ON r.reservation_id = s.reservation_id
+                    WHERE s.scope_key = $scope_key
+                      AND s.period_key = $period_key
+                      AND r.state NOT IN ('settled', 'released')
+                    """.scalar<i64>() catch {
+                    err => fail map_sql_error(err, "upsert_budget_account check open reservations")
+                }
+                if open_reservations > 0i64 {
+                    fail Error.BudgetConflict {
+                        message: "cannot switch budget_mode from '${current.budget_mode}' to '$mode_str' for '$scope_key' period '$period_key' while ${open_reservations} open reservation(s) exist",
+                    }
+                }
+                let open_leases = sql"""
+                    SELECT COUNT(*)
+                    FROM budget_leases
+                    WHERE scope_key = $scope_key
+                      AND period_key = $period_key
+                      AND state IN ('active', 'expired')
+                    """.scalar<i64>() catch {
+                    err => fail map_sql_error(err, "upsert_budget_account check non-reconciled leases")
+                }
+                if open_leases > 0i64 {
+                    fail Error.BudgetConflict {
+                        message: "cannot switch budget_mode from '${current.budget_mode}' to '$mode_str' for '$scope_key' period '$period_key' while ${open_leases} non-reconciled lease(s) exist",
+                    }
+                }
+            }
+            let _ = sql"""
+                UPDATE budget_accounts
+                SET budget_window = $window_str,
+                    budget_mode = $mode_str,
+                    hard_cap_nano = $hard_cap,
+                    soft_cap_nano = $soft_cap,
+                    updated_at_ms = $now_ms
+                WHERE scope_key = $scope_key AND period_key = $period_key
+                """.exec() catch {
+                err => fail map_sql_error(err, "upsert_budget_account update existing")
+            }
+        } else {
+            let affected = sql"""
+                INSERT INTO budget_accounts (
+                    scope_key, period_key, org_id, project_id, user_id, scope_kind,
+                    budget_window, budget_mode, hard_cap_nano, soft_cap_nano,
+                    spent_nano, reserved_nano, created_at_ms, updated_at_ms
+                ) VALUES (
+                    $scope_key, $period_key, $org_id, $project_id, $user_id, $scope_kind,
+                    $window_str, $mode_str, $hard_cap, $soft_cap,
+                    $spent, $reserved, $now_ms, $now_ms
+                )
+                ON CONFLICT (scope_key, period_key) DO UPDATE SET
+                    budget_window = excluded.budget_window,
+                    hard_cap_nano = excluded.hard_cap_nano,
+                    soft_cap_nano = excluded.soft_cap_nano,
+                    updated_at_ms = excluded.updated_at_ms
+                WHERE budget_accounts.budget_mode = excluded.budget_mode
+                """.exec() catch {
+                err => fail map_sql_error(err, "upsert_budget_account insert")
+            }
+            if affected == 0i64 {
+                fail Error.BudgetConflict {
+                    message: "budget account '$scope_key' period '$period_key' was created concurrently with a different budget_mode",
+                }
+            }
         }
     }
     tx.commit()?
@@ -647,6 +742,8 @@ priv fn verify_idempotent_reservation(
     if existing.request_id != req.request_id
         || existing.reserved != req.amount
         || existing_csv != expected_scope_keys_csv
+        || existing.attempt_id != req.attempt_id
+        || existing.owner_instance_id != req.owner_instance_id
     {
         fail Error.BudgetConflict {
             message: "reservation_id '${req.reservation_id.value()}' already exists with different parameters",
@@ -687,12 +784,18 @@ priv fn reserve_strict_body(
 ) -> StoredBudgetReservation needs { sql.Db } fails { Error } {
     let res_id_str = req.reservation_id.value().to_owned()
     let req_id_str = req.request_id.value().to_owned()
+    let attempt_id_opt: Option<str> = match req.attempt_id {
+        .Some(a) => .Some(a.value().to_owned())
+        .None => .None
+    }
+    let owner_instance_id = req.owner_instance_id.clone()
     let amount = req.amount.amount
 
     let existing_opt = sql"""
         SELECT
             reservation_id, request_id, org_id, scope_keys, period_key,
-            reserved_nano, state, created_at_ms, expires_at_ms, settled_at_ms
+            reserved_nano, state, created_at_ms, expires_at_ms, settled_at_ms,
+            attempt_id, owner_instance_id
         FROM budget_reservations
         WHERE reservation_id = $res_id_str
         """.query_opt<BudgetReservationRow>() catch {
@@ -703,7 +806,7 @@ priv fn reserve_strict_body(
         return verify_idempotent_reservation(move decoded, req, sorted, scope_keys_csv)?
     }
 
-    // Update every target in deterministic Org -> Project -> User order.
+    // Update every target in deterministic Org -> Project -> User order, enforcing strict_tx mode.
     for i in 0u64..sorted.len() {
         let sk = sorted[i].scope_key.clone()
         let pk = sorted[i].period_key.clone()
@@ -713,6 +816,7 @@ priv fn reserve_strict_body(
                 updated_at_ms = ${req.created_at_ms}
             WHERE scope_key = $sk
               AND period_key = $pk
+              AND budget_mode = 'strict_tx'
               AND spent_nano <= hard_cap_nano
               AND reserved_nano <= hard_cap_nano - spent_nano
               AND (hard_cap_nano - spent_nano) - reserved_nano >= $amount
@@ -720,20 +824,28 @@ priv fn reserve_strict_body(
             err => fail map_sql_error(err, "reserve_strict conditional update")
         }
         if updated == 0i64 {
-            let exists = sql"""
-                SELECT 1
+            let mode_opt = sql"""
+                SELECT budget_mode
                 FROM budget_accounts
                 WHERE scope_key = $sk AND period_key = $pk
-                """.scalar_opt<i64>() catch {
-                err => fail map_sql_error(err, "reserve_strict check account exists")
+                """.scalar_opt<str>() catch {
+                err => fail map_sql_error(err, "reserve_strict check account mode")
             }
-            if exists is .None {
-                fail Error.BudgetNotFound { scope_key: sk, period_key: pk }
-            }
-            fail Error.BudgetExceeded {
-                scope_key: sk,
-                period_key: pk,
-                requested_nano: amount,
+            match mode_opt {
+                .None => fail Error.BudgetNotFound { scope_key: sk, period_key: pk }
+                .Some(actual) if actual != "strict_tx" => {
+                    fail Error.BudgetModeMismatch {
+                        scope_key: sk,
+                        period_key: pk,
+                        expected: "strict_tx",
+                        actual,
+                    }
+                }
+                .Some(_) => fail Error.BudgetExceeded {
+                    scope_key: sk,
+                    period_key: pk,
+                    requested_nano: amount,
+                }
             }
         }
     }
@@ -742,10 +854,12 @@ priv fn reserve_strict_body(
     let _ = sql"""
         INSERT INTO budget_reservations (
             reservation_id, request_id, org_id, scope_keys, period_key,
-            reserved_nano, state, created_at_ms, expires_at_ms, settled_at_ms
+            reserved_nano, state, created_at_ms, expires_at_ms, settled_at_ms,
+            attempt_id, owner_instance_id
         ) VALUES (
             $res_id_str, $req_id_str, $primary_org, $scope_keys_csv, $primary_period,
-            $amount, $state_str, ${req.created_at_ms}, ${req.expires_at_ms}, NULL
+            $amount, $state_str, ${req.created_at_ms}, ${req.expires_at_ms}, NULL,
+            $attempt_id_opt, $owner_instance_id
         )
         """.exec() catch {
         err => fail map_sql_error(err, "reserve_strict insert reservation")
@@ -769,7 +883,8 @@ priv fn reserve_strict_body(
     let row = sql"""
         SELECT
             reservation_id, request_id, org_id, scope_keys, period_key,
-            reserved_nano, state, created_at_ms, expires_at_ms, settled_at_ms
+            reserved_nano, state, created_at_ms, expires_at_ms, settled_at_ms,
+            attempt_id, owner_instance_id
         FROM budget_reservations
         WHERE reservation_id = $res_id_str
         """.query_one<BudgetReservationRow>() catch {
@@ -825,13 +940,31 @@ pub fn reserve_strict(
 
     reserve_strict_tx(req, sorted, scope_keys_csv, primary_org, primary_period) catch {
         Error.Sql { error: sql.Error.UniqueViolation, .. } => {
-            // Concurrent idempotent retry raced on INSERT; re-read committed reservation.
+            // Concurrent idempotent retry raced on reservation_id OR a distinct reservation_id
+            // attempted to reuse an already-bound attempt_id.
             let maybe = get_budget_reservation(req.reservation_id)?
             match move maybe {
                 .Some(existing) => {
                     verify_idempotent_reservation(move existing, req, sorted, scope_keys_csv)?
                 }
-                .None => fail map_sql_error(sql.Error.UniqueViolation, "reserve_strict")
+                .None => {
+                    if req.attempt_id is .Some(att) {
+                        let att_str = att.value().to_owned()
+                        let dup_att = sql"""
+                            SELECT 1
+                            FROM budget_reservations
+                            WHERE attempt_id = $att_str
+                            """.scalar_opt<i64>() catch {
+                            err => fail map_sql_error(err, "reserve_strict check duplicate attempt_id")
+                        }
+                        if dup_att is .Some(_) {
+                            fail Error.BudgetConflict {
+                                message: "attempt_id '$att_str' is already bound to another reservation",
+                            }
+                        }
+                    }
+                    fail map_sql_error(sql.Error.UniqueViolation, "reserve_strict")
+                }
             }
         }
         Error.BudgetExceeded { scope_key, period_key, requested_nano } => {
@@ -862,7 +995,8 @@ pub fn get_budget_reservation(
     let maybe = sql"""
         SELECT
             reservation_id, request_id, org_id, scope_keys, period_key,
-            reserved_nano, state, created_at_ms, expires_at_ms, settled_at_ms
+            reserved_nano, state, created_at_ms, expires_at_ms, settled_at_ms,
+            attempt_id, owner_instance_id
         FROM budget_reservations
         WHERE reservation_id = $res_id_str
         """.query_opt<BudgetReservationRow>() catch {
@@ -934,7 +1068,8 @@ priv fn settle_strict_body(
     let res_opt = sql"""
         SELECT
             reservation_id, request_id, org_id, scope_keys, period_key,
-            reserved_nano, state, created_at_ms, expires_at_ms, settled_at_ms
+            reserved_nano, state, created_at_ms, expires_at_ms, settled_at_ms,
+            attempt_id, owner_instance_id
         FROM budget_reservations
         WHERE reservation_id = $res_id_str
         """.query_opt<BudgetReservationRow>() catch {
@@ -1120,7 +1255,20 @@ pub fn settle_strict(
             let maybe = get_budget_settlement(req.settlement_id)?
             match move maybe {
                 .Some(existing) => verify_idempotent_settlement(move existing, req)?
-                .None => fail map_sql_error(sql.Error.UniqueViolation, "settle_strict")
+                .None => {
+                    let res_id_str = req.reservation_id.value().to_owned()
+                    let dup_res = sql"""
+                        SELECT 1
+                        FROM budget_settlements
+                        WHERE reservation_id = $res_id_str
+                        """.scalar_opt<i64>() catch {
+                        err => fail map_sql_error(err, "settle_strict check reservation settlement")
+                    }
+                    if dup_res is .Some(_) {
+                        fail Error.ReservationAlreadySettled { reservation_id: res_id_str }
+                    }
+                    fail map_sql_error(sql.Error.UniqueViolation, "settle_strict")
+                }
             }
         }
         Error.ReservationAlreadySettled { reservation_id } => {
@@ -1144,7 +1292,8 @@ priv fn release_reservation_body(
     let res_opt = sql"""
         SELECT
             reservation_id, request_id, org_id, scope_keys, period_key,
-            reserved_nano, state, created_at_ms, expires_at_ms, settled_at_ms
+            reserved_nano, state, created_at_ms, expires_at_ms, settled_at_ms,
+            attempt_id, owner_instance_id
         FROM budget_reservations
         WHERE reservation_id = $res_id_str
         """.query_opt<BudgetReservationRow>() catch {
@@ -1177,7 +1326,8 @@ priv fn release_reservation_body(
         let latest_opt = sql"""
             SELECT
                 reservation_id, request_id, org_id, scope_keys, period_key,
-                reserved_nano, state, created_at_ms, expires_at_ms, settled_at_ms
+                reserved_nano, state, created_at_ms, expires_at_ms, settled_at_ms,
+                attempt_id, owner_instance_id
             FROM budget_reservations
             WHERE reservation_id = $res_id_str
             """.query_opt<BudgetReservationRow>() catch {
@@ -1230,7 +1380,8 @@ priv fn release_reservation_body(
     let row = sql"""
         SELECT
             reservation_id, request_id, org_id, scope_keys, period_key,
-            reserved_nano, state, created_at_ms, expires_at_ms, settled_at_ms
+            reserved_nano, state, created_at_ms, expires_at_ms, settled_at_ms,
+            attempt_id, owner_instance_id
         FROM budget_reservations
         WHERE reservation_id = $res_id_str
         """.query_one<BudgetReservationRow>() catch {
@@ -1379,14 +1530,9 @@ priv fn acquire_lease_body(req: LeaseAcquireRequest) -> StoredBudgetLease needs 
     let gen_i64 = req.generation.to_i64()
     let alloc = req.allocated.amount
 
-    if load_and_verify_existing_lease_for_acquire(req)? is .Some(existing) {
-        return existing
-    }
-
     // Serialize all lease acquisitions on `(scope_key, period_key)` via the `budget_accounts`
-    // row lock BEFORE checking `budget_leases` / `MAX(generation)` so concurrent identical
-    // PostgreSQL `READ COMMITTED` callers observe the winner's committed lease under the lock
-    // instead of racing into a spurious `StaleGeneration` or double-reserving credit.
+    // row lock BEFORE checking mode or `budget_leases` / `MAX(generation)` so concurrent
+    // callers observe consistent mode and committed leases under the row lock.
     let account_locked = sql"""
         UPDATE budget_accounts
         SET updated_at_ms = updated_at_ms
@@ -1397,6 +1543,23 @@ priv fn acquire_lease_body(req: LeaseAcquireRequest) -> StoredBudgetLease needs 
     }
     if account_locked == 0i64 {
         fail Error.BudgetNotFound { scope_key: sk.clone(), period_key: pk.clone() }
+    }
+
+    let account_mode = sql"""
+        SELECT budget_mode
+        FROM budget_accounts
+        WHERE scope_key = $sk
+          AND period_key = $pk
+        """.scalar<str>() catch {
+        err => fail map_sql_error(err, "acquire_lease check mode")
+    }
+    if account_mode != "sharded_lease" {
+        fail Error.BudgetModeMismatch {
+            scope_key: sk.clone(),
+            period_key: pk.clone(),
+            expected: "sharded_lease",
+            actual: account_mode,
+        }
     }
 
     // Post-lock re-check: if a concurrent identical caller committed while we waited on the
@@ -1435,6 +1598,7 @@ priv fn acquire_lease_body(req: LeaseAcquireRequest) -> StoredBudgetLease needs 
             updated_at_ms = ${req.now_ms}
         WHERE scope_key = $sk
           AND period_key = $pk
+          AND budget_mode = 'sharded_lease'
           AND spent_nano <= hard_cap_nano
           AND reserved_nano <= hard_cap_nano - spent_nano
           AND (hard_cap_nano - spent_nano) - reserved_nano >= $alloc

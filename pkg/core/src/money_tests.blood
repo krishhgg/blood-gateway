@@ -120,7 +120,7 @@ test "format_usd formats exact decimal values without float drift or i64 min tra
     assert NanoUsd.from_nanos(250_000).format_usd_fixed9() == "$0.000250000"
 }
 
-test "pricing validation rejects empty fields and negative rates" {
+test "pricing validation rejects empty fields, invalid price_variant, and negative rates" {
     let valid = sample_pricing()
     valid.validate()?
 
@@ -134,15 +134,33 @@ test "pricing validation rejects empty fields and negative rates" {
     }
     assert bad_field == "revision_id"
 
-    let bad_rate = PricingRevision { output_per_million: NanoUsd.from_nanos(-1), ..valid }
-    let bad_amt = {
-        bad_rate.validate()?
-        0i64
-    } catch {
-        NegativeAmount { amount } => amount
-        InvalidPricingError { .. } => 0i64
+    for bad_var in ["", " standard", "standard ", "fast\u{00a0}", "\u{feff}fast", "std\u{0}x"] {
+        let bv = PricingRevision { price_variant: bad_var.clone(), ..valid.clone() }
+        let hit_field = {
+            bv.validate()?
+            ""
+        } catch {
+            InvalidPricingError { field } => field
+            NegativeAmount { .. } => "negative"
+        }
+        assert hit_field == "price_variant"
     }
-    assert bad_amt == -1
+
+    for bad_rate in [
+        PricingRevision { output_per_million: NanoUsd.from_nanos(-1), ..valid.clone() },
+        PricingRevision { cache_write_short_per_million: NanoUsd.from_nanos(-2), ..valid.clone() },
+        PricingRevision { cache_write_long_per_million: NanoUsd.from_nanos(-3), ..valid.clone() },
+        PricingRevision { cached_audio_in_per_million: NanoUsd.from_nanos(-4), ..valid.clone() },
+    ] {
+        let bad_amt = {
+            bad_rate.validate()?
+            0i64
+        } catch {
+            NegativeAmount { amount } => amount
+            InvalidPricingError { .. } => 0i64
+        }
+        assert bad_amt < 0
+    }
 }
 
 test "calculate_cost computes itemized breakdown and rejects inconsistent cached tokens" {
@@ -487,6 +505,178 @@ priv fn pick_in_bound(mut rng: u64, bound: u64) -> u64 {
     }
 }
 
+test "calculate_cost and estimate_max_reservation_for handle 4 prompt cache buckets, 2 audio-in buckets, and fractional split rounding" {
+    let pricing = PricingRevision {
+        revision_id: "rev-cache-audio",
+        provider: "anthropic",
+        model: "claude-3-7-sonnet",
+        effective_from_ms: 0,
+        price_variant: "standard",
+        input_per_million: NanoUsd.from_nanos(3_000_000_000),
+        output_per_million: NanoUsd.from_nanos(15_000_000_000),
+        cached_input_per_million: NanoUsd.from_nanos(300_000_000),
+        cache_write_short_per_million: NanoUsd.from_nanos(3_750_000_000),
+        cache_write_long_per_million: NanoUsd.from_nanos(6_000_000_000),
+        audio_in_per_million: NanoUsd.from_nanos(1_000_000_000),
+        cached_audio_in_per_million: NanoUsd.from_nanos(100_000_000),
+    }
+
+    // Disjoint 4-bucket prompt split (1000 = 200 uncached + 300 cached + 250 short + 250 long)
+    // and 2-bucket audio split (500 = 200 uncached + 300 cached audio).
+    let usage = TokenUsage {
+        prompt_tokens: 1_000,
+        completion_tokens: 100,
+        cached_prompt_tokens: 300,
+        cache_write_short_input_tokens: 250,
+        cache_write_long_input_tokens: 250,
+        audio_input_tokens: 500,
+        cached_audio_input_tokens: 300,
+    }
+    let cost = calculate_cost(usage, pricing)?
+    assert cost.input_cost.amount == 600_000
+    assert cost.cached_input_cost.amount == 90_000
+    assert cost.cache_write_short_cost.amount == 937_500
+    assert cost.cache_write_long_cost.amount == 1_500_000
+    assert cost.output_cost.amount == 1_500_000
+    assert cost.audio_in_cost.amount == 200_000
+    assert cost.cached_audio_in_cost.amount == 30_000
+    assert cost.total_cost.amount == 4_857_500
+
+    // Worst-case input rate picks cache_write_long ($6.00/1M), worst audio-in picks audio_in ($1.00/1M).
+    let res = estimate_max_reservation_for(
+        ReservationBounds {
+            max_input_tokens: .Some(1_000),
+            max_output_tokens: .Some(100),
+            max_audio_input_tokens: .Some(500),
+        },
+        pricing,
+    )?
+    // 1000*6000 + 100*15000 + 500*1000 = 6_000_000 + 1_500_000 + 500_000 = 8_000_000
+    assert res.amount == 8_000_000
+    assert res.amount >= cost.total_cost.amount
+
+    // MissingUpperBoundError fires if ONLY cache_write_short, cache_write_long, or cached_audio_in > 0.
+    let short_only = PricingRevision {
+        revision_id: "r-short",
+        provider: "p",
+        model: "m",
+        effective_from_ms: 0,
+        cache_write_short_per_million: NanoUsd.from_nanos(1_000_000),
+    }
+    let short_missing = {
+        let _ = estimate_max_reservation_for(ReservationBounds {}, short_only)?
+        ""
+    } catch {
+        MissingUpperBoundError { field } => field
+        MoneyOverflow => "overflow"
+        NegativeAmount { .. } => "neg"
+    }
+    assert short_missing == "max_input_tokens"
+    let long_only = PricingRevision {
+        revision_id: "r-long",
+        provider: "p",
+        model: "m",
+        effective_from_ms: 0,
+        cache_write_long_per_million: NanoUsd.from_nanos(1_000_000),
+    }
+    let long_missing = {
+        let _ = estimate_max_reservation_for(ReservationBounds {}, long_only)?
+        ""
+    } catch {
+        MissingUpperBoundError { field } => field
+        MoneyOverflow => "overflow"
+        NegativeAmount { .. } => "neg"
+    }
+    assert long_missing == "max_input_tokens"
+
+    let cached_aud_only = PricingRevision {
+        revision_id: "r-ca",
+        provider: "p",
+        model: "m",
+        effective_from_ms: 0,
+        cached_audio_in_per_million: NanoUsd.from_nanos(1_000_000),
+    }
+    let ca_missing = {
+        let _ = estimate_max_reservation_for(ReservationBounds {}, cached_aud_only)?
+        ""
+    } catch {
+        MissingUpperBoundError { field } => field
+        MoneyOverflow => "overflow"
+        NegativeAmount { .. } => "neg"
+    }
+    assert ca_missing == "max_audio_input_tokens"
+
+    // Exact tight half-up split-rounding bounds:
+    // 4 prompt buckets at 500_000 nano/1M -> 4 tokens (1 per bucket) = 4 nano; ceil(4*0.5) + 4/2 = 2 + 2 = 4.
+    // 3 tokens (1 in 3 buckets) = 3 nano; ceil(3*0.5) + 3/2 = 2 + 1 = 3.
+    // 2 audio-in buckets at 500_000 nano/1M -> 2 tokens (1 each) = 2 nano; ceil(2*0.5) + 1 = 1 + 1 = 2.
+    let frac4 = PricingRevision {
+        revision_id: "r-frac4",
+        provider: "p",
+        model: "m",
+        effective_from_ms: 0,
+        input_per_million: NanoUsd.from_nanos(500_000),
+        cached_input_per_million: NanoUsd.from_nanos(500_000),
+        cache_write_short_per_million: NanoUsd.from_nanos(500_000),
+        cache_write_long_per_million: NanoUsd.from_nanos(500_000),
+        audio_in_per_million: NanoUsd.from_nanos(500_000),
+        cached_audio_in_per_million: NanoUsd.from_nanos(500_000),
+    }
+    let r4 = estimate_max_reservation_for(
+        ReservationBounds { max_input_tokens: .Some(4), max_audio_input_tokens: .Some(2) },
+        frac4,
+    )?
+    let c4 = calculate_cost(
+        TokenUsage {
+            prompt_tokens: 4,
+            cached_prompt_tokens: 1,
+            cache_write_short_input_tokens: 1,
+            cache_write_long_input_tokens: 1,
+            audio_input_tokens: 2,
+            cached_audio_input_tokens: 1,
+        },
+        frac4,
+    )?
+    assert c4.total_cost.amount == 6
+    assert r4.amount == 6
+
+    let r3 = estimate_max_reservation_for(
+        ReservationBounds { max_input_tokens: .Some(3), max_audio_input_tokens: .Some(0) },
+        frac4,
+    )?
+    let c3 = calculate_cost(
+        TokenUsage {
+            prompt_tokens: 3,
+            cached_prompt_tokens: 1,
+            cache_write_short_input_tokens: 1,
+            cache_write_long_input_tokens: 0,
+        },
+        frac4,
+    )?
+    assert c3.total_cost.amount == 3
+    assert r3.amount == 3
+
+    // Negative values on the 3 new rates fail NegativeAmount in estimate_max_reservation_for.
+    for bad in [
+        PricingRevision { cache_write_short_per_million: NanoUsd.from_nanos(-5), ..frac4.clone() },
+        PricingRevision { cache_write_long_per_million: NanoUsd.from_nanos(-6), ..frac4.clone() },
+        PricingRevision { cached_audio_in_per_million: NanoUsd.from_nanos(-7), ..frac4.clone() },
+    ] {
+        let neg_hit = {
+            let _ = estimate_max_reservation_for(
+                ReservationBounds { max_input_tokens: .Some(0), max_audio_input_tokens: .Some(0) },
+                bad,
+            )?
+            false
+        } catch {
+            NegativeAmount { .. } => true
+            MissingUpperBoundError { .. } => false
+            MoneyOverflow => false
+        }
+        assert neg_hit
+    }
+}
+
 test "property: reservation always dominates settlement across randomized rates, splits, and dimensions" {
     let rng: u64 = 0x51a9_c0de_f00d_2026
     for _ in 0..2_000 {
@@ -498,9 +688,12 @@ test "property: reservation always dominates settlement across randomized rates,
             input_per_million: pick_rate(mut rng),
             output_per_million: pick_rate(mut rng),
             cached_input_per_million: pick_rate(mut rng),
+            cache_write_short_per_million: pick_rate(mut rng),
+            cache_write_long_per_million: pick_rate(mut rng),
             reasoning_per_million: pick_rate(mut rng),
             image_per_unit: NanoUsd.from_nanos((splitmix_next(mut rng) % 20_000_000).to_i64()),
             audio_in_per_million: pick_rate(mut rng),
+            cached_audio_in_per_million: pick_rate(mut rng),
             audio_out_per_million: pick_rate(mut rng),
             embedding_per_million: pick_rate(mut rng),
         }
@@ -525,12 +718,23 @@ test "property: reservation always dominates settlement across randomized rates,
 
         let prompt = pick_in_bound(mut rng, max_in)
         let cached = pick_in_bound(mut rng, prompt)
+        let rem1 = prompt - cached
+        let cw_short = pick_in_bound(mut rng, rem1)
+        let rem2 = rem1 - cw_short
+        let cw_long = pick_in_bound(mut rng, rem2)
+
+        let audio_in = pick_in_bound(mut rng, max_audio_in)
+        let cached_audio_in = pick_in_bound(mut rng, audio_in)
+
         let usage = TokenUsage {
             prompt_tokens: prompt,
             completion_tokens: pick_in_bound(mut rng, max_out),
             cached_prompt_tokens: cached,
+            cache_write_short_input_tokens: cw_short,
+            cache_write_long_input_tokens: cw_long,
             reasoning_tokens: pick_in_bound(mut rng, max_reason),
-            audio_input_tokens: pick_in_bound(mut rng, max_audio_in),
+            audio_input_tokens: audio_in,
+            cached_audio_input_tokens: cached_audio_in,
             audio_output_tokens: pick_in_bound(mut rng, max_audio_out),
             image_units: pick_in_bound(mut rng, max_img),
             embedding_tokens: pick_in_bound(mut rng, max_emb),
