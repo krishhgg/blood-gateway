@@ -173,6 +173,8 @@ priv struct CompiledCustomRule {
     pub has_start_anchor: bool
     pub has_end_anchor: bool
     pub is_multiline: bool
+    pub requires_stream_start: bool
+    pub requires_stream_end: bool
     pub replacement: str
     pub mode: gw.config.RedactionMode
 }
@@ -385,7 +387,14 @@ priv fn compile_policy_internal(
         }
 
         let (start_ascii_lo, start_ascii_hi, can_start_wide) = compute_pattern_start_bytes(rule.pattern)
-        let (has_word_boundary, has_start_anchor, has_end_anchor, is_multiline) = analyze_pattern_anchors(rule.pattern)
+        let (
+            has_word_boundary,
+            has_start_anchor,
+            has_end_anchor,
+            is_multiline,
+            requires_stream_start,
+            requires_stream_end,
+        ) = analyze_pattern_anchors(rule.pattern)
 
         let mode = rule.mode ?? config.mode
         let replacement = match rule.replacement {
@@ -405,6 +414,8 @@ priv fn compile_policy_internal(
             has_start_anchor,
             has_end_anchor,
             is_multiline,
+            requires_stream_start,
+            requires_stream_end,
             replacement,
             mode,
         })
@@ -654,7 +665,7 @@ priv fn sort_span_hits(move hits: Vec<SpanHit>) -> Vec<SpanHit> {
     let src = hits
     let width: u64 = 1u64
     while width < n {
-        let dst: Vec<SpanHit> = []
+        let dst: Vec<SpanHit> = Vec.with_capacity(n)
         let left: u64 = 0u64
         while left < n {
             let mid = std.num.min<u64>(left + width, n)
@@ -688,6 +699,85 @@ priv fn sort_span_hits(move hits: Vec<SpanHit>) -> Vec<SpanHit> {
     src
 }
 
+priv fn hit_precedes_by_slot(a: SpanHit, b: SpanHit) -> bool {
+    if a.rule_slot != b.rule_slot {
+        return a.rule_slot < b.rule_slot
+    }
+    if a.lo != b.lo {
+        return a.lo < b.lo
+    }
+    a.hi > b.hi
+}
+
+/// Bottom-up O(H log H) merge sort ordered by `(rule_slot asc, lo asc, hi desc)` for linear-time
+/// domination deduplication and O(log H) binary-search coverage checks.
+priv fn sort_span_hits_by_slot(move hits: Vec<SpanHit>) -> Vec<SpanHit> {
+    let n = hits.len()
+    if n <= 1u64 {
+        return hits
+    }
+    let src = hits
+    let width: u64 = 1u64
+    while width < n {
+        let dst: Vec<SpanHit> = Vec.with_capacity(n)
+        let left: u64 = 0u64
+        while left < n {
+            let mid = std.num.min<u64>(left + width, n)
+            let right = std.num.min<u64>(left + width * 2u64, n)
+            let i = left
+            let j = mid
+            while i < mid && j < right {
+                let a = src[i]
+                let b = src[j]
+                if hit_precedes_by_slot(a, b) {
+                    dst.push(a)
+                    i += 1u64
+                } else {
+                    dst.push(b)
+                    j += 1u64
+                }
+            }
+            while i < mid {
+                dst.push(src[i])
+                i += 1u64
+            }
+            while j < right {
+                dst.push(src[j])
+                j += 1u64
+            }
+            left = right
+        }
+        src = dst
+        width *= 2u64
+    }
+    src
+}
+
+/// Drops any span hit dominated by an equal-slot enclosing span (`prev.lo <= cur.lo && prev.hi >= cur.hi`)
+/// in strictly O(H log H) time.
+priv fn dedup_hits_by_slot(move hits: Vec<SpanHit>) -> Vec<SpanHit> {
+    if hits.len() <= 1u64 {
+        return hits
+    }
+    let sorted = sort_span_hits_by_slot(move hits)
+    let out: Vec<SpanHit> = Vec.with_capacity(sorted.len())
+    let cur_slot = sorted[0u64].rule_slot
+    let cur_max_hi = sorted[0u64].hi
+    out.push(sorted[0u64])
+    for i in 1u64..sorted.len() {
+        let h = sorted[i]
+        if h.rule_slot != cur_slot {
+            cur_slot = h.rule_slot
+            cur_max_hi = h.hi
+            out.push(h)
+        } else if h.hi > cur_max_hi {
+            cur_max_hi = h.hi
+            out.push(h)
+        }
+    }
+    out
+}
+
 priv fn push_unique_rule(mut matched_rules: Vec<str>, mut seen: Map<str, bool>, name: str) {
     if !seen.contains_str(name) {
         seen.insert(name.clone(), true)
@@ -704,6 +794,7 @@ priv fn collect_all_hits(
     prev_byte: Option<u8>,
     prev2_byte: Option<u8>,
     next_byte: Option<u8> = .None,
+    next2_byte: Option<u8> = .None,
     enforce_block: bool = true,
     at_start: bool = true,
     at_end: bool = true,
@@ -711,13 +802,19 @@ priv fn collect_all_hits(
     let hits: Vec<SpanHit> = []
 
     // 1. Collect built-in detector hits.
-    collect_builtin_hits(policy.builtins, text, prev_byte, prev2_byte, next_byte, mut hits)
+    collect_builtin_hits(policy.builtins, text, prev_byte, prev2_byte, next_byte, next2_byte, mut hits)
     let builtin_hit_count = hits.len()
 
     // 2. Collect custom regex rule hits (custom `.Block` immediately wins over `.Mask`/`.Hash`).
     let custom_count = policy.custom_rules.len()
     for rule_idx in 0..custom_count {
         let rule = policy.custom_rules[rule_idx]
+        if rule.requires_stream_start && !at_start {
+            continue
+        }
+        if rule.requires_stream_end && !at_end {
+            continue
+        }
         let pad_left = (rule.has_start_anchor && !at_start)
             || (rule.has_word_boundary && (prev_byte is .Some(_)) && (!rule.has_start_anchor || !at_start))
         let pad_right = (rule.has_end_anchor && !at_end)
@@ -738,42 +835,41 @@ priv fn collect_all_hits(
                 }
             }
         } else {
-            let probe = std.bytes.Bytes.with_capacity(text.len() + 3u64)
+            // Use a 2-byte left context (`0x1F + actual_prev_ascii`) when `!at_start` and a
+            // 2-byte right context (`actual_next_ascii + 0x1F`) when `!at_end`. The `0x1F` guard
+            // guarantees `^`/`\A`/`$`/`\z`/`\Z` NEVER spuriously match at `prev_byte`/`next_byte`,
+            // while passing the exact ASCII `prev_byte`/`next_byte` preserves `\b` and `(?m)^/$`
+            // without ever consuming bytes outside `[left_shift, max_hi)`.
+            let probe = std.bytes.Bytes.with_capacity(text.len() + 4u64)
             let left_shift: u64 = 0u64
             if pad_left {
                 let lb: u8 = match prev_byte {
-                    .Some(pb) => {
-                        if pb == '\n' {
-                            '\n'
-                        } else if is_word_byte(pb) {
-                            'a'
-                        } else {
-                            ' '
-                        }
-                    }
+                    .Some(pb) => if pb < 128u8 { pb } else { ' ' }
                     .None => ' '
                 }
-                probe.push_byte(lb)
-                left_shift = 1u64
+                if !at_start {
+                    probe.push_byte(0x1Fu8)
+                    probe.push_byte(lb)
+                    left_shift = 2u64
+                } else {
+                    probe.push_byte(lb)
+                    left_shift = 1u64
+                }
             }
             probe.push_str(text)
+            let max_hi = left_shift + text.len()
             if pad_right {
-                match next_byte {
-                    .Some(nb) => {
-                        if nb == '\n' {
-                            // Append `\n ` so `(?m)$` still sees line end while `$` and `\Z` see non-EOF.
-                            probe.push_byte('\n')
-                            probe.push_byte(' ')
-                        } else {
-                            probe.push_byte(if is_word_byte(nb) { 'a' } else { ' ' })
-                        }
-                    }
-                    .None => probe.push_byte(' ')
+                let rb: u8 = match next_byte {
+                    .Some(nb) => if nb < 128u8 { nb } else { ' ' }
+                    .None => ' '
+                }
+                probe.push_byte(rb)
+                if !at_end {
+                    probe.push_byte(0x1Fu8)
                 }
             }
             let probe_str = probe.to_str() ?? ""
             let spans = regex.find_all(rule.matcher, probe_str)
-            let max_hi = left_shift + text.len()
             for s_idx in 0..spans.len() {
                 let sp = spans.get(s_idx)
                 if sp.lo >= left_shift && sp.hi > sp.lo && sp.hi <= max_hi {
@@ -816,6 +912,54 @@ priv fn collect_all_hits(
 
 priv fn is_json_number_byte(b: u8) -> bool {
     is_ascii_digit(b) || b == '-' || b == '+' || b == '.' || b == 'e' || b == 'E'
+}
+
+/// Checks whether `text[lo..hi]` is a strictly valid RFC 8259 JSON number
+/// (`-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?`).
+priv fn is_valid_rfc8259_json_number(text: str, lo: u64, hi: u64) -> bool {
+    if hi <= lo || hi > text.len() {
+        return false
+    }
+    let i = lo
+    if text.byte(i) == '-' {
+        i += 1u64
+        if i >= hi {
+            return false
+        }
+    }
+    let d0 = text.byte(i)
+    if d0 == '0' {
+        i += 1u64
+    } else if d0 >= '1' && d0 <= '9' {
+        i += 1u64
+        while i < hi && is_ascii_digit(text.byte(i)) {
+            i += 1u64
+        }
+    } else {
+        return false
+    }
+    if i < hi && text.byte(i) == '.' {
+        i += 1u64
+        if i >= hi || !is_ascii_digit(text.byte(i)) {
+            return false
+        }
+        while i < hi && is_ascii_digit(text.byte(i)) {
+            i += 1u64
+        }
+    }
+    if i < hi && (text.byte(i) == 'e' || text.byte(i) == 'E') {
+        i += 1u64
+        if i < hi && (text.byte(i) == '+' || text.byte(i) == '-') {
+            i += 1u64
+        }
+        if i >= hi || !is_ascii_digit(text.byte(i)) {
+            return false
+        }
+        while i < hi && is_ascii_digit(text.byte(i)) {
+            i += 1u64
+        }
+    }
+    i == hi
 }
 
 /// Advances a minimal RFC 8259 JSON string lexer `(in_str, escaped)` across `text[from..to]`.
@@ -923,12 +1067,13 @@ priv fn rewrite_text_with_hits_json(
                 while exp_lo > cursor && is_json_number_byte(text.byte(exp_lo - 1u64)) {
                     exp_lo -= 1u64
                 }
-                let first_num = text.byte(exp_lo)
-                if is_ascii_digit(first_num) || first_num == '-' {
+                let exp_hi = span_hi
+                while exp_hi < text.len() && is_json_number_byte(text.byte(exp_hi)) {
+                    exp_hi += 1u64
+                }
+                if is_valid_rfc8259_json_number(text, exp_lo, exp_hi) {
                     span_lo = exp_lo
-                    while span_hi < text.len() && is_json_number_byte(text.byte(span_hi)) {
-                        span_hi += 1u64
-                    }
+                    span_hi = exp_hi
                     while idx < total_hits {
                         let next = sorted[idx]
                         if next.lo < span_hi {
@@ -940,9 +1085,6 @@ priv fn rewrite_text_with_hits_json(
                             }
                             if next.hi > span_hi {
                                 span_hi = next.hi
-                                while span_hi < text.len() && is_json_number_byte(text.byte(span_hi)) {
-                                    span_hi += 1u64
-                                }
                             }
                             idx += 1u64
                         } else {

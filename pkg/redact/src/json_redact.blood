@@ -234,6 +234,38 @@ priv fn policy_has_any_block_rule(policy: CompiledRedactionPolicy) -> bool {
     false
 }
 
+/// Widens any hit in `hits` whose `lo` or `hi` lands strictly inside a 1-layer JSON escape
+/// sequence (such as `\r`, `\b`, `\t`, or `\uXXXX`) to the enclosing escape boundary so rewriting
+/// never leaves behind an orphaned `\` (e.g. `\[REDACTED:...]`).
+priv fn align_hits_to_json_escapes(raw: str, move hits: Vec<SpanHit>) -> Vec<SpanHit> {
+    if hits.is_empty() || std.text.find_byte_in(raw, 0u64, raw.len(), '\\') >= raw.len() {
+        return hits
+    }
+    let m1 = decode_stream_escapes_once(raw)
+    let aligned: Vec<SpanHit> = Vec.with_capacity(hits.len())
+    for i in 0..hits.len() {
+        let rh = hits[i]
+        let adj_lo = if is_valid_raw_escape_boundary(m1, rh.lo) {
+            rh.lo
+        } else {
+            floor_raw_escape_boundary(m1, rh.lo)
+        }
+        let adj_hi = if is_valid_raw_escape_boundary(m1, rh.hi) {
+            rh.hi
+        } else {
+            ceil_raw_escape_boundary(m1, rh.hi, raw.len())
+        }
+        if adj_hi > adj_lo && adj_hi <= raw.len() {
+            aligned.push(SpanHit {
+                lo: adj_lo,
+                hi: adj_hi,
+                rule_slot: rh.rule_slot,
+            })
+        }
+    }
+    aligned
+}
+
 /// Redacts a JSON (or arbitrary text) string at both the decoded-JSON-string layer (up to
 /// `MAX_JSON_NESTED_DECODE_DEPTH` levels for JSON-in-JSON tool arguments) and the raw-byte layer.
 priv fn apply_json_dual_redaction_depth(
@@ -245,7 +277,7 @@ priv fn apply_json_dual_redaction_depth(
     let n = raw_json.len()
     let has_quote = std.text.find_byte_in(raw_json, 0u64, n, '"') < n
 
-    if !has_quote || depth >= MAX_JSON_NESTED_DECODE_DEPTH {
+    if depth >= MAX_JSON_NESTED_DECODE_DEPTH {
         return apply_redaction_with_prev(redactor, stage, raw_json, .None, .None)?
     }
 
@@ -263,7 +295,9 @@ priv fn apply_json_dual_redaction_depth(
     let total_findings: u64 = 0u64
     let any_modified = false
 
-    let i: u64 = 0u64
+    // Skip Layer 1 string-decoding when no quote appears (e.g. `[123456789]`, `123456789`),
+    // falling directly into Layer 2 so quote-free valid JSON still gets bare-number quoting/`null`.
+    let i: u64 = if has_quote { 0u64 } else { n }
     while i < n {
         let qpos = std.text.find_byte_in(raw_json, i, n, '"')
         if qpos >= n {
@@ -318,6 +352,12 @@ priv fn apply_json_dual_redaction_depth(
                     redactor.policy,
                     stage,
                     raw_inner,
+                    .None,
+                    .None,
+                    .None,
+                    .None,
+                    .None,
+                    .None,
                     .None,
                     .None,
                     .None,
@@ -390,35 +430,40 @@ priv fn apply_json_dual_redaction_depth(
                         out.push_byte('"')
                     }
                 } else {
-                    // Also check raw interior if it differed from decoded (e.g., custom regex on raw escape text).
-                    // Rewrite directly in raw wire space with `escape_replacement_for_json: true` so
-                    // existing JSON escapes (`\\`, `\n`, `\uXXXX`) are never double-escaped.
+                    // Also check raw interior if it differed from decoded (e.g., custom regex on raw escape text,
+                    // or `\rk_live_...` / `\bearer` / `\tok_` where JSON decoded `\r`/`\b`/`\t`).
+                    // Align any hit cutting a 1-layer JSON escape to the enclosing escape boundary and
+                    // rewrite directly in raw wire space with `escape_replacement_for_json: true` so
+                    // output stays strictly valid JSON without double-escaping existing `\\` or `\n`.
                     let raw_inner: str = raw_json[inner_lo..inner_hi].clone()
                     let raw_inner_mod = false
                     if raw_inner != decoded {
-                        let raw_inner_hits = collect_all_hits(
+                        let raw_inner_hits_all = collect_all_hits(
                             redactor.policy,
                             stage,
                             raw_inner,
                             .None,
                             .None,
                         )?
-                        let raw_inner_res = rewrite_text_with_hits(
-                            redactor.policy,
-                            stage,
-                            raw_inner,
-                            move raw_inner_hits,
-                            true,
-                        )?
-                        if raw_inner_res.was_modified() {
-                            raw_inner_mod = true
-                            any_modified = true
-                            total_findings += raw_inner_res.finding_count()
-                            merge_matched_rules(mut matched_rules, mut seen_rules, raw_inner_res.matched_rules())
-                            out.push_byte('"')
-                            out.push_str(raw_inner_res.as_str())
-                            if closed {
+                        if !raw_inner_hits_all.is_empty() {
+                            let aligned_hits = align_hits_to_json_escapes(raw_inner, move raw_inner_hits_all)
+                            let raw_inner_res = rewrite_text_with_hits(
+                                redactor.policy,
+                                stage,
+                                raw_inner,
+                                move aligned_hits,
+                                true,
+                            )?
+                            if raw_inner_res.was_modified() {
+                                raw_inner_mod = true
+                                any_modified = true
+                                total_findings += raw_inner_res.finding_count()
+                                merge_matched_rules(mut matched_rules, mut seen_rules, raw_inner_res.matched_rules())
                                 out.push_byte('"')
+                                out.push_str(raw_inner_res.as_str())
+                                if closed {
+                                    out.push_byte('"')
+                                }
                             }
                         }
                     }
@@ -450,7 +495,8 @@ priv fn apply_json_dual_redaction_depth(
     // run escape-aware dual matching so literal `\n` before a secret never evades redaction.
     let is_valid_json = (try std.json.Doc.parse(after_strings)).is_ok()
     let raw_hits = if is_valid_json {
-        collect_all_hits(redactor.policy, stage, after_strings, .None, .None)?
+        let l2_hits = collect_all_hits(redactor.policy, stage, after_strings, .None, .None)?
+        align_hits_to_json_escapes(after_strings, move l2_hits)
     } else {
         collect_dual_raw_hits(
             redactor.policy,
@@ -668,12 +714,12 @@ priv fn decode_stream_escapes_once(raw: str) -> DecodedOffsetMap {
     }
 }
 
-/// Decodes up to 2 layers of JSON escape sequences (catching both direct `\uXXXX` and nested
-/// JSON-in-JSON `\\uXXXX` tool arguments) while maintaining an exact decoded->raw offset map.
-priv fn decode_stream_escapes_mapped(raw: str) -> DecodedOffsetMap {
+/// Decodes 1-layer JSON escapes and (only when 1-layer output still contains `\`) 2-layer escapes,
+/// returning `(m1, opt_m2)` so callers can scan raw, 1-layer, and 2-layer views in a single pass.
+priv fn decode_stream_escapes_both(raw: str) -> (DecodedOffsetMap, Option<DecodedOffsetMap>) {
     let m1 = decode_stream_escapes_once(raw)
     if std.text.find_byte_in(m1.decoded, 0u64, m1.decoded.len(), '\\') >= m1.decoded.len() {
-        return m1
+        return (m1, .None)
     }
 
     let m2 = decode_stream_escapes_once(m1.decoded)
@@ -701,9 +747,20 @@ priv fn decode_stream_escapes_mapped(raw: str) -> DecodedOffsetMap {
         (.None, .None) => .None
     }
 
-    DecodedOffsetMap {
+    let composed = DecodedOffsetMap {
         decoded: m2.decoded,
         raw_offsets: composed_offsets,
         incomplete_escape_raw: inc,
+    }
+    (m1, .Some(composed))
+}
+
+/// Decodes up to 2 layers of JSON escape sequences (catching both direct `\uXXXX` and nested
+/// JSON-in-JSON `\\uXXXX` tool arguments) while maintaining an exact decoded->raw offset map.
+priv fn decode_stream_escapes_mapped(raw: str) -> DecodedOffsetMap {
+    let (m1, m2_opt) = decode_stream_escapes_both(raw)
+    match m2_opt {
+        .Some(m2) => m2
+        .None => m1
     }
 }
