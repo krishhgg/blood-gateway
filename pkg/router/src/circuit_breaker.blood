@@ -25,14 +25,18 @@ pub fn sat_ms_to_ns(ms: u64) -> u64 {
     }
 }
 
-/// Saturating addition of `delta_ms` milliseconds onto a monotonic `base_ns` timestamp.
-pub fn sat_add_ms_to_ns(base_ns: u64, delta_ms: u64) -> u64 {
-    let delta_ns = sat_ms_to_ns(delta_ms)
-    if std.u64.MAX - base_ns < delta_ns {
+/// Saturating addition of two `u64` nanosecond quantities.
+priv fn sat_add_u64(a: u64, b: u64) -> u64 {
+    if std.u64.MAX - a < b {
         std.u64.MAX
     } else {
-        base_ns + delta_ns
+        a + b
     }
+}
+
+/// Saturating addition of `delta_ms` milliseconds onto a monotonic `base_ns` timestamp.
+pub fn sat_add_ms_to_ns(base_ns: u64, delta_ms: u64) -> u64 {
+    sat_add_u64(base_ns, sat_ms_to_ns(delta_ms))
 }
 
 /// Ceiling remaining milliseconds from `now_ns` until `until_ns` (`0` when `until_ns <= now_ns`).
@@ -221,6 +225,11 @@ pub struct CircuitBreaker {
     priv opened_until_ns: u64
     priv cooldown_until_ns: u64
     priv last_seen_ns: u64
+    /// Anchor raw timestamp captured if the clock drops below `last_seen_ns` (e.g. after a forward
+    /// clock spike), allowing steady forward elapsed time to advance deadlines without freezing
+    /// Open/Cooldown timers past their configured duration while remaining immune to backwards jumps
+    /// and clock oscillation.
+    priv backwards_anchor_ns: Option<u64>
 }
 
 /// Constructs a fresh `Closed` `CircuitBreaker` from a `gw.config.CircuitBreakerConfig` with
@@ -246,17 +255,50 @@ pub fn CircuitBreaker.with_policy(
         opened_until_ns: 0u64,
         cooldown_until_ns: 0u64,
         last_seen_ns: 0u64,
+        backwards_anchor_ns: .None,
     }
 }
 
 priv fn effective_now_ro(cb: CircuitBreaker, now_ns: u64) -> u64 {
-    if now_ns < cb.last_seen_ns { cb.last_seen_ns } else { now_ns }
+    if now_ns >= cb.last_seen_ns {
+        now_ns
+    } else {
+        match cb.backwards_anchor_ns {
+            .Some(anchor) => if now_ns > anchor {
+                sat_add_u64(cb.last_seen_ns, now_ns - anchor)
+            } else {
+                cb.last_seen_ns
+            }
+            .None => cb.last_seen_ns
+        }
+    }
 }
 
 priv fn clamp_now(mut cb: CircuitBreaker, now_ns: u64) -> u64 {
-    let eff = effective_now_ro(cb, now_ns)
-    cb.last_seen_ns = eff
-    eff
+    if now_ns >= cb.last_seen_ns {
+        cb.last_seen_ns = now_ns
+        cb.backwards_anchor_ns = .None
+        now_ns
+    } else {
+        match cb.backwards_anchor_ns {
+            .None => {
+                cb.backwards_anchor_ns = .Some(now_ns)
+                cb.last_seen_ns
+            }
+            .Some(anchor) => if now_ns > anchor {
+                sat_add_u64(cb.last_seen_ns, now_ns - anchor)
+            } else {
+                cb.last_seen_ns
+            }
+        }
+    }
+}
+
+priv fn rebase_clock_if_anchored(mut cb: CircuitBreaker, raw_now_ns: u64, eff: u64) {
+    if cb.backwards_anchor_ns.is_some() && eff > cb.last_seen_ns {
+        cb.last_seen_ns = eff
+        cb.backwards_anchor_ns = .Some(raw_now_ns)
+    }
 }
 
 priv fn max_u64(a: u64, b: u64) -> u64 {
@@ -382,6 +424,7 @@ pub fn CircuitBreaker.snapshot(cb: CircuitBreaker) -> CircuitBreakerSnapshot {
 /// Never shortens an already-longer cooldown or allows backwards clocks to expire cooldown early.
 pub fn CircuitBreaker.apply_cooldown(mut cb: CircuitBreaker, cooldown_ms: u64, now_ns: u64) {
     let eff = clamp_now(mut cb, now_ns)
+    rebase_clock_if_anchored(mut cb, now_ns, eff)
     apply_cooldown_at(mut cb, eff, cooldown_ms)
 }
 
@@ -452,6 +495,7 @@ pub fn CircuitBreaker.try_acquire(mut cb: CircuitBreaker, now_ns: u64) -> Breake
                     retry_after_ms: remaining_ms_ceil(eff, cb.cooldown_until_ns),
                 }
             }
+            rebase_clock_if_anchored(mut cb, now_ns, eff)
             transition_to_half_open(mut cb)
             cb.active_probes = 1u32
             .Admitted {
@@ -475,15 +519,38 @@ pub fn CircuitBreaker.try_acquire(mut cb: CircuitBreaker, now_ns: u64) -> Breake
     }
 }
 
+priv fn extend_open_from_late_429(
+    mut cb: CircuitBreaker,
+    outcome: BreakerOutcome,
+    raw_now_ns: u64,
+    eff: u64,
+) {
+    if !(cb.state is .Open) {
+        return
+    }
+    if outcome is .RateLimited { retry_after_ms: .Some(ra_ms) } && ra_ms > 0u64 {
+        rebase_clock_if_anchored(mut cb, raw_now_ns, eff)
+        let until = sat_add_ms_to_ns(eff, ra_ms)
+        if until > cb.cooldown_until_ns {
+            cb.cooldown_until_ns = until
+        }
+        if until > cb.opened_until_ns {
+            cb.opened_until_ns = until
+        }
+    }
+}
+
 /// Records the outcome of a previously admitted `ProbeTicket` at `now_ns`.
 ///
 /// Guarantees:
-/// - Completions from superseded epochs (`ticket.epoch != cb.epoch`) are strictly ignored and
-///   NEVER mutate breaker state, probe counts, failure/success counters, or timers.
-/// - `ClientError` (`4xx` excluding `429`) NEVER trips the breaker.
+/// - Completions from superseded epochs (`ticket.epoch != cb.epoch`) NEVER mutate breaker state,
+///   epoch, probe counts, or failure/success streaks. A late `429` carrying an explicit
+///   `Retry-After` while `Open` conservatively extends `opened_until_ns` / `cooldown_until_ns`.
+/// - `ClientError` (`4xx` excluding `429`) NEVER trips a `Closed` breaker; in `HalfOpen`, it
+///   proves upstream reachability/liveness and advances `consecutive_successes` toward closing.
 /// - `RateLimited` (`429`) applies cooldown and only trips when `policy.count_429_as_failure` is true.
 /// - Any `HalfOpen` probe failure immediately transitions back to `Open` and advances `epoch`.
-/// - `success_threshold` consecutive `HalfOpen` probe successes close the circuit and advance `epoch`.
+/// - `success_threshold` consecutive `HalfOpen` liveness responses close the circuit and advance `epoch`.
 pub fn CircuitBreaker.record_outcome(
     mut cb: CircuitBreaker,
     ticket: ProbeTicket,
@@ -492,20 +559,19 @@ pub fn CircuitBreaker.record_outcome(
 ) {
     let eff = clamp_now(mut cb, now_ns)
     if ticket.epoch != cb.epoch {
+        extend_open_from_late_429(mut cb, outcome, now_ns, eff)
         return
     }
 
     match cb.state {
-        .Open => {
-            // Current epoch in Open cannot have active tickets; ignore defensively.
-            ()
-        }
+        .Open => extend_open_from_late_429(mut cb, outcome, now_ns, eff)
         .Closed => {
             match outcome {
                 .Success => {
                     cb.consecutive_failures = 0u32
                 }
                 .RetryableFailure { retry_after_ms } => {
+                    rebase_clock_if_anchored(mut cb, now_ns, eff)
                     if retry_after_ms is .Some(ra_ms) {
                         apply_cooldown_at(mut cb, eff, ra_ms)
                     }
@@ -515,6 +581,7 @@ pub fn CircuitBreaker.record_outcome(
                     }
                 }
                 .RateLimited { retry_after_ms } => {
+                    rebase_clock_if_anchored(mut cb, now_ns, eff)
                     let cd = retry_after_ms ?? cb.policy.default_429_cooldown_ms
                     apply_cooldown_at(mut cb, eff, cd)
                     if cb.policy.count_429_as_failure {
@@ -535,26 +602,29 @@ pub fn CircuitBreaker.record_outcome(
                 cb.active_probes -= 1u32
             }
             match outcome {
-                .Success => {
+                .Success | .ClientError => {
                     cb.consecutive_successes += 1u32
                     if cb.consecutive_successes >= cb.policy.config.success_threshold {
+                        rebase_clock_if_anchored(mut cb, now_ns, eff)
                         transition_to_closed(mut cb)
                     }
                 }
                 .RetryableFailure { retry_after_ms } => {
+                    rebase_clock_if_anchored(mut cb, now_ns, eff)
                     if retry_after_ms is .Some(ra_ms) {
                         apply_cooldown_at(mut cb, eff, ra_ms)
                     }
                     transition_to_open(mut cb, eff)
                 }
                 .RateLimited { retry_after_ms } => {
+                    rebase_clock_if_anchored(mut cb, now_ns, eff)
                     let cd = retry_after_ms ?? cb.policy.default_429_cooldown_ms
                     apply_cooldown_at(mut cb, eff, cd)
                     if cb.policy.count_429_as_failure {
                         transition_to_open(mut cb, eff)
                     }
                 }
-                .ClientError | .Unused => ()
+                .Unused => ()
             }
         }
     }

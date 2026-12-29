@@ -42,6 +42,7 @@ priv enum CbModelAction {
     TickTime
     CompleteSuccess
     CompleteFailure
+    CompleteFailureBackwardsClock
     CompleteClient400
     CompleteUnused
     CompleteStaleSuccess
@@ -72,6 +73,7 @@ impl verify.Named<CbModelAction> for CircuitBreakerModel {
             .TickTime => "tick_time"
             .CompleteSuccess => "complete_success"
             .CompleteFailure => "complete_failure"
+            .CompleteFailureBackwardsClock => "complete_failure_backwards_clock"
             .CompleteClient400 => "complete_client_400"
             .CompleteUnused => "complete_unused"
             .CompleteStaleSuccess => "complete_stale_success"
@@ -111,6 +113,7 @@ impl verify.Model<CbModelState, CbModelAction> for CircuitBreakerModel {
             }
             if can_complete_success {
                 out.push(.CompleteSuccess)
+                out.push(.CompleteClient400)
             }
             let can_complete_failure = match s.phase {
                 .Closed => (s.fails + 1u8) < CB_FAIL_THRESH || s.epoch < CB_MAX_EPOCH
@@ -119,8 +122,8 @@ impl verify.Model<CbModelState, CbModelAction> for CircuitBreakerModel {
             }
             if can_complete_failure {
                 out.push(.CompleteFailure)
+                out.push(.CompleteFailureBackwardsClock)
             }
-            out.push(.CompleteClient400)
             out.push(.CompleteUnused)
         }
         if s.has_stale {
@@ -207,7 +210,7 @@ impl verify.Model<CbModelState, CbModelAction> for CircuitBreakerModel {
                     .Open => .None
                 }
             }
-            .CompleteFailure => {
+            .CompleteFailure | .CompleteFailureBackwardsClock => {
                 if s.live_current == 0u8 || s.epoch >= CB_MAX_EPOCH { return .None }
                 let rem_live = s.live_current - 1u8
                 match s.phase {
@@ -248,7 +251,41 @@ impl verify.Model<CbModelState, CbModelAction> for CircuitBreakerModel {
                     .Open => .None
                 }
             }
-            .CompleteClient400 | .CompleteUnused => {
+            .CompleteClient400 => {
+                if s.live_current == 0u8 { return .None }
+                let rem_live = s.live_current - 1u8
+                match s.phase {
+                    // Client 4xx NEVER trips Closed breaker.
+                    .Closed => .Some(CbModelState { live_current: rem_live, ..s })
+                    // In HalfOpen, a 4xx proves upstream liveness and counts toward closing!
+                    .HalfOpen => {
+                        let next_probes = s.active_probes - 1u8
+                        let next_succs = s.succs + 1u8
+                        if next_succs >= CB_SUCC_THRESH {
+                            if s.epoch >= CB_MAX_EPOCH { return .None }
+                            .Some(CbModelState {
+                                phase: .Closed,
+                                epoch: s.epoch + 1u8,
+                                fails: 0u8,
+                                succs: 0u8,
+                                active_probes: 0u8,
+                                open_rem: 0u8,
+                                live_current: 0u8,
+                                has_stale: s.has_stale || rem_live > 0u8,
+                            })
+                        } else {
+                            .Some(CbModelState {
+                                succs: next_succs,
+                                active_probes: next_probes,
+                                live_current: rem_live,
+                                ..s
+                            })
+                        }
+                    }
+                    .Open => .None
+                }
+            }
+            .CompleteUnused => {
                 if s.live_current == 0u8 { return .None }
                 let rem_live = s.live_current - 1u8
                 match s.phase {
@@ -317,8 +354,6 @@ priv struct RealBreakerSut {
     pub now_ns: u64
     pub live_tickets: Vec<ProbeTicket>
     pub stale_ticket: Option<ProbeTicket>
-    pub mutant_extra_probes: u8
-    pub mutant_stale_corrupted: bool
 }
 
 priv fn make_real_cb(mutant: CbMutant) -> CircuitBreaker {
@@ -335,6 +370,8 @@ priv fn make_real_cb(mutant: CbMutant) -> CircuitBreaker {
     }
     loop {
         if (try CircuitBreaker.new(cfg)) is .Ok(c) {
+            // Establish initial monotonic clock baseline at 100ms matching RealBreakerSut.now_ns.
+            c.apply_cooldown(0u64, 100u64 * NS_PER_MS)
             break c
         }
         assert false
@@ -348,14 +385,12 @@ priv fn RealBreakerSut.new(mutant: CbMutant = .None) -> RealBreakerSut {
         now_ns: 100u64 * NS_PER_MS,
         live_tickets: [],
         stale_ticket: .None,
-        mutant_extra_probes: 0u8,
-        mutant_stale_corrupted: false,
     }
 }
 
 priv fn sync_stale_after_epoch_change(mut sut: RealBreakerSut, prev_epoch: u64) {
     if sut.cb.epoch() != prev_epoch {
-        if !sut.live_tickets.is_empty() && sut.stale_ticket is .None {
+        if !sut.live_tickets.is_empty() && (sut.stale_ticket is .None || sut.live_tickets[0u64].is_probe()) {
             sut.stale_ticket = .Some(sut.live_tickets[0u64])
         }
         sut.live_tickets.clear()
@@ -368,8 +403,6 @@ impl verify.Sut<CbModelState, CbModelAction> for RealBreakerSut {
         sut.now_ns = 100u64 * NS_PER_MS
         sut.live_tickets.clear()
         sut.stale_ticket = .None
-        sut.mutant_extra_probes = 0u8
-        sut.mutant_stale_corrupted = false
     }
 
     fn apply(mut sut: Self, a: CbModelAction) fails { verify.Refused } {
@@ -413,6 +446,17 @@ impl verify.Sut<CbModelState, CbModelAction> for RealBreakerSut {
                 sut.cb.record_outcome(ticket, .RetryableFailure {}, sut.now_ns)
                 sync_stale_after_epoch_change(mut sut, prev_epoch)
             }
+            .CompleteFailureBackwardsClock => {
+                if sut.live_tickets.is_empty() { fail verify.Refused {} }
+                let ticket = (try sut.live_tickets.pop()).ok() ?? ProbeTicket { epoch: 0u64, is_probe: false }
+                let back_ns = if sut.now_ns >= CB_TICK_MS * NS_PER_MS {
+                    sut.now_ns - CB_TICK_MS * NS_PER_MS
+                } else {
+                    0u64
+                }
+                sut.cb.record_outcome(ticket, .RetryableFailure {}, back_ns)
+                sync_stale_after_epoch_change(mut sut, prev_epoch)
+            }
             .CompleteClient400 => {
                 if sut.live_tickets.is_empty() { fail verify.Refused {} }
                 let ticket = (try sut.live_tickets.pop()).ok() ?? ProbeTicket { epoch: 0u64, is_probe: false }
@@ -434,10 +478,9 @@ impl verify.Sut<CbModelState, CbModelAction> for RealBreakerSut {
                 let .Some(st_ticket) = sut.stale_ticket else { fail verify.Refused {} }
                 sut.stale_ticket = .None
                 if sut.mutant is .IgnoreStaleEpoch {
-                    // Simulate bug: forging current epoch instead of fencing stale ticket!
+                    // Real unfenced replay: bypass ONLY the epoch check while calling real record_outcome!
                     let forged = ProbeTicket { epoch: sut.cb.epoch(), is_probe: st_ticket.is_probe() }
                     sut.cb.record_outcome(forged, .Success, sut.now_ns)
-                    sut.mutant_stale_corrupted = true
                 } else {
                     sut.cb.record_outcome(st_ticket, .Success, sut.now_ns)
                 }
@@ -446,9 +489,9 @@ impl verify.Sut<CbModelState, CbModelAction> for RealBreakerSut {
                 let .Some(st_ticket) = sut.stale_ticket else { fail verify.Refused {} }
                 sut.stale_ticket = .None
                 if sut.mutant is .IgnoreStaleEpoch {
+                    // Real unfenced replay: bypass ONLY the epoch check while calling real record_outcome!
                     let forged = ProbeTicket { epoch: sut.cb.epoch(), is_probe: st_ticket.is_probe() }
                     sut.cb.record_outcome(forged, .RetryableFailure {}, sut.now_ns)
-                    sut.mutant_stale_corrupted = true
                 } else {
                     sut.cb.record_outcome(st_ticket, .RetryableFailure {}, sut.now_ns)
                 }
@@ -464,14 +507,9 @@ impl verify.Sut<CbModelState, CbModelAction> for RealBreakerSut {
         } else {
             0u8
         }
-        let observed_epoch = if sut.mutant_stale_corrupted {
-            255u8
-        } else {
-            sut.cb.epoch().to_u8()
-        }
         CbModelState {
             phase: sut.cb.raw_state(),
-            epoch: observed_epoch,
+            epoch: sut.cb.epoch().to_u8(),
             fails: sut.cb.consecutive_failures().to_u8(),
             succs: sut.cb.consecutive_successes().to_u8(),
             active_probes: sut.cb.active_probes().to_u8(),
@@ -858,7 +896,7 @@ priv fn make_failover_router_state() -> RouterState {
                     },
                 ],
             }
-            compile_router_state(cfg, RouterOptions {}, .None)?
+            compile_router_state(cfg, Options {}, .None)?
         }
         if built is .Some(st) {
             break st

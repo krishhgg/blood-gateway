@@ -6,6 +6,18 @@ namespace gw.router
 /// Upper clamp for bounded integer EWMA latency tracking in microseconds (10 minutes).
 pub const MAX_EWMA_LATENCY_US: u64 = 600_000_000u64
 
+/// Default monotonic TTL after which an unrefreshed EWMA latency sample expires to cold-start
+/// so a transient spike cannot permanently lock out or starve a target (60 seconds).
+pub const DEFAULT_EWMA_TTL_MS: u64 = 60_000u64
+
+/// Default monotonic interval after which an idle slow target receives a single bounded
+/// exploration probe under `LeastLatencyEwma` (10 seconds).
+pub const DEFAULT_EWMA_EXPLORE_INTERVAL_MS: u64 = 10_000u64
+
+/// Default route dispatch interval after which an idle slow target receives a single bounded
+/// exploration probe under `LeastLatencyEwma`.
+pub const DEFAULT_EWMA_EXPLORE_EVERY_N: u64 = 64u64
+
 /// Upper clamp on SWRR current weights to prevent arithmetic overflow across target churn.
 priv const SWRR_WEIGHT_CLAMP: i64 = 1_000_000_000_000i64
 
@@ -195,6 +207,14 @@ pub enum RouteRejection {
     Forbidden { message: str }
     UnsupportedCapability { provider: str, feature: str }
     PredicateRejected { message: str, param: Option<str> = .None }
+    /// All otherwise-eligible targets currently exceed `RoutePredicates.max_latency_ms` based on
+    /// fresh EWMA samples; transient degradation that recovers once EWMA TTL expires (`retry_after_ms`).
+    LatencyExceeded {
+        provider: str
+        observed_ewma_ms: u64
+        max_latency_ms: u64
+        retry_after_ms: Option<u64> = .None
+    }
     RateLimited { message: str, retry_after_ms: Option<u64> = .None }
     ServiceUnavailable { provider: str, retry_after_ms: Option<u64> = .None }
     DeadlineExceeded { elapsed_ms: u64 }
@@ -220,6 +240,10 @@ pub fn RouteRejection.to_gateway_error(rej: RouteRejection) -> gw.core.GatewayEr
             message: message.clone(),
             param: param.clone(),
         }
+        .LatencyExceeded { provider, retry_after_ms, .. } => gw.core.GatewayError.CircuitOpen {
+            provider: provider.clone(),
+            retry_after_ms,
+        }
         .RateLimited { message, retry_after_ms } => gw.core.GatewayError.RateLimited {
             message: message.clone(),
             retry_after_ms,
@@ -236,12 +260,18 @@ pub fn RouteRejection.to_gateway_error(rej: RouteRejection) -> gw.core.GatewayEr
 }
 
 /// Outcome passed to `Router.complete_attempt` when consuming a `TargetDispatchLease`.
-@derive(Eq, Show)
+@derive(Copy, Eq, Show)
 pub struct AttemptCompletion {
     pub breaker_outcome: BreakerOutcome
-    /// Optional measured upstream latency in nanoseconds (updates EWMA when present on success
-    /// or measured response; ignored on `BreakerOutcome.Unused`).
+    /// Optional measured upstream latency in nanoseconds (updates EWMA strictly on `.Success`;
+    /// errors and unused completions NEVER poison latency EWMA).
     pub latency_ns: Option<u64> = .None
+    /// True when the attempt ended in a timeout; combined with a caller-tightened deadline, avoids
+    /// tripping the shared circuit breaker when a caller passes an artificially short deadline.
+    pub is_timeout: bool = false
+    /// Explicitly marks that the failure was caused by the caller's own tight deadline expiring
+    /// rather than an upstream outage (releases slot without tripping the shared breaker or EWMA).
+    pub caller_deadline_exceeded: bool = false
 }
 
 /// Helper constructor for a successful attempt completion with observed latency.
@@ -260,6 +290,19 @@ pub fn AttemptCompletion.retryable_failure(
     AttemptCompletion {
         breaker_outcome: .RetryableFailure { retry_after_ms },
         latency_ns,
+    }
+}
+
+/// Helper constructor for a caller-imposed tight deadline timeout that must NOT trip the shared
+/// circuit breaker for other tenants.
+pub fn AttemptCompletion.caller_deadline_timeout(
+    latency_ns: Option<u64> = .None,
+) -> AttemptCompletion {
+    AttemptCompletion {
+        breaker_outcome: .Unused,
+        latency_ns,
+        is_timeout: true,
+        caller_deadline_exceeded: true,
     }
 }
 
@@ -287,10 +330,19 @@ pub fn AttemptCompletion.from_upstream_outcome(
     outcome: gw.core.UpstreamOutcomeClass,
     retry_after_ms: Option<u64> = .None,
     latency_ns: Option<u64> = .None,
+    caller_deadline_exceeded: bool = false,
 ) -> AttemptCompletion {
+    let is_to = outcome is .TimedOut
+    let breaker_out: BreakerOutcome = if caller_deadline_exceeded {
+        .Unused
+    } else {
+        classify_upstream_outcome_for_breaker(outcome, retry_after_ms)
+    }
     AttemptCompletion {
-        breaker_outcome: classify_upstream_outcome_for_breaker(outcome, retry_after_ms),
+        breaker_outcome: breaker_out,
         latency_ns,
+        is_timeout: is_to,
+        caller_deadline_exceeded,
     }
 }
 
@@ -307,11 +359,21 @@ pub struct TargetHealthSnapshot {
     pub ewma_samples: u64
 }
 
-/// Router-wide options applied to target circuit breakers (such as 429 handling).
+/// Router-wide options governing target circuit breakers (429 handling) and latency EWMA expiry
+/// and exploration behavior.
 @derive(Copy, Eq, Show)
-pub struct RouterOptions {
+pub struct Options {
     pub count_429_as_failure: bool = false
     pub default_429_cooldown_ms: u64 = DEFAULT_429_COOLDOWN_MS
+    /// Monotonic TTL after which an unrefreshed EWMA latency sample expires to cold-start so
+    /// transient spikes never permanently disable targets under `max_latency_ms` or starve them.
+    pub ewma_ttl_ms: u64 = DEFAULT_EWMA_TTL_MS
+    /// Monotonic elapsed interval after which an idle slow target gets a single bounded
+    /// exploration probe under `LeastLatencyEwma` (`0` disables time-based early probing).
+    pub ewma_explore_interval_ms: u64 = DEFAULT_EWMA_EXPLORE_INTERVAL_MS
+    /// Route dispatch interval after which an idle slow target gets a single bounded exploration
+    /// probe under `LeastLatencyEwma` (`0` disables count-based early probing).
+    pub ewma_explore_every_n_dispatches: u64 = DEFAULT_EWMA_EXPLORE_EVERY_N
 }
 
 // ---------------------------------------------------------------------------
@@ -327,6 +389,9 @@ priv struct TargetRuntime {
     pub inflight: u64
     pub ewma_latency_us: u64
     pub ewma_samples: u64
+    pub ewma_last_updated_ns: u64
+    pub ewma_last_probe_ns: u64
+    pub ewma_last_dispatch_seq: u64
     pub swrr_current_weight: i64
 }
 
@@ -338,12 +403,13 @@ priv struct CompiledRoute {
 priv struct RouterState {
     pub config_generation: u64
     pub next_runtime_id: u64
-    pub options: RouterOptions
+    pub options: Options
     pub providers: Map<gw.core.ProviderId, gw.config.ProviderConfig>
     pub pricing: gw.config.PricingCatalog
     pub routes_by_id: Map<gw.core.RouteId, CompiledRoute>
     pub route_id_by_alias: Map<str, gw.core.RouteId>
     pub rr_cursors: Map<gw.core.RouteId, u64>
+    pub ewma_dispatch_seq: Map<gw.core.RouteId, u64>
     pub targets: Map<str, TargetRuntime>
     pub target_key_by_runtime_id: Map<u64, str>
     /// Removed targets retained strictly while `inflight > 0` so post-reload lease completions
@@ -364,6 +430,7 @@ priv struct AcquireGrant {
     pub ticket: ProbeTicket
     pub config_generation: u64
     pub acquired_at_ns: u64
+    pub caller_tightened_deadline: bool
 }
 
 /// Thread-safe intelligent gateway router backed by `std.sync.Shared<std.sync.Mutex<RouterState>>`.
@@ -392,6 +459,7 @@ pub linear struct TargetDispatchLease {
     priv ticket: ProbeTicket
     priv config_generation: u64
     priv acquired_at_ns: u64
+    priv caller_tightened_deadline: bool
 }
 
 /// Borrows the matched `gw.core.RouteId` for this lease.
@@ -454,6 +522,12 @@ pub fn TargetDispatchLease.acquired_at_ns(lease: TargetDispatchLease) -> u64 {
     lease.acquired_at_ns
 }
 
+/// Returns true when the caller supplied a request deadline tighter than the target provider's
+/// configured `timeout.total_ms` (used to isolate shared circuit breakers from tight caller deadlines).
+pub fn TargetDispatchLease.is_caller_deadline_tightened(lease: TargetDispatchLease) -> bool {
+    lease.caller_tightened_deadline
+}
+
 // ---------------------------------------------------------------------------
 // Canonical target key & Rendezvous hash helpers
 // ---------------------------------------------------------------------------
@@ -500,7 +574,38 @@ priv fn sticky_rendezvous_score(route_id: str, session_key: str, target_key: str
     load_u64_be(digest, 0u64)
 }
 
-priv fn update_ewma_us(mut rt: TargetRuntime, latency_ns: u64) {
+priv fn sticky_session_hash(route_id: str, session_key: str) -> u64 {
+    let buf = std.bytes.Bytes.with_capacity(route_id.len() + session_key.len() + 40u64)
+    buf.push_str("gw.router.sticky.weighted.v1|")
+    buf.push_u64(route_id.len())
+    buf.push_byte(':')
+    buf.push_str(route_id)
+    buf.push_byte('|')
+    buf.push_u64(session_key.len())
+    buf.push_byte(':')
+    buf.push_str(session_key)
+    let digest = std.crypto.sha256(buf.view_of())
+    load_u64_be(digest, 0u64)
+}
+
+priv fn is_ewma_expired(rt: TargetRuntime, now_ns: u64, ewma_ttl_ms: u64) -> bool {
+    if rt.ewma_samples == 0u64 {
+        return true
+    }
+    if now_ns < rt.ewma_last_updated_ns {
+        return false
+    }
+    let ttl_ns = sat_ms_to_ns(ewma_ttl_ms)
+    (now_ns - rt.ewma_last_updated_ns) >= ttl_ns
+}
+
+priv fn ewma_retry_after_ms(rt: TargetRuntime, now_ns: u64, ewma_ttl_ms: u64) -> u64 {
+    let expires_at = sat_add_ms_to_ns(rt.ewma_last_updated_ns, ewma_ttl_ms)
+    let eff_now = if now_ns < rt.ewma_last_updated_ns { rt.ewma_last_updated_ns } else { now_ns }
+    remaining_ms_ceil(eff_now, expires_at)
+}
+
+priv fn update_ewma_us(mut rt: TargetRuntime, latency_ns: u64, now_ns: u64, ewma_ttl_ms: u64) {
     let raw_us = latency_ns / 1_000u64
     let sample = if raw_us == 0u64 {
         1u64
@@ -509,7 +614,8 @@ priv fn update_ewma_us(mut rt: TargetRuntime, latency_ns: u64) {
     } else {
         raw_us
     }
-    if rt.ewma_samples == 0u64 {
+    let eff_now = if now_ns < rt.ewma_last_updated_ns { rt.ewma_last_updated_ns } else { now_ns }
+    if rt.ewma_samples == 0u64 || is_ewma_expired(rt, now_ns, ewma_ttl_ms) {
         rt.ewma_latency_us = sample
         rt.ewma_samples = 1u64
     } else {
@@ -526,11 +632,12 @@ priv fn update_ewma_us(mut rt: TargetRuntime, latency_ns: u64) {
             rt.ewma_samples += 1u64
         }
     }
+    rt.ewma_last_updated_ns = eff_now
 }
 
 priv fn build_target_breaker_policy(
     cb_cfg: gw.config.CircuitBreakerConfig,
-    options: RouterOptions,
+    options: Options,
 ) -> BreakerPolicy {
     BreakerPolicy {
         config: cb_cfg,
@@ -591,11 +698,34 @@ priv fn validate_router_config(
     }
 }
 
+priv fn clamp_swrr_to(v: i64, bound: i64) -> i64 {
+    let lim = if bound > SWRR_WEIGHT_CLAMP {
+        SWRR_WEIGHT_CLAMP
+    } else if bound < 0i64 {
+        0i64
+    } else {
+        bound
+    }
+    if v > lim {
+        lim
+    } else if v < -lim {
+        -lim
+    } else {
+        v
+    }
+}
+
 priv fn compile_router_state(
     config: gw.config.GatewayConfig,
-    options: RouterOptions,
+    options: Options,
     prev_opt: Option<RouterState>,
 ) -> RouterState fails { gw.core.InvalidPolicyError } {
+    if options.ewma_ttl_ms == 0u64 {
+        fail gw.core.InvalidPolicyError {
+            field: "options.ewma_ttl_ms",
+            message: "ewma_ttl_ms must be positive",
+        }
+    }
     validate_router_config(config)?
 
     let providers: Map<gw.core.ProviderId, gw.config.ProviderConfig> = Map.new()
@@ -615,6 +745,7 @@ priv fn compile_router_state(
     let routes_by_id: Map<gw.core.RouteId, CompiledRoute> = Map.new()
     let route_id_by_alias: Map<str, gw.core.RouteId> = Map.new()
     let rr_cursors: Map<gw.core.RouteId, u64> = Map.new()
+    let ewma_dispatch_seq: Map<gw.core.RouteId, u64> = Map.new()
     let new_targets: Map<str, TargetRuntime> = Map.new()
     let new_key_by_id: Map<u64, str> = Map.new()
     let preserved_keys: Set<str> = Set.new()
@@ -622,13 +753,42 @@ priv fn compile_router_state(
     for r in config.routes {
         let target_keys: Vec<str> = Vec.with_capacity(r.targets.len())
         let seen_base: Map<str, u64> = Map.new()
+        let route_total_weight: i64 = 0i64
 
+        // First pass: compute canonical keys, total weight, and detect whether SWRR weights or
+        // target membership changed on this route across reload so old SWRR credit never lingers.
+        let reset_swrr: bool = match prev_opt {
+            .None => true
+            .Some(prev) => match prev.routes_by_id.get_view(r.id) {
+                .None => true
+                .Some(prev_cr) => prev_cr.config.strategy != r.strategy
+                    || prev_cr.target_keys.len() != r.targets.len()
+            }
+        }
         for t in r.targets {
             let base = canonical_target_key(r.id, t.provider_id, t.model, 0u64)
             let occ: u64 = (try seen_base.get(base)).ok() ?? 0u64
             seen_base.insert(base, occ + 1u64)
             let tkey = canonical_target_key(r.id, t.provider_id, t.model, occ)
-            target_keys.push(tkey.clone())
+            target_keys.push(tkey)
+            route_total_weight += t.weight.to_i64()
+        }
+        if !reset_swrr && prev_opt is .Some(prev) {
+            for idx in 0u64..r.targets.len() {
+                match prev.targets.get_view(target_keys[idx]) {
+                    .Some(old_v) => {
+                        if old_v.config.weight != r.targets[idx].weight {
+                            reset_swrr = true
+                        }
+                    }
+                    .None => { reset_swrr = true }
+                }
+            }
+        }
+
+        for idx in 0u64..r.targets.len() {
+            let t = r.targets[idx]
+            let tkey = target_keys[idx]
 
             let bpolicy = build_target_breaker_policy(t.circuit_breaker, options)
             let existing_rt: Option<TargetRuntime> = match prev_opt {
@@ -646,9 +806,17 @@ priv fn compile_router_state(
                         inflight: old_inflight,
                         ewma_latency_us: old_ewma_us,
                         ewma_samples: old_ewma_samples,
+                        ewma_last_updated_ns: old_ewma_ts,
+                        ewma_last_probe_ns: old_probe_ts,
+                        ewma_last_dispatch_seq: old_disp_seq,
                         swrr_current_weight: old_swrr,
                     } = move old_rt
                     updated_cb.update_policy(bpolicy)?
+                    let next_swrr = if reset_swrr {
+                        0i64
+                    } else {
+                        clamp_swrr_to(old_swrr, route_total_weight)
+                    }
                     let kept = TargetRuntime {
                         runtime_id: old_runtime_id,
                         target_key: tkey.clone(),
@@ -658,11 +826,14 @@ priv fn compile_router_state(
                         inflight: old_inflight,
                         ewma_latency_us: old_ewma_us,
                         ewma_samples: old_ewma_samples,
-                        swrr_current_weight: old_swrr,
+                        ewma_last_updated_ns: old_ewma_ts,
+                        ewma_last_probe_ns: old_probe_ts,
+                        ewma_last_dispatch_seq: old_disp_seq,
+                        swrr_current_weight: next_swrr,
                     }
                     let _ = preserved_keys.insert(tkey.clone())
                     new_key_by_id.insert(kept.runtime_id, tkey.clone())
-                    new_targets.insert(tkey, kept)
+                    new_targets.insert(tkey.clone(), kept)
                 }
                 .None => {
                     let rt_id = next_rt_id
@@ -677,15 +848,18 @@ priv fn compile_router_state(
                         inflight: 0u64,
                         ewma_latency_us: 0u64,
                         ewma_samples: 0u64,
+                        ewma_last_updated_ns: 0u64,
+                        ewma_last_probe_ns: 0u64,
+                        ewma_last_dispatch_seq: 0u64,
                         swrr_current_weight: 0i64,
                     }
                     new_key_by_id.insert(rt_id, tkey.clone())
-                    new_targets.insert(tkey, fresh)
+                    new_targets.insert(tkey.clone(), fresh)
                 }
             }
         }
 
-        // Preserve RoundRobin cursor for unchanged route IDs when target count is non-empty.
+        // Preserve RoundRobin cursor and EWMA dispatch sequence for unchanged route IDs.
         let prev_cursor: u64 = match prev_opt {
             .Some(prev) => match (try prev.rr_cursors.get(r.id)).ok() {
                 .Some(c) => if r.targets.is_empty() { 0u64 } else { c % r.targets.len() }
@@ -693,7 +867,12 @@ priv fn compile_router_state(
             }
             .None => 0u64
         }
+        let prev_seq: u64 = match prev_opt {
+            .Some(prev) => (try prev.ewma_dispatch_seq.get(r.id)).ok() ?? 0u64
+            .None => 0u64
+        }
         rr_cursors.insert(r.id.clone(), prev_cursor)
+        ewma_dispatch_seq.insert(r.id.clone(), prev_seq)
         route_id_by_alias.insert(r.model_alias.clone(), r.id.clone())
         routes_by_id.insert(r.id.clone(), CompiledRoute {
             config: r.clone(),
@@ -728,23 +907,24 @@ priv fn compile_router_state(
         routes_by_id,
         route_id_by_alias,
         rr_cursors,
+        ewma_dispatch_seq,
         targets: new_targets,
         target_key_by_runtime_id: new_key_by_id,
         draining_targets: draining,
     }
 }
 
-/// Creates a new thread-safe `Router` from `config` using default `RouterOptions`.
+/// Creates a new thread-safe `Router` from `config` using default `Options`.
 pub fn Router.new(
     config: gw.config.GatewayConfig,
 ) -> Router fails { gw.core.InvalidPolicyError } {
-    Router.with_options(config, RouterOptions {})?
+    Router.with_options(config, Options {})?
 }
 
-/// Creates a new thread-safe `Router` from `config` and explicit `RouterOptions`.
+/// Creates a new thread-safe `Router` from `config` and explicit `Options`.
 pub fn Router.with_options(
     config: gw.config.GatewayConfig,
-    options: RouterOptions,
+    options: Options,
 ) -> Router fails { gw.core.InvalidPolicyError } {
     let state = compile_router_state(config, options, .None)?
     Router {
@@ -787,6 +967,7 @@ pub fn Router.reload(
                 routes_by_id: st.routes_by_id.clone(),
                 route_id_by_alias: st.route_id_by_alias.clone(),
                 rr_cursors: st.rr_cursors.clone(),
+                ewma_dispatch_seq: st.ewma_dispatch_seq.clone(),
                 targets: st.targets.clone(),
                 target_key_by_runtime_id: st.target_key_by_runtime_id.clone(),
                 draining_targets: st.draining_targets.clone(),
@@ -855,6 +1036,7 @@ pub fn Router.target_snapshot(
     std.sync.Shared.with<std.sync.Mutex<RouterState>, Option<TargetHealthSnapshot>>(router.inner) { m =>
         std.sync.Mutex.with<RouterState, Option<TargetHealthSnapshot>>(m) { st =>
             let .Some(rt) = st.targets.get_view(tkey) else { return .None }
+            let ewma_fresh = rt.ewma_samples > 0u64 && !is_ewma_expired(rt, now_ns, st.options.ewma_ttl_ms)
             .Some(TargetHealthSnapshot {
                 target_key: rt.target_key.clone(),
                 provider_id: rt.config.provider_id.clone(),
@@ -862,8 +1044,8 @@ pub fn Router.target_snapshot(
                 effective_state: rt.breaker.effective_state(now_ns),
                 breaker: rt.breaker.snapshot(),
                 inflight: rt.inflight,
-                ewma_latency_us: if rt.ewma_samples > 0u64 { .Some(rt.ewma_latency_us) } else { .None },
-                ewma_samples: rt.ewma_samples,
+                ewma_latency_us: if ewma_fresh { .Some(rt.ewma_latency_us) } else { .None },
+                ewma_samples: if ewma_fresh { rt.ewma_samples } else { 0u64 },
             })
         }
     }
@@ -976,15 +1158,53 @@ priv fn resolve_target_pricing_snapshot(
     snap_opt
 }
 
+priv fn max_nano_usd(a: gw.core.NanoUsd, b: gw.core.NanoUsd) -> gw.core.NanoUsd {
+    if a.amount >= b.amount { a } else { b }
+}
+
+priv fn effective_input_per_million(
+    rev: gw.core.PricingRevision,
+    required_caps: gw.core.ProviderCapabilities,
+) -> gw.core.NanoUsd {
+    let rate = max_nano_usd(rev.input_per_million, rev.embedding_per_million)
+    if required_caps.audio {
+        max_nano_usd(rate, rev.audio_in_per_million)
+    } else {
+        rate
+    }
+}
+
+priv fn effective_output_per_million(
+    rev: gw.core.PricingRevision,
+    required_caps: gw.core.ProviderCapabilities,
+) -> gw.core.NanoUsd {
+    let rate = rev.output_per_million
+    let rate = if required_caps.reasoning {
+        max_nano_usd(rate, rev.reasoning_per_million)
+    } else {
+        rate
+    }
+    if required_caps.audio {
+        max_nano_usd(rate, rev.audio_out_per_million)
+    } else {
+        rate
+    }
+}
+
 priv fn compute_target_ranking_cost(
     snapshot: gw.core.PricingSnapshot,
     estimated_usage: Option<gw.core.TokenUsage>,
     required_caps: gw.core.ProviderCapabilities,
 ) -> Option<gw.core.NanoUsd> {
+    let rev = snapshot.billing_revision()
+    let is_embedding_schedule = required_caps.embeddings
+        || (rev.input_per_million.is_zero()
+            && rev.output_per_million.is_zero()
+            && !rev.embedding_per_million.is_zero())
     let probe_usage = match estimated_usage {
         .Some(u) => u.clone()
         .None => {
-            if required_caps.embeddings {
+            if is_embedding_schedule {
                 gw.core.TokenUsage { embedding_tokens: gw.core.TOKENS_PER_MILLION }
             } else {
                 gw.core.TokenUsage {
@@ -1032,6 +1252,12 @@ priv fn target_authorized(
     true
 }
 
+priv struct StickyTargetInfo {
+    pub target_key: str
+    pub weight: u32
+    pub priority: u32
+}
+
 priv struct CandidateTarget {
     pub target_index: u64
     pub target_key: str
@@ -1043,8 +1269,13 @@ priv struct CandidateTarget {
     pub inflight: u64
     pub ewma_latency_us: u64
     pub ewma_samples: u64
+    pub ewma_fresh: bool
+    pub ewma_last_updated_ns: u64
+    pub ewma_last_probe_ns: u64
+    pub ewma_last_dispatch_seq: u64
     pub ranking_cost: Option<gw.core.NanoUsd>
     pub attempt_timeout: gw.core.DeadlinePolicy
+    pub caller_tightened_deadline: bool
     pub retry_config: gw.config.RetryConfig
 }
 
@@ -1053,7 +1284,7 @@ priv struct RouteEvaluation {
     pub strategy: gw.config.RoutingStrategy
     pub sticky_session_header: Option<str>
     pub total_targets: u64
-    pub eligible_keys: Vec<str>
+    pub eligible_meta: Vec<StickyTargetInfo>
     pub admissible: Vec<CandidateTarget>
     pub failure: Option<RouteRejection>
 }
@@ -1146,10 +1377,6 @@ priv fn evaluate_route_candidates(
         route.predicates.required_capabilities,
         req.required_capabilities,
     )
-    let prompt_tokens: u64 = match req.estimated_usage {
-        .Some(u) => gw.config.tier_prompt_token_count(u)
-        .None => 0u64
-    }
     let need_pricing = route.predicates.max_cost_per_million_input.is_some()
         || route.predicates.max_cost_per_million_output.is_some()
         || (route.strategy is .LowestCost)
@@ -1157,7 +1384,7 @@ priv fn evaluate_route_candidates(
     let authorized_count: u64 = 0u64
     let non_excluded_authorized: u64 = 0u64
     let cap_passed_count: u64 = 0u64
-    let eligible_keys: Vec<str> = []
+    let eligible_meta: Vec<StickyTargetInfo> = []
     let admissible: Vec<CandidateTarget> = []
 
     let first_missing_req_cap_on_route_capable: Option<(str, str)> = .None
@@ -1165,6 +1392,9 @@ priv fn evaluate_route_candidates(
     let first_missing_route_cap: Option<(str, str)> = .None
     let saw_cost_or_unpriced_reject = false
     let saw_latency_reject = false
+    let first_latency_provider: str = ""
+    let first_latency_observed_ms: u64 = 0u64
+    let earliest_latency_retry_after_ms: Option<u64> = .None
     let saw_zero_weight_reject = false
     let saw_deadline_reject = false
 
@@ -1234,49 +1464,119 @@ priv fn evaluate_route_candidates(
             continue
         }
 
-        // Cost predicates & LowestCost pricing resolution (strictly fail-closed on unpriced targets).
+        // Cost predicates & LowestCost pricing resolution (strictly fail-closed on unpriced targets,
+        // embedding rates, and unknown prompt sizes across tiered pricing).
         let ranking_cost: Option<gw.core.NanoUsd> = .None
         if need_pricing {
-            let .Some(snap) = resolve_target_pricing_snapshot(
-                st.pricing,
-                prov,
-                rt.config.model,
-                req.now_wall_ms,
-                prompt_tokens,
-                req.price_variant,
-            ) else {
-                saw_cost_or_unpriced_reject = true
-                continue
-            }
-            // Always read rates from billing_revision() (never raw ps1_ revision()).
-            let bill_rev = snap.billing_revision()
-            if route.predicates.max_cost_per_million_input is .Some(max_in)
-                && bill_rev.input_per_million.amount > max_in.amount
-            {
-                saw_cost_or_unpriced_reject = true
-                continue
-            }
-            if route.predicates.max_cost_per_million_output is .Some(max_out)
-                && bill_rev.output_per_million.amount > max_out.amount
-            {
-                saw_cost_or_unpriced_reject = true
-                continue
-            }
-            if route.strategy is .LowestCost {
-                let .Some(cost_val) = compute_target_ranking_cost(
-                    snap,
-                    req.estimated_usage,
-                    merged_caps,
-                ) else {
-                    saw_cost_or_unpriced_reject = true
-                    continue
+            match req.estimated_usage {
+                .Some(est_usage) => {
+                    let est_prompt_tokens = gw.config.tier_prompt_token_count(est_usage)
+                    let .Some(snap) = resolve_target_pricing_snapshot(
+                        st.pricing,
+                        prov,
+                        rt.config.model,
+                        req.now_wall_ms,
+                        est_prompt_tokens,
+                        req.price_variant,
+                    ) else {
+                        saw_cost_or_unpriced_reject = true
+                        continue
+                    }
+                    // Always read rates from billing_revision() (never raw ps1_ revision()).
+                    let bill_rev = snap.billing_revision()
+                    let eff_in = effective_input_per_million(bill_rev, merged_caps)
+                    let eff_out = effective_output_per_million(bill_rev, merged_caps)
+                    if route.predicates.max_cost_per_million_input is .Some(max_in)
+                        && eff_in.amount > max_in.amount
+                    {
+                        saw_cost_or_unpriced_reject = true
+                        continue
+                    }
+                    if route.predicates.max_cost_per_million_output is .Some(max_out)
+                        && eff_out.amount > max_out.amount
+                    {
+                        saw_cost_or_unpriced_reject = true
+                        continue
+                    }
+                    if route.strategy is .LowestCost {
+                        let .Some(cost_val) = compute_target_ranking_cost(
+                            snap,
+                            req.estimated_usage,
+                            merged_caps,
+                        ) else {
+                            saw_cost_or_unpriced_reject = true
+                            continue
+                        }
+                        ranking_cost = .Some(cost_val)
+                    }
                 }
-                ranking_cost = .Some(cost_val)
+                .None => {
+                    // Prompt token count unknown: fail closed using the worst-case (maximum) rate
+                    // across BOTH standard and high-context tiers so cost caps cannot be bypassed
+                    // by omitting estimated_usage.
+                    let .Some(std_snap) = resolve_target_pricing_snapshot(
+                        st.pricing,
+                        prov,
+                        rt.config.model,
+                        req.now_wall_ms,
+                        0u64,
+                        req.price_variant,
+                    ) else {
+                        saw_cost_or_unpriced_reject = true
+                        continue
+                    }
+                    let .Some(hi_snap) = resolve_target_pricing_snapshot(
+                        st.pricing,
+                        prov,
+                        rt.config.model,
+                        req.now_wall_ms,
+                        std.u64.MAX,
+                        req.price_variant,
+                    ) else {
+                        saw_cost_or_unpriced_reject = true
+                        continue
+                    }
+                    let std_rev = std_snap.billing_revision()
+                    let hi_rev = hi_snap.billing_revision()
+                    let worst_in = max_nano_usd(
+                        effective_input_per_million(std_rev, merged_caps),
+                        effective_input_per_million(hi_rev, merged_caps),
+                    )
+                    let worst_out = max_nano_usd(
+                        effective_output_per_million(std_rev, merged_caps),
+                        effective_output_per_million(hi_rev, merged_caps),
+                    )
+                    if route.predicates.max_cost_per_million_input is .Some(max_in)
+                        && worst_in.amount > max_in.amount
+                    {
+                        saw_cost_or_unpriced_reject = true
+                        continue
+                    }
+                    if route.predicates.max_cost_per_million_output is .Some(max_out)
+                        && worst_out.amount > max_out.amount
+                    {
+                        saw_cost_or_unpriced_reject = true
+                        continue
+                    }
+                    if route.strategy is .LowestCost {
+                        let .Some(c_std) = compute_target_ranking_cost(std_snap, .None, merged_caps) else {
+                            saw_cost_or_unpriced_reject = true
+                            continue
+                        }
+                        let .Some(c_hi) = compute_target_ranking_cost(hi_snap, .None, merged_caps) else {
+                            saw_cost_or_unpriced_reject = true
+                            continue
+                        }
+                        ranking_cost = .Some(max_nano_usd(c_std, c_hi))
+                    }
+                }
             }
         }
 
-        // Latency predicate check: NEVER drop cold-start targets (`ewma_samples == 0`).
-        if route.predicates.max_latency_ms is .Some(max_lat_ms) && rt.ewma_samples > 0u64 {
+        // Latency predicate check: NEVER drop cold-start or TTL-expired targets so transient
+        // latency spikes automatically recover after `options.ewma_ttl_ms`.
+        let ewma_fresh = rt.ewma_samples > 0u64 && !is_ewma_expired(rt, req.now_ns, st.options.ewma_ttl_ms)
+        if route.predicates.max_latency_ms is .Some(max_lat_ms) && ewma_fresh {
             let max_lat_us = if max_lat_ms > std.u64.MAX / 1_000u64 {
                 std.u64.MAX
             } else {
@@ -1284,11 +1584,21 @@ priv fn evaluate_route_candidates(
             }
             if rt.ewma_latency_us > max_lat_us {
                 saw_latency_reject = true
+                if first_latency_provider.is_empty() {
+                    first_latency_provider = prov.id.value().to_owned()
+                    first_latency_observed_ms = (rt.ewma_latency_us + 999u64) / 1_000u64
+                }
+                let rem_ttl_ms = ewma_retry_after_ms(rt, req.now_ns, st.options.ewma_ttl_ms)
+                earliest_latency_retry_after_ms = match earliest_latency_retry_after_ms {
+                    .None => .Some(rem_ttl_ms)
+                    .Some(prev) => .Some(if rem_ttl_ms < prev { rem_ttl_ms } else { prev })
+                }
                 continue
             }
         }
 
-        // Compute deadline-bounded per-attempt timeout.
+        // Compute deadline-bounded per-attempt timeout and track caller-tightened deadlines.
+        let caller_tightened_deadline = false
         let attempt_timeout: gw.core.DeadlinePolicy = match req.deadline_ns {
             .Some(dl_ns) => {
                 let .Some(bounded) = bound_attempt_deadline(
@@ -1301,12 +1611,19 @@ priv fn evaluate_route_candidates(
                     saw_deadline_reject = true
                     continue
                 }
+                if bounded.total_ms < prov.timeout.total_ms {
+                    caller_tightened_deadline = true
+                }
                 bounded
             }
             .None => prov.timeout
         }
 
-        eligible_keys.push(tkey.clone())
+        eligible_meta.push(StickyTargetInfo {
+            target_key: tkey.clone(),
+            weight: rt.config.weight,
+            priority: rt.config.priority,
+        })
 
         // Health & cooldown admission peek (non-mutating).
         match rt.breaker.peek_admission(req.now_ns) {
@@ -1322,8 +1639,13 @@ priv fn evaluate_route_candidates(
                     inflight: rt.inflight,
                     ewma_latency_us: rt.ewma_latency_us,
                     ewma_samples: rt.ewma_samples,
+                    ewma_fresh,
+                    ewma_last_updated_ns: rt.ewma_last_updated_ns,
+                    ewma_last_probe_ns: rt.ewma_last_probe_ns,
+                    ewma_last_dispatch_seq: rt.ewma_last_dispatch_seq,
                     ranking_cost,
                     attempt_timeout,
+                    caller_tightened_deadline,
                     retry_config: rt.config.retry.clone(),
                 })
             }
@@ -1395,9 +1717,11 @@ priv fn evaluate_route_candidates(
             })
         }
     } else if saw_latency_reject {
-        .Some(.PredicateRejected {
-            message: "no eligible target satisfies max_latency_ms predicate",
-            param: .Some("predicates"),
+        .Some(.LatencyExceeded {
+            provider: first_latency_provider,
+            observed_ewma_ms: first_latency_observed_ms,
+            max_latency_ms: route.predicates.max_latency_ms ?? 0u64,
+            retry_after_ms: earliest_latency_retry_after_ms,
         })
     } else if saw_cost_or_unpriced_reject {
         .Some(.PredicateRejected {
@@ -1421,7 +1745,7 @@ priv fn evaluate_route_candidates(
         strategy: route.strategy,
         sticky_session_header: route.sticky_session_header.clone(),
         total_targets: target_keys.len(),
-        eligible_keys,
+        eligible_meta,
         admissible,
         failure,
     })
@@ -1443,30 +1767,82 @@ priv fn pick_sticky_candidate_pos(
     let .Some(hdr_name) = eval.sticky_session_header else { return .None }
     let .Some(raw_val) = find_header_value_ci(headers, hdr_name) else { return .None }
     let session_val = raw_val.trim()
-    if session_val.is_empty() || eval.eligible_keys.is_empty() {
+    if session_val.is_empty() || eval.eligible_meta.is_empty() || eval.admissible.is_empty() {
         return .None
     }
-    // Highest-Random-Weight (Rendezvous) over all predicate+auth-eligible targets so stickiness
-    // pins deterministically to one preferred target and cleanly falls back when it is open/unhealthy.
     let rid_str = eval.route_id.value()
-    let best_idx: u64 = 0u64
-    let best_score = sticky_rendezvous_score(
-        rid_str,
-        session_val,
-        eval.eligible_keys[0u64],
-    )
-    for i in 1u64..eval.eligible_keys.len() {
-        let score = sticky_rendezvous_score(
-            rid_str,
-            session_val,
-            eval.eligible_keys[i],
-        )
-        if score > best_score {
-            best_score = score
-            best_idx = i
+
+    match eval.strategy {
+        .Weighted => {
+            // Weight-proportional deterministic hashing (bias-free 128-bit fast-range) so sticky
+            // sessions respect configured canary/traffic weights instead of uniform 1/N hashing.
+            let total_weight: u64 = 0u64
+            for i in 0u64..eval.eligible_meta.len() {
+                total_weight += eval.eligible_meta[i].weight.to_u64()
+            }
+            if total_weight == 0u64 {
+                return .None
+            }
+            let h = sticky_session_hash(rid_str, session_val)
+            let bucket = std.u64.mul_wide(h, total_weight).hi
+            let acc: u64 = 0u64
+            for i in 0u64..eval.eligible_meta.len() {
+                acc += eval.eligible_meta[i].weight.to_u64()
+                if bucket < acc {
+                    return find_candidate_by_key(eval.admissible.view_of(), eval.eligible_meta[i].target_key)
+                }
+            }
+            .None
+        }
+        .Priority => {
+            // Restrict sticky pinning strictly to the highest currently-admissible priority tier
+            // so healthy primaries never leak sticky traffic to lower-priority backup tiers.
+            let min_prio = eval.admissible[0u64].priority
+            for i in 1u64..eval.admissible.len() {
+                if eval.admissible[i].priority < min_prio {
+                    min_prio = eval.admissible[i].priority
+                }
+            }
+            let best_idx_opt: Option<u64> = .None
+            let best_score: u64 = 0u64
+            for i in 0u64..eval.eligible_meta.len() {
+                if eval.eligible_meta[i].priority != min_prio {
+                    continue
+                }
+                let score = sticky_rendezvous_score(rid_str, session_val, eval.eligible_meta[i].target_key)
+                if best_idx_opt is .None || score > best_score {
+                    best_score = score
+                    best_idx_opt = .Some(i)
+                }
+            }
+            match best_idx_opt {
+                .Some(bidx) => find_candidate_by_key(eval.admissible.view_of(), eval.eligible_meta[bidx].target_key)
+                .None => .None
+            }
+        }
+        _ => {
+            // Highest-Random-Weight (Rendezvous) over all predicate+auth-eligible targets so stickiness
+            // pins deterministically to one preferred target and cleanly falls back when it is open/unhealthy.
+            let best_idx: u64 = 0u64
+            let best_score = sticky_rendezvous_score(
+                rid_str,
+                session_val,
+                eval.eligible_meta[0u64].target_key,
+            )
+            for i in 1u64..eval.eligible_meta.len() {
+                let score = sticky_rendezvous_score(
+                    rid_str,
+                    session_val,
+                    eval.eligible_meta[i].target_key,
+                )
+                if score > best_score {
+                    best_score = score
+                    best_idx = i
+                }
+            }
+            find_candidate_by_key(eval.admissible.view_of(), eval.eligible_meta[best_idx].target_key)
         }
     }
-    find_candidate_by_key(eval.admissible.view_of(), eval.eligible_keys[best_idx])
 }
 
 priv fn pick_priority_pos(cands: [CandidateTarget]) -> u64 {
@@ -1512,12 +1888,17 @@ priv fn pick_lowest_cost_pos(cands: [CandidateTarget]) -> u64 {
     best
 }
 
-priv fn pick_least_latency_ewma_pos(cands: [CandidateTarget]) -> u64 {
-    // 1. Cold-start exploration: explore idle unmeasured targets one at a time so unmeasured
-    //    targets are never permanently starved and concurrent cold-starts never stampede.
+priv fn pick_least_latency_ewma_pos(
+    cands: [CandidateTarget],
+    route_seq: u64,
+    now_ns: u64,
+    options: Options,
+) -> u64 {
+    // 1. Cold-start / TTL-expired exploration: explore idle unmeasured or expired targets one at
+    //    a time so unmeasured/recovered targets are never starved and never stampede.
     let best_cold_idle: Option<u64> = .None
     for i in 0u64..cands.len() {
-        if cands[i].ewma_samples == 0u64 && cands[i].inflight == 0u64 {
+        if !cands[i].ewma_fresh && cands[i].inflight == 0u64 {
             best_cold_idle = match best_cold_idle {
                 .None => .Some(i)
                 .Some(prev) => if cands[i].target_index < cands[prev].target_index { .Some(i) } else { .Some(prev) }
@@ -1528,11 +1909,49 @@ priv fn pick_least_latency_ewma_pos(cands: [CandidateTarget]) -> u64 {
         return pos
     }
 
-    // 2. Compute peer mean EWMA across measured admissible targets for any in-flight cold-start targets.
+    // 2. Bounded periodic exploration of idle measured targets so a single cold-start outlier
+    //    (e.g. 10s spike) smoothly recovers via fresh probes rather than starving forever.
+    let explore_ns = sat_ms_to_ns(options.ewma_explore_interval_ms)
+    let best_explore: Option<u64> = .None
+    for i in 0u64..cands.len() {
+        if cands[i].ewma_fresh && cands[i].inflight == 0u64 {
+            let count_due = options.ewma_explore_every_n_dispatches > 0u64
+                && route_seq >= cands[i].ewma_last_dispatch_seq
+                && (route_seq - cands[i].ewma_last_dispatch_seq) >= options.ewma_explore_every_n_dispatches
+            let last_touch_ns = if cands[i].ewma_last_probe_ns >= cands[i].ewma_last_updated_ns {
+                cands[i].ewma_last_probe_ns
+            } else {
+                cands[i].ewma_last_updated_ns
+            }
+            let time_due = options.ewma_explore_interval_ms > 0u64
+                && now_ns >= last_touch_ns
+                && (now_ns - last_touch_ns) >= explore_ns
+            if count_due || time_due {
+                best_explore = match best_explore {
+                    .None => .Some(i)
+                    .Some(prev) => {
+                        if cands[i].ewma_last_dispatch_seq < cands[prev].ewma_last_dispatch_seq
+                            || (cands[i].ewma_last_dispatch_seq == cands[prev].ewma_last_dispatch_seq
+                                && cands[i].target_index < cands[prev].target_index)
+                        {
+                            .Some(i)
+                        } else {
+                            .Some(prev)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if best_explore is .Some(pos) {
+        return pos
+    }
+
+    // 3. Compute peer mean EWMA across freshly measured admissible targets for any in-flight cold-start targets.
     let measured_sum: u64 = 0u64
     let measured_cnt: u64 = 0u64
     for i in 0u64..cands.len() {
-        if cands[i].ewma_samples > 0u64 {
+        if cands[i].ewma_fresh {
             measured_sum += cands[i].ewma_latency_us
             measured_cnt += 1u64
         }
@@ -1544,9 +1963,9 @@ priv fn pick_least_latency_ewma_pos(cands: [CandidateTarget]) -> u64 {
     let peer_avg = measured_sum / measured_cnt
 
     let best: u64 = 0u64
-    let best_score = if cands[0u64].ewma_samples > 0u64 { cands[0u64].ewma_latency_us } else { peer_avg }
+    let best_score = if cands[0u64].ewma_fresh { cands[0u64].ewma_latency_us } else { peer_avg }
     for i in 1u64..cands.len() {
-        let score = if cands[i].ewma_samples > 0u64 { cands[i].ewma_latency_us } else { peer_avg }
+        let score = if cands[i].ewma_fresh { cands[i].ewma_latency_us } else { peer_avg }
         let better = if score != best_score {
             score < best_score
         } else if cands[i].inflight != cands[best].inflight {
@@ -1655,6 +2074,7 @@ priv fn acquire_grant_locked(
         return .Err(rej.clone())
     }
 
+    let route_ewma_seq: u64 = (try st.ewma_dispatch_seq.get(eval.route_id)).ok() ?? 0u64
     let sticky_pick = pick_sticky_candidate_pos(eval, req.headers.view_of())
     let used_sticky = sticky_pick.is_some()
     let chosen_pos: u64 = match sticky_pick {
@@ -1663,7 +2083,12 @@ priv fn acquire_grant_locked(
             .Priority => pick_priority_pos(eval.admissible.view_of())
             .Weighted => pick_and_advance_weighted_pos(mut st, eval.admissible.view_of())
             .RoundRobin => pick_round_robin_pos(st, eval.route_id, eval.total_targets, eval.admissible.view_of())
-            .LeastLatencyEwma => pick_least_latency_ewma_pos(eval.admissible.view_of())
+            .LeastLatencyEwma => pick_least_latency_ewma_pos(
+                eval.admissible.view_of(),
+                route_ewma_seq,
+                req.now_ns,
+                st.options,
+            )
             .LeastInflight => pick_least_inflight_pos(eval.admissible.view_of())
             .LowestCost => pick_lowest_cost_pos(eval.admissible.view_of())
         }
@@ -1675,6 +2100,7 @@ priv fn acquire_grant_locked(
     let chosen_model = eval.admissible[chosen_pos].model.clone()
     let chosen_idx = eval.admissible[chosen_pos].target_index
     let chosen_timeout = eval.admissible[chosen_pos].attempt_timeout
+    let chosen_tightened = eval.admissible[chosen_pos].caller_tightened_deadline
     let chosen_retry = eval.admissible[chosen_pos].retry_config.clone()
 
     let .Some(rt) = (try st.targets.get(chosen_key)).ok() else {
@@ -1710,10 +2136,16 @@ priv fn acquire_grant_locked(
         }
     }
 
-    // Increment inflight counter and commit target runtime.
+    // Increment inflight counter, stamp EWMA exploration tracking, and commit target runtime.
+    let next_ewma_seq = if route_ewma_seq < std.u64.MAX { route_ewma_seq + 1u64 } else { route_ewma_seq }
     rt.inflight += 1u64
+    rt.ewma_last_dispatch_seq = next_ewma_seq
+    if req.now_ns > rt.ewma_last_probe_ns {
+        rt.ewma_last_probe_ns = req.now_ns
+    }
     let runtime_id = rt.runtime_id
     st.targets.insert(chosen_key.clone(), rt)
+    st.ewma_dispatch_seq.insert(eval.route_id.clone(), next_ewma_seq)
 
     // Advance RoundRobin cursor ONLY on actual RoundRobin admission (never on sticky hit or failure).
     if !used_sticky && (eval.strategy is .RoundRobin) && eval.total_targets > 0u64 {
@@ -1725,7 +2157,7 @@ priv fn acquire_grant_locked(
         strategy: _,
         sticky_session_header: _,
         total_targets: _,
-        eligible_keys: _,
+        eligible_meta: _,
         admissible: _,
         failure: _,
     } = move eval
@@ -1743,6 +2175,7 @@ priv fn acquire_grant_locked(
         ticket,
         config_generation: st.config_generation,
         acquired_at_ns: req.now_ns,
+        caller_tightened_deadline: chosen_tightened,
     })
 }
 
@@ -1752,16 +2185,30 @@ priv fn release_lease_locked(
     ticket: ProbeTicket,
     completion: AttemptCompletion,
     now_ns: u64,
+    caller_tightened_deadline: bool = false,
 ) {
+    // Isolate shared circuit breakers from caller-imposed tight deadlines: if the caller explicitly
+    // flagged caller_deadline_exceeded OR imposed a deadline tighter than provider.timeout.total_ms
+    // and timed out, release the slot without tripping the breaker or poisoning EWMA.
+    let effective_outcome: BreakerOutcome = if completion.caller_deadline_exceeded
+        || (caller_tightened_deadline && completion.is_timeout)
+    {
+        .Unused
+    } else {
+        completion.breaker_outcome
+    }
+
     // 1. Check active targets by runtime_id.
     if (try st.target_key_by_runtime_id.get(runtime_id)).ok() is .Some(tkey) {
         if (try st.targets.get(tkey)).ok() is .Some(rt) {
             if rt.inflight > 0u64 {
                 rt.inflight -= 1u64
             }
-            rt.breaker.record_outcome(ticket, completion.breaker_outcome, now_ns)
-            if !(completion.breaker_outcome is .Unused) && completion.latency_ns is .Some(lat_ns) {
-                update_ewma_us(mut rt, lat_ns)
+            rt.breaker.record_outcome(ticket, effective_outcome, now_ns)
+            // Feed latency EWMA strictly on successful upstream completions; never let fast 4xx/5xx
+            // errors lower a broken target's EWMA latency!
+            if (effective_outcome is .Success) && completion.latency_ns is .Some(lat_ns) {
+                update_ewma_us(mut rt, lat_ns, now_ns, st.options.ewma_ttl_ms)
             }
             st.targets.insert(tkey, rt)
             return
@@ -1773,12 +2220,31 @@ priv fn release_lease_locked(
         if dr_rt.inflight > 0u64 {
             dr_rt.inflight -= 1u64
         }
-        dr_rt.breaker.record_outcome(ticket, completion.breaker_outcome, now_ns)
+        dr_rt.breaker.record_outcome(ticket, effective_outcome, now_ns)
         if dr_rt.inflight == 0u64 {
             let _ = st.draining_targets.remove(runtime_id)
         } else {
             st.draining_targets.insert(runtime_id, dr_rt)
         }
+    }
+}
+
+priv fn post_release_target_availability(
+    st: RouterState,
+    runtime_id: u64,
+    now_ns: u64,
+) -> (Option<u64>, bool) {
+    let .Some(tkey) = (try st.target_key_by_runtime_id.get(runtime_id)).ok() else {
+        return (.None, true)
+    }
+    let .Some(rt) = st.targets.get_view(tkey) else {
+        return (.None, true)
+    }
+    match rt.breaker.peek_admission(now_ns) {
+        .Available => (.None, false)
+        .CoolingDown { retry_after_ms } => (.Some(retry_after_ms), false)
+        .Open { retry_after_ms } => (.Some(retry_after_ms), false)
+        .HalfOpenFull => (.None, true)
     }
 }
 
@@ -1811,6 +2277,7 @@ pub fn Router.acquire_target_checked(
         ticket: grant.ticket,
         config_generation: grant.config_generation,
         acquired_at_ns: grant.acquired_at_ns,
+        caller_tightened_deadline: grant.caller_tightened_deadline,
     }
 }
 
@@ -1862,10 +2329,11 @@ pub fn Router.complete_attempt(
         ticket,
         config_generation: _,
         acquired_at_ns: _,
+        caller_tightened_deadline,
     } = move lease
     std.sync.Shared.with<std.sync.Mutex<RouterState>, ()>(lease_router.inner) { m =>
         std.sync.Mutex.with<RouterState, ()>(m) { mut st =>
-            release_lease_locked(mut st, runtime_id, ticket, completion, now_ns)
+            release_lease_locked(mut st, runtime_id, ticket, completion, now_ns, caller_tightened_deadline)
         }
     }
     lease_router.release_handle()
@@ -1888,6 +2356,7 @@ pub fn TargetDispatchLease.release_unused(move lease: TargetDispatchLease, now_n
         ticket,
         config_generation: _,
         acquired_at_ns: _,
+        caller_tightened_deadline: _,
     } = move lease
     let unused = AttemptCompletion {
         breaker_outcome: .Unused,
@@ -1895,7 +2364,7 @@ pub fn TargetDispatchLease.release_unused(move lease: TargetDispatchLease, now_n
     }
     std.sync.Shared.with<std.sync.Mutex<RouterState>, ()>(lease_router.inner) { m =>
         std.sync.Mutex.with<RouterState, ()>(m) { mut st =>
-            release_lease_locked(mut st, runtime_id, ticket, unused, now_ns)
+            release_lease_locked(mut st, runtime_id, ticket, unused, now_ns, false)
         }
     }
     lease_router.release_handle()
@@ -1913,6 +2382,7 @@ pub struct FailoverPlanContext {
     pub retry_after_header: Option<str> = .None
     pub retry_after_ms: Option<u64> = .None
     pub latency_ns: Option<u64> = .None
+    pub caller_deadline_exceeded: bool = false
     pub now_ns: u64
     pub now_wall_secs: i64 = 0i64
     pub deadline_ns: u64
@@ -1931,6 +2401,7 @@ priv fn router_state_complete_and_plan_retry(
     target_timeout: gw.core.DeadlinePolicy,
     ctx: FailoverPlanContext,
     next_route_req: RouteRequest,
+    caller_tightened_deadline: bool = false,
 ) -> RetryAction {
     let parsed_ra: Option<u64> = match ctx.retry_after_ms {
         .Some(ms) => .Some(if ms > MAX_SAFE_DURATION_MS { MAX_SAFE_DURATION_MS } else { ms })
@@ -1943,8 +2414,17 @@ priv fn router_state_complete_and_plan_retry(
         ctx.outcome,
         parsed_ra,
         ctx.latency_ns,
+        ctx.caller_deadline_exceeded,
     )
-    release_lease_locked(mut st, runtime_id, ticket, completion, ctx.now_ns)
+    release_lease_locked(mut st, runtime_id, ticket, completion, ctx.now_ns, caller_tightened_deadline)
+
+    // Incorporate the target's actual post-completion breaker/cooldown availability window so
+    // same-target retries never schedule earlier than cooldown/open expiry.
+    let (target_unavailable_ms, same_target_blocked) = post_release_target_availability(
+        st,
+        runtime_id,
+        ctx.now_ns,
+    )
 
     // Probe fallback availability excluding the target that just failed.
     let probe_excluded = next_route_req.excluded_target_keys.clone()
@@ -1968,6 +2448,8 @@ priv fn router_state_complete_and_plan_retry(
         outcome: ctx.outcome.clone(),
         retry_after_header: ctx.retry_after_header.clone(),
         retry_after_ms: parsed_ra,
+        target_unavailable_ms,
+        same_target_blocked,
         now_ns: ctx.now_ns,
         now_wall_secs: ctx.now_wall_secs,
         deadline_ns: ctx.deadline_ns,
@@ -1982,7 +2464,8 @@ priv fn router_state_complete_and_plan_retry(
 /// Atomically consumes `lease` (recording breaker outcome, cooldown, and latency), checks whether
 /// another eligible, authorized, healthy fallback target exists in `router` (excluding all
 /// previously attempted targets plus the lease that just finished), and returns the deterministic
-/// `RetryAction` bounded by `ctx.deadline_ns` and `ctx.commit_state`.
+/// `RetryAction` bounded by `ctx.deadline_ns`, `ctx.commit_state`, and the target's actual
+/// post-completion cooldown/breaker availability window.
 pub fn Router.complete_and_plan_retry(
     _router: Router,
     move lease: TargetDispatchLease,
@@ -2003,6 +2486,7 @@ pub fn Router.complete_and_plan_retry(
         ticket,
         config_generation: _,
         acquired_at_ns: _,
+        caller_tightened_deadline,
     } = move lease
     let action = std.sync.Shared.with<std.sync.Mutex<RouterState>, RetryAction>(lease_router.inner) { m =>
         std.sync.Mutex.with<RouterState, RetryAction>(m) { mut st =>
@@ -2015,6 +2499,7 @@ pub fn Router.complete_and_plan_retry(
                 target_timeout,
                 ctx,
                 next_route_req,
+                caller_tightened_deadline,
             )
         }
     }
