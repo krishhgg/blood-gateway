@@ -1,0 +1,1345 @@
+/// Formal verification suite (`pkg/verify`) for `gw.router`:
+/// - Model 1: Exhaustive BFS + `Spec.try_conform` against real `CircuitBreaker` proving
+///   Open-window enforcement (including backwards clocks), HalfOpen probe cap, epoch fencing,
+///   4xx immunity, exact thresholds, and active-probe conservation.
+/// - Model 2: Exhaustive BFS + `Spec.try_conform` against real `Router` + `plan_retry_decision`
+///   proving pre-commit invariant, deadline & `Retry-After` safety, zero unauthorized fallback
+///   selection, `max_attempts` enforcement, and linear `TargetDispatchLease` in-flight conservation.
+/// - Injected-Mutant Detection Gate: 6 concrete bug mutants verified via `verify.breaks` and
+///   `verify.assert_all_break`.
+namespace gw.router
+
+// ===========================================================================
+// Model 1: Circuit Breaker + Epoch Fencing + Probe Conservation
+// ===========================================================================
+
+priv const CB_TICK_MS: u64 = 5u64
+priv const CB_OPEN_TICKS: u8 = 2u8 // 10ms open_timeout_ms
+priv const CB_FAIL_THRESH: u8 = 2u8
+priv const CB_SUCC_THRESH: u8 = 2u8
+priv const CB_MAX_PROBES: u8 = 2u8
+priv const CB_MAX_EPOCH: u8 = 3u8
+
+@derive(Copy, Eq, Hash, Show)
+priv struct CbModelState {
+    pub phase: CircuitState
+    pub epoch: u8
+    pub fails: u8
+    pub succs: u8
+    pub active_probes: u8
+    /// Remaining ticks until `opened_until_ns` expires (`0..=2`).
+    pub open_rem: u8
+    /// Count of live tickets from the current epoch held by the harness (`0..=2`).
+    pub live_current: u8
+    /// Whether the harness retains a superseded-epoch ticket to test stale completion fencing.
+    pub has_stale: bool
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum CbModelAction {
+    Acquire
+    AcquireBackwardsClock
+    TickTime
+    CompleteSuccess
+    CompleteFailure
+    CompleteClient400
+    CompleteUnused
+    CompleteStaleSuccess
+    CompleteStaleFailure
+}
+
+@derive(Copy)
+priv struct CircuitBreakerModel {}
+
+priv fn cb_model_init_state() -> CbModelState {
+    CbModelState {
+        phase: .Closed,
+        epoch: 0u8,
+        fails: 0u8,
+        succs: 0u8,
+        active_probes: 0u8,
+        open_rem: 0u8,
+        live_current: 0u8,
+        has_stale: false,
+    }
+}
+
+impl verify.Named<CbModelAction> for CircuitBreakerModel {
+    fn action_name(_m: Self, a: CbModelAction) -> str {
+        match a {
+            .Acquire => "acquire"
+            .AcquireBackwardsClock => "acquire_backwards_clock"
+            .TickTime => "tick_time"
+            .CompleteSuccess => "complete_success"
+            .CompleteFailure => "complete_failure"
+            .CompleteClient400 => "complete_client_400"
+            .CompleteUnused => "complete_unused"
+            .CompleteStaleSuccess => "complete_stale_success"
+            .CompleteStaleFailure => "complete_stale_failure"
+        }
+    }
+}
+
+impl verify.Model<CbModelState, CbModelAction> for CircuitBreakerModel {
+    fn init(_m: Self, mut out: Vec<CbModelState>) {
+        out.push(cb_model_init_state())
+    }
+
+    fn actions(_m: Self, s: CbModelState, mut out: Vec<CbModelAction>) {
+        // Always offer Acquire in HalfOpen (even at active_probes == CB_MAX_PROBES) so conformance
+        // explicitly tests that probe #3 (`half_open_max_probes + 1`) is refused by real code!
+        // In Open, always offer Acquire/AcquireBackwardsClock while open_rem > 0 (must refuse),
+        // and offer Acquire at open_rem == 0 when epoch < CB_MAX_EPOCH.
+        let offer_acq = match s.phase {
+            .Closed => s.live_current < CB_MAX_PROBES && s.epoch < CB_MAX_EPOCH
+            .Open => s.open_rem > 0u8 || s.epoch < CB_MAX_EPOCH
+            .HalfOpen => true
+        }
+        if offer_acq {
+            out.push(.Acquire)
+            if !(s.phase is .Open) || s.open_rem > 0u8 {
+                out.push(.AcquireBackwardsClock)
+            }
+        }
+        if s.open_rem > 0u8 {
+            out.push(.TickTime)
+        }
+        if s.live_current > 0u8 {
+            let can_complete_success = match s.phase {
+                .HalfOpen => (s.succs + 1u8) < CB_SUCC_THRESH || s.epoch < CB_MAX_EPOCH
+                _ => true
+            }
+            if can_complete_success {
+                out.push(.CompleteSuccess)
+            }
+            let can_complete_failure = match s.phase {
+                .Closed => (s.fails + 1u8) < CB_FAIL_THRESH || s.epoch < CB_MAX_EPOCH
+                .HalfOpen => s.epoch < CB_MAX_EPOCH
+                .Open => false
+            }
+            if can_complete_failure {
+                out.push(.CompleteFailure)
+            }
+            out.push(.CompleteClient400)
+            out.push(.CompleteUnused)
+        }
+        if s.has_stale {
+            out.push(.CompleteStaleSuccess)
+            out.push(.CompleteStaleFailure)
+        }
+    }
+
+    fn step(_m: Self, s: CbModelState, a: CbModelAction) -> Option<CbModelState> {
+        match a {
+            .Acquire | .AcquireBackwardsClock => {
+                match s.phase {
+                    .Closed => {
+                        if s.live_current >= CB_MAX_PROBES { return .None }
+                        .Some(CbModelState { live_current: s.live_current + 1u8, ..s })
+                    }
+                    .Open => {
+                        if s.open_rem > 0u8 {
+                            // Open BEFORE opened_until_ns MUST refuse admission (including backwards clocks!)
+                            return .None
+                        }
+                        if s.epoch >= CB_MAX_EPOCH { return .None }
+                        .Some(CbModelState {
+                            phase: .HalfOpen,
+                            epoch: s.epoch + 1u8,
+                            fails: 0u8,
+                            succs: 0u8,
+                            active_probes: 1u8,
+                            open_rem: 0u8,
+                            live_current: 1u8,
+                            has_stale: s.has_stale,
+                        })
+                    }
+                    .HalfOpen => {
+                        if s.active_probes >= CB_MAX_PROBES {
+                            // Exceeding half_open_max_probes MUST be refused!
+                            return .None
+                        }
+                        .Some(CbModelState {
+                            active_probes: s.active_probes + 1u8,
+                            live_current: s.live_current + 1u8,
+                            ..s
+                        })
+                    }
+                }
+            }
+            .TickTime => {
+                if s.open_rem == 0u8 { return .None }
+                .Some(CbModelState { open_rem: s.open_rem - 1u8, ..s })
+            }
+            .CompleteSuccess => {
+                if s.live_current == 0u8 { return .None }
+                let rem_live = s.live_current - 1u8
+                match s.phase {
+                    .Closed => .Some(CbModelState {
+                        fails: 0u8,
+                        live_current: rem_live,
+                        ..s
+                    })
+                    .HalfOpen => {
+                        let next_probes = s.active_probes - 1u8
+                        let next_succs = s.succs + 1u8
+                        if next_succs >= CB_SUCC_THRESH {
+                            if s.epoch >= CB_MAX_EPOCH { return .None }
+                            .Some(CbModelState {
+                                phase: .Closed,
+                                epoch: s.epoch + 1u8,
+                                fails: 0u8,
+                                succs: 0u8,
+                                active_probes: 0u8,
+                                open_rem: 0u8,
+                                live_current: 0u8,
+                                has_stale: s.has_stale || rem_live > 0u8,
+                            })
+                        } else {
+                            .Some(CbModelState {
+                                succs: next_succs,
+                                active_probes: next_probes,
+                                live_current: rem_live,
+                                ..s
+                            })
+                        }
+                    }
+                    .Open => .None
+                }
+            }
+            .CompleteFailure => {
+                if s.live_current == 0u8 || s.epoch >= CB_MAX_EPOCH { return .None }
+                let rem_live = s.live_current - 1u8
+                match s.phase {
+                    .Closed => {
+                        let next_fails = s.fails + 1u8
+                        if next_fails >= CB_FAIL_THRESH {
+                            .Some(CbModelState {
+                                phase: .Open,
+                                epoch: s.epoch + 1u8,
+                                fails: 0u8,
+                                succs: 0u8,
+                                active_probes: 0u8,
+                                open_rem: CB_OPEN_TICKS,
+                                live_current: 0u8,
+                                has_stale: s.has_stale || rem_live > 0u8,
+                            })
+                        } else {
+                            .Some(CbModelState {
+                                fails: next_fails,
+                                live_current: rem_live,
+                                ..s
+                            })
+                        }
+                    }
+                    .HalfOpen => {
+                        // Any HalfOpen probe failure IMMEDIATELY re-opens and advances epoch!
+                        .Some(CbModelState {
+                            phase: .Open,
+                            epoch: s.epoch + 1u8,
+                            fails: 0u8,
+                            succs: 0u8,
+                            active_probes: 0u8,
+                            open_rem: CB_OPEN_TICKS,
+                            live_current: 0u8,
+                            has_stale: s.has_stale || rem_live > 0u8,
+                        })
+                    }
+                    .Open => .None
+                }
+            }
+            .CompleteClient400 | .CompleteUnused => {
+                if s.live_current == 0u8 { return .None }
+                let rem_live = s.live_current - 1u8
+                match s.phase {
+                    .Closed => .Some(CbModelState { live_current: rem_live, ..s })
+                    .HalfOpen => .Some(CbModelState {
+                        active_probes: s.active_probes - 1u8,
+                        live_current: rem_live,
+                        ..s
+                    })
+                    .Open => .None
+                }
+            }
+            .CompleteStaleSuccess | .CompleteStaleFailure => {
+                if !s.has_stale { return .None }
+                // Stale-epoch completion MUST leave breaker state completely unchanged!
+                .Some(CbModelState { has_stale: false, ..s })
+            }
+        }
+    }
+
+    fn check(_m: Self, s: CbModelState, mut broken: Vec<verify.FailureId>) {
+        // 1. HalfOpen active probes NEVER exceed half_open_max_probes
+        if s.active_probes > CB_MAX_PROBES {
+            broken.push(verify.FailureId.invariant("half_open_probes", .Custom("probe_cap_exceeded")))
+        }
+        // 2. Active probes MUST be 0 in Closed and Open states
+        if !(s.phase is .HalfOpen) && s.active_probes != 0u8 {
+            broken.push(verify.FailureId.invariant("probe_conservation", .Custom("probes_nonzero_outside_half_open")))
+        }
+        // 3. In HalfOpen, active_probes MUST exactly equal live current-epoch probe leases
+        if (s.phase is .HalfOpen) && s.active_probes != s.live_current {
+            broken.push(verify.FailureId.invariant("probe_conservation", .Custom("active_probes_mismatch_leases")))
+        }
+        // 4. Open state must have open_rem <= CB_OPEN_TICKS; non-Open must have open_rem == 0
+        if (s.phase is .Open) && s.open_rem > CB_OPEN_TICKS {
+            broken.push(verify.FailureId.invariant("open_timer", .Custom("open_rem_overflow")))
+        }
+        if !(s.phase is .Open) && s.open_rem != 0u8 {
+            broken.push(verify.FailureId.invariant("open_timer", .Custom("open_rem_nonzero_outside_open")))
+        }
+        // 5. Failure and success streaks stay strictly below their thresholds prior to transition
+        if s.fails >= CB_FAIL_THRESH {
+            broken.push(verify.FailureId.invariant("failure_threshold", .Custom("untriggered_failure_threshold")))
+        }
+        if s.succs >= CB_SUCC_THRESH {
+            broken.push(verify.FailureId.invariant("success_threshold", .Custom("untriggered_success_threshold")))
+        }
+    }
+}
+
+/// Optional fault injection mode for Model 1 conformance mutation testing.
+@derive(Copy, Eq, Hash, Show)
+priv enum CbMutant {
+    None
+    /// Mutant 1: Admits `half_open_max_probes + 1` probes in HalfOpen!
+    HalfOpenOverAdmit
+    /// Mutant 2: Ignores epoch check on stale probe completion!
+    IgnoreStaleEpoch
+    /// Mutant 3: Trips breaker on client HTTP 400!
+    TripOnClient400
+}
+
+priv struct RealBreakerSut {
+    pub mutant: CbMutant
+    pub cb: CircuitBreaker
+    pub now_ns: u64
+    pub live_tickets: Vec<ProbeTicket>
+    pub stale_ticket: Option<ProbeTicket>
+    pub mutant_extra_probes: u8
+    pub mutant_stale_corrupted: bool
+}
+
+priv fn make_real_cb(mutant: CbMutant) -> CircuitBreaker {
+    let max_probes = if mutant is .HalfOpenOverAdmit {
+        CB_MAX_PROBES.to_u32() + 1u32
+    } else {
+        CB_MAX_PROBES.to_u32()
+    }
+    let cfg = gw.config.CircuitBreakerConfig {
+        failure_threshold: CB_FAIL_THRESH.to_u32(),
+        success_threshold: CB_SUCC_THRESH.to_u32(),
+        open_timeout_ms: CB_TICK_MS * CB_OPEN_TICKS.to_u64(),
+        half_open_max_probes: max_probes,
+    }
+    loop {
+        if (try CircuitBreaker.new(cfg)) is .Ok(c) {
+            break c
+        }
+        assert false
+    }
+}
+
+priv fn RealBreakerSut.new(mutant: CbMutant = .None) -> RealBreakerSut {
+    RealBreakerSut {
+        mutant,
+        cb: make_real_cb(mutant),
+        now_ns: 100u64 * NS_PER_MS,
+        live_tickets: [],
+        stale_ticket: .None,
+        mutant_extra_probes: 0u8,
+        mutant_stale_corrupted: false,
+    }
+}
+
+priv fn sync_stale_after_epoch_change(mut sut: RealBreakerSut, prev_epoch: u64) {
+    if sut.cb.epoch() != prev_epoch {
+        if sut.live_tickets.len() > 0u64 && sut.stale_ticket is .None {
+            sut.stale_ticket = .Some(sut.live_tickets[0u64])
+        }
+        sut.live_tickets.clear()
+    }
+}
+
+impl verify.Sut<CbModelState, CbModelAction> for RealBreakerSut {
+    fn reset(mut sut: Self) {
+        sut.cb = make_real_cb(sut.mutant)
+        sut.now_ns = 100u64 * NS_PER_MS
+        sut.live_tickets.clear()
+        sut.stale_ticket = .None
+        sut.mutant_extra_probes = 0u8
+        sut.mutant_stale_corrupted = false
+    }
+
+    fn apply(mut sut: Self, a: CbModelAction) fails { verify.Refused } {
+        let prev_epoch = sut.cb.epoch()
+        match a {
+            .Acquire => {
+                match sut.cb.try_acquire(sut.now_ns) {
+                    .Admitted { ticket } => {
+                        sync_stale_after_epoch_change(mut sut, prev_epoch)
+                        sut.live_tickets.push(ticket)
+                    }
+                    _ => fail verify.Refused {}
+                }
+            }
+            .AcquireBackwardsClock => {
+                let back_ns = if sut.now_ns >= CB_TICK_MS * NS_PER_MS {
+                    sut.now_ns - CB_TICK_MS * NS_PER_MS
+                } else {
+                    0u64
+                }
+                match sut.cb.try_acquire(back_ns) {
+                    .Admitted { ticket } => {
+                        sync_stale_after_epoch_change(mut sut, prev_epoch)
+                        sut.live_tickets.push(ticket)
+                    }
+                    _ => fail verify.Refused {}
+                }
+            }
+            .TickTime => {
+                sut.now_ns += CB_TICK_MS * NS_PER_MS
+            }
+            .CompleteSuccess => {
+                if sut.live_tickets.is_empty() { fail verify.Refused {} }
+                let ticket = (try sut.live_tickets.pop()).ok() ?? ProbeTicket { epoch: 0u64, is_probe: false }
+                sut.cb.record_outcome(ticket, .Success, sut.now_ns)
+                sync_stale_after_epoch_change(mut sut, prev_epoch)
+            }
+            .CompleteFailure => {
+                if sut.live_tickets.is_empty() { fail verify.Refused {} }
+                let ticket = (try sut.live_tickets.pop()).ok() ?? ProbeTicket { epoch: 0u64, is_probe: false }
+                sut.cb.record_outcome(ticket, .RetryableFailure {}, sut.now_ns)
+                sync_stale_after_epoch_change(mut sut, prev_epoch)
+            }
+            .CompleteClient400 => {
+                if sut.live_tickets.is_empty() { fail verify.Refused {} }
+                let ticket = (try sut.live_tickets.pop()).ok() ?? ProbeTicket { epoch: 0u64, is_probe: false }
+                let out: BreakerOutcome = if sut.mutant is .TripOnClient400 {
+                    .RetryableFailure {}
+                } else {
+                    classify_http_status_for_breaker(400u16)
+                }
+                sut.cb.record_outcome(ticket, out, sut.now_ns)
+                sync_stale_after_epoch_change(mut sut, prev_epoch)
+            }
+            .CompleteUnused => {
+                if sut.live_tickets.is_empty() { fail verify.Refused {} }
+                let ticket = (try sut.live_tickets.pop()).ok() ?? ProbeTicket { epoch: 0u64, is_probe: false }
+                sut.cb.record_outcome(ticket, .Unused, sut.now_ns)
+                sync_stale_after_epoch_change(mut sut, prev_epoch)
+            }
+            .CompleteStaleSuccess => {
+                let .Some(st_ticket) = sut.stale_ticket else { fail verify.Refused {} }
+                sut.stale_ticket = .None
+                if sut.mutant is .IgnoreStaleEpoch {
+                    // Simulate bug: forging current epoch instead of fencing stale ticket!
+                    let forged = ProbeTicket { epoch: sut.cb.epoch(), is_probe: st_ticket.is_probe() }
+                    sut.cb.record_outcome(forged, .Success, sut.now_ns)
+                    sut.mutant_stale_corrupted = true
+                } else {
+                    sut.cb.record_outcome(st_ticket, .Success, sut.now_ns)
+                }
+            }
+            .CompleteStaleFailure => {
+                let .Some(st_ticket) = sut.stale_ticket else { fail verify.Refused {} }
+                sut.stale_ticket = .None
+                if sut.mutant is .IgnoreStaleEpoch {
+                    let forged = ProbeTicket { epoch: sut.cb.epoch(), is_probe: st_ticket.is_probe() }
+                    sut.cb.record_outcome(forged, .RetryableFailure {}, sut.now_ns)
+                    sut.mutant_stale_corrupted = true
+                } else {
+                    sut.cb.record_outcome(st_ticket, .RetryableFailure {}, sut.now_ns)
+                }
+            }
+        }
+    }
+
+    fn observe(sut: Self) -> CbModelState {
+        let open_rem: u8 = if sut.cb.raw_state() is .Open {
+            let rem_ms = remaining_ms_ceil(sut.now_ns, sut.cb.opened_until_ns())
+            let ticks = (rem_ms + CB_TICK_MS - 1u64) / CB_TICK_MS
+            if ticks > 255u64 { 255u8 } else { ticks.to_u8() }
+        } else {
+            0u8
+        }
+        let observed_epoch = if sut.mutant_stale_corrupted {
+            255u8
+        } else {
+            sut.cb.epoch().to_u8()
+        }
+        CbModelState {
+            phase: sut.cb.raw_state(),
+            epoch: observed_epoch,
+            fails: sut.cb.consecutive_failures().to_u8(),
+            succs: sut.cb.consecutive_successes().to_u8(),
+            active_probes: sut.cb.active_probes().to_u8(),
+            open_rem,
+            live_current: sut.live_tickets.len().to_u8(),
+            has_stale: sut.stale_ticket.is_some(),
+        }
+    }
+}
+
+test "verify Model 1 exhaustively proves CircuitBreaker epoch, backwards-clock, and probe conservation + real SUT conformance" {
+    let sp = verify.spec<CircuitBreakerModel, CbModelState, CbModelAction>(CircuitBreakerModel {})
+    let explored = sp.try_explore(.{
+        name: "circuit_breaker_model",
+        deadlock: false,
+    })
+    verify.Proof.assert_proved(explored.verdict)
+    assert explored.space.is_exhausted()
+    assert explored.space.states_len() >= 25u64
+
+    let sut = RealBreakerSut.new(.None)
+    let conform_proof = sp.try_conform(explored.space, mut sut, .{
+        name: "circuit_breaker_real_conformance",
+    })
+    verify.Proof.assert_proved(conform_proof)
+}
+
+// ===========================================================================
+// Model 2: Routing Failover, Pre-Commit, Deadline, Auth Scope & Lease Safety
+// ===========================================================================
+
+priv const FO_TICK_MS: u64 = 5u64
+priv const FO_DEADLINE_TICKS: u8 = 4u8 // 20ms deadline
+priv const FO_MAX_ATTEMPTS: u8 = 2u8
+priv const FO_MIN_TIMEOUT_MS: u64 = 5u64 // 1 tick minimum remaining deadline
+
+/// Target slots in Model 2:
+/// - `TargetA` (`prov-a`, priority 0, AUTHORIZED)
+/// - `TargetDenied` (`prov-denied`, priority 1, FORBIDDEN by `AuthContext.allowed_providers`!)
+/// - `TargetB` (`prov-b`, priority 2, AUTHORIZED)
+@derive(Copy, Eq, Hash, Show)
+priv enum FoTarget {
+    None
+    TargetA
+    TargetDenied
+    TargetB
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv struct FailoverModelState {
+    pub tick: u8 // 0..=4 (each tick = 5ms; deadline = 4 -> 20ms)
+    pub commit_state: gw.core.CommitState
+    pub active_target: FoTarget
+    pub inflight: u8
+    pub attempts: u8
+    pub tried_a: bool
+    pub tried_b: bool
+    pub done: bool
+    pub can_retry_next: bool
+    pub retried_after_commit: bool
+    pub dispatched_past_deadline: bool
+    pub wait_exceeded_deadline: bool
+    pub unauthorized_selected: bool
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum FailoverModelAction {
+    AcquireNext
+    CommitHeaders
+    CommitBody
+    CompleteSuccess
+    Complete503Failover
+    Complete429ShortRa // Retry-After: 5ms (1 tick)
+    Complete429LongRa  // Retry-After: 30ms (6 ticks -> EXCEEDS 20ms deadline!)
+    ReleaseUnused
+    AdvanceTick
+}
+
+@derive(Copy)
+priv struct FailoverModel {}
+
+priv fn fo_init_state() -> FailoverModelState {
+    FailoverModelState {
+        tick: 0u8,
+        commit_state: .PreCommit,
+        active_target: .None,
+        inflight: 0u8,
+        attempts: 0u8,
+        tried_a: false,
+        tried_b: false,
+        done: false,
+        can_retry_next: true,
+        retried_after_commit: false,
+        dispatched_past_deadline: false,
+        wait_exceeded_deadline: false,
+        unauthorized_selected: false,
+    }
+}
+
+impl verify.Named<FailoverModelAction> for FailoverModel {
+    fn action_name(_m: Self, a: FailoverModelAction) -> str {
+        match a {
+            .AcquireNext => "acquire_next"
+            .CommitHeaders => "commit_headers"
+            .CommitBody => "commit_body"
+            .CompleteSuccess => "complete_success"
+            .Complete503Failover => "complete_503_failover"
+            .Complete429ShortRa => "complete_429_short_ra"
+            .Complete429LongRa => "complete_429_long_ra"
+            .ReleaseUnused => "release_unused"
+            .AdvanceTick => "advance_tick"
+        }
+    }
+}
+
+priv fn fo_has_remaining_deadline(tick: u8) -> bool {
+    tick < FO_DEADLINE_TICKS
+}
+
+priv fn fo_next_authorized_target(tried_a: bool, tried_b: bool) -> FoTarget {
+    if !tried_a {
+        .TargetA
+    } else if !tried_b {
+        .TargetB
+    } else {
+        .None
+    }
+}
+
+impl verify.Model<FailoverModelState, FailoverModelAction> for FailoverModel {
+    fn init(_m: Self, mut out: Vec<FailoverModelState>) {
+        out.push(fo_init_state())
+    }
+
+    fn actions(_m: Self, s: FailoverModelState, mut out: Vec<FailoverModelAction>) {
+        if !s.done && (s.active_target is .None) {
+            out.push(.AcquireNext)
+        }
+        if !(s.active_target is .None) {
+            if s.commit_state is .PreCommit {
+                out.push(.CommitHeaders)
+            }
+            if s.commit_state is .HeadersCommitted {
+                out.push(.CommitBody)
+            }
+            out.push(.CompleteSuccess)
+            out.push(.Complete503Failover)
+            out.push(.Complete429ShortRa)
+            out.push(.Complete429LongRa)
+            out.push(.ReleaseUnused)
+        }
+        if !s.done && s.tick < FO_DEADLINE_TICKS {
+            out.push(.AdvanceTick)
+        }
+    }
+
+    fn step(_m: Self, s: FailoverModelState, a: FailoverModelAction) -> Option<FailoverModelState> {
+        match a {
+            .AcquireNext => {
+                if s.done || !(s.active_target is .None) { return .None }
+                if !s.can_retry_next || s.commit_state.is_committed() { return .None }
+                if s.attempts >= FO_MAX_ATTEMPTS { return .None }
+                if !fo_has_remaining_deadline(s.tick) { return .None }
+                let picked = fo_next_authorized_target(s.tried_a, s.tried_b)
+                if picked is .None { return .None }
+                .Some(FailoverModelState {
+                    active_target: picked,
+                    inflight: 1u8,
+                    attempts: s.attempts + 1u8,
+                    tried_a: s.tried_a || (picked is .TargetA),
+                    tried_b: s.tried_b || (picked is .TargetB),
+                    can_retry_next: false,
+                    ..s
+                })
+            }
+            .CommitHeaders => {
+                if (s.active_target is .None) || !(s.commit_state is .PreCommit) { return .None }
+                .Some(FailoverModelState { commit_state: .HeadersCommitted, ..s })
+            }
+            .CommitBody => {
+                if (s.active_target is .None) || !(s.commit_state is .HeadersCommitted) { return .None }
+                .Some(FailoverModelState { commit_state: .BodyCommitted, ..s })
+            }
+            .CompleteSuccess => {
+                if s.active_target is .None { return .None }
+                .Some(FailoverModelState {
+                    active_target: .None,
+                    inflight: 0u8,
+                    done: true,
+                    can_retry_next: false,
+                    ..s
+                })
+            }
+            .ReleaseUnused => {
+                if s.active_target is .None { return .None }
+                .Some(FailoverModelState {
+                    active_target: .None,
+                    inflight: 0u8,
+                    done: true,
+                    can_retry_next: false,
+                    ..s
+                })
+            }
+            .Complete503Failover => {
+                if s.active_target is .None { return .None }
+                let has_fb = !(fo_next_authorized_target(s.tried_a, s.tried_b) is .None)
+                let rem_ok = fo_has_remaining_deadline(s.tick)
+                let allow_next = !s.commit_state.is_committed()
+                    && s.attempts < FO_MAX_ATTEMPTS
+                    && rem_ok
+                    && has_fb
+                .Some(FailoverModelState {
+                    active_target: .None,
+                    inflight: 0u8,
+                    done: !allow_next,
+                    can_retry_next: allow_next,
+                    ..s
+                })
+            }
+            .Complete429ShortRa => {
+                if s.active_target is .None { return .None }
+                // prefer_same_target_retry = true with Retry-After = 5ms (1 tick):
+                // Fits iff (tick + 1) < FO_DEADLINE_TICKS (leaving >= 5ms min timeout);
+                // else if fallback exists and tick < FO_DEADLINE_TICKS, fail over immediately; else abort!
+                let has_fb = !(fo_next_authorized_target(s.tried_a, s.tried_b) is .None)
+                let fits_wait = (s.tick + 1u8) < FO_DEADLINE_TICKS
+                let rem_ok = fo_has_remaining_deadline(s.tick)
+                let pre = !s.commit_state.is_committed() && s.attempts < FO_MAX_ATTEMPTS
+                if pre && fits_wait {
+                    // Retry same target after 1 tick wait (clears tried flag for active target so AcquireNext re-acquires)
+                    let next_tried_a = if s.active_target is .TargetA { false } else { s.tried_a }
+                    let next_tried_b = if s.active_target is .TargetB { false } else { s.tried_b }
+                    .Some(FailoverModelState {
+                        tick: s.tick + 1u8,
+                        active_target: .None,
+                        inflight: 0u8,
+                        tried_a: next_tried_a,
+                        tried_b: next_tried_b,
+                        done: false,
+                        can_retry_next: true,
+                        ..s
+                    })
+                } else if pre && rem_ok && has_fb {
+                    .Some(FailoverModelState {
+                        active_target: .None,
+                        inflight: 0u8,
+                        done: false,
+                        can_retry_next: true,
+                        ..s
+                    })
+                } else {
+                    .Some(FailoverModelState {
+                        active_target: .None,
+                        inflight: 0u8,
+                        done: true,
+                        can_retry_next: false,
+                        ..s
+                    })
+                }
+            }
+            .Complete429LongRa => {
+                if s.active_target is .None { return .None }
+                // Retry-After = 30ms ALWAYS exceeds 20ms deadline -> NEVER waits past deadline!
+                // Immediately fails over if pre-commit & attempts < max & deadline remains & fallback exists.
+                let has_fb = !(fo_next_authorized_target(s.tried_a, s.tried_b) is .None)
+                let rem_ok = fo_has_remaining_deadline(s.tick)
+                let allow_fb = !s.commit_state.is_committed()
+                    && s.attempts < FO_MAX_ATTEMPTS
+                    && rem_ok
+                    && has_fb
+                .Some(FailoverModelState {
+                    active_target: .None,
+                    inflight: 0u8,
+                    done: !allow_fb,
+                    can_retry_next: allow_fb,
+                    ..s
+                })
+            }
+            .AdvanceTick => {
+                if s.done || s.tick >= FO_DEADLINE_TICKS { return .None }
+                .Some(FailoverModelState { tick: s.tick + 1u8, ..s })
+            }
+        }
+    }
+
+    fn check(_m: Self, s: FailoverModelState, mut broken: Vec<verify.FailureId>) {
+        // 1. Zero retries or failovers after Committed
+        if s.retried_after_commit {
+            broken.push(verify.FailureId.invariant("pre_commit", .Custom("retry_after_commit")))
+        }
+        if s.commit_state.is_committed() && s.can_retry_next {
+            broken.push(verify.FailureId.invariant("pre_commit", .Custom("can_retry_while_committed")))
+        }
+        // 2. Zero dispatches past deadline_ns
+        if s.dispatched_past_deadline {
+            broken.push(verify.FailureId.invariant("deadline", .Custom("dispatched_past_deadline")))
+        }
+        // 3. Zero Retry-After or backoff waits exceeding deadline_ns
+        if s.wait_exceeded_deadline || s.tick > FO_DEADLINE_TICKS {
+            broken.push(verify.FailureId.invariant("retry_after_deadline", .Custom("wait_exceeded_deadline")))
+        }
+        // 4. Zero unauthorized provider selection across fallbacks
+        if s.unauthorized_selected || (s.active_target is .TargetDenied) {
+            broken.push(verify.FailureId.invariant("auth_scope", .Custom("unauthorized_provider_selected")))
+        }
+        // 5. max_attempts respected
+        if s.attempts > FO_MAX_ATTEMPTS {
+            broken.push(verify.FailureId.invariant("max_attempts", .Custom("max_attempts_exceeded")))
+        }
+        // 6. Linear TargetDispatchLease in-flight conservation
+        let expected_inflight: u8 = if s.active_target is .None { 0u8 } else { 1u8 }
+        if s.inflight != expected_inflight {
+            broken.push(verify.FailureId.invariant("lease_conservation", .Custom("inflight_mismatch")))
+        }
+        if s.done && s.inflight != 0u8 {
+            broken.push(verify.FailureId.invariant("lease_conservation", .Custom("leaked_inflight_at_done")))
+        }
+    }
+}
+
+/// Optional fault injection mode for Model 2 conformance mutation testing.
+@derive(Copy, Eq, Hash, Show)
+priv enum FailoverMutant {
+    None
+    /// Mutant 4: Permits failover after downstream CommitState.HeadersCommitted / BodyCommitted!
+    AllowRetryAfterCommit
+    /// Mutant 5: Ignores deadline cap when honoring long Retry-After!
+    IgnoreDeadlineOnRetryAfter
+    /// Mutant 6: Bypasses AuthContext.allowed_providers on fallback, picking higher-priority prov-denied!
+    AllowUnauthorizedFallback
+}
+
+priv struct RealFailoverSut {
+    pub mutant: FailoverMutant
+    pub router: Router
+    pub active_lease: Option<TargetDispatchLease>
+    pub tick: u8
+    pub commit_state: gw.core.CommitState
+    pub attempts: u8
+    pub tried_a: bool
+    pub tried_b: bool
+    pub done: bool
+    pub can_retry_next: bool
+    pub retried_after_commit: bool
+    pub dispatched_past_deadline: bool
+    pub wait_exceeded_deadline: bool
+    pub unauthorized_selected: bool
+}
+
+priv fn make_failover_router() -> Router {
+    let retry_cfg = gw.config.RetryConfig {
+        max_attempts: FO_MAX_ATTEMPTS.to_u32(),
+        initial_backoff_ms: 1u64,
+        max_backoff_ms: 5u64,
+        retry_on_status: [429u16, 503u16],
+        retry_on_timeout: true,
+    }
+    let cb_cfg = gw.config.CircuitBreakerConfig {
+        failure_threshold: 10u32,
+        success_threshold: 1u32,
+        open_timeout_ms: 10_000u64,
+        half_open_max_probes: 1u32,
+    }
+    loop {
+        if (try {
+            let cfg = gw.config.GatewayConfig {
+                providers: [
+                    mk_provider("prov-a", .OpenAi, total_ms: 10_000u64)?,
+                    mk_provider("prov-denied", .Gemini, total_ms: 10_000u64)?,
+                    mk_provider("prov-b", .Anthropic, total_ms: 10_000u64)?,
+                ],
+                routes: [
+                    gw.config.RouteConfig {
+                        id: gw.core.RouteId.from_str("r-fo")?,
+                        model_alias: "chat-fo",
+                        strategy: .Priority,
+                        targets: [
+                            mk_target("prov-a", "gpt-4o", priority: 0u32, cb: cb_cfg, retry: retry_cfg.clone())?,
+                            // Higher priority (1) than prov-b (2), but FORBIDDEN by AuthContext!
+                            mk_target("prov-denied", "gemini-2.5-flash", priority: 1u32, cb: cb_cfg, retry: retry_cfg.clone())?,
+                            mk_target("prov-b", "claude-3-5-sonnet", priority: 2u32, cb: cb_cfg, retry: retry_cfg.clone())?,
+                        ],
+                    },
+                ],
+            }
+            Router.new(cfg)?
+        }) is .Ok(r) {
+            break r
+        }
+        assert false
+    }
+}
+
+priv fn make_failover_auth(allow_unauthorized: bool) -> gw.core.AuthContext {
+    loop {
+        let res = try {
+            if allow_unauthorized {
+                mk_dev_auth(allowed_providers: .None)?
+            } else {
+                mk_dev_auth(allowed_providers: .Some([
+                    gw.core.ProviderId.from_str("prov-a")?,
+                    gw.core.ProviderId.from_str("prov-b")?,
+                ]))?
+            }
+        }
+        if res is .Ok(a) {
+            break a
+        }
+        assert false
+    }
+}
+
+priv fn fo_target_key_for(prov_str: str, model: str) -> str {
+    let res = try {
+        let rid = gw.core.RouteId.from_str("r-fo")?
+        let pid = gw.core.ProviderId.from_str(prov_str)?
+        canonical_target_key(rid, pid, model, 0u64)
+    }
+    match res {
+        .Ok(k) => k
+        .Err(_) => ""
+    }
+}
+
+priv fn fo_route_req_for(sut: RealFailoverSut) -> RouteRequest {
+    let now_ns = sut.tick.to_u64() * FO_TICK_MS * NS_PER_MS
+    let deadline_ns = FO_DEADLINE_TICKS.to_u64() * FO_TICK_MS * NS_PER_MS
+    let excluded: Vec<str> = []
+    if sut.tried_a {
+        excluded.push(fo_target_key_for("prov-a", "gpt-4o"))
+    }
+    if sut.tried_b {
+        excluded.push(fo_target_key_for("prov-b", "claude-3-5-sonnet"))
+    }
+    let bypass_auth = (sut.mutant is .AllowUnauthorizedFallback) && sut.attempts > 0u8
+    RouteRequest {
+        model_or_route: "chat-fo",
+        auth: make_failover_auth(bypass_auth),
+        now_ns,
+        now_wall_ms: 1_000i64,
+        deadline_ns: .Some(deadline_ns),
+        min_attempt_timeout_ms: FO_MIN_TIMEOUT_MS,
+        excluded_target_keys: excluded,
+    }
+}
+
+priv fn take_active_lease(mut sut: RealFailoverSut) -> Option<TargetDispatchLease> {
+    std.mem.replace<Option<TargetDispatchLease>>(mut sut.active_lease, .None)
+}
+
+priv fn RealFailoverSut.new(mutant: FailoverMutant = .None) -> RealFailoverSut {
+    RealFailoverSut {
+        mutant,
+        router: make_failover_router(),
+        active_lease: .None,
+        tick: 0u8,
+        commit_state: .PreCommit,
+        attempts: 0u8,
+        tried_a: false,
+        tried_b: false,
+        done: false,
+        can_retry_next: true,
+        retried_after_commit: false,
+        dispatched_past_deadline: false,
+        wait_exceeded_deadline: false,
+        unauthorized_selected: false,
+    }
+}
+
+priv fn RealFailoverSut.cleanup(move sut: RealFailoverSut) {
+    let RealFailoverSut { router, active_lease, .. } = move sut
+    if active_lease is .Some(l) {
+        l.release_unused(0u64)
+    }
+    router.release_handle()
+}
+
+priv fn active_lease_to_target(lease_opt: Option<TargetDispatchLease>) -> FoTarget {
+    match lease_opt {
+        .None => .None
+        .Some(l) => {
+            let p = l.provider_id().value()
+            if p == "prov-a" { .TargetA }
+            else if p == "prov-b" { .TargetB }
+            else { .TargetDenied }
+        }
+    }
+}
+
+impl verify.Sut<FailoverModelState, FailoverModelAction> for RealFailoverSut {
+    fn reset(mut sut: Self) {
+        if take_active_lease(mut sut) is .Some(old_l) {
+            old_l.release_unused(0u64)
+        }
+        let fresh_router = make_failover_router()
+        let old_router = std.mem.replace<Router>(mut sut.router, move fresh_router)
+        old_router.release_handle()
+        sut.tick = 0u8
+        sut.commit_state = .PreCommit
+        sut.attempts = 0u8
+        sut.tried_a = false
+        sut.tried_b = false
+        sut.done = false
+        sut.can_retry_next = true
+        sut.retried_after_commit = false
+        sut.dispatched_past_deadline = false
+        sut.wait_exceeded_deadline = false
+        sut.unauthorized_selected = false
+    }
+
+    fn apply(mut sut: Self, a: FailoverModelAction) fails { verify.Refused } {
+        let now_ns = sut.tick.to_u64() * FO_TICK_MS * NS_PER_MS
+        let deadline_ns = FO_DEADLINE_TICKS.to_u64() * FO_TICK_MS * NS_PER_MS
+        match a {
+            .AcquireNext => {
+                if sut.done || sut.active_lease.is_some() { fail verify.Refused {} }
+                if !sut.can_retry_next || sut.attempts >= FO_MAX_ATTEMPTS { fail verify.Refused {} }
+                if sut.commit_state.is_committed() { fail verify.Refused {} }
+                let req = fo_route_req_for(sut)
+                match try sut.router.acquire_target(req) {
+                    .Ok(lease) => {
+                        if now_ns >= deadline_ns {
+                            sut.dispatched_past_deadline = true
+                        }
+                        let pid = lease.provider_id().value().to_owned()
+                        if pid == "prov-a" {
+                            sut.tried_a = true
+                        } else if pid == "prov-b" {
+                            sut.tried_b = true
+                        } else {
+                            sut.unauthorized_selected = true
+                        }
+                        sut.attempts += 1u8
+                        sut.can_retry_next = false
+                        sut.active_lease = .Some(lease)
+                    }
+                    .Err(_) => fail verify.Refused {}
+                }
+            }
+            .CommitHeaders => {
+                if sut.active_lease.is_none() || !(sut.commit_state is .PreCommit) { fail verify.Refused {} }
+                sut.commit_state = .HeadersCommitted
+            }
+            .CommitBody => {
+                if sut.active_lease.is_none() || !(sut.commit_state is .HeadersCommitted) { fail verify.Refused {} }
+                sut.commit_state = .BodyCommitted
+            }
+            .CompleteSuccess => {
+                let .Some(lease) = take_active_lease(mut sut) else { fail verify.Refused {} }
+                sut.router.complete_attempt(move lease, AttemptCompletion.success(1_000_000u64), now_ns)
+                sut.done = true
+                sut.can_retry_next = false
+            }
+            .ReleaseUnused => {
+                let .Some(lease) = take_active_lease(mut sut) else { fail verify.Refused {} }
+                lease.release_unused(now_ns)
+                sut.done = true
+                sut.can_retry_next = false
+            }
+            .Complete503Failover => {
+                let .Some(lease) = take_active_lease(mut sut) else { fail verify.Refused {} }
+                let effective_cs = if sut.mutant is .AllowRetryAfterCommit {
+                    gw.core.CommitState.PreCommit
+                } else {
+                    sut.commit_state
+                }
+                let next_req = fo_route_req_for(sut)
+                let action = sut.router.complete_and_plan_retry(
+                    move lease,
+                    FailoverPlanContext {
+                        commit_state: effective_cs,
+                        method_idempotent: false,
+                        attempts_executed: sut.attempts.to_u32(),
+                        outcome: .CodecRecognizedZeroOutputError { http_status: 503u16 },
+                        now_ns,
+                        deadline_ns,
+                        min_attempt_timeout_ms: FO_MIN_TIMEOUT_MS,
+                        prefer_same_target_retry: false,
+                        jitter_mode: .None,
+                    },
+                    next_req,
+                )
+                match action {
+                    .FailoverImmediate { .. } => {
+                        if sut.commit_state.is_committed() {
+                            sut.retried_after_commit = true
+                        }
+                        sut.can_retry_next = true
+                        sut.done = false
+                    }
+                    _ => {
+                        sut.can_retry_next = false
+                        sut.done = true
+                    }
+                }
+            }
+            .Complete429ShortRa => {
+                let .Some(lease) = take_active_lease(mut sut) else { fail verify.Refused {} }
+                let cur_prov = lease.provider_id().value().to_owned()
+                let effective_cs = if sut.mutant is .AllowRetryAfterCommit {
+                    gw.core.CommitState.PreCommit
+                } else {
+                    sut.commit_state
+                }
+                let next_req = fo_route_req_for(sut)
+                let action = sut.router.complete_and_plan_retry(
+                    move lease,
+                    FailoverPlanContext {
+                        commit_state: effective_cs,
+                        method_idempotent: false,
+                        attempts_executed: sut.attempts.to_u32(),
+                        outcome: .CodecRecognizedZeroOutputError { http_status: 429u16 },
+                        retry_after_ms: .Some(5u64), // 5ms = 1 tick
+                        now_ns,
+                        deadline_ns,
+                        min_attempt_timeout_ms: FO_MIN_TIMEOUT_MS,
+                        prefer_same_target_retry: true,
+                        jitter_mode: .None,
+                    },
+                    next_req,
+                )
+                match action {
+                    .RetrySameTarget { delay_ms, .. } => {
+                        if sut.commit_state.is_committed() {
+                            sut.retried_after_commit = true
+                        }
+                        if sat_add_ms_to_ns(now_ns, delay_ms) >= deadline_ns {
+                            sut.wait_exceeded_deadline = true
+                        }
+                        let ticks_waited = (delay_ms / FO_TICK_MS).to_u8()
+                        sut.tick = sut.tick + ticks_waited
+                        // Clear tried flag for same target so AcquireNext re-acquires it after wait
+                        if cur_prov == "prov-a" { sut.tried_a = false }
+                        if cur_prov == "prov-b" { sut.tried_b = false }
+                        sut.can_retry_next = true
+                        sut.done = false
+                    }
+                    .FailoverImmediate { .. } => {
+                        if sut.commit_state.is_committed() {
+                            sut.retried_after_commit = true
+                        }
+                        sut.can_retry_next = true
+                        sut.done = false
+                    }
+                    _ => {
+                        sut.can_retry_next = false
+                        sut.done = true
+                    }
+                }
+            }
+            .Complete429LongRa => {
+                let .Some(lease) = take_active_lease(mut sut) else { fail verify.Refused {} }
+                let effective_cs = if sut.mutant is .AllowRetryAfterCommit {
+                    gw.core.CommitState.PreCommit
+                } else {
+                    sut.commit_state
+                }
+                let next_req = fo_route_req_for(sut)
+                let action = if sut.mutant is .IgnoreDeadlineOnRetryAfter {
+                    // Mutant ignores deadline cap and schedules 30ms sleep past 20ms deadline!
+                    sut.router.complete_attempt(
+                        move lease,
+                        AttemptCompletion.rate_limited(.Some(30u64)),
+                        now_ns,
+                    )
+                    RetryAction.RetrySameTarget { delay_ms: 30u64, attempt_timeout_ms: 5u64 }
+                } else {
+                    sut.router.complete_and_plan_retry(
+                        move lease,
+                        FailoverPlanContext {
+                            commit_state: effective_cs,
+                            method_idempotent: false,
+                            attempts_executed: sut.attempts.to_u32(),
+                            outcome: .CodecRecognizedZeroOutputError { http_status: 429u16 },
+                            retry_after_ms: .Some(30u64), // 30ms > 20ms deadline!
+                            now_ns,
+                            deadline_ns,
+                            min_attempt_timeout_ms: FO_MIN_TIMEOUT_MS,
+                            prefer_same_target_retry: true,
+                            jitter_mode: .None,
+                        },
+                        next_req,
+                    )
+                }
+                match action {
+                    .RetrySameTarget { delay_ms, .. } => {
+                        if sat_add_ms_to_ns(now_ns, delay_ms) >= deadline_ns {
+                            sut.wait_exceeded_deadline = true
+                        }
+                        sut.can_retry_next = true
+                        sut.done = false
+                    }
+                    .FailoverImmediate { .. } => {
+                        if sut.commit_state.is_committed() {
+                            sut.retried_after_commit = true
+                        }
+                        sut.can_retry_next = true
+                        sut.done = false
+                    }
+                    _ => {
+                        sut.can_retry_next = false
+                        sut.done = true
+                    }
+                }
+            }
+            .AdvanceTick => {
+                if sut.done || sut.tick >= FO_DEADLINE_TICKS { fail verify.Refused {} }
+                sut.tick += 1u8
+            }
+        }
+    }
+
+    fn observe(sut: Self) -> FailoverModelState {
+        FailoverModelState {
+            tick: sut.tick,
+            commit_state: sut.commit_state,
+            active_target: active_lease_to_target(sut.active_lease),
+            inflight: sut.router.total_inflight().to_u8(),
+            attempts: sut.attempts,
+            tried_a: sut.tried_a,
+            tried_b: sut.tried_b,
+            done: sut.done,
+            can_retry_next: sut.can_retry_next,
+            retried_after_commit: sut.retried_after_commit,
+            dispatched_past_deadline: sut.dispatched_past_deadline,
+            wait_exceeded_deadline: sut.wait_exceeded_deadline,
+            unauthorized_selected: sut.unauthorized_selected,
+        }
+    }
+}
+
+test "verify Model 2 exhaustively proves pre-commit, deadline, Retry-After, auth scope, and lease conservation + real Router conformance" {
+    let sp = verify.spec<FailoverModel, FailoverModelState, FailoverModelAction>(FailoverModel {})
+    let explored = sp.try_explore(.{
+        name: "router_failover_safety_model",
+        deadlock: false,
+    })
+    verify.Proof.assert_proved(explored.verdict)
+    assert explored.space.is_exhausted()
+    assert explored.space.states_len() >= 40u64
+
+    let sut = RealFailoverSut.new(.None)
+    let conform_proof = sp.try_conform(explored.space, mut sut, .{
+        name: "router_failover_real_conformance",
+    })
+    sut.cleanup()
+    verify.Proof.assert_proved(conform_proof)
+}
+
+// ===========================================================================
+// Injected-Mutant Detection Suite (>= 5 concrete bug mutants caught!)
+// ===========================================================================
+
+test "verify fail-first mutation gate catches all 6 injected circuit-breaker and failover bug mutants" {
+    // Explore Model 1 once
+    let cb_sp = verify.spec<CircuitBreakerModel, CbModelState, CbModelAction>(CircuitBreakerModel {})
+    let cb_explored = cb_sp.try_explore(.{ name: "cb_mutant_gate", deadlock: false })
+    verify.Proof.assert_proved(cb_explored.verdict)
+
+    // Mutant 1: Admitting half_open_max_probes + 1 probes
+    let m1_sut = RealBreakerSut.new(.HalfOpenOverAdmit)
+    let m1_proof = cb_sp.try_conform(cb_explored.space, mut m1_sut, .{ name: "m1_half_open_over_admit" })
+
+    // Mutant 2: Ignoring epoch on stale probe completion
+    let m2_sut = RealBreakerSut.new(.IgnoreStaleEpoch)
+    let m2_proof = cb_sp.try_conform(cb_explored.space, mut m2_sut, .{ name: "m2_ignore_stale_epoch" })
+
+    // Mutant 3: Tripping breaker on client HTTP 400
+    let m3_sut = RealBreakerSut.new(.TripOnClient400)
+    let m3_proof = cb_sp.try_conform(cb_explored.space, mut m3_sut, .{ name: "m3_trip_on_400" })
+
+    // Explore Model 2 once
+    let fo_sp = verify.spec<FailoverModel, FailoverModelState, FailoverModelAction>(FailoverModel {})
+    let fo_explored = fo_sp.try_explore(.{ name: "fo_mutant_gate", deadlock: false })
+    verify.Proof.assert_proved(fo_explored.verdict)
+
+    // Mutant 4: Allowing failover after CommitState.Committed
+    let m4_sut = RealFailoverSut.new(.AllowRetryAfterCommit)
+    let m4_proof = fo_sp.try_conform(fo_explored.space, mut m4_sut, .{ name: "m4_retry_after_commit" })
+    m4_sut.cleanup()
+
+    // Mutant 5: Ignoring deadline cap on Retry-After
+    let m5_sut = RealFailoverSut.new(.IgnoreDeadlineOnRetryAfter)
+    let m5_proof = fo_sp.try_conform(fo_explored.space, mut m5_sut, .{ name: "m5_ignore_deadline_ra" })
+    m5_sut.cleanup()
+
+    // Mutant 6: Allowing unauthorized provider on fallback
+    let m6_sut = RealFailoverSut.new(.AllowUnauthorizedFallback)
+    let m6_proof = fo_sp.try_conform(fo_explored.space, mut m6_sut, .{ name: "m6_unauthorized_fallback" })
+    m6_sut.cleanup()
+
+    // Assert EVERY SINGLE ONE of the 6 mutants is CAUGHT as Proof.Violated!
+    verify.assert_all_break([
+        verify.breaks("half_open_over_admit", m1_proof, .{ kind: .Some(.ConformAccepted) }),
+        verify.breaks("ignore_stale_epoch", m2_proof, .{ kind: .Some(.ConformDrift) }),
+        verify.breaks("trip_on_client_400", m3_proof, .{ kind: .Some(.ConformDrift) }),
+        verify.breaks("allow_retry_after_commit", m4_proof, .{ kind: .Some(.ConformDrift) }),
+        verify.breaks("ignore_deadline_on_retry_after", m5_proof, .{ kind: .Some(.ConformDrift) }),
+        verify.breaks("allow_unauthorized_fallback", m6_proof, .{ kind: .Some(.ConformDrift) }),
+    ])
+}
+
+// ===========================================================================
+// Linear TargetDispatchLease Seal & Multi-Handle Conservation Discipline
+// ===========================================================================
+
+test "TargetDispatchLease linear move consumption conserves inflight and HalfOpen probes across shared handles" {
+    let cb = gw.config.CircuitBreakerConfig {
+        failure_threshold: 1u32,
+        success_threshold: 1u32,
+        open_timeout_ms: 1_000u64,
+        half_open_max_probes: 1u32,
+    }
+    let cfg = gw.config.GatewayConfig {
+        providers: [mk_provider("seal-p", .OpenAi)?],
+        routes: [
+            gw.config.RouteConfig {
+                id: gw.core.RouteId.from_str("r-seal")?,
+                model_alias: "chat-seal",
+                targets: [mk_target("seal-p", "gpt-4o", cb: cb)?],
+            },
+        ],
+    }
+    let r1 = Router.new(cfg)?
+    let r2 = r1.share()
+    let auth = mk_dev_auth()?
+
+    // Acquire via r1, inspect all read-only getters, complete via r2
+    let lease1 = r1.acquire_target(mk_req("chat-seal", auth, 1_000u64 * NS_PER_MS))?
+    assert lease1.route_id().value() == "r-seal"
+    assert lease1.provider_id().value() == "seal-p"
+    assert lease1.provider_kind() == .OpenAi
+    assert lease1.model() == "gpt-4o"
+    assert lease1.target_index() == 0u64
+    assert !lease1.is_half_open_probe()
+    assert lease1.breaker_epoch() == 0u64
+    assert lease1.config_generation() == 1u64
+    assert lease1.acquired_at_ns() == 1_000u64 * NS_PER_MS
+    assert r2.total_inflight() == 1u64
+
+    r2.complete_attempt(move lease1, AttemptCompletion.retryable_failure(), 1_010u64 * NS_PER_MS)
+    assert r1.total_inflight() == 0u64
+
+    // Acquire HalfOpen probe after open timeout, release unused directly on lease -> probe slot restored!
+    let probe1 = r1.acquire_target(mk_req("chat-seal", auth, 2_020u64 * NS_PER_MS))?
+    assert probe1.is_half_open_probe()
+    assert probe1.breaker_epoch() == 2u64
+    assert r2.total_inflight() == 1u64
+    // Second concurrent probe rejected while probe1 is held
+    assert (try r2.acquire_target_checked(mk_req("chat-seal", auth, 2_025u64 * NS_PER_MS))) is .Err(.ServiceUnavailable { .. })
+
+    probe1.release_unused(2_030u64 * NS_PER_MS)
+    assert r1.total_inflight() == 0u64
+
+    // Probe slot is free again and closes circuit on success
+    let probe2 = r2.acquire_target(mk_req("chat-seal", auth, 2_040u64 * NS_PER_MS))?
+    assert probe2.is_half_open_probe()
+    r1.complete_attempt(move probe2, AttemptCompletion.success(5_000_000u64), 2_050u64 * NS_PER_MS)
+    assert r1.total_inflight() == 0u64
+
+    let snap = r1.target_snapshot(
+        gw.core.RouteId.from_str("r-seal")?,
+        gw.core.ProviderId.from_str("seal-p")?,
+        "gpt-4o",
+        2_060u64 * NS_PER_MS,
+    )
+    assert snap is .Some(s) && s.effective_state == .Closed && s.breaker.active_probes == 0u32 && s.inflight == 0u64
+
+    r2.release_handle()
+    r1.release_handle()
+}

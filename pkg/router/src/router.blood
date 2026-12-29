@@ -1,0 +1,1879 @@
+/// Thread-safe intelligent router supporting all 6 `gw.config.RoutingStrategy` modes,
+/// predicate & auth/passthrough scope enforcement, sticky-session affinity, hot config reload,
+/// and sealed linear `TargetDispatchLease` resource conservation for `gw.router`.
+namespace gw.router
+
+/// Upper clamp for bounded integer EWMA latency tracking in microseconds (10 minutes).
+pub const MAX_EWMA_LATENCY_US: u64 = 600_000_000u64
+
+/// Upper clamp on SWRR current weights to prevent arithmetic overflow across target churn.
+priv const SWRR_WEIGHT_CLAMP: i64 = 1_000_000_000_000i64
+
+/// Single request HTTP header supplied for predicate matching (`match_headers`) and sticky sessions.
+@derive(Eq, Show)
+pub struct RouteHeader {
+    pub name: str
+    pub value: str
+}
+
+/// Constructs a `RouteHeader`.
+pub fn RouteHeader.new(name: str, value: str) -> RouteHeader {
+    RouteHeader { name: name.clone(), value: value.clone() }
+}
+
+/// Extracts the minimum `gw.core.ProviderCapabilities` required to execute `req`.
+pub fn required_capabilities_for_chat(
+    req: gw.core.CanonicalChatRequest,
+) -> gw.core.ProviderCapabilities {
+    let vision = false
+    let audio = false
+    let documents = false
+    let tools = !req.tools.is_empty() || req.tool_choice.is_some()
+    let reasoning = req.max_reasoning_tokens is .Some(n) && n > 0u64
+    for msg in req.messages {
+        for part in msg.content {
+            match part {
+                .ImageUrl { .. } | .ImageBase64 { .. } => { vision = true }
+                .AudioBase64 { .. } => { audio = true }
+                .DocumentBase64 { .. } => { documents = true }
+                .ToolCall { .. } | .ToolResult { .. } => { tools = true }
+                .Reasoning { .. } => { reasoning = true }
+                .Text { .. } => ()
+            }
+        }
+    }
+    gw.core.ProviderCapabilities {
+        streaming: req.stream,
+        tools,
+        parallel_tools: req.parallel_tool_calls is .Some(true),
+        json_object: req.response_format is .JsonObject,
+        json_schema: req.response_format is .JsonSchema { .. },
+        vision,
+        audio,
+        documents,
+        embeddings: false,
+        prompt_caching: false,
+        reasoning,
+        responses_api: false,
+        max_context_tokens: 0u64,
+    }
+}
+
+/// Extracts the minimum `gw.core.ProviderCapabilities` required to execute an embedding request.
+pub fn required_capabilities_for_embedding(
+    _req: gw.core.CanonicalEmbeddingRequest,
+) -> gw.core.ProviderCapabilities {
+    gw.core.ProviderCapabilities {
+        embeddings: true,
+    }
+}
+
+/// Merges two `gw.core.ProviderCapabilities` requirements (boolean OR, max context tokens).
+pub fn merge_required_capabilities(
+    a: gw.core.ProviderCapabilities,
+    b: gw.core.ProviderCapabilities,
+) -> gw.core.ProviderCapabilities {
+    gw.core.ProviderCapabilities {
+        streaming: a.streaming || b.streaming,
+        tools: a.tools || b.tools,
+        parallel_tools: a.parallel_tools || b.parallel_tools,
+        json_object: a.json_object || b.json_object,
+        json_schema: a.json_schema || b.json_schema,
+        vision: a.vision || b.vision,
+        audio: a.audio || b.audio,
+        documents: a.documents || b.documents,
+        embeddings: a.embeddings || b.embeddings,
+        prompt_caching: a.prompt_caching || b.prompt_caching,
+        reasoning: a.reasoning || b.reasoning,
+        responses_api: a.responses_api || b.responses_api,
+        max_context_tokens: if a.max_context_tokens >= b.max_context_tokens {
+            a.max_context_tokens
+        } else {
+            b.max_context_tokens
+        },
+    }
+}
+
+/// Returns the first missing capability label if `provider_caps` does not satisfy `required`,
+/// or `.None` when every required capability is supported.
+pub fn find_missing_capability(
+    provider_caps: gw.core.ProviderCapabilities,
+    required: gw.core.ProviderCapabilities,
+) -> Option<str> {
+    if required.streaming && !provider_caps.streaming { return .Some("streaming") }
+    if required.tools && !provider_caps.tools { return .Some("tools") }
+    if required.parallel_tools && !provider_caps.parallel_tools { return .Some("parallel_tools") }
+    if required.json_object && !provider_caps.json_object { return .Some("json_object") }
+    if required.json_schema && !provider_caps.json_schema { return .Some("json_schema") }
+    if required.vision && !provider_caps.vision { return .Some("vision") }
+    if required.audio && !provider_caps.audio { return .Some("audio") }
+    if required.documents && !provider_caps.documents { return .Some("documents") }
+    if required.embeddings && !provider_caps.embeddings { return .Some("embeddings") }
+    if required.prompt_caching && !provider_caps.prompt_caching { return .Some("prompt_caching") }
+    if required.reasoning && !provider_caps.reasoning { return .Some("reasoning") }
+    if required.responses_api && !provider_caps.responses_api { return .Some("responses_api") }
+    if required.max_context_tokens > 0u64 && provider_caps.max_context_tokens < required.max_context_tokens {
+        return .Some("max_context_tokens")
+    }
+    .None
+}
+
+/// Structured input describing an inbound routing request.
+@derive(Eq, Show)
+pub struct RouteRequest {
+    /// Requested logical `model_alias` (or exact `RouteId` string).
+    pub model_or_route: str
+    /// Authenticated caller authorization context (role, tenant, provider/model/route scopes).
+    pub auth: gw.core.AuthContext
+    /// Sealed caller passthrough credential (mandatory when `auth.tenant.auth_mode is .Passthrough`).
+    pub passthrough: Option<gw.core.PassthroughCredential> = .None
+    /// Request-specific required capabilities (merged with route predicate capabilities).
+    pub required_capabilities: gw.core.ProviderCapabilities = gw.core.ProviderCapabilities {}
+    /// Inbound headers used for `match_headers` predicates and `sticky_session_header`.
+    pub headers: Vec<RouteHeader> = []
+    /// Caller/request tags checked against `RoutePredicates.required_tags`.
+    pub tags: Vec<str> = []
+    /// Optional estimated token usage used by `RoutingStrategy.LowestCost` and prompt-tier pricing.
+    pub estimated_usage: Option<gw.core.TokenUsage> = .None
+    /// Pricing variant label (defaults to `"standard"`).
+    pub price_variant: str = "standard"
+    /// Monotonic timestamp in nanoseconds.
+    pub now_ns: u64 = 0u64
+    /// Wall-clock timestamp in milliseconds (for key expiry and effective pricing schedule lookup).
+    pub now_wall_ms: i64 = 0i64
+    /// Optional absolute monotonic request deadline in nanoseconds; when set, bounds attempt timeout
+    /// and fails fast if already expired.
+    pub deadline_ns: Option<u64> = .None
+    /// Minimum remaining deadline milliseconds required to dispatch an attempt.
+    pub min_attempt_timeout_ms: u64 = 1u64
+    /// Target keys already attempted on this request and excluded from failover selection.
+    pub excluded_target_keys: Vec<str> = []
+}
+
+/// Builds a `RouteRequest` directly from a `gw.auth.Outcome`.
+pub fn RouteRequest.from_auth_outcome(
+    model_or_route: str,
+    outcome: gw.auth.Outcome,
+    now_ns: u64,
+    now_wall_ms: i64,
+) -> RouteRequest {
+    RouteRequest {
+        model_or_route: model_or_route.clone(),
+        auth: outcome.context.clone(),
+        passthrough: outcome.passthrough.clone(),
+        now_ns,
+        now_wall_ms,
+    }
+}
+
+/// Applies a `gw.auth.KeyScopes` override onto `req.auth` for callers constructing requests directly.
+pub fn RouteRequest.with_key_scopes(req: RouteRequest, scopes: gw.auth.KeyScopes) -> RouteRequest {
+    let next_auth = gw.core.AuthContext {
+        allowed_providers: scopes.allowed_providers.clone(),
+        allowed_models: scopes.allowed_models.clone(),
+        allowed_routes: scopes.allowed_routes.clone(),
+        ..req.auth.clone()
+    }
+    RouteRequest { auth: next_auth, ..req.clone() }
+}
+
+/// Typed routing rejection distinguishing unknown routes, auth/scope denials, predicate failures,
+/// capability mismatches, cooldown/circuit unavailability, and expired deadlines.
+@derive(Eq, Show)
+pub enum RouteRejection {
+    NotFound { model_or_route: str }
+    AuthFailed { message: str }
+    MissingPassthroughCredential { message: str }
+    Forbidden { message: str }
+    UnsupportedCapability { provider: str, feature: str }
+    PredicateRejected { message: str, param: Option<str> = .None }
+    RateLimited { message: str, retry_after_ms: Option<u64> = .None }
+    ServiceUnavailable { provider: str, retry_after_ms: Option<u64> = .None }
+    DeadlineExceeded { elapsed_ms: u64 }
+}
+
+/// Converts a typed `RouteRejection` into its canonical `gw.core.GatewayError`.
+pub fn RouteRejection.to_gateway_error(rej: RouteRejection) -> gw.core.GatewayError {
+    match rej {
+        .NotFound { model_or_route } => gw.core.GatewayError.InvalidRequest {
+            message: "unknown model or route '$model_or_route'",
+            param: .Some("model"),
+        }
+        .AuthFailed { message } => gw.core.GatewayError.AuthFailed { message: message.clone() }
+        .MissingPassthroughCredential { message } => gw.core.GatewayError.MissingPassthroughCredential {
+            message: message.clone(),
+        }
+        .Forbidden { message } => gw.core.GatewayError.Forbidden { message: message.clone() }
+        .UnsupportedCapability { provider, feature } => gw.core.GatewayError.UnsupportedFeature {
+            provider: provider.clone(),
+            feature: feature.clone(),
+        }
+        .PredicateRejected { message, param } => gw.core.GatewayError.InvalidRequest {
+            message: message.clone(),
+            param: param.clone(),
+        }
+        .RateLimited { message, retry_after_ms } => gw.core.GatewayError.RateLimited {
+            message: message.clone(),
+            retry_after_ms,
+        }
+        .ServiceUnavailable { provider, retry_after_ms } => gw.core.GatewayError.CircuitOpen {
+            provider: provider.clone(),
+            retry_after_ms,
+        }
+        .DeadlineExceeded { elapsed_ms } => gw.core.GatewayError.Timeout {
+            phase: "routing",
+            elapsed_ms,
+        }
+    }
+}
+
+/// Outcome passed to `Router.complete_attempt` when consuming a `TargetDispatchLease`.
+@derive(Eq, Show)
+pub struct AttemptCompletion {
+    pub breaker_outcome: BreakerOutcome
+    /// Optional measured upstream latency in nanoseconds (updates EWMA when present on success
+    /// or measured response; ignored on `BreakerOutcome.Unused`).
+    pub latency_ns: Option<u64> = .None
+}
+
+/// Helper constructor for a successful attempt completion with observed latency.
+pub fn AttemptCompletion.success(latency_ns: u64) -> AttemptCompletion {
+    AttemptCompletion {
+        breaker_outcome: .Success,
+        latency_ns: .Some(latency_ns),
+    }
+}
+
+/// Helper constructor for a retryable upstream failure completion.
+pub fn AttemptCompletion.retryable_failure(
+    retry_after_ms: Option<u64> = .None,
+    latency_ns: Option<u64> = .None,
+) -> AttemptCompletion {
+    AttemptCompletion {
+        breaker_outcome: .RetryableFailure { retry_after_ms },
+        latency_ns,
+    }
+}
+
+/// Helper constructor for a rate-limited (HTTP 429) completion with optional `Retry-After`.
+pub fn AttemptCompletion.rate_limited(
+    retry_after_ms: Option<u64> = .None,
+    latency_ns: Option<u64> = .None,
+) -> AttemptCompletion {
+    AttemptCompletion {
+        breaker_outcome: .RateLimited { retry_after_ms },
+        latency_ns,
+    }
+}
+
+/// Helper constructor for a non-tripping client `4xx` completion.
+pub fn AttemptCompletion.client_error(latency_ns: Option<u64> = .None) -> AttemptCompletion {
+    AttemptCompletion {
+        breaker_outcome: .ClientError,
+        latency_ns,
+    }
+}
+
+/// Helper constructor deriving `AttemptCompletion` directly from `gw.core.UpstreamOutcomeClass`.
+pub fn AttemptCompletion.from_upstream_outcome(
+    outcome: gw.core.UpstreamOutcomeClass,
+    retry_after_ms: Option<u64> = .None,
+    latency_ns: Option<u64> = .None,
+) -> AttemptCompletion {
+    AttemptCompletion {
+        breaker_outcome: classify_upstream_outcome_for_breaker(outcome, retry_after_ms),
+        latency_ns,
+    }
+}
+
+/// Point-in-time health, latency, and load snapshot for a single route target.
+@derive(Eq, Show)
+pub struct TargetHealthSnapshot {
+    pub target_key: str
+    pub provider_id: gw.core.ProviderId
+    pub model: str
+    pub effective_state: CircuitState
+    pub breaker: CircuitBreakerSnapshot
+    pub inflight: u64
+    pub ewma_latency_us: Option<u64>
+    pub ewma_samples: u64
+}
+
+/// Router-wide options applied to target circuit breakers (such as 429 handling).
+@derive(Copy, Eq, Show)
+pub struct RouterOptions {
+    pub count_429_as_failure: bool = false
+    pub default_429_cooldown_ms: u64 = DEFAULT_429_COOLDOWN_MS
+}
+
+// ---------------------------------------------------------------------------
+// Internal router state
+// ---------------------------------------------------------------------------
+
+priv struct TargetRuntime {
+    pub runtime_id: u64
+    pub target_key: str
+    pub route_id: gw.core.RouteId
+    pub config: gw.config.RouteTargetConfig
+    pub breaker: CircuitBreaker
+    pub inflight: u64
+    pub ewma_latency_us: u64
+    pub ewma_samples: u64
+    pub swrr_current_weight: i64
+}
+
+priv struct CompiledRoute {
+    pub config: gw.config.RouteConfig
+    pub target_keys: Vec<str>
+}
+
+priv struct RouterState {
+    pub config_generation: u64
+    pub next_runtime_id: u64
+    pub options: RouterOptions
+    pub providers: Map<gw.core.ProviderId, gw.config.ProviderConfig>
+    pub pricing: gw.config.PricingCatalog
+    pub routes_by_id: Map<gw.core.RouteId, CompiledRoute>
+    pub route_id_by_alias: Map<str, gw.core.RouteId>
+    pub rr_cursors: Map<gw.core.RouteId, u64>
+    pub targets: Map<str, TargetRuntime>
+    pub target_key_by_runtime_id: Map<u64, str>
+    /// Removed targets retained strictly while `inflight > 0` so post-reload lease completions
+    /// never underflow, panic, or leak state.
+    pub draining_targets: Map<u64, TargetRuntime>
+}
+
+priv struct AcquireGrant {
+    pub route_id: gw.core.RouteId
+    pub target_key: str
+    pub runtime_id: u64
+    pub provider_id: gw.core.ProviderId
+    pub provider_kind: gw.core.ProviderKind
+    pub model: str
+    pub target_index: u64
+    pub attempt_timeout: gw.core.DeadlinePolicy
+    pub retry_config: gw.config.RetryConfig
+    pub ticket: ProbeTicket
+    pub config_generation: u64
+    pub acquired_at_ns: u64
+}
+
+/// Thread-safe intelligent gateway router backed by `std.sync.Shared<std.sync.Mutex<RouterState>>`.
+///
+/// Clone handles via `Router.share` and release every handle via `Router.release_handle`.
+pub struct Router {
+    priv inner: std.sync.Shared<std.sync.Mutex<RouterState>>
+}
+
+/// Sealed linear lease representing one admitted upstream target dispatch.
+///
+/// All fields are `priv` and the struct is `linear`: external callers cannot construct, clone,
+/// duplicate, double-release, or silently drop a lease. Every lease MUST be consumed by calling
+/// `Router.complete_attempt(move lease, completion, now_ns)` or `lease.release_unused(now_ns)`.
+pub linear struct TargetDispatchLease {
+    priv router: Router
+    priv route_id: gw.core.RouteId
+    priv target_key: str
+    priv runtime_id: u64
+    priv provider_id: gw.core.ProviderId
+    priv provider_kind: gw.core.ProviderKind
+    priv model: str
+    priv target_index: u64
+    priv attempt_timeout: gw.core.DeadlinePolicy
+    priv retry_config: gw.config.RetryConfig
+    priv ticket: ProbeTicket
+    priv config_generation: u64
+    priv acquired_at_ns: u64
+}
+
+/// Borrows the matched `gw.core.RouteId` for this lease.
+pub fn TargetDispatchLease.route_id(lease: TargetDispatchLease) -> view gw.core.RouteId {
+    lease.route_id
+}
+
+/// Borrows the canonical target key (`route/provider/model`) for this lease.
+pub fn TargetDispatchLease.target_key(lease: TargetDispatchLease) -> view str {
+    lease.target_key
+}
+
+/// Borrows the selected upstream `gw.core.ProviderId` for this lease.
+pub fn TargetDispatchLease.provider_id(lease: TargetDispatchLease) -> view gw.core.ProviderId {
+    lease.provider_id
+}
+
+/// Borrows the selected upstream `gw.core.ProviderKind` for this lease.
+pub fn TargetDispatchLease.provider_kind(lease: TargetDispatchLease) -> view gw.core.ProviderKind {
+    lease.provider_kind
+}
+
+/// Borrows the concrete upstream model name selected for this lease.
+pub fn TargetDispatchLease.model(lease: TargetDispatchLease) -> view str {
+    lease.model
+}
+
+/// Returns the 0-based target index within the route configuration.
+pub fn TargetDispatchLease.target_index(lease: TargetDispatchLease) -> u64 {
+    lease.target_index
+}
+
+/// Returns the deadline-bounded per-attempt `gw.core.DeadlinePolicy` for this dispatch.
+pub fn TargetDispatchLease.attempt_timeout(lease: TargetDispatchLease) -> gw.core.DeadlinePolicy {
+    lease.attempt_timeout
+}
+
+/// Returns the selected target's `gw.config.RetryConfig`.
+pub fn TargetDispatchLease.retry_config(lease: TargetDispatchLease) -> gw.config.RetryConfig {
+    lease.retry_config.clone()
+}
+
+/// Returns true when this lease holds a `HalfOpen` probe slot on the target's circuit breaker.
+pub fn TargetDispatchLease.is_half_open_probe(lease: TargetDispatchLease) -> bool {
+    lease.ticket.is_probe()
+}
+
+/// Returns the circuit breaker epoch captured when this lease was admitted.
+pub fn TargetDispatchLease.breaker_epoch(lease: TargetDispatchLease) -> u64 {
+    lease.ticket.epoch()
+}
+
+/// Returns the router configuration generation active when this lease was acquired.
+pub fn TargetDispatchLease.config_generation(lease: TargetDispatchLease) -> u64 {
+    lease.config_generation
+}
+
+/// Returns the monotonic timestamp at which this lease was acquired.
+pub fn TargetDispatchLease.acquired_at_ns(lease: TargetDispatchLease) -> u64 {
+    lease.acquired_at_ns
+}
+
+// ---------------------------------------------------------------------------
+// Canonical target key & Rendezvous hash helpers
+// ---------------------------------------------------------------------------
+
+/// Builds an injective length-prefixed canonical key for a route target occurrence.
+pub fn canonical_target_key(
+    route_id: gw.core.RouteId,
+    provider_id: gw.core.ProviderId,
+    model: str,
+    occurrence: u64 = 0u64,
+) -> str {
+    let r = route_id.value()
+    let p = provider_id.value()
+    if occurrence == 0u64 {
+        "${r.len()}:$r|${p.len()}:$p|${model.len()}:$model"
+    } else {
+        "${r.len()}:$r|${p.len()}:$p|${model.len()}:$model#${occurrence}"
+    }
+}
+
+priv fn load_u64_be(bytes: [u8], offset: u64) -> u64 {
+    let acc: u64 = 0u64
+    for i in 0u64..8u64 {
+        acc = (acc << 8u64) | bytes[offset + i].to_u64()
+    }
+    acc
+}
+
+priv fn sticky_rendezvous_score(route_id: str, session_key: str, target_key: str) -> u64 {
+    let buf = std.bytes.Bytes.with_capacity(route_id.len() + session_key.len() + target_key.len() + 32u64)
+    buf.push_str("gw.router.sticky.v1|")
+    buf.push_u64(route_id.len())
+    buf.push_byte(':')
+    buf.push_str(route_id)
+    buf.push_byte('|')
+    buf.push_u64(session_key.len())
+    buf.push_byte(':')
+    buf.push_str(session_key)
+    buf.push_byte('|')
+    buf.push_u64(target_key.len())
+    buf.push_byte(':')
+    buf.push_str(target_key)
+    let digest = std.crypto.sha256(buf.view_of())
+    load_u64_be(digest, 0u64)
+}
+
+priv fn update_ewma_us(mut rt: TargetRuntime, latency_ns: u64) {
+    let raw_us = latency_ns / 1_000u64
+    let sample = if raw_us == 0u64 {
+        1u64
+    } else if raw_us > MAX_EWMA_LATENCY_US {
+        MAX_EWMA_LATENCY_US
+    } else {
+        raw_us
+    }
+    if rt.ewma_samples == 0u64 {
+        rt.ewma_latency_us = sample
+        rt.ewma_samples = 1u64
+    } else {
+        // Bounded alpha = 0.30 integer EWMA with half-up rounding: (7 * old + 3 * sample + 5) / 10
+        let blended = (rt.ewma_latency_us * 7u64 + sample * 3u64 + 5u64) / 10u64
+        rt.ewma_latency_us = if blended == 0u64 {
+            1u64
+        } else if blended > MAX_EWMA_LATENCY_US {
+            MAX_EWMA_LATENCY_US
+        } else {
+            blended
+        }
+        if rt.ewma_samples < std.u64.MAX {
+            rt.ewma_samples += 1u64
+        }
+    }
+}
+
+priv fn build_target_breaker_policy(
+    cb_cfg: gw.config.CircuitBreakerConfig,
+    options: RouterOptions,
+) -> BreakerPolicy {
+    BreakerPolicy {
+        config: cb_cfg,
+        count_429_as_failure: options.count_429_as_failure,
+        default_429_cooldown_ms: options.default_429_cooldown_ms,
+    }
+}
+
+priv fn validate_router_config(
+    config: gw.config.GatewayConfig,
+) fails { gw.core.InvalidPolicyError } {
+    let provider_ids: Set<gw.core.ProviderId> = Set.new()
+    for p in config.providers {
+        if !provider_ids.insert(p.id.clone()) {
+            fail gw.core.InvalidPolicyError {
+                field: "providers.id",
+                message: "duplicate provider id in router configuration",
+            }
+        }
+        p.timeout.validate()?
+    }
+    let route_ids: Set<gw.core.RouteId> = Set.new()
+    let aliases: Set<str> = Set.new()
+    for r in config.routes {
+        if !route_ids.insert(r.id.clone()) {
+            fail gw.core.InvalidPolicyError {
+                field: "routes.id",
+                message: "duplicate route id in router configuration",
+            }
+        }
+        if r.model_alias.trim().is_empty() {
+            fail gw.core.InvalidPolicyError {
+                field: "routes.model_alias",
+                message: "route model_alias must not be empty",
+            }
+        }
+        if !aliases.insert(r.model_alias.clone()) {
+            fail gw.core.InvalidPolicyError {
+                field: "routes.model_alias",
+                message: "duplicate route model_alias in router configuration",
+            }
+        }
+        for t in r.targets {
+            if !provider_ids.contains(t.provider_id) {
+                fail gw.core.InvalidPolicyError {
+                    field: "routes.targets.provider_id",
+                    message: "route target references unknown provider",
+                }
+            }
+            if t.model.trim().is_empty() {
+                fail gw.core.InvalidPolicyError {
+                    field: "routes.targets.model",
+                    message: "route target model must not be empty",
+                }
+            }
+            validate_breaker_config(t.circuit_breaker)?
+        }
+    }
+}
+
+priv fn compile_router_state(
+    config: gw.config.GatewayConfig,
+    options: RouterOptions,
+    prev_opt: Option<RouterState>,
+) -> RouterState fails { gw.core.InvalidPolicyError } {
+    validate_router_config(config)?
+
+    let providers: Map<gw.core.ProviderId, gw.config.ProviderConfig> = Map.new()
+    for p in config.providers {
+        providers.insert(p.id.clone(), p.clone())
+    }
+
+    let next_gen: u64 = match prev_opt {
+        .Some(prev) => prev.config_generation + 1u64
+        .None => 1u64
+    }
+    let next_rt_id: u64 = match prev_opt {
+        .Some(prev) => prev.next_runtime_id
+        .None => 1u64
+    }
+
+    let routes_by_id: Map<gw.core.RouteId, CompiledRoute> = Map.new()
+    let route_id_by_alias: Map<str, gw.core.RouteId> = Map.new()
+    let rr_cursors: Map<gw.core.RouteId, u64> = Map.new()
+    let new_targets: Map<str, TargetRuntime> = Map.new()
+    let new_key_by_id: Map<u64, str> = Map.new()
+    let preserved_keys: Set<str> = Set.new()
+
+    for r in config.routes {
+        let target_keys: Vec<str> = Vec.with_capacity(r.targets.len())
+        let seen_base: Map<str, u64> = Map.new()
+
+        for t in r.targets {
+            let base = canonical_target_key(r.id, t.provider_id, t.model, 0u64)
+            let occ: u64 = (try seen_base.get(base)).ok() ?? 0u64
+            seen_base.insert(base, occ + 1u64)
+            let tkey = canonical_target_key(r.id, t.provider_id, t.model, occ)
+            target_keys.push(tkey.clone())
+
+            let bpolicy = build_target_breaker_policy(t.circuit_breaker, options)
+            let existing_rt: Option<TargetRuntime> = match prev_opt {
+                .Some(prev) => (try prev.targets.get(tkey)).ok()
+                .None => .None
+            }
+            match existing_rt {
+                .Some(old_rt) => {
+                    let updated_cb = old_rt.breaker.clone()
+                    updated_cb.update_policy(bpolicy)?
+                    let kept = TargetRuntime {
+                        runtime_id: old_rt.runtime_id,
+                        target_key: tkey.clone(),
+                        route_id: r.id.clone(),
+                        config: t.clone(),
+                        breaker: updated_cb,
+                        inflight: old_rt.inflight,
+                        ewma_latency_us: old_rt.ewma_latency_us,
+                        ewma_samples: old_rt.ewma_samples,
+                        swrr_current_weight: old_rt.swrr_current_weight,
+                    }
+                    let _ = preserved_keys.insert(tkey.clone())
+                    new_key_by_id.insert(kept.runtime_id, tkey.clone())
+                    new_targets.insert(tkey, kept)
+                }
+                .None => {
+                    let rt_id = next_rt_id
+                    next_rt_id += 1u64
+                    let cb = CircuitBreaker.with_policy(bpolicy)?
+                    let fresh = TargetRuntime {
+                        runtime_id: rt_id,
+                        target_key: tkey.clone(),
+                        route_id: r.id.clone(),
+                        config: t.clone(),
+                        breaker: cb,
+                        inflight: 0u64,
+                        ewma_latency_us: 0u64,
+                        ewma_samples: 0u64,
+                        swrr_current_weight: 0i64,
+                    }
+                    new_key_by_id.insert(rt_id, tkey.clone())
+                    new_targets.insert(tkey, fresh)
+                }
+            }
+        }
+
+        // Preserve RoundRobin cursor for unchanged route IDs when target count is non-empty.
+        let prev_cursor: u64 = match prev_opt {
+            .Some(prev) => match (try prev.rr_cursors.get(r.id)).ok() {
+                .Some(c) => if r.targets.is_empty() { 0u64 } else { c % r.targets.len() }
+                .None => 0u64
+            }
+            .None => 0u64
+        }
+        rr_cursors.insert(r.id.clone(), prev_cursor)
+        route_id_by_alias.insert(r.model_alias.clone(), r.id.clone())
+        routes_by_id.insert(r.id.clone(), CompiledRoute {
+            config: r.clone(),
+            target_keys,
+        })
+    }
+
+    // Carry over existing draining targets (with inflight > 0) AND any newly removed targets with live leases.
+    let draining: Map<u64, TargetRuntime> = Map.new()
+    if prev_opt is .Some(prev) {
+        for dr_id in prev.draining_targets.keys_view() {
+            if (try prev.draining_targets.get(dr_id)).ok() is .Some(dr_rt) && dr_rt.inflight > 0u64 {
+                draining.insert(dr_id, dr_rt)
+            }
+        }
+        for old_key in prev.targets.keys_view() {
+            if !preserved_keys.contains(old_key) {
+                if (try prev.targets.get(old_key)).ok() is .Some(old_rt) && old_rt.inflight > 0u64 {
+                    draining.insert(old_rt.runtime_id, old_rt)
+                }
+            }
+        }
+    }
+
+    RouterState {
+        config_generation: next_gen,
+        next_runtime_id: next_rt_id,
+        options,
+        providers,
+        pricing: gw.config.PricingCatalog.from_config(config),
+        routes_by_id,
+        route_id_by_alias,
+        rr_cursors,
+        targets: new_targets,
+        target_key_by_runtime_id: new_key_by_id,
+        draining_targets: draining,
+    }
+}
+
+/// Creates a new thread-safe `Router` from `config` using default `RouterOptions`.
+pub fn Router.new(
+    config: gw.config.GatewayConfig,
+) -> Router fails { gw.core.InvalidPolicyError } {
+    Router.with_options(config, RouterOptions {})?
+}
+
+/// Creates a new thread-safe `Router` from `config` and explicit `RouterOptions`.
+pub fn Router.with_options(
+    config: gw.config.GatewayConfig,
+    options: RouterOptions,
+) -> Router fails { gw.core.InvalidPolicyError } {
+    let state = compile_router_state(config, options, .None)?
+    Router {
+        inner: std.sync.Shared.new<std.sync.Mutex<RouterState>>(
+            std.sync.Mutex.new<RouterState>(move state),
+        ),
+    }
+}
+
+/// Mints another owned handle referencing the same underlying `RouterState`.
+pub fn Router.share(router: Router) -> Router {
+    Router {
+        inner: std.sync.Shared.share<std.sync.Mutex<RouterState>>(router.inner),
+    }
+}
+
+/// Releases this `Router` handle.
+pub fn Router.release_handle(move router: Router) {
+    let Router { inner } = move router
+    std.sync.Shared.release<std.sync.Mutex<RouterState>>(move inner)
+}
+
+/// Atomically hot-reloads `config` into `router`, preserving breaker state, EWMA latency,
+/// cooldowns, RoundRobin cursors, and live in-flight counters for unchanged targets while safely
+/// draining removed targets that still have active leases.
+///
+/// Fails atomically without mutating live router state if `config` fails validation.
+pub fn Router.reload(
+    router: Router,
+    config: gw.config.GatewayConfig,
+) fails { gw.core.InvalidPolicyError } {
+    let res = std.sync.Shared.with<std.sync.Mutex<RouterState>, Result<(), gw.core.InvalidPolicyError>>(router.inner) { m =>
+        std.sync.Mutex.with<RouterState, Result<(), gw.core.InvalidPolicyError>>(m) { mut st =>
+            let prev_snapshot = RouterState {
+                config_generation: st.config_generation,
+                next_runtime_id: st.next_runtime_id,
+                options: st.options,
+                providers: st.providers.clone(),
+                pricing: st.pricing.clone(),
+                routes_by_id: st.routes_by_id.clone(),
+                route_id_by_alias: st.route_id_by_alias.clone(),
+                rr_cursors: st.rr_cursors.clone(),
+                targets: st.targets.clone(),
+                target_key_by_runtime_id: st.target_key_by_runtime_id.clone(),
+                draining_targets: st.draining_targets.clone(),
+            }
+            match try compile_router_state(config, st.options, .Some(prev_snapshot)) {
+                .Ok(next_state) => {
+                    st = next_state
+                    .Ok(())
+                }
+                .Err(err) => .Err(err)
+            }
+        }
+    }
+    match res {
+        .Ok(_) => ()
+        .Err(e) => fail e
+    }
+}
+
+/// Returns the current monotonic configuration generation of `router`.
+pub fn Router.config_generation(router: Router) -> u64 {
+    std.sync.Shared.with<std.sync.Mutex<RouterState>, u64>(router.inner) { m =>
+        std.sync.Mutex.with<RouterState, u64>(m) { st => st.config_generation }
+    }
+}
+
+/// Returns the total active in-flight lease count across all active and draining targets.
+pub fn Router.total_inflight(router: Router) -> u64 {
+    std.sync.Shared.with<std.sync.Mutex<RouterState>, u64>(router.inner) { m =>
+        std.sync.Mutex.with<RouterState, u64>(m) { st =>
+            let total: u64 = 0u64
+            for k in st.targets.keys_view() {
+                if st.targets.get_view(k) is .Some(rt) {
+                    total += rt.inflight
+                }
+            }
+            for id in st.draining_targets.keys_view() {
+                if st.draining_targets.get_view(id) is .Some(rt) {
+                    total += rt.inflight
+                }
+            }
+            total
+        }
+    }
+}
+
+/// Returns the number of removed targets currently retained solely because live leases remain in flight.
+pub fn Router.draining_target_count(router: Router) -> u64 {
+    std.sync.Shared.with<std.sync.Mutex<RouterState>, u64>(router.inner) { m =>
+        std.sync.Mutex.with<RouterState, u64>(m) { st => st.draining_targets.len() }
+    }
+}
+
+/// Returns a point-in-time health snapshot for `(route_id, provider_id, model)` at `now_ns`.
+pub fn Router.target_snapshot(
+    router: Router,
+    route_id: gw.core.RouteId,
+    provider_id: gw.core.ProviderId,
+    model: str,
+    now_ns: u64,
+    occurrence: u64 = 0u64,
+) -> Option<TargetHealthSnapshot> {
+    let tkey = canonical_target_key(route_id, provider_id, model, occurrence)
+    std.sync.Shared.with<std.sync.Mutex<RouterState>, Option<TargetHealthSnapshot>>(router.inner) { m =>
+        std.sync.Mutex.with<RouterState, Option<TargetHealthSnapshot>>(m) { st =>
+            let .Some(rt) = st.targets.get_view(tkey) else { return .None }
+            .Some(TargetHealthSnapshot {
+                target_key: rt.target_key.clone(),
+                provider_id: rt.config.provider_id.clone(),
+                model: rt.config.model.clone(),
+                effective_state: rt.breaker.effective_state(now_ns),
+                breaker: rt.breaker.snapshot(),
+                inflight: rt.inflight,
+                ewma_latency_us: if rt.ewma_samples > 0u64 { .Some(rt.ewma_latency_us) } else { .None },
+                ewma_samples: rt.ewma_samples,
+            })
+        }
+    }
+}
+
+/// Applies an explicit `Retry-After` cooldown to a specific target.
+pub fn Router.apply_target_cooldown(
+    router: Router,
+    route_id: gw.core.RouteId,
+    provider_id: gw.core.ProviderId,
+    model: str,
+    cooldown_ms: u64,
+    now_ns: u64,
+    occurrence: u64 = 0u64,
+) -> bool {
+    let tkey = canonical_target_key(route_id, provider_id, model, occurrence)
+    std.sync.Shared.with<std.sync.Mutex<RouterState>, bool>(router.inner) { m =>
+        std.sync.Mutex.with<RouterState, bool>(m) { mut st =>
+            let .Some(rt) = (try st.targets.get(tkey)).ok() else { return false }
+            rt.breaker.apply_cooldown(cooldown_ms, now_ns)
+            st.targets.insert(tkey, rt)
+            true
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Predicate, pricing, auth, and strategy selection helpers
+// ---------------------------------------------------------------------------
+
+priv fn find_header_value_ci(headers: [RouteHeader], name: str) -> Option<str> {
+    let target = name.trim()
+    if target.is_empty() {
+        return .None
+    }
+    for h in headers {
+        if std.text.eq_ignore_ascii_case(h.name.trim(), target) {
+            return .Some(h.value.clone())
+        }
+    }
+    .None
+}
+
+priv fn headers_match_exact(headers: [RouteHeader], name: str, expected: str) -> bool {
+    let target = name.trim()
+    if target.is_empty() {
+        return false
+    }
+    for h in headers {
+        if std.text.eq_ignore_ascii_case(h.name.trim(), target) && h.value == expected {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_tag(tags: [str], required: str) -> bool {
+    for t in tags {
+        if t == required {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_excluded_key(excluded: [str], key: str) -> bool {
+    for ex in excluded {
+        if ex == key {
+            return true
+        }
+    }
+    false
+}
+
+priv fn resolve_target_pricing_snapshot(
+    catalog: gw.config.PricingCatalog,
+    provider: gw.config.ProviderConfig,
+    model: str,
+    now_wall_ms: i64,
+    prompt_tokens: u64,
+    price_variant: str,
+) -> Option<gw.core.PricingSnapshot> {
+    let id_str = provider.id.value()
+    let resolved = catalog.resolve_for_prompt_variant(
+        id_str,
+        model,
+        now_wall_ms,
+        prompt_tokens,
+        price_variant,
+    )
+    let resolved = match resolved {
+        .Some(r) => .Some(r)
+        .None => {
+            let slug = provider.kind.slug()
+            if std.text.eq_ignore_ascii_case(id_str, slug) {
+                .None
+            } else {
+                catalog.resolve_for_prompt_variant(
+                    slug,
+                    model,
+                    now_wall_ms,
+                    prompt_tokens,
+                    price_variant,
+                )
+            }
+        }
+    }
+    let .Some(rp) = resolved else { return .None }
+    match try rp.snapshot() {
+        .Ok(snap) => .Some(snap)
+        .Err(_) => .None
+    }
+}
+
+priv fn compute_target_ranking_cost(
+    snapshot: gw.core.PricingSnapshot,
+    estimated_usage: Option<gw.core.TokenUsage>,
+    required_caps: gw.core.ProviderCapabilities,
+) -> Option<gw.core.NanoUsd> {
+    let probe_usage = match estimated_usage {
+        .Some(u) => u
+        .None => {
+            if required_caps.embeddings {
+                gw.core.TokenUsage { embedding_tokens: gw.core.TOKENS_PER_MILLION }
+            } else {
+                gw.core.TokenUsage {
+                    prompt_tokens: gw.core.TOKENS_PER_MILLION,
+                    completion_tokens: gw.core.TOKENS_PER_MILLION,
+                }
+            }
+        }
+    }
+    // Always bill via PricingSnapshot.calculate_cost (which uses billing_revision(), never raw ps1_).
+    match try snapshot.calculate_cost(probe_usage) {
+        .Ok(breakdown) => .Some(breakdown.total_cost)
+        .Err(_) => .None
+    }
+}
+
+priv fn target_authorized(
+    auth: gw.core.AuthContext,
+    passthrough: Option<gw.core.PassthroughCredential>,
+    provider: gw.config.ProviderConfig,
+    target_model: str,
+) -> bool {
+    if !auth.allows_provider(provider.id) {
+        return false
+    }
+    if !auth.allows_model(target_model) {
+        return false
+    }
+    if auth.tenant.auth_mode is .Passthrough {
+        let .Some(pc) = passthrough else { return false }
+        // Exact case-sensitive ProviderId match + exact ProviderKind match prevents credential leaks.
+        if provider.id != pc.pinned_provider_id() {
+            return false
+        }
+        if provider.kind != pc.provider_kind() {
+            return false
+        }
+        if auth.passthrough_provider_kind is .Some(ak) {
+            if ak != provider.kind || ak != pc.provider_kind() {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv struct CandidateTarget {
+    pub target_index: u64
+    pub target_key: str
+    pub provider_id: gw.core.ProviderId
+    pub provider_kind: gw.core.ProviderKind
+    pub model: str
+    pub weight: u32
+    pub priority: u32
+    pub inflight: u64
+    pub ewma_latency_us: u64
+    pub ewma_samples: u64
+    pub ranking_cost: Option<gw.core.NanoUsd>
+    pub attempt_timeout: gw.core.DeadlinePolicy
+    pub retry_config: gw.config.RetryConfig
+}
+
+priv struct RouteEvaluation {
+    pub route_id: gw.core.RouteId
+    pub strategy: gw.config.RoutingStrategy
+    pub sticky_session_header: Option<str>
+    pub total_targets: u64
+    pub eligible_keys: Vec<str>
+    pub admissible: Vec<CandidateTarget>
+    pub failure: Option<RouteRejection>
+}
+
+priv fn resolve_route_locked(
+    st: RouterState,
+    model_or_route: str,
+) -> Option<CompiledRoute> {
+    let key = model_or_route.trim()
+    if key.is_empty() {
+        return .None
+    }
+    if st.route_id_by_alias.get_view(key) is .Some(rid) {
+        return (try st.routes_by_id.get(rid)).ok()
+    }
+    if (try gw.core.RouteId.from_str(key)) is .Ok(rid) {
+        return (try st.routes_by_id.get(rid)).ok()
+    }
+    .None
+}
+
+priv fn evaluate_route_candidates(
+    st: RouterState,
+    req: RouteRequest,
+) -> Result<RouteEvaluation, RouteRejection> {
+    // 1. Resolve route by model_alias or exact RouteId.
+    let .Some(compiled) = resolve_route_locked(st, req.model_or_route) else {
+        return .Err(.NotFound { model_or_route: req.model_or_route.clone() })
+    }
+    let route = compiled.config
+
+    // 2. Enforce AuthContext liveness, role, route scope, and passthrough presence.
+    if req.auth.key_revoked {
+        return .Err(.AuthFailed { message: "virtual key has been revoked" })
+    }
+    if req.auth.expires_at_ms is .Some(exp) && req.now_wall_ms >= exp {
+        return .Err(.AuthFailed { message: "credential has expired" })
+    }
+    if !req.auth.role.can_invoke_models() {
+        return .Err(.Forbidden { message: "role does not have permission to invoke models" })
+    }
+    if !req.auth.allows_route(route.id) {
+        return .Err(.Forbidden { message: "route is not permitted for this credential" })
+    }
+    if req.auth.tenant.auth_mode is .Passthrough && req.passthrough is .None {
+        return .Err(.MissingPassthroughCredential {
+            message: "missing passthrough caller credential for routing",
+        })
+    }
+
+    // 3. Enforce request-level deadline before selecting targets.
+    if req.deadline_ns is .Some(dl_ns) {
+        if req.now_ns >= dl_ns {
+            return .Err(.DeadlineExceeded { elapsed_ms: 0u64 })
+        }
+        let rem_ms = (dl_ns - req.now_ns) / NS_PER_MS
+        let min_ms = if req.min_attempt_timeout_ms == 0u64 { 1u64 } else { req.min_attempt_timeout_ms }
+        if rem_ms < min_ms {
+            return .Err(.DeadlineExceeded { elapsed_ms: 0u64 })
+        }
+    }
+
+    // 4. Enforce route-level header and tag predicates.
+    for hdr_key in route.predicates.match_headers.keys_view() {
+        let want = route.predicates.match_headers.get_view(hdr_key) ?? ""
+        if !headers_match_exact(req.headers.view_of(), hdr_key, want) {
+            return .Err(.PredicateRejected {
+                message: "request headers do not satisfy route match_headers predicate",
+                param: .Some("headers"),
+            })
+        }
+    }
+    for req_tag in route.predicates.required_tags {
+        if !has_tag(req.tags.view_of(), req_tag) {
+            return .Err(.PredicateRejected {
+                message: "request tags do not satisfy route required_tags predicate",
+                param: .Some("tags"),
+            })
+        }
+    }
+
+    if compiled.target_keys.is_empty() {
+        return .Err(.PredicateRejected {
+            message: "route has no configured targets",
+            param: .Some("route"),
+        })
+    }
+
+    let merged_caps = merge_required_capabilities(
+        route.predicates.required_capabilities,
+        req.required_capabilities,
+    )
+    let prompt_tokens: u64 = match req.estimated_usage {
+        .Some(u) => gw.config.tier_prompt_token_count(u)
+        .None => 0u64
+    }
+    let need_pricing = route.predicates.max_cost_per_million_input.is_some()
+        || route.predicates.max_cost_per_million_output.is_some()
+        || (route.strategy is .LowestCost)
+
+    let authorized_count: u64 = 0u64
+    let non_excluded_authorized: u64 = 0u64
+    let eligible_keys: Vec<str> = []
+    let admissible: Vec<CandidateTarget> = []
+
+    let first_missing_cap: Option<(str, str)> = .None
+    let saw_cost_or_unpriced_reject = false
+    let saw_latency_reject = false
+    let saw_zero_weight_reject = false
+    let saw_deadline_reject = false
+
+    let blocked_open_count: u64 = 0u64
+    let blocked_half_open_count: u64 = 0u64
+    let blocked_cooldown_count: u64 = 0u64
+    let earliest_retry_after_ms: Option<u64> = .None
+    let first_blocked_provider: str = ""
+
+    for idx in 0u64..compiled.target_keys.len() {
+        let tkey = compiled.target_keys[idx]
+        let .Some(rt) = st.targets.get_view(tkey) else { continue }
+        let .Some(prov) = st.providers.get_view(rt.config.provider_id) else { continue }
+
+        // Auth & passthrough boundary check.
+        if !target_authorized(req.auth, req.passthrough, prov, rt.config.model) {
+            continue
+        }
+        authorized_count += 1u64
+
+        if is_excluded_key(req.excluded_target_keys.view_of(), tkey) {
+            continue
+        }
+        non_excluded_authorized += 1u64
+
+        // Capability predicate check.
+        if find_missing_capability(prov.capabilities, merged_caps) is .Some(feat) {
+            if first_missing_cap is .None {
+                first_missing_cap = .Some((prov.id.value().to_owned(), feat))
+            }
+            continue
+        }
+
+        // Weighted strategy skips zero-weight targets cleanly.
+        if (route.strategy is .Weighted) && rt.config.weight == 0u32 {
+            saw_zero_weight_reject = true
+            continue
+        }
+
+        // Cost predicates & LowestCost pricing resolution (strictly fail-closed on unpriced targets).
+        let ranking_cost: Option<gw.core.NanoUsd> = .None
+        if need_pricing {
+            let .Some(snap) = resolve_target_pricing_snapshot(
+                st.pricing,
+                prov,
+                rt.config.model,
+                req.now_wall_ms,
+                prompt_tokens,
+                req.price_variant,
+            ) else {
+                saw_cost_or_unpriced_reject = true
+                continue
+            }
+            // Always read rates from billing_revision() (never raw ps1_ revision()).
+            let bill_rev = snap.billing_revision()
+            if route.predicates.max_cost_per_million_input is .Some(max_in) {
+                if bill_rev.input_per_million.amount > max_in.amount {
+                    saw_cost_or_unpriced_reject = true
+                    continue
+                }
+            }
+            if route.predicates.max_cost_per_million_output is .Some(max_out) {
+                if bill_rev.output_per_million.amount > max_out.amount {
+                    saw_cost_or_unpriced_reject = true
+                    continue
+                }
+            }
+            if route.strategy is .LowestCost {
+                let .Some(cost_val) = compute_target_ranking_cost(
+                    snap,
+                    req.estimated_usage,
+                    merged_caps,
+                ) else {
+                    saw_cost_or_unpriced_reject = true
+                    continue
+                }
+                ranking_cost = .Some(cost_val)
+            }
+        }
+
+        // Latency predicate check: NEVER drop cold-start targets (`ewma_samples == 0`).
+        if route.predicates.max_latency_ms is .Some(max_lat_ms) {
+            if rt.ewma_samples > 0u64 {
+                let max_lat_us = if max_lat_ms > std.u64.MAX / 1_000u64 {
+                    std.u64.MAX
+                } else {
+                    max_lat_ms * 1_000u64
+                }
+                if rt.ewma_latency_us > max_lat_us {
+                    saw_latency_reject = true
+                    continue
+                }
+            }
+        }
+
+        // Compute deadline-bounded per-attempt timeout.
+        let attempt_timeout: gw.core.DeadlinePolicy = match req.deadline_ns {
+            .Some(dl_ns) => {
+                let .Some(bounded) = bound_attempt_deadline(
+                    req.now_ns,
+                    dl_ns,
+                    0u64,
+                    prov.timeout,
+                    req.min_attempt_timeout_ms,
+                ) else {
+                    saw_deadline_reject = true
+                    continue
+                }
+                bounded
+            }
+            .None => prov.timeout
+        }
+
+        eligible_keys.push(tkey.clone())
+
+        // Health & cooldown admission peek (non-mutating).
+        match rt.breaker.peek_admission(req.now_ns) {
+            .Available => {
+                admissible.push(CandidateTarget {
+                    target_index: idx,
+                    target_key: tkey.clone(),
+                    provider_id: prov.id.clone(),
+                    provider_kind: prov.kind.clone(),
+                    model: rt.config.model.clone(),
+                    weight: rt.config.weight,
+                    priority: rt.config.priority,
+                    inflight: rt.inflight,
+                    ewma_latency_us: rt.ewma_latency_us,
+                    ewma_samples: rt.ewma_samples,
+                    ranking_cost,
+                    attempt_timeout,
+                    retry_config: rt.config.retry.clone(),
+                })
+            }
+            .Open { retry_after_ms } => {
+                blocked_open_count += 1u64
+                if first_blocked_provider.is_empty() {
+                    first_blocked_provider = prov.id.value().to_owned()
+                }
+                earliest_retry_after_ms = match earliest_retry_after_ms {
+                    .None => .Some(retry_after_ms)
+                    .Some(prev) => .Some(if retry_after_ms < prev { retry_after_ms } else { prev })
+                }
+            }
+            .CoolingDown { retry_after_ms } => {
+                blocked_cooldown_count += 1u64
+                if first_blocked_provider.is_empty() {
+                    first_blocked_provider = prov.id.value().to_owned()
+                }
+                earliest_retry_after_ms = match earliest_retry_after_ms {
+                    .None => .Some(retry_after_ms)
+                    .Some(prev) => .Some(if retry_after_ms < prev { retry_after_ms } else { prev })
+                }
+            }
+            .HalfOpenFull => {
+                blocked_half_open_count += 1u64
+                if first_blocked_provider.is_empty() {
+                    first_blocked_provider = prov.id.value().to_owned()
+                }
+            }
+        }
+    }
+
+    let failure: Option<RouteRejection> = if !admissible.is_empty() {
+        .None
+    } else if authorized_count == 0u64 {
+        .Some(.Forbidden {
+            message: "no route targets are permitted by caller scopes or passthrough provider pin",
+        })
+    } else if blocked_open_count > 0u64 || blocked_half_open_count > 0u64 || blocked_cooldown_count > 0u64 {
+        if blocked_open_count == 0u64 && blocked_half_open_count == 0u64 {
+            .Some(.RateLimited {
+                message: "all eligible upstream targets are currently cooling down",
+                retry_after_ms: earliest_retry_after_ms,
+            })
+        } else {
+            .Some(.ServiceUnavailable {
+                provider: first_blocked_provider,
+                retry_after_ms: earliest_retry_after_ms,
+            })
+        }
+    } else if saw_deadline_reject {
+        .Some(.DeadlineExceeded { elapsed_ms: 0u64 })
+    } else if first_missing_cap is .Some((prov_name, feat_name)) {
+        .Some(.UnsupportedCapability { provider: prov_name, feature: feat_name })
+    } else if saw_cost_or_unpriced_reject {
+        .Some(.PredicateRejected {
+            message: "no eligible target satisfies cost predicates or has valid pricing",
+            param: .Some("predicates"),
+        })
+    } else if saw_latency_reject {
+        .Some(.PredicateRejected {
+            message: "no eligible target satisfies max_latency_ms predicate",
+            param: .Some("predicates"),
+        })
+    } else if saw_zero_weight_reject {
+        .Some(.PredicateRejected {
+            message: "no eligible target has positive weight for weighted routing",
+            param: .Some("weight"),
+        })
+    } else if non_excluded_authorized == 0u64 {
+        .Some(.ServiceUnavailable {
+            provider: route.id.value().to_owned(),
+            retry_after_ms: .None,
+        })
+    } else {
+        .Some(.PredicateRejected {
+            message: "no route target satisfies request predicates",
+            param: .Some("predicates"),
+        })
+    }
+
+    .Ok(RouteEvaluation {
+        route_id: route.id,
+        strategy: route.strategy,
+        sticky_session_header: route.sticky_session_header,
+        total_targets: compiled.target_keys.len(),
+        eligible_keys,
+        admissible,
+        failure,
+    })
+}
+
+priv fn find_candidate_by_key(cands: [CandidateTarget], key: str) -> Option<u64> {
+    for i in 0u64..cands.len() {
+        if cands[i].target_key == key {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn pick_sticky_candidate_pos(
+    eval: RouteEvaluation,
+    headers: [RouteHeader],
+) -> Option<u64> {
+    let .Some(hdr_name) = eval.sticky_session_header else { return .None }
+    let .Some(raw_val) = find_header_value_ci(headers, hdr_name) else { return .None }
+    let session_val = raw_val.trim()
+    if session_val.is_empty() || eval.eligible_keys.is_empty() {
+        return .None
+    }
+    // Highest-Random-Weight (Rendezvous) over all predicate+auth-eligible targets so stickiness
+    // pins deterministically to one preferred target and cleanly falls back when it is open/unhealthy.
+    let best_key = eval.eligible_keys[0u64]
+    let best_score = sticky_rendezvous_score(eval.route_id.value().to_owned(), session_val, best_key)
+    for i in 1u64..eval.eligible_keys.len() {
+        let key = eval.eligible_keys[i]
+        let score = sticky_rendezvous_score(eval.route_id.value().to_owned(), session_val, key)
+        if score > best_score {
+            best_score = score
+            best_key = key
+        }
+    }
+    find_candidate_by_key(eval.admissible.view_of(), best_key)
+}
+
+priv fn pick_priority_pos(cands: [CandidateTarget]) -> u64 {
+    let best: u64 = 0u64
+    for i in 1u64..cands.len() {
+        if cands[i].priority < cands[best].priority
+            || (cands[i].priority == cands[best].priority && cands[i].target_index < cands[best].target_index)
+        {
+            best = i
+        }
+    }
+    best
+}
+
+priv fn pick_least_inflight_pos(cands: [CandidateTarget]) -> u64 {
+    let best: u64 = 0u64
+    for i in 1u64..cands.len() {
+        if cands[i].inflight < cands[best].inflight
+            || (cands[i].inflight == cands[best].inflight && cands[i].target_index < cands[best].target_index)
+        {
+            best = i
+        }
+    }
+    best
+}
+
+priv fn pick_lowest_cost_pos(cands: [CandidateTarget]) -> u64 {
+    let best: u64 = 0u64
+    let best_amt: i64 = match cands[0u64].ranking_cost {
+        .Some(c) => c.amount
+        .None => std.i64.MAX
+    }
+    for i in 1u64..cands.len() {
+        let amt = match cands[i].ranking_cost {
+            .Some(c) => c.amount
+            .None => std.i64.MAX
+        }
+        if amt < best_amt || (amt == best_amt && cands[i].target_index < cands[best].target_index) {
+            best = i
+            best_amt = amt
+        }
+    }
+    best
+}
+
+priv fn pick_least_latency_ewma_pos(cands: [CandidateTarget]) -> u64 {
+    // 1. Cold-start exploration: explore idle unmeasured targets one at a time so unmeasured
+    //    targets are never permanently starved and concurrent cold-starts never stampede.
+    let best_cold_idle: Option<u64> = .None
+    for i in 0u64..cands.len() {
+        if cands[i].ewma_samples == 0u64 && cands[i].inflight == 0u64 {
+            best_cold_idle = match best_cold_idle {
+                .None => .Some(i)
+                .Some(prev) => if cands[i].target_index < cands[prev].target_index { .Some(i) } else { .Some(prev) }
+            }
+        }
+    }
+    if best_cold_idle is .Some(pos) {
+        return pos
+    }
+
+    // 2. Compute peer mean EWMA across measured admissible targets for any in-flight cold-start targets.
+    let measured_sum: u64 = 0u64
+    let measured_cnt: u64 = 0u64
+    for i in 0u64..cands.len() {
+        if cands[i].ewma_samples > 0u64 {
+            measured_sum += cands[i].ewma_latency_us
+            measured_cnt += 1u64
+        }
+    }
+    if measured_cnt == 0u64 {
+        // Every admissible target is cold-start with in-flight probes: spread by least inflight.
+        return pick_least_inflight_pos(cands)
+    }
+    let peer_avg = measured_sum / measured_cnt
+
+    let best: u64 = 0u64
+    let best_score = if cands[0u64].ewma_samples > 0u64 { cands[0u64].ewma_latency_us } else { peer_avg }
+    for i in 1u64..cands.len() {
+        let score = if cands[i].ewma_samples > 0u64 { cands[i].ewma_latency_us } else { peer_avg }
+        let better = if score != best_score {
+            score < best_score
+        } else if cands[i].inflight != cands[best].inflight {
+            cands[i].inflight < cands[best].inflight
+        } else {
+            cands[i].target_index < cands[best].target_index
+        }
+        if better {
+            best = i
+            best_score = score
+        }
+    }
+    best
+}
+
+priv fn pick_round_robin_pos(
+    st: RouterState,
+    route_id: gw.core.RouteId,
+    total_targets: u64,
+    cands: [CandidateTarget],
+) -> u64 {
+    let cursor: u64 = match (try st.rr_cursors.get(route_id)).ok() {
+        .Some(c) => if total_targets == 0u64 { 0u64 } else { c % total_targets }
+        .None => 0u64
+    }
+    let best: u64 = 0u64
+    let best_dist: u64 = std.u64.MAX
+    for i in 0u64..cands.len() {
+        let idx = cands[i].target_index
+        let dist = if idx >= cursor {
+            idx - cursor
+        } else {
+            total_targets - cursor + idx
+        }
+        if dist < best_dist {
+            best_dist = dist
+            best = i
+        }
+    }
+    best
+}
+
+priv fn clamp_swrr_weight(v: i64) -> i64 {
+    if v > SWRR_WEIGHT_CLAMP {
+        SWRR_WEIGHT_CLAMP
+    } else if v < -SWRR_WEIGHT_CLAMP {
+        -SWRR_WEIGHT_CLAMP
+    } else {
+        v
+    }
+}
+
+/// Smooth Weighted Round-Robin (Nginx SWRR) selection over the admissible candidates.
+/// Mutates SWRR current weights ONLY when this strategy actually picks the winning target.
+priv fn pick_and_advance_weighted_pos(
+    mut st: RouterState,
+    cands: [CandidateTarget],
+) -> u64 {
+    let total_weight: i64 = 0i64
+    for c in cands {
+        total_weight += c.weight.to_i64()
+    }
+    let best: u64 = 0u64
+    let best_cur: i64 = std.i64.MIN
+    let updated_weights: Vec<i64> = Vec.with_capacity(cands.len())
+    for i in 0u64..cands.len() {
+        let key = cands[i].target_key
+        let prev = match st.targets.get_view(key) {
+            .Some(rt) => rt.swrr_current_weight
+            .None => 0i64
+        }
+        let next_w = clamp_swrr_weight(prev + cands[i].weight.to_i64())
+        updated_weights.push(next_w)
+        if next_w > best_cur
+            || (next_w == best_cur && cands[i].target_index < cands[best].target_index)
+        {
+            best = i
+            best_cur = next_w
+        }
+    }
+    // Commit updated SWRR weights back into target runtimes, subtracting total_weight from winner.
+    for i in 0u64..cands.len() {
+        let key = cands[i].target_key
+        if (try st.targets.get(key)).ok() is .Some(rt) {
+            let final_w = if i == best {
+                clamp_swrr_weight(updated_weights[i] - total_weight)
+            } else {
+                updated_weights[i]
+            }
+            rt.swrr_current_weight = final_w
+            st.targets.insert(key, rt)
+        }
+    }
+    best
+}
+
+priv fn acquire_grant_locked(
+    mut st: RouterState,
+    req: RouteRequest,
+) -> Result<AcquireGrant, RouteRejection> {
+    let eval = match evaluate_route_candidates(st, req) {
+        .Ok(e) => e
+        .Err(rej) => return .Err(rej)
+    }
+    if eval.failure is .Some(rej) {
+        return .Err(rej)
+    }
+
+    let cands = eval.admissible
+    let sticky_pick = pick_sticky_candidate_pos(eval, req.headers.view_of())
+    let used_sticky = sticky_pick.is_some()
+    let chosen_pos: u64 = match sticky_pick {
+        .Some(pos) => pos
+        .None => match eval.strategy {
+            .Priority => pick_priority_pos(cands.view_of())
+            .Weighted => pick_and_advance_weighted_pos(mut st, cands.view_of())
+            .RoundRobin => pick_round_robin_pos(st, eval.route_id, eval.total_targets, cands.view_of())
+            .LeastLatencyEwma => pick_least_latency_ewma_pos(cands.view_of())
+            .LeastInflight => pick_least_inflight_pos(cands.view_of())
+            .LowestCost => pick_lowest_cost_pos(cands.view_of())
+        }
+    }
+
+    let chosen = cands[chosen_pos]
+    let .Some(rt) = (try st.targets.get(chosen.target_key)).ok() else {
+        return .Err(.ServiceUnavailable {
+            provider: chosen.provider_id.value().to_owned(),
+            retry_after_ms: .None,
+        })
+    }
+
+    // Acquire breaker ticket ONLY on the chosen winning target.
+    let ticket = match rt.breaker.try_acquire(req.now_ns) {
+        .Admitted { ticket } => ticket
+        .RejectedOpen { retry_after_ms } => {
+            st.targets.insert(chosen.target_key, rt)
+            return .Err(.ServiceUnavailable {
+                provider: chosen.provider_id.value().to_owned(),
+                retry_after_ms: .Some(retry_after_ms),
+            })
+        }
+        .RejectedCooldown { retry_after_ms } => {
+            st.targets.insert(chosen.target_key, rt)
+            return .Err(.RateLimited {
+                message: "selected target is cooling down",
+                retry_after_ms: .Some(retry_after_ms),
+            })
+        }
+        .RejectedHalfOpenFull => {
+            st.targets.insert(chosen.target_key, rt)
+            return .Err(.ServiceUnavailable {
+                provider: chosen.provider_id.value().to_owned(),
+                retry_after_ms: .None,
+            })
+        }
+    }
+
+    // Increment inflight counter and commit target runtime.
+    rt.inflight += 1u64
+    let runtime_id = rt.runtime_id
+    st.targets.insert(chosen.target_key, rt)
+
+    // Advance RoundRobin cursor ONLY on actual RoundRobin admission (never on sticky hit or failure).
+    if !used_sticky && (eval.strategy is .RoundRobin) && eval.total_targets > 0u64 {
+        st.rr_cursors.insert(eval.route_id.clone(), (chosen.target_index + 1u64) % eval.total_targets)
+    }
+
+    .Ok(AcquireGrant {
+        route_id: eval.route_id,
+        target_key: chosen.target_key,
+        runtime_id,
+        provider_id: chosen.provider_id,
+        provider_kind: chosen.provider_kind,
+        model: chosen.model,
+        target_index: chosen.target_index,
+        attempt_timeout: chosen.attempt_timeout,
+        retry_config: chosen.retry_config,
+        ticket,
+        config_generation: st.config_generation,
+        acquired_at_ns: req.now_ns,
+    })
+}
+
+priv fn release_lease_locked(
+    mut st: RouterState,
+    runtime_id: u64,
+    ticket: ProbeTicket,
+    completion: AttemptCompletion,
+    now_ns: u64,
+) {
+    // 1. Check active targets by runtime_id.
+    if (try st.target_key_by_runtime_id.get(runtime_id)).ok() is .Some(tkey) {
+        if (try st.targets.get(tkey)).ok() is .Some(rt) {
+            if rt.inflight > 0u64 {
+                rt.inflight -= 1u64
+            }
+            rt.breaker.record_outcome(ticket, completion.breaker_outcome, now_ns)
+            if !(completion.breaker_outcome is .Unused) {
+                if completion.latency_ns is .Some(lat_ns) {
+                    update_ewma_us(mut rt, lat_ns)
+                }
+            }
+            st.targets.insert(tkey, rt)
+            return
+        }
+    }
+
+    // 2. Check draining targets retained across hot reload; evict once inflight reaches 0.
+    if (try st.draining_targets.get(runtime_id)).ok() is .Some(dr_rt) {
+        if dr_rt.inflight > 0u64 {
+            dr_rt.inflight -= 1u64
+        }
+        dr_rt.breaker.record_outcome(ticket, completion.breaker_outcome, now_ns)
+        if dr_rt.inflight == 0u64 {
+            let _ = st.draining_targets.remove(runtime_id)
+        } else {
+            st.draining_targets.insert(runtime_id, dr_rt)
+        }
+    }
+}
+
+/// Evaluates predicates, auth scopes, passthrough provider pins, health, and routing strategy,
+/// returning a sealed linear `TargetDispatchLease` or a typed `RouteRejection`.
+pub fn Router.acquire_target_checked(
+    router: Router,
+    req: RouteRequest,
+) -> TargetDispatchLease fails { RouteRejection } {
+    let grant_res = std.sync.Shared.with<std.sync.Mutex<RouterState>, Result<AcquireGrant, RouteRejection>>(router.inner) { m =>
+        std.sync.Mutex.with<RouterState, Result<AcquireGrant, RouteRejection>>(m) { mut st =>
+            acquire_grant_locked(mut st, req)
+        }
+    }
+    let grant = match grant_res {
+        .Ok(g) => g
+        .Err(rej) => fail rej
+    }
+    TargetDispatchLease {
+        router: router.share(),
+        route_id: grant.route_id,
+        target_key: grant.target_key,
+        runtime_id: grant.runtime_id,
+        provider_id: grant.provider_id,
+        provider_kind: grant.provider_kind,
+        model: grant.model,
+        target_index: grant.target_index,
+        attempt_timeout: grant.attempt_timeout,
+        retry_config: grant.retry_config,
+        ticket: grant.ticket,
+        config_generation: grant.config_generation,
+        acquired_at_ns: grant.acquired_at_ns,
+    }
+}
+
+/// Evaluates predicates, auth scopes, passthrough provider pins, health, and routing strategy,
+/// returning a sealed linear `TargetDispatchLease` or a canonical `gw.core.GatewayError`.
+pub fn Router.acquire_target(
+    router: Router,
+    req: RouteRequest,
+) -> TargetDispatchLease fails { gw.core.GatewayError } {
+    Router.acquire_target_checked(router, req) catch {
+        rej => fail rej.to_gateway_error()
+    }
+}
+
+/// Non-mutating check returning `true` when at least one eligible, healthy, authorized, non-excluded
+/// target is currently admissible for `req`.
+pub fn Router.has_admissible_target(router: Router, req: RouteRequest) -> bool {
+    std.sync.Shared.with<std.sync.Mutex<RouterState>, bool>(router.inner) { m =>
+        std.sync.Mutex.with<RouterState, bool>(m) { st =>
+            match evaluate_route_candidates(st, req) {
+                .Ok(eval) => !eval.admissible.is_empty()
+                .Err(_) => false
+            }
+        }
+    }
+}
+
+/// Consumes a linear `TargetDispatchLease`, releasing its in-flight slot and updating the target's
+/// circuit breaker, cooldown, and EWMA latency tracker.
+pub fn Router.complete_attempt(
+    _router: Router,
+    move lease: TargetDispatchLease,
+    completion: AttemptCompletion,
+    now_ns: u64,
+) {
+    let TargetDispatchLease {
+        router: lease_router,
+        runtime_id,
+        ticket,
+        ..
+    } = move lease
+    std.sync.Shared.with<std.sync.Mutex<RouterState>, ()>(lease_router.inner) { m =>
+        std.sync.Mutex.with<RouterState, ()>(m) { mut st =>
+            release_lease_locked(mut st, runtime_id, ticket, completion, now_ns)
+        }
+    }
+    lease_router.release_handle()
+}
+
+/// Consumes a linear `TargetDispatchLease` that was never dispatched, releasing its in-flight
+/// counter and any `HalfOpen` probe slot without tripping or closing the circuit breaker.
+pub fn TargetDispatchLease.release_unused(move lease: TargetDispatchLease, now_ns: u64) {
+    let TargetDispatchLease {
+        router: lease_router,
+        runtime_id,
+        ticket,
+        ..
+    } = move lease
+    let unused = AttemptCompletion {
+        breaker_outcome: .Unused,
+        latency_ns: .None,
+    }
+    std.sync.Shared.with<std.sync.Mutex<RouterState>, ()>(lease_router.inner) { m =>
+        std.sync.Mutex.with<RouterState, ()>(m) { mut st =>
+            release_lease_locked(mut st, runtime_id, ticket, unused, now_ns)
+        }
+    }
+    lease_router.release_handle()
+}
+
+/// Context passed alongside a `RouteRequest` when atomically completing an attempt and planning
+/// the next pre-commit retry or failover step.
+@derive(Eq, Show)
+pub struct FailoverPlanContext {
+    pub commit_state: gw.core.CommitState
+    pub method_idempotent: bool = false
+    pub retry_ambiguous_post: bool = false
+    pub attempts_executed: u32 = 1u32
+    pub outcome: gw.core.UpstreamOutcomeClass
+    pub retry_after_header: Option<str> = .None
+    pub retry_after_ms: Option<u64> = .None
+    pub latency_ns: Option<u64> = .None
+    pub now_ns: u64
+    pub now_wall_secs: i64 = 0i64
+    pub deadline_ns: u64
+    pub min_attempt_timeout_ms: u64 = 1u64
+    pub prefer_same_target_retry: bool = false
+    pub seed: u64 = 0u64
+    pub jitter_mode: JitterMode = .Equal
+}
+
+/// Atomically consumes `lease` (recording breaker outcome, cooldown, and latency), checks whether
+/// another eligible, authorized, healthy fallback target exists in `router` (excluding all
+/// previously attempted targets plus the lease that just finished), and returns the deterministic
+/// `RetryAction` bounded by `ctx.deadline_ns` and `ctx.commit_state`.
+pub fn Router.complete_and_plan_retry(
+    router: Router,
+    move lease: TargetDispatchLease,
+    ctx: FailoverPlanContext,
+    next_route_req: RouteRequest,
+) -> RetryAction {
+    let finished_key = lease.target_key().to_owned()
+    let retry_cfg = lease.retry_config()
+    let target_timeout = lease.attempt_timeout()
+    let parsed_ra = match ctx.retry_after_ms {
+        .Some(ms) => .Some(if ms > MAX_SAFE_DURATION_MS { MAX_SAFE_DURATION_MS } else { ms })
+        .None => match ctx.retry_after_header {
+            .Some(raw) => parse_retry_after_ms(raw, ctx.now_wall_secs)
+            .None => .None
+        }
+    }
+    let completion = AttemptCompletion.from_upstream_outcome(
+        ctx.outcome,
+        parsed_ra,
+        ctx.latency_ns,
+    )
+    router.complete_attempt(move lease, completion, ctx.now_ns)
+
+    // Probe fallback availability excluding the target that just failed.
+    let probe_excluded = next_route_req.excluded_target_keys.clone()
+    probe_excluded.push(finished_key)
+    let probe_req = RouteRequest {
+        excluded_target_keys: probe_excluded,
+        now_ns: ctx.now_ns,
+        deadline_ns: .Some(ctx.deadline_ns),
+        min_attempt_timeout_ms: ctx.min_attempt_timeout_ms,
+        ..next_route_req.clone()
+    }
+    let has_fallback = router.has_admissible_target(probe_req)
+
+    plan_retry_decision(RetryPlanInput {
+        commit_state: ctx.commit_state,
+        method_idempotent: ctx.method_idempotent,
+        retry_ambiguous_post: ctx.retry_ambiguous_post,
+        retry_config: retry_cfg,
+        target_timeout,
+        attempts_executed: ctx.attempts_executed,
+        outcome: ctx.outcome,
+        retry_after_header: ctx.retry_after_header,
+        retry_after_ms: parsed_ra,
+        now_ns: ctx.now_ns,
+        now_wall_secs: ctx.now_wall_secs,
+        deadline_ns: ctx.deadline_ns,
+        min_attempt_timeout_ms: ctx.min_attempt_timeout_ms,
+        has_fallback_target: has_fallback,
+        prefer_same_target_retry: ctx.prefer_same_target_retry,
+        seed: ctx.seed,
+        jitter_mode: ctx.jitter_mode,
+    })
+}

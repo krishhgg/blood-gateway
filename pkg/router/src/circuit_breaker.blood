@@ -1,0 +1,561 @@
+/// Per-target 3-state circuit breaker (`Closed`, `Open`, `HalfOpen`) with monotonic clock clamp,
+/// generation/epoch fencing for stale completions, Half-Open probe accounting, and `Retry-After`
+/// cooldown tracking for `gw.router`.
+namespace gw.router
+
+/// Nanoseconds per millisecond (`1 ms = 1_000_000 ns`).
+pub const NS_PER_MS: u64 = 1_000_000u64
+
+/// Nanoseconds per second (`1 s = 1_000_000_000 ns`).
+pub const NS_PER_SEC: u64 = 1_000_000_000u64
+
+/// Default target cooldown applied on HTTP 429 when upstream omits `Retry-After` (1 second).
+pub const DEFAULT_429_COOLDOWN_MS: u64 = 1_000u64
+
+/// Maximum representable `Retry-After` / cooldown duration in milliseconds that safely converts
+/// to nanoseconds without `u64` overflow (`floor(u64.MAX / NS_PER_MS)`).
+pub const MAX_SAFE_DURATION_MS: u64 = std.u64.MAX / NS_PER_MS
+
+/// Saturating conversion from milliseconds to nanoseconds.
+pub fn sat_ms_to_ns(ms: u64) -> u64 {
+    if ms >= MAX_SAFE_DURATION_MS {
+        std.u64.MAX
+    } else {
+        ms * NS_PER_MS
+    }
+}
+
+/// Saturating addition of `delta_ms` milliseconds onto a monotonic `base_ns` timestamp.
+pub fn sat_add_ms_to_ns(base_ns: u64, delta_ms: u64) -> u64 {
+    let delta_ns = sat_ms_to_ns(delta_ms)
+    if std.u64.MAX - base_ns < delta_ns {
+        std.u64.MAX
+    } else {
+        base_ns + delta_ns
+    }
+}
+
+/// Ceiling remaining milliseconds from `now_ns` until `until_ns` (`0` when `until_ns <= now_ns`).
+pub fn remaining_ms_ceil(now_ns: u64, until_ns: u64) -> u64 {
+    if until_ns <= now_ns {
+        return 0u64
+    }
+    let diff = until_ns - now_ns
+    let q = diff / NS_PER_MS
+    let r = diff % NS_PER_MS
+    if r > 0u64 { q + 1u64 } else { q }
+}
+
+/// Finite 3-state circuit breaker mode for an upstream target.
+@derive(Copy, Eq, Hash, Show)
+pub enum CircuitState {
+    Closed
+    Open
+    HalfOpen
+}
+
+/// Breaker policy pairing `gw.config.CircuitBreakerConfig` with explicit 429 handling options.
+@derive(Copy, Eq, Show)
+pub struct BreakerPolicy {
+    pub config: gw.config.CircuitBreakerConfig = gw.config.CircuitBreakerConfig {}
+    /// Whether HTTP 429 rate-limit responses also count toward `failure_threshold` / re-open probes.
+    /// Defaults to `false` so 429 triggers target cooldown without tripping the circuit breaker.
+    pub count_429_as_failure: bool = false
+    /// Fallback cooldown applied on HTTP 429 when `Retry-After` is absent or unparseable.
+    pub default_429_cooldown_ms: u64 = DEFAULT_429_COOLDOWN_MS
+}
+
+/// Validates that all circuit breaker thresholds and timers are strictly positive.
+pub fn validate_breaker_config(
+    config: gw.config.CircuitBreakerConfig,
+) fails { gw.core.InvalidPolicyError } {
+    if config.failure_threshold == 0u32 {
+        fail gw.core.InvalidPolicyError {
+            field: "circuit_breaker.failure_threshold",
+            message: "failure_threshold must be positive",
+        }
+    }
+    if config.success_threshold == 0u32 {
+        fail gw.core.InvalidPolicyError {
+            field: "circuit_breaker.success_threshold",
+            message: "success_threshold must be positive",
+        }
+    }
+    if config.open_timeout_ms == 0u64 {
+        fail gw.core.InvalidPolicyError {
+            field: "circuit_breaker.open_timeout_ms",
+            message: "open_timeout_ms must be positive",
+        }
+    }
+    if config.half_open_max_probes == 0u32 {
+        fail gw.core.InvalidPolicyError {
+            field: "circuit_breaker.half_open_max_probes",
+            message: "half_open_max_probes must be positive",
+        }
+    }
+}
+
+/// Validates `BreakerPolicy` thresholds and timeouts.
+pub fn BreakerPolicy.validate(policy: BreakerPolicy) fails { gw.core.InvalidPolicyError } {
+    validate_breaker_config(policy.config)?
+}
+
+/// Sealed epoch-fenced ticket minted when a `CircuitBreaker` admits an attempt.
+/// Private fields prevent external callers from forging epochs or probe flags.
+@derive(Copy, Eq, Hash, Show)
+pub struct ProbeTicket {
+    priv epoch: u64
+    priv is_probe: bool
+}
+
+/// Returns the breaker epoch/generation at the moment this ticket was admitted.
+pub fn ProbeTicket.epoch(ticket: ProbeTicket) -> u64 {
+    ticket.epoch
+}
+
+/// Returns true when this ticket occupies one of the target's `HalfOpen` probe slots.
+pub fn ProbeTicket.is_probe(ticket: ProbeTicket) -> bool {
+    ticket.is_probe
+}
+
+/// Outcome reported back to a `CircuitBreaker` when an admitted attempt finishes.
+@derive(Copy, Eq, Hash, Show)
+pub enum BreakerOutcome {
+    /// Upstream succeeded (`2xx`/`3xx`); resets consecutive failures or advances Half-Open recovery.
+    Success
+    /// Upstream/transport/retryable failure (`5xx`, timeout, connect error, reset).
+    RetryableFailure { retry_after_ms: Option<u64> = .None }
+    /// Upstream rate-limited (`429`); applies target cooldown and only trips if `count_429_as_failure`.
+    RateLimited { retry_after_ms: Option<u64> = .None }
+    /// Client `4xx` error (`400`, `401`, `403`, `404`, `422`, etc.); NEVER trips the breaker.
+    ClientError
+    /// Admitted attempt was never dispatched or was cancelled by the caller; releases probe slot only.
+    Unused
+}
+
+/// Classifies an upstream HTTP status code into a `BreakerOutcome`.
+/// Client `4xx` errors (other than `429`) NEVER trip the breaker; `429` maps to `RateLimited`;
+/// `5xx` and out-of-range statuses map to `RetryableFailure`.
+pub fn classify_http_status_for_breaker(
+    status: u16,
+    retry_after_ms: Option<u64> = .None,
+) -> BreakerOutcome {
+    if status >= 200u16 && status < 400u16 {
+        .Success
+    } else if status == 429u16 {
+        .RateLimited { retry_after_ms }
+    } else if status >= 400u16 && status < 500u16 {
+        .ClientError
+    } else {
+        .RetryableFailure { retry_after_ms }
+    }
+}
+
+/// Classifies a `gw.core.UpstreamOutcomeClass` into a `BreakerOutcome`.
+pub fn classify_upstream_outcome_for_breaker(
+    outcome: gw.core.UpstreamOutcomeClass,
+    retry_after_ms: Option<u64> = .None,
+) -> BreakerOutcome {
+    match outcome {
+        .SucceededWithFinalUsage { .. } => .Success
+        .CancelledBeforeSend | .CancelledAfterSend => .Unused
+        .ConnectFailedBeforeSend
+        | .TimedOut
+        | .TransportResetAfterSend
+        | .Unrecognized5xx { .. }
+        | .StreamMissingFinalUsage => .RetryableFailure { retry_after_ms }
+        .CodecRecognizedZeroOutputError { http_status, .. } => {
+            classify_http_status_for_breaker(http_status, retry_after_ms)
+        }
+        .UnrecognizedHttpError { http_status } => {
+            classify_http_status_for_breaker(http_status, retry_after_ms)
+        }
+    }
+}
+
+/// Non-mutating admission readiness verdict returned by `CircuitBreaker.peek_admission`.
+@derive(Copy, Eq, Hash, Show)
+pub enum BreakerAvailability {
+    /// Target can admit immediately without transitioning state or while entering `HalfOpen`.
+    Available
+    /// Circuit is `Open` until `retry_after_ms` milliseconds from effective now.
+    Open { retry_after_ms: u64 }
+    /// Target is cooling down from `429`/`Retry-After` until `retry_after_ms` milliseconds.
+    CoolingDown { retry_after_ms: u64 }
+    /// Circuit is `HalfOpen` and all `half_open_max_probes` probe slots are currently occupied.
+    HalfOpenFull
+}
+
+/// Result of attempting to acquire an admission ticket from a `CircuitBreaker`.
+@derive(Copy, Eq, Hash, Show)
+pub enum BreakerAdmission {
+    Admitted { ticket: ProbeTicket }
+    RejectedOpen { retry_after_ms: u64 }
+    RejectedCooldown { retry_after_ms: u64 }
+    RejectedHalfOpenFull
+}
+
+/// Immutable point-in-time snapshot of a `CircuitBreaker`'s observable state.
+@derive(Copy, Eq, Hash, Show)
+pub struct CircuitBreakerSnapshot {
+    pub state: CircuitState
+    pub epoch: u64
+    pub consecutive_failures: u32
+    pub consecutive_successes: u32
+    pub active_probes: u32
+    pub opened_until_ns: u64
+    pub cooldown_until_ns: u64
+    pub last_seen_ns: u64
+}
+
+/// Exact 3-state circuit breaker with monotonic clock clamp, epoch fencing, probe limit, and
+/// `Retry-After` cooldown support.
+@derive(Eq, Show)
+pub struct CircuitBreaker {
+    priv policy: BreakerPolicy
+    priv state: CircuitState
+    priv epoch: u64
+    priv consecutive_failures: u32
+    priv consecutive_successes: u32
+    priv active_probes: u32
+    priv opened_until_ns: u64
+    priv cooldown_until_ns: u64
+    priv last_seen_ns: u64
+}
+
+/// Constructs a fresh `Closed` `CircuitBreaker` from a `gw.config.CircuitBreakerConfig` with
+/// default 429 cooldown policy (`count_429_as_failure = false`).
+pub fn CircuitBreaker.new(
+    config: gw.config.CircuitBreakerConfig,
+) -> CircuitBreaker fails { gw.core.InvalidPolicyError } {
+    CircuitBreaker.with_policy(BreakerPolicy { config })?
+}
+
+/// Constructs a fresh `Closed` `CircuitBreaker` from an explicit `BreakerPolicy`.
+pub fn CircuitBreaker.with_policy(
+    policy: BreakerPolicy,
+) -> CircuitBreaker fails { gw.core.InvalidPolicyError } {
+    policy.validate()?
+    CircuitBreaker {
+        policy,
+        state: .Closed,
+        epoch: 0u64,
+        consecutive_failures: 0u32,
+        consecutive_successes: 0u32,
+        active_probes: 0u32,
+        opened_until_ns: 0u64,
+        cooldown_until_ns: 0u64,
+        last_seen_ns: 0u64,
+    }
+}
+
+priv fn effective_now_ro(cb: CircuitBreaker, now_ns: u64) -> u64 {
+    if now_ns < cb.last_seen_ns { cb.last_seen_ns } else { now_ns }
+}
+
+priv fn clamp_now(mut cb: CircuitBreaker, now_ns: u64) -> u64 {
+    let eff = effective_now_ro(cb, now_ns)
+    cb.last_seen_ns = eff
+    eff
+}
+
+priv fn max_u64(a: u64, b: u64) -> u64 {
+    if a >= b { a } else { b }
+}
+
+priv fn apply_cooldown_at(mut cb: CircuitBreaker, eff_now: u64, cooldown_ms: u64) {
+    if cooldown_ms == 0u64 {
+        return
+    }
+    let until = sat_add_ms_to_ns(eff_now, cooldown_ms)
+    if until > cb.cooldown_until_ns {
+        cb.cooldown_until_ns = until
+    }
+}
+
+priv fn transition_to_open(mut cb: CircuitBreaker, eff_now: u64) {
+    cb.state = .Open
+    cb.epoch += 1u64
+    cb.consecutive_failures = 0u32
+    cb.consecutive_successes = 0u32
+    cb.active_probes = 0u32
+    cb.opened_until_ns = sat_add_ms_to_ns(eff_now, cb.policy.config.open_timeout_ms)
+}
+
+priv fn transition_to_half_open(mut cb: CircuitBreaker) {
+    cb.state = .HalfOpen
+    cb.epoch += 1u64
+    cb.consecutive_failures = 0u32
+    cb.consecutive_successes = 0u32
+    cb.active_probes = 0u32
+}
+
+priv fn transition_to_closed(mut cb: CircuitBreaker) {
+    cb.state = .Closed
+    cb.epoch += 1u64
+    cb.consecutive_failures = 0u32
+    cb.consecutive_successes = 0u32
+    cb.active_probes = 0u32
+    cb.opened_until_ns = 0u64
+}
+
+/// Returns the configured `BreakerPolicy`.
+pub fn CircuitBreaker.policy(cb: CircuitBreaker) -> BreakerPolicy {
+    cb.policy
+}
+
+/// Updates the breaker configuration during hot reload while preserving active runtime state,
+/// epoch, probe count, open deadline, and cooldown.
+pub fn CircuitBreaker.update_policy(
+    mut cb: CircuitBreaker,
+    policy: BreakerPolicy,
+) fails { gw.core.InvalidPolicyError } {
+    policy.validate()?
+    cb.policy = policy
+}
+
+/// Returns the raw stored state (`Closed`, `Open`, or `HalfOpen`).
+pub fn CircuitBreaker.raw_state(cb: CircuitBreaker) -> CircuitState {
+    cb.state
+}
+
+/// Returns the effective state at `now_ns` (respecting the monotonic clock clamp), reporting
+/// `HalfOpen` once an `Open` timer has elapsed.
+pub fn CircuitBreaker.effective_state(cb: CircuitBreaker, now_ns: u64) -> CircuitState {
+    let eff = effective_now_ro(cb, now_ns)
+    match cb.state {
+        .Open => if eff >= cb.opened_until_ns { .HalfOpen } else { .Open }
+        other => other
+    }
+}
+
+/// Returns the current generation/epoch counter.
+pub fn CircuitBreaker.epoch(cb: CircuitBreaker) -> u64 {
+    cb.epoch
+}
+
+/// Returns the number of currently active `HalfOpen` probes.
+pub fn CircuitBreaker.active_probes(cb: CircuitBreaker) -> u32 {
+    cb.active_probes
+}
+
+/// Returns the consecutive failure count in `Closed`.
+pub fn CircuitBreaker.consecutive_failures(cb: CircuitBreaker) -> u32 {
+    cb.consecutive_failures
+}
+
+/// Returns the consecutive probe success count in `HalfOpen`.
+pub fn CircuitBreaker.consecutive_successes(cb: CircuitBreaker) -> u32 {
+    cb.consecutive_successes
+}
+
+/// Returns the monotonic nanosecond timestamp until which an `Open` circuit rejects traffic.
+pub fn CircuitBreaker.opened_until_ns(cb: CircuitBreaker) -> u64 {
+    cb.opened_until_ns
+}
+
+/// Returns the monotonic nanosecond timestamp until which `Retry-After` cooldown blocks traffic.
+pub fn CircuitBreaker.cooldown_until_ns(cb: CircuitBreaker) -> u64 {
+    cb.cooldown_until_ns
+}
+
+/// Returns the highest monotonic timestamp observed by this breaker.
+pub fn CircuitBreaker.last_seen_ns(cb: CircuitBreaker) -> u64 {
+    cb.last_seen_ns
+}
+
+/// Captures a read-only `CircuitBreakerSnapshot`.
+pub fn CircuitBreaker.snapshot(cb: CircuitBreaker) -> CircuitBreakerSnapshot {
+    CircuitBreakerSnapshot {
+        state: cb.state,
+        epoch: cb.epoch,
+        consecutive_failures: cb.consecutive_failures,
+        consecutive_successes: cb.consecutive_successes,
+        active_probes: cb.active_probes,
+        opened_until_ns: cb.opened_until_ns,
+        cooldown_until_ns: cb.cooldown_until_ns,
+        last_seen_ns: cb.last_seen_ns,
+    }
+}
+
+/// Sets or extends the target's `Retry-After` cooldown from clamped `now_ns`.
+/// Never shortens an already-longer cooldown or allows backwards clocks to expire cooldown early.
+pub fn CircuitBreaker.apply_cooldown(mut cb: CircuitBreaker, cooldown_ms: u64, now_ns: u64) {
+    let eff = clamp_now(mut cb, now_ns)
+    apply_cooldown_at(mut cb, eff, cooldown_ms)
+}
+
+/// Non-mutating check of whether an attempt would be admitted at `now_ns`.
+/// Respects monotonic clock clamping, open timers, `HalfOpen` probe limits, and cooldowns.
+pub fn CircuitBreaker.peek_admission(cb: CircuitBreaker, now_ns: u64) -> BreakerAvailability {
+    let eff = effective_now_ro(cb, now_ns)
+    match cb.state {
+        .Closed => {
+            if eff < cb.cooldown_until_ns {
+                .CoolingDown { retry_after_ms: remaining_ms_ceil(eff, cb.cooldown_until_ns) }
+            } else {
+                .Available
+            }
+        }
+        .Open => {
+            if eff < cb.opened_until_ns {
+                let open_rem = remaining_ms_ceil(eff, cb.opened_until_ns)
+                let cool_rem = remaining_ms_ceil(eff, cb.cooldown_until_ns)
+                .Open { retry_after_ms: max_u64(open_rem, cool_rem) }
+            } else if eff < cb.cooldown_until_ns {
+                .CoolingDown { retry_after_ms: remaining_ms_ceil(eff, cb.cooldown_until_ns) }
+            } else {
+                .Available
+            }
+        }
+        .HalfOpen => {
+            if eff < cb.cooldown_until_ns {
+                .CoolingDown { retry_after_ms: remaining_ms_ceil(eff, cb.cooldown_until_ns) }
+            } else if cb.active_probes >= cb.policy.config.half_open_max_probes {
+                .HalfOpenFull
+            } else {
+                .Available
+            }
+        }
+    }
+}
+
+/// Attempts to admit a single upstream dispatch at `now_ns`.
+///
+/// Guarantees:
+/// - Monotonic clock clamp (`effective_now = max(now_ns, last_seen_ns)`).
+/// - `Open` never admits while `effective_now < opened_until_ns`.
+/// - Entering `HalfOpen` increments `epoch` and resets counters before admitting probe 1.
+/// - `HalfOpen` admits at most `half_open_max_probes` concurrent probes.
+/// - Targets in `Retry-After` cooldown are rejected with remaining `retry_after_ms`.
+pub fn CircuitBreaker.try_acquire(mut cb: CircuitBreaker, now_ns: u64) -> BreakerAdmission {
+    let eff = clamp_now(mut cb, now_ns)
+    match cb.state {
+        .Closed => {
+            if eff < cb.cooldown_until_ns {
+                return .RejectedCooldown {
+                    retry_after_ms: remaining_ms_ceil(eff, cb.cooldown_until_ns),
+                }
+            }
+            .Admitted {
+                ticket: ProbeTicket { epoch: cb.epoch, is_probe: false },
+            }
+        }
+        .Open => {
+            if eff < cb.opened_until_ns {
+                let open_rem = remaining_ms_ceil(eff, cb.opened_until_ns)
+                let cool_rem = remaining_ms_ceil(eff, cb.cooldown_until_ns)
+                return .RejectedOpen { retry_after_ms: max_u64(open_rem, cool_rem) }
+            }
+            if eff < cb.cooldown_until_ns {
+                return .RejectedCooldown {
+                    retry_after_ms: remaining_ms_ceil(eff, cb.cooldown_until_ns),
+                }
+            }
+            transition_to_half_open(mut cb)
+            cb.active_probes = 1u32
+            .Admitted {
+                ticket: ProbeTicket { epoch: cb.epoch, is_probe: true },
+            }
+        }
+        .HalfOpen => {
+            if eff < cb.cooldown_until_ns {
+                return .RejectedCooldown {
+                    retry_after_ms: remaining_ms_ceil(eff, cb.cooldown_until_ns),
+                }
+            }
+            if cb.active_probes >= cb.policy.config.half_open_max_probes {
+                return .RejectedHalfOpenFull
+            }
+            cb.active_probes += 1u32
+            .Admitted {
+                ticket: ProbeTicket { epoch: cb.epoch, is_probe: true },
+            }
+        }
+    }
+}
+
+/// Records the outcome of a previously admitted `ProbeTicket` at `now_ns`.
+///
+/// Guarantees:
+/// - Completions from superseded epochs (`ticket.epoch != cb.epoch`) are strictly ignored and
+///   NEVER mutate breaker state, probe counts, failure/success counters, or timers.
+/// - `ClientError` (`4xx` excluding `429`) NEVER trips the breaker.
+/// - `RateLimited` (`429`) applies cooldown and only trips when `policy.count_429_as_failure` is true.
+/// - Any `HalfOpen` probe failure immediately transitions back to `Open` and advances `epoch`.
+/// - `success_threshold` consecutive `HalfOpen` probe successes close the circuit and advance `epoch`.
+pub fn CircuitBreaker.record_outcome(
+    mut cb: CircuitBreaker,
+    ticket: ProbeTicket,
+    outcome: BreakerOutcome,
+    now_ns: u64,
+) {
+    let eff = clamp_now(mut cb, now_ns)
+    if ticket.epoch != cb.epoch {
+        return
+    }
+
+    match cb.state {
+        .Open => {
+            // Current epoch in Open cannot have active tickets; ignore defensively.
+            ()
+        }
+        .Closed => {
+            match outcome {
+                .Success => {
+                    cb.consecutive_failures = 0u32
+                }
+                .RetryableFailure { retry_after_ms } => {
+                    if retry_after_ms is .Some(ra_ms) {
+                        apply_cooldown_at(mut cb, eff, ra_ms)
+                    }
+                    cb.consecutive_failures += 1u32
+                    if cb.consecutive_failures >= cb.policy.config.failure_threshold {
+                        transition_to_open(mut cb, eff)
+                    }
+                }
+                .RateLimited { retry_after_ms } => {
+                    let cd = retry_after_ms ?? cb.policy.default_429_cooldown_ms
+                    apply_cooldown_at(mut cb, eff, cd)
+                    if cb.policy.count_429_as_failure {
+                        cb.consecutive_failures += 1u32
+                        if cb.consecutive_failures >= cb.policy.config.failure_threshold {
+                            transition_to_open(mut cb, eff)
+                        }
+                    }
+                }
+                .ClientError | .Unused => ()
+            }
+        }
+        .HalfOpen => {
+            if !ticket.is_probe {
+                return
+            }
+            if cb.active_probes > 0u32 {
+                cb.active_probes -= 1u32
+            }
+            match outcome {
+                .Success => {
+                    cb.consecutive_successes += 1u32
+                    if cb.consecutive_successes >= cb.policy.config.success_threshold {
+                        transition_to_closed(mut cb)
+                    }
+                }
+                .RetryableFailure { retry_after_ms } => {
+                    if retry_after_ms is .Some(ra_ms) {
+                        apply_cooldown_at(mut cb, eff, ra_ms)
+                    }
+                    transition_to_open(mut cb, eff)
+                }
+                .RateLimited { retry_after_ms } => {
+                    let cd = retry_after_ms ?? cb.policy.default_429_cooldown_ms
+                    apply_cooldown_at(mut cb, eff, cd)
+                    if cb.policy.count_429_as_failure {
+                        transition_to_open(mut cb, eff)
+                    }
+                }
+                .ClientError | .Unused => ()
+            }
+        }
+    }
+}

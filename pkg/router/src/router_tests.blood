@@ -1,0 +1,1180 @@
+/// Comprehensive unit and edge-case tests for `gw.router` covering the circuit breaker,
+/// all 6 routing strategies, predicates, auth/passthrough isolation, sticky sessions, hot reload,
+/// RFC 7231 `Retry-After` parsing, backoff jitter, deadlines, and POST ambiguous-billing safety.
+namespace gw.router
+
+priv fn mk_provider(
+    id_str: str,
+    kind: gw.core.ProviderKind,
+    caps: gw.core.ProviderCapabilities = gw.core.ProviderCapabilities { streaming: true, tools: true },
+    total_ms: u64 = 30_000u64,
+) -> gw.config.ProviderConfig fails { gw.core.InvalidIdError } {
+    let connect_ms = if total_ms < 1_000u64 { 1u64 } else { 1_000u64 }
+    let ttft_ms = if total_ms < 5_000u64 { total_ms } else { 5_000u64 }
+    let idle_ms = ttft_ms
+    gw.config.ProviderConfig {
+        id: gw.core.ProviderId.from_str(id_str)?,
+        kind,
+        base_url: "https://example.invalid/$id_str",
+        timeout: gw.core.DeadlinePolicy {
+            connect_ms,
+            ttft_ms,
+            idle_ms,
+            total_ms,
+        },
+        capabilities: caps,
+    }
+}
+
+priv fn mk_target(
+    provider_id_str: str,
+    model: str,
+    priority: u32 = 0u32,
+    weight: u32 = 100u32,
+    cb: gw.config.CircuitBreakerConfig = gw.config.CircuitBreakerConfig {},
+    retry: gw.config.RetryConfig = gw.config.RetryConfig {},
+) -> gw.config.RouteTargetConfig fails { gw.core.InvalidIdError } {
+    gw.config.RouteTargetConfig {
+        provider_id: gw.core.ProviderId.from_str(provider_id_str)?,
+        model: model.clone(),
+        weight,
+        priority,
+        circuit_breaker: cb,
+        retry,
+    }
+}
+
+priv fn mk_dev_auth(
+    allowed_providers: Option<Vec<gw.core.ProviderId>> = .None,
+    allowed_models: Option<Vec<str>> = .None,
+    allowed_routes: Option<Vec<gw.core.RouteId>> = .None,
+    role: gw.core.Role = .Developer,
+) -> gw.core.AuthContext fails { gw.core.InvalidIdError } {
+    let org = gw.core.OrgId.from_str("org-test")?
+    let key = gw.core.VirtualKeyId.from_str("vk-test")?
+    gw.core.AuthContext {
+        tenant: gw.core.TenantContext.virtual_key(org, .None, .None, key, .None),
+        role,
+        allowed_providers,
+        allowed_models,
+        allowed_routes,
+    }
+}
+
+priv fn mk_req(
+    model_or_route: str,
+    auth: gw.core.AuthContext,
+    now_ns: u64 = 1_000_000_000u64,
+    now_wall_ms: i64 = 1_767_225_600_000i64,
+) -> RouteRequest {
+    RouteRequest {
+        model_or_route: model_or_route.clone(),
+        auth,
+        now_ns,
+        now_wall_ms,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Circuit breaker state machine, monotonic clamp, epochs, 4xx & 429
+// ---------------------------------------------------------------------------
+
+test "circuit breaker enforces 3-state transitions, thresholds, and HalfOpen probe cap" {
+    let cfg = gw.config.CircuitBreakerConfig {
+        failure_threshold: 2u32,
+        success_threshold: 2u32,
+        open_timeout_ms: 10_000u64,
+        half_open_max_probes: 2u32,
+    }
+    let cb = CircuitBreaker.new(cfg)?
+    assert cb.raw_state() == .Closed
+    assert cb.epoch() == 0u64
+
+    // 1st failure does not open yet
+    let .Admitted { ticket: t1 } = cb.try_acquire(1_000u64 * NS_PER_MS) else { assert false; return }
+    assert !t1.is_probe() && t1.epoch() == 0u64
+    cb.record_outcome(t1, .RetryableFailure {}, 1_100u64 * NS_PER_MS)
+    assert cb.raw_state() == .Closed && cb.consecutive_failures() == 1u32
+
+    // Success resets failure streak
+    let .Admitted { ticket: t_ok } = cb.try_acquire(1_200u64 * NS_PER_MS) else { assert false; return }
+    cb.record_outcome(t_ok, .Success, 1_300u64 * NS_PER_MS)
+    assert cb.consecutive_failures() == 0u32
+
+    // Two consecutive failures trip Closed -> Open and advance epoch 0 -> 1
+    let .Admitted { ticket: f1 } = cb.try_acquire(2_000u64 * NS_PER_MS) else { assert false; return }
+    let .Admitted { ticket: f2 } = cb.try_acquire(2_050u64 * NS_PER_MS) else { assert false; return }
+    let .Admitted { ticket: stale_closed } = cb.try_acquire(2_060u64 * NS_PER_MS) else { assert false; return }
+    cb.record_outcome(f1, .RetryableFailure {}, 2_100u64 * NS_PER_MS)
+    assert cb.raw_state() == .Closed
+    cb.record_outcome(f2, .RetryableFailure {}, 2_200u64 * NS_PER_MS)
+    assert cb.raw_state() == .Open
+    assert cb.epoch() == 1u64
+    assert cb.opened_until_ns() == 12_200u64 * NS_PER_MS
+
+    // Stale completion from epoch 0 must NOT mutate Open state
+    cb.record_outcome(stale_closed, .Success, 2_300u64 * NS_PER_MS)
+    assert cb.raw_state() == .Open && cb.epoch() == 1u64
+
+    // Open rejects before opened_until_ns
+    match cb.try_acquire(12_199u64 * NS_PER_MS) {
+        .RejectedOpen { retry_after_ms } => assert retry_after_ms == 1u64
+        _ => assert false
+    }
+
+    // At opened_until_ns, transitions Open -> HalfOpen, advances epoch 1 -> 2, admits probe 1
+    let .Admitted { ticket: p1 } = cb.try_acquire(12_200u64 * NS_PER_MS) else { assert false; return }
+    assert cb.raw_state() == .HalfOpen && cb.epoch() == 2u64
+    assert p1.is_probe() && p1.epoch() == 2u64 && cb.active_probes() == 1u32
+
+    // Admits probe 2 up to half_open_max_probes == 2
+    let .Admitted { ticket: p2 } = cb.try_acquire(12_250u64 * NS_PER_MS) else { assert false; return }
+    assert p2.is_probe() && cb.active_probes() == 2u32
+
+    // 3rd concurrent probe MUST be rejected
+    assert cb.try_acquire(12_260u64 * NS_PER_MS) == .RejectedHalfOpenFull
+
+    // Unused release returns probe slot cleanly without altering success streak
+    cb.record_outcome(p2, .Unused, 12_270u64 * NS_PER_MS)
+    assert cb.raw_state() == .HalfOpen && cb.active_probes() == 1u32 && cb.consecutive_successes() == 0u32
+
+    // Re-acquire probe 2, then succeed both probes -> closes circuit at success_threshold == 2
+    let .Admitted { ticket: p3 } = cb.try_acquire(12_280u64 * NS_PER_MS) else { assert false; return }
+    assert cb.active_probes() == 2u32
+    cb.record_outcome(p1, .Success, 12_300u64 * NS_PER_MS)
+    assert cb.raw_state() == .HalfOpen && cb.active_probes() == 1u32 && cb.consecutive_successes() == 1u32
+    cb.record_outcome(p3, .Success, 12_350u64 * NS_PER_MS)
+    assert cb.raw_state() == .Closed && cb.active_probes() == 0u32 && cb.epoch() == 3u64
+}
+
+test "circuit breaker clamps backwards clocks, isolates stale HalfOpen probes, ignores 4xx, and handles 429 cooldown" {
+    let cfg = gw.config.CircuitBreakerConfig {
+        failure_threshold: 1u32,
+        success_threshold: 1u32,
+        open_timeout_ms: 5_000u64,
+        half_open_max_probes: 2u32,
+    }
+    let cb = CircuitBreaker.new(cfg)?
+
+    // Client 4xx (400, 401, 403, 404, 422) NEVER trip the breaker
+    for status in [400u16, 401u16, 403u16, 404u16, 422u16] {
+        let .Admitted { ticket } = cb.try_acquire(10_000u64 * NS_PER_MS) else { assert false; return }
+        cb.record_outcome(ticket, classify_http_status_for_breaker(status), 10_010u64 * NS_PER_MS)
+        assert cb.raw_state() == .Closed && cb.consecutive_failures() == 0u32
+    }
+
+    // 429 triggers cooldown without tripping Closed circuit by default
+    let .Admitted { ticket: t429 } = cb.try_acquire(10_100u64 * NS_PER_MS) else { assert false; return }
+    cb.record_outcome(t429, classify_http_status_for_breaker(429u16, .Some(2_000u64)), 10_100u64 * NS_PER_MS)
+    assert cb.raw_state() == .Closed
+    match cb.try_acquire(11_000u64 * NS_PER_MS) {
+        .RejectedCooldown { retry_after_ms } => assert retry_after_ms == 1_100u64
+        _ => assert false
+    }
+    // Backwards clock during cooldown NEVER expires cooldown prematurely
+    match cb.try_acquire(5_000u64 * NS_PER_MS) {
+        .RejectedCooldown { retry_after_ms } => assert retry_after_ms == 1_100u64
+        _ => assert false
+    }
+
+    // After cooldown elapses, trip breaker on 503 with backwards clock argument
+    let .Admitted { ticket: t503 } = cb.try_acquire(12_100u64 * NS_PER_MS) else { assert false; return }
+    cb.record_outcome(t503, classify_http_status_for_breaker(503u16), 1_000u64 * NS_PER_MS)
+    assert cb.raw_state() == .Open
+    // Opened deadline MUST be based on clamped 12_100ms, NOT regressed 1_000ms!
+    assert cb.opened_until_ns() == 17_100u64 * NS_PER_MS
+    // Backwards clock while Open never prematurely closes
+    assert cb.try_acquire(500u64 * NS_PER_MS) is .RejectedOpen { .. }
+
+    // Enter HalfOpen with 2 concurrent probes; probe 1 fails -> re-opens & advances epoch;
+    // probe 2 succeeds late from superseded epoch -> MUST NOT close newly reopened circuit!
+    let .Admitted { ticket: hp1 } = cb.try_acquire(17_100u64 * NS_PER_MS) else { assert false; return }
+    let .Admitted { ticket: hp2 } = cb.try_acquire(17_110u64 * NS_PER_MS) else { assert false; return }
+    let half_epoch = cb.epoch()
+    cb.record_outcome(hp1, .RetryableFailure {}, 17_200u64 * NS_PER_MS)
+    assert cb.raw_state() == .Open
+    assert cb.epoch() == half_epoch + 1u64
+    assert cb.active_probes() == 0u32
+    assert cb.opened_until_ns() == 22_200u64 * NS_PER_MS
+
+    cb.record_outcome(hp2, .Success, 17_300u64 * NS_PER_MS)
+    assert cb.raw_state() == .Open
+    assert cb.epoch() == half_epoch + 1u64
+    assert cb.active_probes() == 0u32
+
+    // Explicit opt-in count_429_as_failure trips breaker on 429
+    let strict_cb = CircuitBreaker.with_policy(BreakerPolicy {
+        config: cfg,
+        count_429_as_failure: true,
+        default_429_cooldown_ms: 500u64,
+    })?
+    let .Admitted { ticket: st1 } = strict_cb.try_acquire(1_000u64 * NS_PER_MS) else { assert false; return }
+    strict_cb.record_outcome(st1, .RateLimited { retry_after_ms: .None }, 1_000u64 * NS_PER_MS)
+    assert strict_cb.raw_state() == .Open
+
+    // Invalid zero thresholds fail validation
+    assert (try CircuitBreaker.new(gw.config.CircuitBreakerConfig { failure_threshold: 0u32 })).is_err()
+    assert (try CircuitBreaker.new(gw.config.CircuitBreakerConfig { success_threshold: 0u32 })).is_err()
+    assert (try CircuitBreaker.new(gw.config.CircuitBreakerConfig { open_timeout_ms: 0u64 })).is_err()
+    assert (try CircuitBreaker.new(gw.config.CircuitBreakerConfig { half_open_max_probes: 0u32 })).is_err()
+}
+
+// ---------------------------------------------------------------------------
+// 2. All 6 RoutingStrategy modes
+// ---------------------------------------------------------------------------
+
+test "Priority strategy orders by ascending priority, config-order tie-break, and failover on open" {
+    let cb1 = gw.config.CircuitBreakerConfig { failure_threshold: 1u32, open_timeout_ms: 10_000u64 }
+    let cfg = gw.config.GatewayConfig {
+        providers: [
+            mk_provider("p-low-prio", .OpenAi)?,
+            mk_provider("p-top-a", .Anthropic)?,
+            mk_provider("p-top-b", .Gemini)?,
+        ],
+        routes: [
+            gw.config.RouteConfig {
+                id: gw.core.RouteId.from_str("r-prio")?,
+                model_alias: "chat-prio",
+                strategy: .Priority,
+                targets: [
+                    mk_target("p-low-prio", "gpt-4o", priority: 10u32, cb: cb1)?,
+                    mk_target("p-top-a", "claude-3-5-sonnet", priority: 1u32, cb: cb1)?,
+                    mk_target("p-top-b", "gemini-2.5-pro", priority: 1u32, cb: cb1)?,
+                ],
+            },
+        ],
+    }
+    let router = Router.new(cfg)?
+    let auth = mk_dev_auth()?
+
+    // Picks priority 1, config-order tie-break -> p-top-a
+    let l1 = router.acquire_target(mk_req("chat-prio", auth, 1_000u64 * NS_PER_MS))?
+    assert l1.provider_id().value() == "p-top-a"
+    // Trip p-top-a -> next picks p-top-b (also priority 1)
+    router.complete_attempt(move l1, AttemptCompletion.retryable_failure(), 1_050u64 * NS_PER_MS)
+
+    let l2 = router.acquire_target(mk_req("chat-prio", auth, 1_100u64 * NS_PER_MS))?
+    assert l2.provider_id().value() == "p-top-b"
+    router.complete_attempt(move l2, AttemptCompletion.retryable_failure(), 1_150u64 * NS_PER_MS)
+
+    // Both priority-1 targets open -> picks priority-10 p-low-prio
+    let l3 = router.acquire_target(mk_req("chat-prio", auth, 1_200u64 * NS_PER_MS))?
+    assert l3.provider_id().value() == "p-low-prio"
+    router.complete_attempt(move l3, AttemptCompletion.success(5_000_000u64), 1_250u64 * NS_PER_MS)
+
+    assert router.total_inflight() == 0u64
+    router.release_handle()
+}
+
+test "Weighted strategy uses deterministic smooth weighted selection, skips weight 0, and hits exact ratios" {
+    let cfg = gw.config.GatewayConfig {
+        providers: [
+            mk_provider("w-a", .OpenAi)?,
+            mk_provider("w-b", .Anthropic)?,
+            mk_provider("w-c", .Gemini)?,
+            mk_provider("w-zero", .Ollama)?,
+        ],
+        routes: [
+            gw.config.RouteConfig {
+                id: gw.core.RouteId.from_str("r-weighted")?,
+                model_alias: "chat-weighted",
+                strategy: .Weighted,
+                targets: [
+                    mk_target("w-a", "gpt-4o", weight: 5u32)?,
+                    mk_target("w-b", "claude-3-5-sonnet", weight: 2u32)?,
+                    mk_target("w-c", "gemini-2.5-flash", weight: 1u32)?,
+                    mk_target("w-zero", "llama3", weight: 0u32)?,
+                ],
+            },
+        ],
+    }
+    let router = Router.new(cfg)?
+    let auth = mk_dev_auth()?
+
+    let cnt_a: u64 = 0u64
+    let cnt_b: u64 = 0u64
+    let cnt_c: u64 = 0u64
+    let cnt_z: u64 = 0u64
+    let max_a_run: u64 = 0u64
+    let cur_a_run: u64 = 0u64
+
+    for i in 0u64..80u64 {
+        let now = (1_000u64 + i * 10u64) * NS_PER_MS
+        let lease = router.acquire_target(mk_req("chat-weighted", auth, now))?
+        let pid = lease.provider_id().value().to_owned()
+        if pid == "w-a" {
+            cnt_a += 1u64
+            cur_a_run += 1u64
+            if cur_a_run > max_a_run { max_a_run = cur_a_run }
+        } else {
+            cur_a_run = 0u64
+            if pid == "w-b" { cnt_b += 1u64 }
+            else if pid == "w-c" { cnt_c += 1u64 }
+            else if pid == "w-zero" { cnt_z += 1u64 }
+        }
+        router.complete_attempt(move lease, AttemptCompletion.success(2_000_000u64), now + NS_PER_MS)
+    }
+
+    // Exact 5:2:1 ratio across 80 requests (50 / 20 / 10), zero traffic to weight=0, smooth interleaving!
+    assert cnt_a == 50u64
+    assert cnt_b == 20u64
+    assert cnt_c == 10u64
+    assert cnt_z == 0u64
+    assert max_a_run <= 2u64
+    assert router.total_inflight() == 0u64
+    router.release_handle()
+
+    // All-zero weight route fails cleanly without panicking or dividing by zero
+    let zero_cfg = gw.config.GatewayConfig {
+        providers: [mk_provider("w-zero", .Ollama)?],
+        routes: [
+            gw.config.RouteConfig {
+                id: gw.core.RouteId.from_str("r-zero")?,
+                model_alias: "chat-zero",
+                strategy: .Weighted,
+                targets: [mk_target("w-zero", "llama3", weight: 0u32)?],
+            },
+        ],
+    }
+    let zero_router = Router.new(zero_cfg)?
+    assert (try zero_router.acquire_target_checked(mk_req("chat-zero", auth))) is .Err(.PredicateRejected { .. })
+    zero_router.release_handle()
+}
+
+test "RoundRobin strategy advances cursor strictly on actual admission, never on failed selection" {
+    let cb1 = gw.config.CircuitBreakerConfig { failure_threshold: 1u32, open_timeout_ms: 10_000u64 }
+    let cfg = gw.config.GatewayConfig {
+        providers: [
+            mk_provider("rr-0", .OpenAi)?,
+            mk_provider("rr-1", .Anthropic)?,
+            mk_provider("rr-2", .Gemini)?,
+        ],
+        routes: [
+            gw.config.RouteConfig {
+                id: gw.core.RouteId.from_str("r-rr")?,
+                model_alias: "chat-rr",
+                strategy: .RoundRobin,
+                targets: [
+                    mk_target("rr-0", "gpt-4o", cb: cb1)?,
+                    mk_target("rr-1", "claude-3-5-sonnet", cb: cb1)?,
+                    mk_target("rr-2", "gemini-2.5-flash", cb: cb1)?,
+                ],
+            },
+        ],
+    }
+    let router = Router.new(cfg)?
+    let auth = mk_dev_auth()?
+
+    // Acquire 0, then 1
+    let l0 = router.acquire_target(mk_req("chat-rr", auth, 1_000u64 * NS_PER_MS))?
+    assert l0.provider_id().value() == "rr-0"
+    router.complete_attempt(move l0, AttemptCompletion.success(1_000_000u64), 1_010u64 * NS_PER_MS)
+
+    let l1 = router.acquire_target(mk_req("chat-rr", auth, 1_020u64 * NS_PER_MS))?
+    assert l1.provider_id().value() == "rr-1"
+    router.complete_attempt(move l1, AttemptCompletion.success(1_000_000u64), 1_030u64 * NS_PER_MS)
+
+    // Cursor is now at index 2 (rr-2). Make a failing/denied request -> cursor MUST NOT move!
+    let denied_auth = mk_dev_auth(allowed_providers: .Some([]))?
+    assert (try router.acquire_target_checked(mk_req("chat-rr", denied_auth, 1_040u64 * NS_PER_MS))) is .Err(.Forbidden { .. })
+
+    let l2 = router.acquire_target(mk_req("chat-rr", auth, 1_050u64 * NS_PER_MS))?
+    assert l2.provider_id().value() == "rr-2"
+    // Trip rr-2 -> cursor wraps to 0
+    router.complete_attempt(move l2, AttemptCompletion.retryable_failure(), 1_060u64 * NS_PER_MS)
+
+    // Next cycles 0 -> 1 -> 0 (skipping open rr-2)
+    let l3 = router.acquire_target(mk_req("chat-rr", auth, 1_070u64 * NS_PER_MS))?
+    assert l3.provider_id().value() == "rr-0"
+    router.complete_attempt(move l3, AttemptCompletion.success(1_000_000u64), 1_080u64 * NS_PER_MS)
+
+    let l4 = router.acquire_target(mk_req("chat-rr", auth, 1_090u64 * NS_PER_MS))?
+    assert l4.provider_id().value() == "rr-1"
+    router.complete_attempt(move l4, AttemptCompletion.success(1_000_000u64), 1_100u64 * NS_PER_MS)
+
+    let l5 = router.acquire_target(mk_req("chat-rr", auth, 1_110u64 * NS_PER_MS))?
+    assert l5.provider_id().value() == "rr-0"
+    router.complete_attempt(move l5, AttemptCompletion.success(1_000_000u64), 1_120u64 * NS_PER_MS)
+
+    router.release_handle()
+}
+
+test "LeastLatencyEwma explores cold-start targets without starvation or stampede and tracks bounded EWMA" {
+    let cfg = gw.config.GatewayConfig {
+        providers: [
+            mk_provider("lat-slow", .OpenAi)?,
+            mk_provider("lat-fast", .Anthropic)?,
+            mk_provider("lat-mid", .Gemini)?,
+        ],
+        routes: [
+            gw.config.RouteConfig {
+                id: gw.core.RouteId.from_str("r-lat")?,
+                model_alias: "chat-lat",
+                strategy: .LeastLatencyEwma,
+                targets: [
+                    mk_target("lat-slow", "gpt-4o")?,
+                    mk_target("lat-fast", "claude-3-5-sonnet")?,
+                    mk_target("lat-mid", "gemini-2.5-flash")?,
+                ],
+            },
+        ],
+    }
+    let router = Router.new(cfg)?
+    let auth = mk_dev_auth()?
+
+    // Cold-start concurrent exploration: 3 concurrent requests explore all 3 unmeasured targets
+    // instead of stampeding onto target 0!
+    let c0 = router.acquire_target(mk_req("chat-lat", auth, 1_000u64 * NS_PER_MS))?
+    let c1 = router.acquire_target(mk_req("chat-lat", auth, 1_001u64 * NS_PER_MS))?
+    let c2 = router.acquire_target(mk_req("chat-lat", auth, 1_002u64 * NS_PER_MS))?
+    assert c0.provider_id().value() == "lat-slow"
+    assert c1.provider_id().value() == "lat-fast"
+    assert c2.provider_id().value() == "lat-mid"
+
+    router.complete_attempt(move c0, AttemptCompletion.success(400u64 * NS_PER_MS), 1_400u64 * NS_PER_MS)
+    router.complete_attempt(move c1, AttemptCompletion.success(50u64 * NS_PER_MS), 1_051u64 * NS_PER_MS)
+    router.complete_attempt(move c2, AttemptCompletion.success(150u64 * NS_PER_MS), 1_152u64 * NS_PER_MS)
+
+    // Once all are measured, picks lowest EWMA -> lat-fast (50ms)
+    let pick1 = router.acquire_target(mk_req("chat-lat", auth, 2_000u64 * NS_PER_MS))?
+    assert pick1.provider_id().value() == "lat-fast"
+    // Now lat-fast suffers repeated spikes (500ms) -> EWMA rises past lat-mid (150ms)
+    router.complete_attempt(move pick1, AttemptCompletion.success(500u64 * NS_PER_MS), 2_500u64 * NS_PER_MS)
+
+    // After 1 spike: 0.7*50 + 0.3*500 = 185ms > 150ms -> shifts cleanly to lat-mid!
+    let pick2 = router.acquire_target(mk_req("chat-lat", auth, 2_600u64 * NS_PER_MS))?
+    assert pick2.provider_id().value() == "lat-mid"
+    // Extreme huge latency sample clamps cleanly to MAX_EWMA_LATENCY_US
+    router.complete_attempt(move pick2, AttemptCompletion.success(std.u64.MAX), 2_700u64 * NS_PER_MS)
+
+    let snap_mid = router.target_snapshot(
+        gw.core.RouteId.from_str("r-lat")?,
+        gw.core.ProviderId.from_str("lat-mid")?,
+        "gemini-2.5-flash",
+        2_700u64 * NS_PER_MS,
+    )
+    assert snap_mid is .Some(s) && s.ewma_latency_us is .Some(us) && us <= MAX_EWMA_LATENCY_US
+
+    router.release_handle()
+}
+
+test "LeastInflight routes to least-loaded target and conserves counters on complete and release_unused" {
+    let cfg = gw.config.GatewayConfig {
+        providers: [
+            mk_provider("inf-a", .OpenAi)?,
+            mk_provider("inf-b", .Anthropic)?,
+        ],
+        routes: [
+            gw.config.RouteConfig {
+                id: gw.core.RouteId.from_str("r-inf")?,
+                model_alias: "chat-inf",
+                strategy: .LeastInflight,
+                targets: [
+                    mk_target("inf-a", "gpt-4o")?,
+                    mk_target("inf-b", "claude-3-5-sonnet")?,
+                ],
+            },
+        ],
+    }
+    let router = Router.new(cfg)?
+    let auth = mk_dev_auth()?
+
+    let a1 = router.acquire_target(mk_req("chat-inf", auth, 1_000u64 * NS_PER_MS))?
+    assert a1.provider_id().value() == "inf-a"
+    let b1 = router.acquire_target(mk_req("chat-inf", auth, 1_001u64 * NS_PER_MS))?
+    assert b1.provider_id().value() == "inf-b"
+    let a2 = router.acquire_target(mk_req("chat-inf", auth, 1_002u64 * NS_PER_MS))?
+    assert a2.provider_id().value() == "inf-a"
+    assert router.total_inflight() == 3u64
+
+    // Release b1 unused -> b has 0 inflight, a has 2 -> next must pick b
+    b1.release_unused(1_003u64 * NS_PER_MS)
+    assert router.total_inflight() == 2u64
+
+    let b2 = router.acquire_target(mk_req("chat-inf", auth, 1_004u64 * NS_PER_MS))?
+    assert b2.provider_id().value() == "inf-b"
+
+    router.complete_attempt(move a1, AttemptCompletion.success(1_000_000u64), 1_010u64 * NS_PER_MS)
+    router.complete_attempt(move a2, AttemptCompletion.success(1_000_000u64), 1_011u64 * NS_PER_MS)
+    router.complete_attempt(move b2, AttemptCompletion.success(1_000_000u64), 1_012u64 * NS_PER_MS)
+    assert router.total_inflight() == 0u64
+    router.release_handle()
+}
+
+test "LowestCost ranks exact NanoUsd via PricingSnapshot, handles long-context tiers, and fails closed on unpriced targets" {
+    let cfg = gw.config.GatewayConfig {
+        providers: [
+            mk_provider("p-unpriced", .OpenAiCompatible)?,
+            mk_provider("p-openai", .OpenAi)?,
+            mk_provider("p-gemini", .Gemini)?,
+        ],
+        routes: [
+            gw.config.RouteConfig {
+                id: gw.core.RouteId.from_str("r-cost")?,
+                model_alias: "chat-cost",
+                strategy: .LowestCost,
+                targets: [
+                    // Unpriced custom model MUST NEVER be treated as $0!
+                    mk_target("p-unpriced", "mystery-unpriced-model")?,
+                    // gpt-4o: $2.50 in / $10.00 out
+                    mk_target("p-openai", "gpt-4o")?,
+                    // gemini-2.5-pro: <=200k ($1.25 in / $10.00 out), >200k ($2.50 in / $15.00 out)
+                    mk_target("p-gemini", "gemini-2.5-pro")?,
+                ],
+            },
+        ],
+    }
+    let router = Router.new(cfg)?
+    let auth = mk_dev_auth()?
+
+    // Short prompt (10k in, 1k out): gemini-2.5-pro ($1.25/$10) beats gpt-4o ($2.50/$10), and unpriced is skipped!
+    let short_req = RouteRequest {
+        estimated_usage: .Some(gw.core.TokenUsage { prompt_tokens: 10_000u64, completion_tokens: 1_000u64 }),
+        ..mk_req("chat-cost", auth)
+    }
+    let l_short = router.acquire_target(short_req)?
+    assert l_short.provider_id().value() == "p-gemini"
+    router.complete_attempt(move l_short, AttemptCompletion.success(1_000_000u64), 1_010u64 * NS_PER_MS)
+
+    // Long prompt (250k in, 10k out): gemini-2.5-pro jumps to high tier ($2.50/$15), so gpt-4o ($2.50/$10) is cheaper!
+    let long_req = RouteRequest {
+        estimated_usage: .Some(gw.core.TokenUsage { prompt_tokens: 250_000u64, completion_tokens: 10_000u64 }),
+        ..mk_req("chat-cost", auth)
+    }
+    let l_long = router.acquire_target(long_req)?
+    assert l_long.provider_id().value() == "p-openai"
+    router.complete_attempt(move l_long, AttemptCompletion.success(1_000_000u64), 1_020u64 * NS_PER_MS)
+
+    router.release_handle()
+
+    // Route containing ONLY unpriced targets MUST fail closed under LowestCost
+    let only_unpriced = gw.config.GatewayConfig {
+        providers: [mk_provider("p-unpriced", .OpenAiCompatible)?],
+        routes: [
+            gw.config.RouteConfig {
+                id: gw.core.RouteId.from_str("r-unpriced")?,
+                model_alias: "chat-unpriced",
+                strategy: .LowestCost,
+                targets: [mk_target("p-unpriced", "mystery-model")?],
+            },
+        ],
+    }
+    let ur = Router.new(only_unpriced)?
+    assert (try ur.acquire_target_checked(mk_req("chat-unpriced", auth))) is .Err(.PredicateRejected { .. })
+    ur.release_handle()
+}
+
+// ---------------------------------------------------------------------------
+// 3. Predicates, Auth/KeyScopes, Passthrough isolation, Sticky Sessions
+// ---------------------------------------------------------------------------
+
+test "predicates enforce capabilities, cost ceilings (fail-closed), latency (cold-start safe), headers, and tags" {
+    let basic_caps = gw.core.ProviderCapabilities { streaming: true, tools: false, vision: false }
+    let rich_caps = gw.core.ProviderCapabilities { streaming: true, tools: true, vision: true, json_schema: true }
+
+    let match_hdrs: Map<str, str> = Map.new()
+    match_hdrs.insert("X-Tier", "enterprise")
+
+    let cfg = gw.config.GatewayConfig {
+        providers: [
+            mk_provider("p-basic", .OpenAi, basic_caps)?,
+            mk_provider("p-expensive", .Anthropic, rich_caps)?,
+            mk_provider("p-cheap-rich", .Gemini, rich_caps)?,
+            mk_provider("p-unpriced-rich", .OpenAiCompatible, rich_caps)?,
+        ],
+        routes: [
+            gw.config.RouteConfig {
+                id: gw.core.RouteId.from_str("r-pred")?,
+                model_alias: "smart-route",
+                strategy: .Priority,
+                targets: [
+                    mk_target("p-basic", "gpt-4o-mini", priority: 0u32)?,
+                    mk_target("p-unpriced-rich", "custom-rich", priority: 1u32)?,
+                    // claude-3-5-sonnet: $3.00/1M in, $15.00/1M out (exceeds $1/1M input cap)
+                    mk_target("p-expensive", "claude-3-5-sonnet", priority: 2u32)?,
+                    // gemini-2.5-flash: $0.30/1M in, $2.50/1M out (within cap)
+                    mk_target("p-cheap-rich", "gemini-2.5-flash", priority: 3u32)?,
+                ],
+                predicates: gw.config.RoutePredicates {
+                    required_capabilities: gw.core.ProviderCapabilities { tools: true },
+                    max_cost_per_million_input: .Some(gw.core.NanoUsd.from_dollars(1)?),
+                    max_cost_per_million_output: .Some(gw.core.NanoUsd.from_dollars(5)?),
+                    max_latency_ms: .Some(100u64),
+                    match_headers: match_hdrs,
+                    required_tags: ["prod", "eu"],
+                },
+            },
+        ],
+    }
+    let router = Router.new(cfg)?
+    let auth = mk_dev_auth()?
+
+    // Missing header -> PredicateRejected
+    let bad_hdr_req = RouteRequest {
+        headers: [RouteHeader.new("x-tier", "free")],
+        tags: ["prod", "eu"],
+        ..mk_req("smart-route", auth)
+    }
+    assert (try router.acquire_target_checked(bad_hdr_req)) is .Err(.PredicateRejected { .. })
+
+    // Missing tag -> PredicateRejected
+    let bad_tag_req = RouteRequest {
+        headers: [RouteHeader.new("x-tier", "enterprise")],
+        tags: ["prod"],
+        ..mk_req("smart-route", auth)
+    }
+    assert (try router.acquire_target_checked(bad_tag_req)) is .Err(.PredicateRejected { .. })
+
+    // Case-insensitive header name + exact value + required tags + request vision capability:
+    // p-basic lacks tools/vision; p-unpriced-rich fails cost cap (fail-closed!); p-expensive exceeds $1 in cap;
+    // p-cheap-rich is cold-start (NOT falsely dropped by max_latency_ms!) -> selected!
+    let chat_req = gw.core.CanonicalChatRequest {
+        model: "smart-route",
+        messages: [
+            gw.core.CanonicalMessage {
+                role: .User,
+                content: [.ImageUrl { url: "https://example.invalid/img.png" }],
+            },
+        ],
+        response_format: .JsonSchema { name: "out", schema_json: "{}" },
+    }
+    let ok_req = RouteRequest {
+        required_capabilities: required_capabilities_for_chat(chat_req),
+        headers: [RouteHeader.new("x-TiEr", "enterprise")],
+        tags: ["prod", "eu", "extra"],
+        ..mk_req("r-pred", auth) // exact RouteId lookup works too!
+    }
+    let l1 = router.acquire_target(ok_req.clone())?
+    assert l1.provider_id().value() == "p-cheap-rich"
+    // Record 250ms latency -> now EWMA (250ms) exceeds max_latency_ms (100ms) -> rejected!
+    router.complete_attempt(move l1, AttemptCompletion.success(250u64 * NS_PER_MS), 1_300u64 * NS_PER_MS)
+    assert (try router.acquire_target_checked(ok_req)) is .Err(.PredicateRejected { .. })
+
+    // Request requiring unsupported capability (embeddings) -> UnsupportedCapability / GatewayError.UnsupportedFeature
+    let emb_req = RouteRequest {
+        required_capabilities: gw.core.ProviderCapabilities { embeddings: true },
+        headers: [RouteHeader.new("X-Tier", "enterprise")],
+        tags: ["prod", "eu"],
+        ..mk_req("smart-route", auth)
+    }
+    match try router.acquire_target(emb_req) {
+        .Err(.UnsupportedFeature { feature, .. }) => assert feature == "embeddings"
+        _ => assert false
+    }
+
+    router.release_handle()
+}
+
+test "auth scopes, passthrough pinned_provider_id (case-sensitive), and typed failure mapping" {
+    let cb1 = gw.config.CircuitBreakerConfig { failure_threshold: 1u32, open_timeout_ms: 8_000u64 }
+    let cfg = gw.config.GatewayConfig {
+        providers: [
+            mk_provider("OpenAI", .OpenAi)?,
+            mk_provider("openai", .OpenAi)?,
+            mk_provider("anthropic", .Anthropic)?,
+        ],
+        routes: [
+            gw.config.RouteConfig {
+                id: gw.core.RouteId.from_str("r-sec")?,
+                model_alias: "chat-sec",
+                strategy: .Priority,
+                targets: [
+                    mk_target("OpenAI", "gpt-4o", priority: 0u32, cb: cb1)?,
+                    mk_target("openai", "gpt-4o", priority: 1u32, cb: cb1)?,
+                    mk_target("anthropic", "claude-3-5-sonnet", priority: 2u32, cb: cb1)?,
+                ],
+            },
+        ],
+    }
+    let router = Router.new(cfg)?
+
+    // Unknown route -> NotFound -> GatewayError.InvalidRequest(param="model")
+    let auth_all = mk_dev_auth()?
+    assert (try router.acquire_target_checked(mk_req("no-such-model", auth_all))) is .Err(.NotFound { .. })
+    assert (try router.acquire_target(mk_req("no-such-model", auth_all))) is .Err(.InvalidRequest { .. })
+
+    // Revoked / expired key -> AuthFailed
+    let revoked_auth = gw.core.AuthContext { key_revoked: true, ..auth_all.clone() }
+    assert (try router.acquire_target(mk_req("chat-sec", revoked_auth))) is .Err(.AuthFailed { .. })
+    let expired_auth = gw.core.AuthContext { expires_at_ms: .Some(500i64), ..auth_all.clone() }
+    assert (try router.acquire_target(mk_req("chat-sec", expired_auth, 1_000u64 * NS_PER_MS, 500i64))) is .Err(.AuthFailed { .. })
+
+    // Viewer role -> Forbidden
+    let viewer_auth = mk_dev_auth(role: .Viewer)?
+    assert (try router.acquire_target(mk_req("chat-sec", viewer_auth))) is .Err(.Forbidden { .. })
+
+    // KeyScopes restricting allowed_providers to ["anthropic"] skips both OpenAI targets!
+    let scoped_req = mk_req("chat-sec", auth_all).with_key_scopes(gw.auth.KeyScopes {
+        allowed_providers: .Some([gw.core.ProviderId.from_str("anthropic")?]),
+        allowed_models: .None,
+        allowed_routes: .None,
+    })
+    let l_anth = router.acquire_target(scoped_req)?
+    assert l_anth.provider_id().value() == "anthropic"
+    router.complete_attempt(move l_anth, AttemptCompletion.success(1_000_000u64), 1_010u64 * NS_PER_MS)
+
+    // Passthrough mode: missing credential -> MissingPassthroughCredential
+    let org = gw.core.OrgId.from_str("org-pt")?
+    let pt_auth = gw.core.AuthContext {
+        tenant: gw.core.TenantContext.passthrough(.Some(org), .None, .None, .None),
+        role: .Developer,
+        passthrough_provider_kind: .Some(.OpenAi),
+    }
+    assert (try router.acquire_target(mk_req("chat-sec", pt_auth))) is .Err(.MissingPassthroughCredential { .. })
+
+    // Passthrough pinned strictly to lowercase "openai": MUST skip higher-priority "OpenAI"
+    // (case-sensitive!) AND MUST NEVER fail over to "anthropic" once "openai" trips open!
+    let pt_cred = gw.core.PassthroughCredential.new(
+        .OpenAi,
+        gw.core.ProviderId.from_str("openai")?,
+        "synthetic_pt_token",
+    )
+    let pt_req = RouteRequest {
+        passthrough: .Some(pt_cred),
+        ..mk_req("chat-sec", pt_auth, 2_000u64 * NS_PER_MS)
+    }
+    let l_pt = router.acquire_target(pt_req.clone())?
+    assert l_pt.provider_id().value() == "openai"
+
+    // Trip lowercase "openai" circuit -> next request MUST fail with CircuitOpen (503) + retry_after_ms,
+    // NEVER leaking the passthrough credential to "OpenAI" or "anthropic"!
+    router.complete_attempt(move l_pt, AttemptCompletion.retryable_failure(), 2_050u64 * NS_PER_MS)
+    match try router.acquire_target(RouteRequest { now_ns: 2_100u64 * NS_PER_MS, ..pt_req }) {
+        .Err(.CircuitOpen { provider, retry_after_ms }) => {
+            assert provider == "openai"
+            assert retry_after_ms == .Some(7_950u64)
+        }
+        _ => assert false
+    }
+
+    // Pure cooldown on all eligible targets -> GatewayError.RateLimited (429) with earliest retry_after_ms
+    let anth_only = mk_req("chat-sec", auth_all, 3_000u64 * NS_PER_MS).with_key_scopes(gw.auth.KeyScopes {
+        allowed_providers: .Some([gw.core.ProviderId.from_str("anthropic")?]),
+    })
+    assert router.apply_target_cooldown(
+        gw.core.RouteId.from_str("r-sec")?,
+        gw.core.ProviderId.from_str("anthropic")?,
+        "claude-3-5-sonnet",
+        2_500u64,
+        3_000u64 * NS_PER_MS,
+    )
+    match try router.acquire_target(RouteRequest { now_ns: 3_500u64 * NS_PER_MS, ..anth_only }) {
+        .Err(.RateLimited { retry_after_ms, .. }) => assert retry_after_ms == .Some(2_000u64)
+        _ => assert false
+    }
+
+    router.release_handle()
+}
+
+test "sticky_session_header pins deterministically and cleanly falls back when sticky target opens" {
+    let cb1 = gw.config.CircuitBreakerConfig { failure_threshold: 1u32, open_timeout_ms: 5_000u64 }
+    let cfg = gw.config.GatewayConfig {
+        providers: [
+            mk_provider("st-a", .OpenAi)?,
+            mk_provider("st-b", .Anthropic)?,
+            mk_provider("st-c", .Gemini)?,
+        ],
+        routes: [
+            gw.config.RouteConfig {
+                id: gw.core.RouteId.from_str("r-sticky")?,
+                model_alias: "chat-sticky",
+                strategy: .RoundRobin,
+                sticky_session_header: .Some("X-Session-Id"),
+                targets: [
+                    mk_target("st-a", "gpt-4o", cb: cb1)?,
+                    mk_target("st-b", "claude-3-5-sonnet", cb: cb1)?,
+                    mk_target("st-c", "gemini-2.5-flash", cb: cb1)?,
+                ],
+            },
+        ],
+    }
+    let router = Router.new(cfg)?
+    let auth = mk_dev_auth()?
+
+    let sticky_req = RouteRequest {
+        headers: [RouteHeader.new("x-session-id", "sess-alpha-42")],
+        ..mk_req("chat-sticky", auth, 1_000u64 * NS_PER_MS)
+    }
+
+    // Repeated requests with same sticky header ALWAYS hit the same target despite RoundRobin strategy
+    let first_lease = router.acquire_target(sticky_req.clone())?
+    let pinned_provider = first_lease.provider_id().value().to_owned()
+    router.complete_attempt(move first_lease, AttemptCompletion.success(1_000_000u64), 1_010u64 * NS_PER_MS)
+
+    for i in 0u64..5u64 {
+        let now = (1_100u64 + i * 10u64) * NS_PER_MS
+        let l = router.acquire_target(RouteRequest { now_ns: now, ..sticky_req.clone() })?
+        assert l.provider_id().value() == pinned_provider
+        router.complete_attempt(move l, AttemptCompletion.success(1_000_000u64), now + NS_PER_MS)
+    }
+
+    // Trip the pinned target -> cleanly falls back to a different healthy target!
+    let l_trip = router.acquire_target(RouteRequest { now_ns: 2_000u64 * NS_PER_MS, ..sticky_req.clone() })?
+    assert l_trip.provider_id().value() == pinned_provider
+    router.complete_attempt(move l_trip, AttemptCompletion.retryable_failure(), 2_010u64 * NS_PER_MS)
+
+    let l_fb = router.acquire_target(RouteRequest { now_ns: 2_100u64 * NS_PER_MS, ..sticky_req.clone() })?
+    assert l_fb.provider_id().value() != pinned_provider
+    router.complete_attempt(move l_fb, AttemptCompletion.success(1_000_000u64), 2_110u64 * NS_PER_MS)
+
+    // After open timeout elapses (2010 + 5000 = 7010ms), sticky session probes and returns to pinned target!
+    let l_rec = router.acquire_target(RouteRequest { now_ns: 7_020u64 * NS_PER_MS, ..sticky_req })?
+    assert l_rec.provider_id().value() == pinned_provider
+    assert l_rec.is_half_open_probe()
+    router.complete_attempt(move l_rec, AttemptCompletion.success(1_000_000u64), 7_030u64 * NS_PER_MS)
+
+    router.release_handle()
+}
+
+// ---------------------------------------------------------------------------
+// 4. Hot config reload with live leases (zero underflow, zero leaked state)
+// ---------------------------------------------------------------------------
+
+test "Router.reload preserves unchanged target state, drains removed live leases, and isolates re-added targets" {
+    let cb2 = gw.config.CircuitBreakerConfig { failure_threshold: 2u32, open_timeout_ms: 10_000u64 }
+    let cfg_v1 = gw.config.GatewayConfig {
+        providers: [
+            mk_provider("keep-p", .OpenAi)?,
+            mk_provider("drop-p", .Anthropic)?,
+        ],
+        routes: [
+            gw.config.RouteConfig {
+                id: gw.core.RouteId.from_str("r-hot")?,
+                model_alias: "chat-hot",
+                strategy: .LeastInflight,
+                targets: [
+                    mk_target("keep-p", "gpt-4o", cb: cb2)?,
+                    mk_target("drop-p", "claude-3-5-sonnet", cb: cb2)?,
+                ],
+            },
+        ],
+    }
+    let router = Router.new(cfg_v1)?
+    assert router.config_generation() == 1u64
+    let auth = mk_dev_auth()?
+
+    // Seed EWMA and 1 failure on keep-p, and hold live leases on BOTH keep-p and drop-p
+    let l_seed = router.acquire_target(mk_req("chat-hot", auth, 1_000u64 * NS_PER_MS))?
+    assert l_seed.provider_id().value() == "keep-p"
+    router.complete_attempt(move l_seed, AttemptCompletion.success(40u64 * NS_PER_MS), 1_040u64 * NS_PER_MS)
+
+    let l_keep = router.acquire_target(mk_req("chat-hot", auth, 1_100u64 * NS_PER_MS))?
+    let l_drop = router.acquire_target(mk_req("chat-hot", auth, 1_101u64 * NS_PER_MS))?
+    assert l_keep.provider_id().value() == "keep-p"
+    assert l_drop.provider_id().value() == "drop-p"
+    assert router.total_inflight() == 2u64
+
+    // Reload v2 removing drop-p while its lease is STILL LIVE
+    let cfg_v2 = gw.config.GatewayConfig {
+        providers: [mk_provider("keep-p", .OpenAi)?],
+        routes: [
+            gw.config.RouteConfig {
+                id: gw.core.RouteId.from_str("r-hot")?,
+                model_alias: "chat-hot",
+                strategy: .LeastInflight,
+                targets: [mk_target("keep-p", "gpt-4o", cb: cb2)?],
+            },
+        ],
+    }
+    router.reload(cfg_v2)?
+    assert router.config_generation() == 2u64
+    assert router.total_inflight() == 2u64
+    assert router.draining_target_count() == 1u64
+
+    // Unchanged keep-p preserved EWMA and inflight=1!
+    let snap_keep = router.target_snapshot(
+        gw.core.RouteId.from_str("r-hot")?,
+        gw.core.ProviderId.from_str("keep-p")?,
+        "gpt-4o",
+        1_200u64 * NS_PER_MS,
+    )
+    assert snap_keep is .Some(s) && s.inflight == 1u64 && s.ewma_latency_us == .Some(40_000u64)
+
+    // Reload v3 re-adding drop-p BEFORE v1's l_drop finishes!
+    router.reload(cfg_v1)?
+    assert router.config_generation() == 3u64
+    assert router.draining_target_count() == 1u64
+    // Fresh v3 drop-p starts at inflight=0 even though v1's draining drop-p still has inflight=1
+    let snap_new_drop = router.target_snapshot(
+        gw.core.RouteId.from_str("r-hot")?,
+        gw.core.ProviderId.from_str("drop-p")?,
+        "claude-3-5-sonnet",
+        1_300u64 * NS_PER_MS,
+    )
+    assert snap_new_drop is .Some(s) && s.inflight == 0u64
+
+    // Completing old v1 l_drop decrements ONLY the draining entry and evicts it cleanly; new drop-p stays untouched!
+    router.complete_attempt(move l_drop, AttemptCompletion.retryable_failure(), 1_350u64 * NS_PER_MS)
+    assert router.draining_target_count() == 0u64
+    assert router.total_inflight() == 1u64
+    let snap_new_drop_after = router.target_snapshot(
+        gw.core.RouteId.from_str("r-hot")?,
+        gw.core.ProviderId.from_str("drop-p")?,
+        "claude-3-5-sonnet",
+        1_360u64 * NS_PER_MS,
+    )
+    assert snap_new_drop_after is .Some(s) && s.inflight == 0u64 && s.breaker.consecutive_failures == 0u32
+
+    // Complete kept lease -> total_inflight returns cleanly to 0
+    router.complete_attempt(move l_keep, AttemptCompletion.success(20u64 * NS_PER_MS), 1_400u64 * NS_PER_MS)
+    assert router.total_inflight() == 0u64
+
+    // Invalid reload config fails atomically without mutating config_generation
+    let bad_cfg = gw.config.GatewayConfig {
+        providers: [],
+        routes: [
+            gw.config.RouteConfig {
+                id: gw.core.RouteId.from_str("r-bad")?,
+                model_alias: "bad",
+                targets: [mk_target("missing-prov", "gpt-4o")?],
+            },
+        ],
+    }
+    assert (try router.reload(bad_cfg)).is_err()
+    assert router.config_generation() == 3u64
+
+    router.release_handle()
+}
+
+// ---------------------------------------------------------------------------
+// 5. Retry-After RFC 7231 parsing, backoff jitter, deadlines & failover rules
+// ---------------------------------------------------------------------------
+
+test "parse_retry_after_ms handles delta-seconds, RFC 7231 HTTP-dates, leap years, past dates, and malformed/overflow inputs" {
+    // Delta-seconds
+    assert parse_retry_after_ms("0", 1_000i64) == .Some(0u64)
+    assert parse_retry_after_ms("120", 1_000i64) == .Some(120_000u64)
+    assert parse_retry_after_ms("  \t45\t ", 1_000i64) == .Some(45_000u64)
+    // Huge delta-seconds safely clamps to MAX_SAFE_DURATION_MS without overflow/panic
+    assert parse_retry_after_ms("999999999999999999999999999999999", 1_000i64) == .Some(MAX_SAFE_DURATION_MS)
+
+    // RFC 7231 IMF-fixdate: Sun, 06 Nov 1994 08:49:37 GMT == Unix 784_111_777
+    assert parse_http_date_unix_secs("Sun, 06 Nov 1994 08:49:37 GMT") == .Some(784_111_777i64)
+    assert parse_retry_after_ms("Sun, 06 Nov 1994 08:49:37 GMT", 784_111_700i64) == .Some(77_000u64)
+    // Past HTTP-date -> 0ms (not malformed!)
+    assert parse_retry_after_ms("Sun, 06 Nov 1994 08:49:37 GMT", 784_111_777i64) == .Some(0u64)
+    assert parse_retry_after_ms("Sun, 06 Nov 1994 08:49:37 GMT", 784_200_000i64) == .Some(0u64)
+
+    // RFC 850 and ANSI C asctime formats
+    assert parse_http_date_unix_secs("Sunday, 06-Nov-94 08:49:37 GMT") == .Some(784_111_777i64)
+    assert parse_http_date_unix_secs("Sun Nov  6 08:49:37 1994") == .Some(784_111_777i64)
+
+    // Leap year edge cases (2024 & 2000 leap; 2023 & 2100 NOT leap!)
+    assert parse_http_date_unix_secs("Thu, 29 Feb 2024 00:00:00 GMT") is .Some(_)
+    assert parse_http_date_unix_secs("Tue, 29 Feb 2000 00:00:00 GMT") is .Some(_)
+    assert parse_http_date_unix_secs("Wed, 29 Feb 2023 00:00:00 GMT") is .None
+    assert parse_http_date_unix_secs("Mon, 29 Feb 2100 00:00:00 GMT") is .None
+
+    // Malformed, negative, non-GMT, out-of-range time, and multi-byte UTF-8 inputs -> .None without panic
+    for bad in [
+        "",
+        "   ",
+        "-5",
+        "+5",
+        "12.5",
+        "12s",
+        "abc",
+        "Sun, 32 Jan 2026 00:00:00 GMT",
+        "Sun, 06 Nov 1994 24:00:00 GMT",
+        "Sun, 06 Nov 1994 08:60:00 GMT",
+        "Sun, 06 Nov 1994 08:49:60 GMT",
+        "Sun, 06 Nov 1994 08:49:37 UTC",
+        "Bad, 06 Nov 1994 08:49:37 GMT",
+        "🚀🚀🚀🚀🚀🚀🚀🚀",
+    ] {
+        assert parse_retry_after_ms(bad, 1_000i64) is .None
+    }
+}
+
+test "compute_backoff_ms is deterministic, bounded, overflow-safe, and respects jitter modes" {
+    let retry = gw.config.RetryConfig {
+        max_attempts: 5u32,
+        initial_backoff_ms: 100u64,
+        max_backoff_ms: 500u64,
+    }
+    assert compute_backoff_ms(retry, 1u32, 42u64, .None) == 100u64
+    assert compute_backoff_ms(retry, 2u32, 42u64, .None) == 200u64
+    assert compute_backoff_ms(retry, 3u32, 42u64, .None) == 400u64
+    assert compute_backoff_ms(retry, 4u32, 42u64, .None) == 500u64
+    // Huge attempt number never overflows
+    assert compute_backoff_ms(retry, 1_000u32, 42u64, .None) == 500u64
+
+    // Equal jitter stays in [base/2, base] and is deterministic for the same seed
+    let j1 = compute_backoff_ms(retry, 2u32, 12345u64, .Equal)
+    let j2 = compute_backoff_ms(retry, 2u32, 12345u64, .Equal)
+    assert j1 == j2 && j1 >= 100u64 && j1 <= 200u64
+
+    // Full jitter stays in [0, base]
+    for s in 0u64..16u64 {
+        let jf = compute_backoff_ms(retry, 2u32, s, .Full)
+        assert jf <= 200u64
+    }
+}
+
+test "plan_retry_decision enforces pre-commit, Retry-After within deadline, failover escape hatch, and POST ambiguous billing" {
+    let retry_cfg = gw.config.RetryConfig {
+        max_attempts: 3u32,
+        initial_backoff_ms: 100u64,
+        max_backoff_ms: 2_000u64,
+        retry_on_status: [429u16, 500u16, 502u16, 503u16, 504u16],
+        retry_on_timeout: true,
+    }
+    let now = 10_000u64 * NS_PER_MS
+    let deadline = 15_000u64 * NS_PER_MS // 5_000ms remaining
+
+    // 1. Committed headers or body NEVER retry or fail over
+    for cs in [gw.core.CommitState.HeadersCommitted, gw.core.CommitState.BodyCommitted] {
+        let act = plan_retry_decision(RetryPlanInput {
+            commit_state: cs,
+            method_idempotent: true,
+            retry_config: retry_cfg.clone(),
+            attempts_executed: 1u32,
+            outcome: .CodecRecognizedZeroOutputError { http_status: 503u16 },
+            now_ns: now,
+            deadline_ns: deadline,
+            has_fallback_target: true,
+        })
+        assert act is .Abort { reason: .PostCommit, .. }
+    }
+
+    // 2. Honors valid Retry-After (`max(backoff, retry_after)`) when it fits within remaining deadline
+    let act_ra_fit = plan_retry_decision(RetryPlanInput {
+        commit_state: .PreCommit,
+        method_idempotent: false,
+        retry_config: retry_cfg.clone(),
+        attempts_executed: 1u32,
+        outcome: .CodecRecognizedZeroOutputError { http_status: 429u16 },
+        retry_after_header: .Some("2"), // 2_000ms > 100ms backoff, leaves 3_000ms
+        now_ns: now,
+        deadline_ns: deadline,
+        has_fallback_target: false,
+        prefer_same_target_retry: true,
+        jitter_mode: .None,
+    })
+    assert act_ra_fit == .RetrySameTarget { delay_ms: 2_000u64, attempt_timeout_ms: 3_000u64 }
+
+    // 3. When Retry-After exceeds deadline AND fallback target exists -> fail over immediately (delay 0)!
+    let act_ra_fb = plan_retry_decision(RetryPlanInput {
+        commit_state: .PreCommit,
+        method_idempotent: false,
+        retry_config: retry_cfg.clone(),
+        attempts_executed: 1u32,
+        outcome: .CodecRecognizedZeroOutputError { http_status: 429u16 },
+        retry_after_header: .Some("10"), // 10_000ms > 5_000ms remaining
+        now_ns: now,
+        deadline_ns: deadline,
+        has_fallback_target: true,
+        prefer_same_target_retry: true,
+        jitter_mode: .None,
+    })
+    assert act_ra_fb == .FailoverImmediate { attempt_timeout_ms: 5_000u64 }
+
+    // 4. When Retry-After exceeds deadline AND NO fallback exists -> abort fast (never wait past deadline!)
+    let act_ra_abort = plan_retry_decision(RetryPlanInput {
+        commit_state: .PreCommit,
+        method_idempotent: false,
+        retry_config: retry_cfg.clone(),
+        attempts_executed: 1u32,
+        outcome: .CodecRecognizedZeroOutputError { http_status: 429u16 },
+        retry_after_header: .Some("10"),
+        now_ns: now,
+        deadline_ns: deadline,
+        has_fallback_target: false,
+        prefer_same_target_retry: true,
+        jitter_mode: .None,
+    })
+    assert act_ra_abort == .Abort {
+        reason: .RateLimitedDeadlineExceeded,
+        ambiguous_billing: false,
+        retry_after_ms: .Some(10_000u64),
+    }
+
+    // 5. Non-idempotent POST with ambiguous failure (TimedOut / TransportResetAfterSend / Unrecognized5xx / 502)
+    //    is BLOCKED unless retry_ambiguous_post == true!
+    for ambig_outcome in [
+        gw.core.UpstreamOutcomeClass.TimedOut,
+        gw.core.UpstreamOutcomeClass.TransportResetAfterSend,
+        gw.core.UpstreamOutcomeClass.Unrecognized5xx { http_status: 500u16 },
+        gw.core.UpstreamOutcomeClass.CodecRecognizedZeroOutputError { http_status: 502u16 },
+    ] {
+        let blocked = plan_retry_decision(RetryPlanInput {
+            commit_state: .PreCommit,
+            method_idempotent: false,
+            retry_ambiguous_post: false,
+            retry_config: retry_cfg.clone(),
+            attempts_executed: 1u32,
+            outcome: ambig_outcome.clone(),
+            now_ns: now,
+            deadline_ns: deadline,
+            has_fallback_target: true,
+        })
+        assert blocked is .Abort { reason: .AmbiguousBillingBlocked, ambiguous_billing: true, .. }
+
+        // Explicit policy opt-in permits retry/failover
+        let opted_in = plan_retry_decision(RetryPlanInput {
+            commit_state: .PreCommit,
+            method_idempotent: false,
+            retry_ambiguous_post: true,
+            retry_config: retry_cfg.clone(),
+            attempts_executed: 1u32,
+            outcome: ambig_outcome,
+            now_ns: now,
+            deadline_ns: deadline,
+            has_fallback_target: true,
+        })
+        assert opted_in is .FailoverImmediate { .. }
+    }
+
+    // 6. Safe pre-write ConnectFailedBeforeSend IS retryable on POST without opt-in
+    let conn_fail = plan_retry_decision(RetryPlanInput {
+        commit_state: .PreCommit,
+        method_idempotent: false,
+        retry_ambiguous_post: false,
+        retry_config: retry_cfg.clone(),
+        attempts_executed: 1u32,
+        outcome: .ConnectFailedBeforeSend,
+        now_ns: now,
+        deadline_ns: deadline,
+        has_fallback_target: true,
+    })
+    assert conn_fail is .FailoverImmediate { .. }
+
+    // 7. retry_on_timeout == false blocks timeout retry even on idempotent GET
+    let no_to = plan_retry_decision(RetryPlanInput {
+        commit_state: .PreCommit,
+        method_idempotent: true,
+        retry_config: gw.config.RetryConfig { retry_on_timeout: false, ..retry_cfg.clone() },
+        attempts_executed: 1u32,
+        outcome: .TimedOut,
+        now_ns: now,
+        deadline_ns: deadline,
+        has_fallback_target: true,
+    })
+    assert no_to is .Abort { reason: .NonRetryable, .. }
+
+    // 8. Client 400 (not in retry_on_status) -> NonRetryable
+    let bad_req = plan_retry_decision(RetryPlanInput {
+        commit_state: .PreCommit,
+        method_idempotent: true,
+        retry_config: retry_cfg.clone(),
+        attempts_executed: 1u32,
+        outcome: .CodecRecognizedZeroOutputError { http_status: 400u16 },
+        now_ns: now,
+        deadline_ns: deadline,
+        has_fallback_target: true,
+    })
+    assert bad_req is .Abort { reason: .NonRetryable, .. }
+
+    // 9. max_attempts reached -> AttemptsExhausted
+    let exhausted = plan_retry_decision(RetryPlanInput {
+        commit_state: .PreCommit,
+        method_idempotent: true,
+        retry_config: retry_cfg,
+        attempts_executed: 3u32,
+        outcome: .ConnectFailedBeforeSend,
+        now_ns: now,
+        deadline_ns: deadline,
+        has_fallback_target: true,
+    })
+    assert exhausted is .Abort { reason: .AttemptsExhausted, .. }
+}
