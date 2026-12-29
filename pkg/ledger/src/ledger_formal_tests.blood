@@ -1,0 +1,1190 @@
+/// Exhaustive formal verification (`verify.Proof.assert_proved`), live SQLite conformance
+/// (`verify.Spec.try_conform`), and 7-mutant detection (`verify.breaks` + `verify.assert_all_break`)
+/// for the `gw.ledger` hierarchical `StrictTx` + group-commit `SAVEPOINT` + `owner_instance_id`
+/// crash-recovery sweeper state machine.
+namespace gw.ledger
+
+// ---------------------------------------------------------------------------
+// 1. Exhaustive State-Machine Model (`Org cap = 3` -> `Project cap = 2`)
+// ---------------------------------------------------------------------------
+//
+// Two concurrent request slots (`slot 0` ceiling = 2 units, `slot 1` ceiling = 1 unit), both
+// targeting hierarchical `(Org, Project)` scopes where `ORG_CAP = 3` and `PROJ_CAP = 2`:
+// - When slot 0 is reserved (2), trying to reserve slot 1 (1) passes Org (2 + 1 == 3 <= 3) and
+//   hits Project cap (2 + 1 == 3 > 2), directly exercising hierarchical SAVEPOINT rollback!
+// - When slot 0 settles for actual = 1, slot 1 can then reserve 1 (spent 1 + reserved 1 == 2 <= 2)!
+// - Covers:
+//   - Single reserve & shared-tx group-commit batch (`BatchReserveBoth`),
+//   - Pre-commit crash rollback (`ReserveFailCommit`),
+//   - Dispatch transition (`Dispatch`),
+//   - Pre-dispatch release (`ReleasePreDispatch`, illegal once dispatched),
+//   - Actual settlement (`SettleActual`) & conservative charge (`SettleConservative`),
+//   - Idempotent reserve & settlement retries after lost ack (`RetryReserve`, `RetrySettle`),
+//   - Process crash (`CrashOwner`), huge forward clock jump (`ClockJump`), and
+//     `owner_instance_id`-safe sweeper (`SweepExpired`).
+
+priv const FM_ORG_CAP: u8 = 3u8
+priv const FM_PROJ_CAP: u8 = 2u8
+priv const FM_UNIT_NANO: i64 = 1_000i64
+
+/// Modeled DB lifecycle phase of one reservation slot.
+@derive(Copy, Eq, Ord, Hash, Show)
+priv enum FmSlotPhase {
+    Empty
+    Reserved
+    Settled { actual: u8, conservative: bool }
+    Released
+}
+
+/// Complete per-slot state capturing persisted DB phase, process-local `live_registry` presence,
+/// and whether wire dispatch has started.
+@derive(Copy, Eq, Ord, Hash, Show)
+priv struct FmSlot {
+    priv phase: FmSlotPhase
+    priv in_live_registry: bool
+    priv dispatched: bool
+}
+
+/// Exhaustive abstract state of the hierarchical `Org -> Project` ledger + sweeper.
+@derive(Copy, Eq, Ord, Hash, Show)
+priv struct FmState {
+    priv org_spent: u8
+    priv org_reserved: u8
+    priv proj_spent: u8
+    priv proj_reserved: u8
+    priv clock_expired: bool
+    priv s0: FmSlot
+    priv s1: FmSlot
+}
+
+/// Transition actions explored exhaustively by `verify.Spec.explore` and replayed against real
+/// SQLite `gw.ledger` by `verify.Spec.try_conform`.
+@derive(Copy, Eq, Ord, Hash, Show)
+priv enum FmAct {
+    Reserve { slot: u8 }
+    BatchReserveBoth
+    ReserveFailCommit { slot: u8 }
+    RetryReserve { slot: u8 }
+    Dispatch { slot: u8 }
+    ReleasePreDispatch { slot: u8 }
+    SettleActual { slot: u8 }
+    SettleConservative { slot: u8 }
+    RetrySettle { slot: u8 }
+    CrashOwner { slot: u8 }
+    ClockJump
+    SweepExpired
+}
+
+/// Injected protocol mutants verified by `verify.breaks` + `verify.assert_all_break`.
+@derive(Copy, Eq, Show)
+priv enum FmBug {
+    None
+    MissingSavepointRollback
+    AllowDoubleSettle
+    SweepLiveOwnerOnClockJump
+    ReleaseUnsettledUnderHardCapOnCrash
+    SkipHotAccountSecondItemCapGuard
+    AckBeforeCommit
+    AllowPostDispatchRelease
+}
+
+@derive(Copy)
+priv struct FmModel {
+    priv bug: FmBug
+}
+
+priv fn fm_slot_cost(slot: u8) -> u8 {
+    if slot == 0u8 { 2u8 } else { 1u8 }
+}
+
+priv fn fm_slot_actual(slot: u8) -> u8 {
+    // Slot 0 settles for 1 (under its 2 ceiling); Slot 1 settles for 0 (zero-output error).
+    if slot == 0u8 { 1u8 } else { 0u8 }
+}
+
+priv fn fm_get_slot(s: FmState, slot: u8) -> FmSlot {
+    if slot == 0u8 { s.s0 } else { s.s1 }
+}
+
+priv fn fm_set_slot(mut s: FmState, slot: u8, v: FmSlot) {
+    if slot == 0u8 { s.s0 = v } else { s.s1 = v }
+}
+
+priv fn fm_empty_slot() -> FmSlot {
+    FmSlot { phase: .Empty, in_live_registry: false, dispatched: false }
+}
+
+priv fn fm_init_state() -> FmState {
+    FmState {
+        org_spent: 0u8,
+        org_reserved: 0u8,
+        proj_spent: 0u8,
+        proj_reserved: 0u8,
+        clock_expired: false,
+        s0: fm_empty_slot(),
+        s1: fm_empty_slot(),
+    }
+}
+
+priv fn fm_can_reserve_org(s: FmState, cost: u8) -> bool {
+    s.org_spent + s.org_reserved + cost <= FM_ORG_CAP
+}
+
+priv fn fm_can_reserve_proj(s: FmState, cost: u8) -> bool {
+    s.proj_spent + s.proj_reserved + cost <= FM_PROJ_CAP
+}
+
+priv fn fm_try_reserve_slot(m: FmModel, s: FmState, slot: u8, skip_proj_cap: bool) -> FmState {
+    let cur = fm_get_slot(s, slot)
+    if !(cur.phase is .Empty) {
+        return s
+    }
+    let cost = fm_slot_cost(slot)
+    if !fm_can_reserve_org(s, cost) {
+        return s
+    }
+    let next = s
+    // Simulate SQLite/PG updating Org first, then Project inside the item's SAVEPOINT.
+    next.org_reserved = next.org_reserved + cost
+    if !skip_proj_cap && !fm_can_reserve_proj(s, cost) {
+        if m.bug is .MissingSavepointRollback {
+            // Mutant #1: fails to roll back Org's update when Project fails its cap check!
+            return next
+        }
+        return s
+    }
+    next.proj_reserved = next.proj_reserved + cost
+    fm_set_slot(mut next, slot, FmSlot {
+        phase: .Reserved,
+        in_live_registry: true,
+        dispatched: false,
+    })
+    next
+}
+
+priv fn fm_step(m: FmModel, s: FmState, a: FmAct) -> Option<FmState> {
+    match a {
+        .Reserve { slot } => {
+            if slot > 1u8 { return .None }
+            let cur = fm_get_slot(s, slot)
+            if !(cur.phase is .Empty) { return .None }
+            let cost = fm_slot_cost(slot)
+            if !fm_can_reserve_org(s, cost) || !fm_can_reserve_proj(s, cost) {
+                if m.bug is .MissingSavepointRollback && fm_can_reserve_org(s, cost) {
+                    return .Some(fm_try_reserve_slot(m, s, slot, false))
+                }
+                return .None
+            }
+            .Some(fm_try_reserve_slot(m, s, slot, false))
+        }
+        .BatchReserveBoth => {
+            if !(s.s0.phase is .Empty) || !(s.s1.phase is .Empty) {
+                return .None
+            }
+            // Item 0 (cost 2) executes in SAVEPOINT 1 -> succeeds.
+            let after0 = fm_try_reserve_slot(m, s, 0u8, false)
+            // Item 1 (cost 1) executes in SAVEPOINT 2 against the SAME hot Org & Project!
+            let skip_cap = m.bug is .SkipHotAccountSecondItemCapGuard
+            let after1 = fm_try_reserve_slot(m, after0, 1u8, skip_cap)
+            .Some(after1)
+        }
+        .ReserveFailCommit { slot } => {
+            if slot > 1u8 { return .None }
+            let cur = fm_get_slot(s, slot)
+            if !(cur.phase is .Empty) { return .None }
+            let next = s
+            if m.bug is .AckBeforeCommit {
+                // Mutant #6: acknowledges caller (registers live handle) even though commit failed!
+                fm_set_slot(mut next, slot, FmSlot {
+                    phase: .Empty,
+                    in_live_registry: true,
+                    dispatched: false,
+                })
+            }
+            .Some(next)
+        }
+        .RetryReserve { slot } => {
+            if slot > 1u8 { return .None }
+            let cur = fm_get_slot(s, slot)
+            if !(cur.phase is .Reserved) { return .None }
+            // Idempotent retry on committed reservation leaves balances unchanged and ensures live registration.
+            let next = s
+            fm_set_slot(mut next, slot, FmSlot {
+                phase: .Reserved,
+                in_live_registry: true,
+                dispatched: cur.dispatched,
+            })
+            .Some(next)
+        }
+        .Dispatch { slot } => {
+            if slot > 1u8 { return .None }
+            let cur = fm_get_slot(s, slot)
+            if !(cur.phase is .Reserved) || cur.dispatched || !cur.in_live_registry {
+                return .None
+            }
+            let next = s
+            fm_set_slot(mut next, slot, FmSlot { dispatched: true, ..cur })
+            .Some(next)
+        }
+        .ReleasePreDispatch { slot } => {
+            if slot > 1u8 { return .None }
+            let cur = fm_get_slot(s, slot)
+            if !(cur.phase is .Reserved) || !cur.in_live_registry {
+                return .None
+            }
+            if cur.dispatched && !(m.bug is .AllowPostDispatchRelease) {
+                return .None
+            }
+            let cost = fm_slot_cost(slot)
+            let next = s
+            next.org_reserved = next.org_reserved - cost
+            next.proj_reserved = next.proj_reserved - cost
+            fm_set_slot(mut next, slot, FmSlot {
+                phase: .Released,
+                in_live_registry: false,
+                dispatched: cur.dispatched,
+            })
+            .Some(next)
+        }
+        .SettleActual { slot } => {
+            if slot > 1u8 { return .None }
+            let cur = fm_get_slot(s, slot)
+            if !(cur.phase is .Reserved) || !cur.in_live_registry {
+                return .None
+            }
+            let cost = fm_slot_cost(slot)
+            let actual = fm_slot_actual(slot)
+            let next = s
+            next.org_reserved = next.org_reserved - cost
+            next.proj_reserved = next.proj_reserved - cost
+            next.org_spent = next.org_spent + actual
+            next.proj_spent = next.proj_spent + actual
+            fm_set_slot(mut next, slot, FmSlot {
+                phase: .Settled { actual, conservative: false },
+                in_live_registry: false,
+                dispatched: cur.dispatched,
+            })
+            .Some(next)
+        }
+        .SettleConservative { slot } => {
+            if slot > 1u8 { return .None }
+            let cur = fm_get_slot(s, slot)
+            if !(cur.phase is .Reserved) || !cur.in_live_registry {
+                return .None
+            }
+            let cost = fm_slot_cost(slot)
+            let next = s
+            next.org_reserved = next.org_reserved - cost
+            next.proj_reserved = next.proj_reserved - cost
+            next.org_spent = next.org_spent + cost
+            next.proj_spent = next.proj_spent + cost
+            fm_set_slot(mut next, slot, FmSlot {
+                phase: .Settled { actual: cost, conservative: true },
+                in_live_registry: false,
+                dispatched: cur.dispatched,
+            })
+            .Some(next)
+        }
+        .RetrySettle { slot } => {
+            if slot > 1u8 { return .None }
+            let cur = fm_get_slot(s, slot)
+            let .Settled { actual, .. } = cur.phase else { return .None }
+            let next = s
+            if m.bug is .AllowDoubleSettle {
+                // Mutant #2: charges `actual` a second time on duplicate settlement retry!
+                next.org_spent = next.org_spent + actual
+                next.proj_spent = next.proj_spent + actual
+            }
+            .Some(next)
+        }
+        .CrashOwner { slot } => {
+            if slot > 1u8 { return .None }
+            let cur = fm_get_slot(s, slot)
+            if !(cur.phase is .Reserved) || !cur.in_live_registry {
+                return .None
+            }
+            let next = s
+            fm_set_slot(mut next, slot, FmSlot { in_live_registry: false, ..cur })
+            .Some(next)
+        }
+        .ClockJump => {
+            if s.clock_expired { return .None }
+            let next = s
+            next.clock_expired = true
+            .Some(next)
+        }
+        .SweepExpired => {
+            if !s.clock_expired { return .None }
+            let next = s
+            for slot in [0u8, 1u8] {
+                let cur = fm_get_slot(next, slot)
+                if !(cur.phase is .Reserved) {
+                    continue
+                }
+                let is_live = cur.in_live_registry
+                if is_live && !(m.bug is .SweepLiveOwnerOnClockJump) {
+                    // Protected: still live in-process for THIS owner_instance_id!
+                    continue
+                }
+                let cost = fm_slot_cost(slot)
+                next.org_reserved = next.org_reserved - cost
+                next.proj_reserved = next.proj_reserved - cost
+                if m.bug is .ReleaseUnsettledUnderHardCapOnCrash {
+                    // Mutant #4: unsafely releases unsettled hold on crash under hard cap!
+                    fm_set_slot(mut next, slot, FmSlot {
+                        phase: .Released,
+                        in_live_registry: is_live,
+                        dispatched: cur.dispatched,
+                    })
+                } else {
+                    next.org_spent = next.org_spent + cost
+                    next.proj_spent = next.proj_spent + cost
+                    // Note: if `SweepLiveOwnerOnClockJump` fired, `is_live` stays `true` because
+                    // the live request in memory still owns its handle while DB settled it!
+                    fm_set_slot(mut next, slot, FmSlot {
+                        phase: .Settled { actual: cost, conservative: true },
+                        in_live_registry: is_live,
+                        dispatched: cur.dispatched,
+                    })
+                }
+            }
+            .Some(next)
+        }
+    }
+}
+
+priv fn fm_slot_reserved_sum(s: FmState) -> u8 {
+    let r0: u8 = if s.s0.phase is .Reserved { fm_slot_cost(0u8) } else { 0u8 }
+    let r1: u8 = if s.s1.phase is .Reserved { fm_slot_cost(1u8) } else { 0u8 }
+    r0 + r1
+}
+
+priv fn fm_slot_spent_sum(s: FmState) -> u8 {
+    let sp0: u8 = match s.s0.phase {
+        .Settled { actual, .. } => actual
+        _ => 0u8
+    }
+    let sp1: u8 = match s.s1.phase {
+        .Settled { actual, .. } => actual
+        _ => 0u8
+    }
+    sp0 + sp1
+}
+
+impl verify.Model<FmState, FmAct> for FmModel {
+    fn init(_m: Self, mut out: Vec<FmState>) {
+        out.push(fm_init_state())
+    }
+
+    fn actions(m: Self, s: FmState, mut out: Vec<FmAct>) {
+        let all: Vec<FmAct> = [
+            .Reserve { slot: 0u8 },
+            .Reserve { slot: 1u8 },
+            .BatchReserveBoth,
+            .ReserveFailCommit { slot: 0u8 },
+            .ReserveFailCommit { slot: 1u8 },
+            .RetryReserve { slot: 0u8 },
+            .RetryReserve { slot: 1u8 },
+            .Dispatch { slot: 0u8 },
+            .Dispatch { slot: 1u8 },
+            .ReleasePreDispatch { slot: 0u8 },
+            .ReleasePreDispatch { slot: 1u8 },
+            .SettleActual { slot: 0u8 },
+            .SettleActual { slot: 1u8 },
+            .SettleConservative { slot: 0u8 },
+            .SettleConservative { slot: 1u8 },
+            .RetrySettle { slot: 0u8 },
+            .RetrySettle { slot: 1u8 },
+            .CrashOwner { slot: 0u8 },
+            .CrashOwner { slot: 1u8 },
+            .ClockJump,
+            .SweepExpired,
+        ]
+        for i in 0u64..all.len() {
+            let a = all[i]
+            if fm_step(m, s, a) is .Some(_) {
+                out.push(a)
+            }
+        }
+    }
+
+    fn step(m: Self, s: FmState, a: FmAct) -> Option<FmState> {
+        fm_step(m, s, a)
+    }
+
+    fn check(_m: Self, s: FmState, mut broken: Vec<verify.FailureId>) {
+        // Invariant 1: Hard-cap bounds hold across every hierarchical scope.
+        if s.org_spent + s.org_reserved > FM_ORG_CAP
+            || s.proj_spent + s.proj_reserved > FM_PROJ_CAP
+        {
+            broken.push(verify.FailureId.invariant("ledger", verify.FailureKind.Custom("cap_bounds")))
+        }
+
+        // Invariant 2: Exact reserved conservation across Org and Project (and 0 once all holds close).
+        let expected_res = fm_slot_reserved_sum(s)
+        if s.org_reserved != expected_res || s.proj_reserved != expected_res {
+            broken.push(verify.FailureId.invariant("ledger", verify.FailureKind.Custom("reserved_conservation")))
+        }
+
+        // Invariant 3: Exact spent conservation across Org and Project (zero double-charge).
+        let expected_spent = fm_slot_spent_sum(s)
+        if s.org_spent != expected_spent || s.proj_spent != expected_spent {
+            broken.push(verify.FailureId.invariant("ledger", verify.FailureKind.Custom("spent_conservation")))
+        }
+
+        // Invariant 4: Live in-process handle consistency — every `in_live_registry` handle MUST
+        // correspond to a committed `Reserved` hold (catches BOTH sweeping a live owner on clock
+        // jump AND acknowledging a caller whose commit rolled back!).
+        for slot in [0u8, 1u8] {
+            let sl = fm_get_slot(s, slot)
+            if sl.in_live_registry && !(sl.phase is .Reserved) {
+                let label = if sl.phase is .Empty {
+                    "ack_requires_committed"
+                } else {
+                    "live_owner_not_swept"
+                }
+                broken.push(verify.FailureId.invariant("sweeper", verify.FailureKind.Custom(label)))
+            }
+        }
+
+        // Invariant 5: No unbilled release after dispatch (catches BOTH post-dispatch release AND
+        // crash-recovery releasing an unsettled dispatched hold under hard cap!).
+        for slot in [0u8, 1u8] {
+            let sl = fm_get_slot(s, slot)
+            if sl.dispatched && (sl.phase is .Released) {
+                broken.push(verify.FailureId.invariant("billing", verify.FailureKind.Custom("no_unbilled_post_dispatch_release")))
+            }
+        }
+    }
+}
+
+impl verify.Named<FmAct> for FmModel {
+    fn action_name(_m: Self, a: FmAct) -> str {
+        match a {
+            .Reserve { slot } => "reserve_${slot}"
+            .BatchReserveBoth => "batch_reserve_both"
+            .ReserveFailCommit { slot } => "reserve_fail_commit_${slot}"
+            .RetryReserve { slot } => "retry_reserve_${slot}"
+            .Dispatch { slot } => "dispatch_${slot}"
+            .ReleasePreDispatch { slot } => "release_pre_dispatch_${slot}"
+            .SettleActual { slot } => "settle_actual_${slot}"
+            .SettleConservative { slot } => "settle_conservative_${slot}"
+            .RetrySettle { slot } => "retry_settle_${slot}"
+            .CrashOwner { slot } => "crash_owner_${slot}"
+            .ClockJump => "clock_jump"
+            .SweepExpired => "sweep_expired"
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Live SQLite-Backed `verify.Sut<FmState, FmAct>` Conformance Harness
+// ---------------------------------------------------------------------------
+
+// Deterministic ID helpers (strictly free of unwrap).
+priv fn fm_res_id(slot: u8) -> gw.core.ReservationId fails { LedgerError } {
+    lt_res(if slot == 0u8 { "fm-res-0" } else { "fm-res-1" })?
+}
+
+priv fn fm_req_id(slot: u8) -> gw.core.RequestId fails { LedgerError } {
+    lt_req(if slot == 0u8 { "fm-req-0" } else { "fm-req-1" })?
+}
+
+priv fn fm_att_id(slot: u8) -> gw.core.AttemptId fails { LedgerError } {
+    lt_att(if slot == 0u8 { "fm-att-0" } else { "fm-att-1" })?
+}
+
+priv fn fm_settle_id(slot: u8) -> gw.core.SettlementId fails { LedgerError } {
+    lt_settle(if slot == 0u8 { "fm-set-0" } else { "fm-set-1" })?
+}
+
+priv fn fm_targets() -> (gw.core.BudgetScope, gw.core.BudgetScope, Vec<LedgerScopeTarget>) fails { LedgerError } {
+    let org_id = lt_org("fm-org")?
+    let proj_id = lt_proj("fm-proj")?
+    let org_scope = gw.core.BudgetScope.Org { org_id: org_id.clone() }
+    let proj_scope = gw.core.BudgetScope.Project { org_id, project_id: proj_id }
+    let targets: Vec<LedgerScopeTarget> = [
+        LedgerScopeTarget {
+            scope: org_scope.clone(),
+            window: .Daily,
+            period_key_override: .Some("2026-12-29"),
+        },
+        LedgerScopeTarget {
+            scope: proj_scope.clone(),
+            window: .Daily,
+            period_key_override: .Some("2026-12-29"),
+        },
+    ]
+    (org_scope, proj_scope, targets)
+}
+
+priv const FM_SIM_STATE_PATH: str = "/fm-state.db"
+priv const FM_SIM_WAL_PATH: str = "/fm-state.db-wal"
+priv const FM_SIM_SHM_PATH: str = "/fm-state.db-shm"
+priv const FM_SIM_TELEMETRY_PATH: str = "/fm-telemetry.db"
+
+/// Real `bsqlite` (`sql.sqlite.Open` + `StateSqliteGuard`, `WAL` + `synchronous = FULL` +
+/// `foreign_keys = ON`) SUT for `verify.Spec.try_conform`, running deterministically on Blood's
+/// pure `std.sim.SimDisk` / `std.sim.SimHost` and snapshotting the SQLite database + WAL/SHM
+/// files between transitions — simultaneously exercising full durability across close/reopen!
+priv struct SqliteLedgerSut {
+    priv base_initialized: bool
+    priv base_db: Option<Vec<u8>>
+    priv base_wal: Option<Vec<u8>>
+    priv base_shm: Option<Vec<u8>>
+    priv db_bytes: Option<Vec<u8>>
+    priv wal_bytes: Option<Vec<u8>>
+    priv shm_bytes: Option<Vec<u8>>
+    priv clock_expired: bool
+    priv disp0: bool
+    priv disp1: bool
+    priv live0: bool
+    priv live1: bool
+    priv inject_sut_drift: bool
+}
+
+priv fn sut_new(inject_sut_drift: bool) -> SqliteLedgerSut {
+    SqliteLedgerSut {
+        base_initialized: false,
+        base_db: .None,
+        base_wal: .None,
+        base_shm: .None,
+        db_bytes: .None,
+        wal_bytes: .None,
+        shm_bytes: .None,
+        clock_expired: false,
+        disp0: false,
+        disp1: false,
+        live0: false,
+        live1: false,
+        inject_sut_drift,
+    }
+}
+
+priv fn sim_restore_db_files(sut: SqliteLedgerSut) needs { std.sys.Fs } {
+    if sut.db_bytes is .Some(b) {
+        let _ = (try std.sys.Fs.write(FM_SIM_STATE_PATH, b.clone())).ok()
+    }
+    if sut.wal_bytes is .Some(b) {
+        let _ = (try std.sys.Fs.write(FM_SIM_WAL_PATH, b.clone())).ok()
+    }
+    if sut.shm_bytes is .Some(b) {
+        let _ = (try std.sys.Fs.write(FM_SIM_SHM_PATH, b.clone())).ok()
+    }
+}
+
+priv fn sim_capture_db_files(mut sut: SqliteLedgerSut) needs { std.sys.Fs } {
+    sut.db_bytes = (try std.sys.Fs.read(FM_SIM_STATE_PATH)).ok()
+    sut.wal_bytes = (try std.sys.Fs.read(FM_SIM_WAL_PATH)).ok()
+    sut.shm_bytes = (try std.sys.Fs.read(FM_SIM_SHM_PATH)).ok()
+}
+
+priv fn fm_sim_cfg() -> gw.store.SqliteStoreConfig {
+    gw.store.SqliteStoreConfig {
+        state_path: FM_SIM_STATE_PATH.clone(),
+        telemetry_path: FM_SIM_TELEMETRY_PATH.clone(),
+        state_readers: 0u64,
+        telemetry_readers: 1u64,
+    }
+}
+
+priv fn sut_is_live(sut: SqliteLedgerSut, slot: u8) -> bool {
+    if slot == 0u8 { sut.live0 } else { sut.live1 }
+}
+
+priv fn sut_is_disp(sut: SqliteLedgerSut, slot: u8) -> bool {
+    if slot == 0u8 { sut.disp0 } else { sut.disp1 }
+}
+
+priv fn sut_set_disp(mut sut: SqliteLedgerSut, slot: u8, v: bool) {
+    if slot == 0u8 { sut.disp0 = v } else { sut.disp1 = v }
+}
+
+priv fn sut_hydrate_live_registry(sut: SqliteLedgerSut, ledger: StrictLedger) fails { LedgerError } {
+    if sut.live0 {
+        let _ = ledger.live_registry().register(fm_res_id(0u8)?)
+    }
+    if sut.live1 {
+        let _ = ledger.live_registry().register(fm_res_id(1u8)?)
+    }
+}
+
+priv fn sut_sync_live_from_registry(mut sut: SqliteLedgerSut, ledger: StrictLedger) fails { LedgerError } {
+    sut.live0 = ledger.live_registry().contains(fm_res_id(0u8)?)
+    sut.live1 = ledger.live_registry().contains(fm_res_id(1u8)?)
+}
+
+priv fn sut_load_live_active(
+    sut: SqliteLedgerSut,
+    slot: u8,
+) -> Option<ActiveReservation> needs { sql.Db } fails { LedgerError } {
+    if !sut_is_live(sut, slot) {
+        return .None
+    }
+    let rid = fm_res_id(slot)?
+    let row_opt = gw.store.get_budget_reservation(rid) catch { e => fail map_store_error(e) }
+    match row_opt {
+        .Some(stored) if stored.state is .Reserved => {
+            let active = active_reservation_from_stored(stored)
+            if sut_is_disp(sut, slot) {
+                active.mark_dispatched()
+            }
+            .Some(move active)
+        }
+        _ => .None
+    }
+}
+
+priv fn fm_sut_reset_db(mut sut: SqliteLedgerSut) needs { sql.Db } fails { LedgerError } {
+    sut.clock_expired = false
+    sut.disp0 = false
+    sut.disp1 = false
+    sut.live0 = false
+    sut.live1 = false
+
+    let tx = gw.store.begin_state_write_tx("fm_sut_reset_db") catch { e => fail map_store_error(e) }
+    defer gw.store.WriteTx.finish(move tx)
+    provide { sql.InTx(tx.id()) } {
+        let _ = sql"DELETE FROM budget_settlements".exec() catch {
+            err => fail LedgerError.Store { error: gw.store.map_sql_error(err, "fm reset settlements") }
+        }
+        let _ = sql"DELETE FROM budget_reservation_scopes".exec() catch {
+            err => fail LedgerError.Store { error: gw.store.map_sql_error(err, "fm reset scopes") }
+        }
+        let _ = sql"DELETE FROM budget_reservations".exec() catch {
+            err => fail LedgerError.Store { error: gw.store.map_sql_error(err, "fm reset reservations") }
+        }
+        let _ = sql"DELETE FROM budget_accounts".exec() catch {
+            err => fail LedgerError.Store { error: gw.store.map_sql_error(err, "fm reset accounts") }
+        }
+    }
+    tx.commit() catch { e => fail map_store_error(e) }
+
+    let (org_scope, proj_scope, _) = fm_targets()?
+    let _ = gw.store.upsert_budget_account(
+        gw.core.BudgetAccount {
+            scope: org_scope,
+            window: .Daily,
+            mode: .StrictTx,
+            period_key: "2026-12-29",
+            hard_limit: gw.core.NanoUsd.from_nanos(FM_ORG_CAP.to_i64() * FM_UNIT_NANO),
+        },
+        1_000i64,
+    ) catch { e => fail map_store_error(e) }
+    let _ = gw.store.upsert_budget_account(
+        gw.core.BudgetAccount {
+            scope: proj_scope,
+            window: .Daily,
+            mode: .StrictTx,
+            period_key: "2026-12-29",
+            hard_limit: gw.core.NanoUsd.from_nanos(FM_PROJ_CAP.to_i64() * FM_UNIT_NANO),
+        },
+        1_000i64,
+    ) catch { e => fail map_store_error(e) }
+}
+
+priv fn fm_sut_observe_slot(
+    sut: SqliteLedgerSut,
+    slot: u8,
+) -> FmSlot needs { sql.Db } fails { LedgerError } {
+    let rid = fm_res_id(slot)?
+    let row_opt = gw.store.get_budget_reservation(rid.clone()) catch { e => fail map_store_error(e) }
+    let phase: FmSlotPhase = match row_opt {
+        .None => .Empty
+        .Some(r) => match r.state {
+            .Reserved => .Reserved
+            .Released => .Released
+            .Settled => {
+                let set_opt = gw.store.get_budget_settlement_by_reservation(rid) catch { e => fail map_store_error(e) }
+                match set_opt {
+                    .Some(st) => .Settled {
+                        actual: (st.actual.amount / FM_UNIT_NANO).to_u8(),
+                        conservative: st.conservative_charge,
+                    }
+                    .None => .Settled { actual: 0u8, conservative: false }
+                }
+            }
+            .Expired => .Released
+        }
+    }
+    FmSlot {
+        phase,
+        in_live_registry: sut_is_live(sut, slot),
+        dispatched: sut_is_disp(sut, slot),
+    }
+}
+
+priv fn fm_sut_observe_db(sut: SqliteLedgerSut) -> FmState needs { sql.Db } fails { LedgerError } {
+    let (org_scope, proj_scope, _) = fm_targets()?
+    let .Some(org_a) = (gw.store.get_budget_account(org_scope, "2026-12-29") catch { e => fail map_store_error(e) }) else {
+        fail LedgerError.BudgetConflict { message: "fm-org missing" }
+    }
+    let .Some(proj_a) = (gw.store.get_budget_account(proj_scope, "2026-12-29") catch { e => fail map_store_error(e) }) else {
+        fail LedgerError.BudgetConflict { message: "fm-proj missing" }
+    }
+    let s0 = fm_sut_observe_slot(sut, 0u8)?
+    let s1 = fm_sut_observe_slot(sut, 1u8)?
+    FmState {
+        org_spent: (org_a.account.spent.amount / FM_UNIT_NANO).to_u8(),
+        org_reserved: (org_a.account.reserved.amount / FM_UNIT_NANO).to_u8(),
+        proj_spent: (proj_a.account.spent.amount / FM_UNIT_NANO).to_u8(),
+        proj_reserved: (proj_a.account.reserved.amount / FM_UNIT_NANO).to_u8(),
+        clock_expired: sut.clock_expired,
+        s0,
+        s1,
+    }
+}
+
+priv fn fm_sut_apply_db(
+    mut sut: SqliteLedgerSut,
+    act: FmAct,
+) -> bool needs { sql.Db } fails { LedgerError } {
+    let ledger = StrictLedger.new(lt_default_ledger_config("fm-sut-node"))?
+    defer StrictLedger.close(move ledger)
+    sut_hydrate_live_registry(sut, ledger)?
+    let sweeper = ReservationSweeper.for_ledger(ledger)?
+
+    let (_, _, targets) = fm_targets()?
+    let now_ms: i64 = if sut.clock_expired { 200_000i64 } else { 10_000i64 }
+
+    match act {
+        .Reserve { slot } => {
+            let rid = fm_res_id(slot)?
+            if (gw.store.get_budget_reservation(rid.clone()) catch { e => fail map_store_error(e) }).is_some() {
+                return false
+            }
+            let input = LedgerReserveAmountInput {
+                reservation_id: rid,
+                request_id: fm_req_id(slot)?,
+                attempt_id: .Some(fm_att_id(slot)?),
+                targets,
+                amount: gw.core.NanoUsd.from_nanos(fm_slot_cost(slot).to_i64() * FM_UNIT_NANO),
+                effective_attempt_deadline_ms: 10_000u64,
+                now_ms: 10_000i64,
+            }
+            match move (try ledger.reserve_with_amount(input)) {
+                .Ok(active) => {
+                    let _ = active_reservation_into_snapshot(move active)
+                    sut_sync_live_from_registry(mut sut, ledger)?
+                    true
+                }
+                .Err(_) => false
+            }
+        }
+        .BatchReserveBoth => {
+            let rid0 = fm_res_id(0u8)?
+            let rid1 = fm_res_id(1u8)?
+            let r0_ex = (gw.store.get_budget_reservation(rid0.clone()) catch { e => fail map_store_error(e) }).is_some()
+            let r1_ex = (gw.store.get_budget_reservation(rid1.clone()) catch { e => fail map_store_error(e) }).is_some()
+            if r0_ex || r1_ex {
+                return false
+            }
+            let in0 = LedgerReserveAmountInput {
+                reservation_id: rid0.clone(),
+                request_id: fm_req_id(0u8)?,
+                attempt_id: .Some(fm_att_id(0u8)?),
+                targets: targets.clone(),
+                amount: gw.core.NanoUsd.from_nanos(fm_slot_cost(0u8).to_i64() * FM_UNIT_NANO),
+                effective_attempt_deadline_ms: 10_000u64,
+                now_ms: 10_000i64,
+            }
+            let in1 = LedgerReserveAmountInput {
+                reservation_id: rid1.clone(),
+                request_id: fm_req_id(1u8)?,
+                attempt_id: .Some(fm_att_id(1u8)?),
+                targets,
+                amount: gw.core.NanoUsd.from_nanos(fm_slot_cost(1u8).to_i64() * FM_UNIT_NANO),
+                effective_attempt_deadline_ms: 10_000u64,
+                now_ms: 10_000i64,
+            }
+            // Execute BOTH reservations inside ONE real GroupCommitBatcher shared tx with SAVEPOINT!
+            let batcher = GroupCommitBatcher.new(
+                ledger.config().clone(),
+                GroupCommitConfig { max_batch_size: 8u64, max_linger_ms: 0u64, queue_capacity: 8u64 },
+            )?
+            defer { let _ = GroupCommitBatcher.close_and_discard(move batcher) }
+            let t0 = batcher.enqueue_reserve_amount(in0)?
+            let t1 = match move (try batcher.enqueue_reserve_amount(in1)) {
+                .Ok(tk) => move tk
+                .Err(err) => {
+                    let _ = GroupCommitBatcher.close(batcher)
+                    match move (try t0.wait()) {
+                        .Ok(a0) => { let _ = active_reservation_into_snapshot(move a0) }
+                        .Err(_) => ()
+                    }
+                    fail err
+                }
+            }
+            let flush_res = try batcher.flush_next_batch()
+            match move (try t0.wait()) {
+                .Ok(a0) => {
+                    let _ = active_reservation_into_snapshot(move a0)
+                    let _ = ledger.live_registry().register(rid0)
+                }
+                .Err(_) => ()
+            }
+            match move (try t1.wait()) {
+                .Ok(a1) => {
+                    let _ = active_reservation_into_snapshot(move a1)
+                    let _ = ledger.live_registry().register(rid1)
+                }
+                .Err(_) => ()
+            }
+            if flush_res is .Err(err) {
+                fail err
+            }
+            sut_sync_live_from_registry(mut sut, ledger)?
+            true
+        }
+        .ReserveFailCommit { slot } => {
+            let rid = fm_res_id(slot)?
+            if (gw.store.get_budget_reservation(rid.clone()) catch { e => fail map_store_error(e) }).is_some() {
+                return false
+            }
+            let input = LedgerReserveAmountInput {
+                reservation_id: rid,
+                request_id: fm_req_id(slot)?,
+                attempt_id: .Some(fm_att_id(slot)?),
+                targets,
+                amount: gw.core.NanoUsd.from_nanos(fm_slot_cost(slot).to_i64() * FM_UNIT_NANO),
+                effective_attempt_deadline_ms: 10_000u64,
+                now_ms: 10_000i64,
+            }
+            let res = provide { FailOnCommitDb } {
+                try ledger.reserve_with_amount(input)
+            }
+            // Must fail cleanly with zero committed state and zero live registration!
+            match move res {
+                .Ok(unexpected) => {
+                    let _ = active_reservation_into_snapshot(move unexpected)
+                    false
+                }
+                .Err(_) => {
+                    sut_sync_live_from_registry(mut sut, ledger)?
+                    true
+                }
+            }
+        }
+        .RetryReserve { slot } => {
+            let rid = fm_res_id(slot)?
+            let row_opt = gw.store.get_budget_reservation(rid.clone()) catch { e => fail map_store_error(e) }
+            let .Some(r) = row_opt else { return false }
+            if !(r.state is .Reserved) { return false }
+            let input = LedgerReserveAmountInput {
+                reservation_id: rid,
+                request_id: fm_req_id(slot)?,
+                attempt_id: .Some(fm_att_id(slot)?),
+                targets,
+                amount: gw.core.NanoUsd.from_nanos(fm_slot_cost(slot).to_i64() * FM_UNIT_NANO),
+                effective_attempt_deadline_ms: 10_000u64,
+                now_ms: 10_000i64,
+            }
+            match move (try ledger.reserve_with_amount(input)) {
+                .Ok(recovered) => {
+                    let _ = active_reservation_into_snapshot(move recovered)
+                    sut_sync_live_from_registry(mut sut, ledger)?
+                    true
+                }
+                .Err(_) => false
+            }
+        }
+        .Dispatch { slot } => {
+            if sut_is_disp(sut, slot) { return false }
+            match move sut_load_live_active(sut, slot)? {
+                .None => false
+                .Some(h) => {
+                    h.mark_dispatched()
+                    let _ = active_reservation_into_snapshot(move h)
+                    sut_set_disp(mut sut, slot, true)
+                    true
+                }
+            }
+        }
+        .ReleasePreDispatch { slot } => {
+            match move sut_load_live_active(sut, slot)? {
+                .None => false
+                .Some(h) => {
+                    if h.is_dispatched() {
+                        if !sut.inject_sut_drift {
+                            let _ = active_reservation_into_snapshot(move h)
+                            return false
+                        }
+                        // SUT-mutant mode: bypasses post-dispatch guard so try_conform MUST catch ConformAccepted!
+                        let snap = ledger.abandon_for_simulated_crash(move h)
+                        let _ = gw.store.release_reservation_strict(snap.reservation_id, now_ms) catch { _ => return false }
+                        sut_sync_live_from_registry(mut sut, ledger)?
+                        return true
+                    }
+                    match (try ledger.release_pre_dispatch(move h, now_ms)) {
+                        .Ok(_) => {
+                            sut_sync_live_from_registry(mut sut, ledger)?
+                            true
+                        }
+                        .Err(_) => false
+                    }
+                }
+            }
+        }
+        .SettleActual { slot } => {
+            let sid = fm_settle_id(slot)?
+            let act_nano = fm_slot_actual(slot).to_i64() * FM_UNIT_NANO
+            match move sut_load_live_active(sut, slot)? {
+                .None => false
+                .Some(h) => {
+                    match (try ledger.settle_actual(move h, sid, gw.core.NanoUsd.from_nanos(act_nano), now_ms)) {
+                        .Ok(_) => {
+                            sut_sync_live_from_registry(mut sut, ledger)?
+                            true
+                        }
+                        .Err(_) => false
+                    }
+                }
+            }
+        }
+        .SettleConservative { slot } => {
+            let sid = fm_settle_id(slot)?
+            match move sut_load_live_active(sut, slot)? {
+                .None => false
+                .Some(h) => {
+                    match (try ledger.settle_conservative(move h, sid, now_ms)) {
+                        .Ok(_) => {
+                            sut_sync_live_from_registry(mut sut, ledger)?
+                            true
+                        }
+                        .Err(_) => false
+                    }
+                }
+            }
+        }
+        .RetrySettle { slot } => {
+            let rid = fm_res_id(slot)?
+            let set_opt = gw.store.get_budget_settlement_by_reservation(rid) catch { e => fail map_store_error(e) }
+            let .Some(existing) = set_opt else { return false }
+            let _ = ledger.retry_settle_idempotent(gw.store.StrictSettleRequest {
+                settlement_id: existing.settlement_id,
+                reservation_id: existing.reservation_id,
+                actual: existing.actual,
+                conservative_charge: existing.conservative_charge,
+                settled_at_ms: now_ms,
+            })?
+            true
+        }
+        .CrashOwner { slot } => {
+            match move sut_load_live_active(sut, slot)? {
+                .None => false
+                .Some(h) => {
+                    let _ = ledger.abandon_for_simulated_crash(move h)
+                    sut_sync_live_from_registry(mut sut, ledger)?
+                    true
+                }
+            }
+        }
+        .ClockJump => {
+            if sut.clock_expired { return false }
+            sut.clock_expired = true
+            true
+        }
+        .SweepExpired => {
+            if !sut.clock_expired { return false }
+            let _ = sweeper.sweep_once(ledger.live_registry(), 200_000i64)?
+            sut_sync_live_from_registry(mut sut, ledger)?
+            true
+        }
+    }
+}
+
+impl verify.Sut<FmState, FmAct> for SqliteLedgerSut {
+    fn reset(mut sut: Self) {
+        sut.clock_expired = false
+        sut.disp0 = false
+        sut.disp1 = false
+        sut.live0 = false
+        sut.live1 = false
+        if sut.base_initialized {
+            sut.db_bytes = sut.base_db.clone()
+            sut.wal_bytes = sut.base_wal.clone()
+            sut.shm_bytes = sut.base_shm.clone()
+            return
+        }
+        provide {
+            std.sim.SimTapeStore,
+            std.sim.SimClockStore,
+            std.sim.SimNetStore,
+            std.sim.SimDisk,
+            std.sim.SimEnvStore,
+            std.sim.SimHost,
+        } {
+            let cfg = fm_sim_cfg()
+            provide {
+                gw.store.TrackSqliteFile(cfg.state_path),
+                gw.store.SqliteFileFs,
+                sql.sqlite.Open(cfg.state_path, cfg.state_open_options()),
+            } {
+                provide { gw.store.StateSqliteGuard(cfg.clone(), gw.store.SqliteOpenPolicy {}) } {
+                    let _ = (try fm_sut_reset_db(mut sut)).ok()
+                }
+            }
+            sim_capture_db_files(mut sut)
+        }
+        sut.base_db = sut.db_bytes.clone()
+        sut.base_wal = sut.wal_bytes.clone()
+        sut.base_shm = sut.shm_bytes.clone()
+        sut.base_initialized = true
+    }
+
+    fn apply(mut sut: Self, a: FmAct) fails { verify.Refused } {
+        let accepted = provide {
+            std.sim.SimTapeStore,
+            std.sim.SimClockStore,
+            std.sim.SimNetStore,
+            std.sim.SimDisk,
+            std.sim.SimEnvStore,
+            std.sim.SimHost,
+        } {
+            sim_restore_db_files(sut)
+            let cfg = fm_sim_cfg()
+            let ok = provide {
+                gw.store.TrackSqliteFile(cfg.state_path),
+                gw.store.SqliteFileFs,
+                sql.sqlite.Open(cfg.state_path, cfg.state_open_options()),
+            } {
+                provide { gw.store.StateSqliteGuard(cfg.clone(), gw.store.SqliteOpenPolicy {}) } {
+                    match (try fm_sut_apply_db(mut sut, a)) {
+                        .Ok(v) => v
+                        .Err(_) => false
+                    }
+                }
+            }
+            if ok {
+                sim_capture_db_files(mut sut)
+            }
+            ok
+        }
+        if !accepted {
+            fail verify.Refused {}
+        }
+    }
+
+    fn observe(sut: Self) -> FmState {
+        provide {
+            std.sim.SimTapeStore,
+            std.sim.SimClockStore,
+            std.sim.SimNetStore,
+            std.sim.SimDisk,
+            std.sim.SimEnvStore,
+            std.sim.SimHost,
+        } {
+            sim_restore_db_files(sut)
+            let cfg = fm_sim_cfg()
+            provide {
+                gw.store.TrackSqliteFile(cfg.state_path),
+                gw.store.SqliteFileFs,
+                sql.sqlite.Open(cfg.state_path, cfg.state_open_options()),
+            } {
+                provide { gw.store.StateSqliteGuard(cfg.clone(), gw.store.SqliteOpenPolicy {}) } {
+                    match (try fm_sut_observe_db(sut)) {
+                        .Ok(st) => st
+                        .Err(_) => fm_init_state()
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Exhaustive Proof, 7-Mutant Gate, and Real SQLite Conformance Tests
+// ---------------------------------------------------------------------------
+
+test "formal verification: exhaustive proof of ledger invariants + 7 injected mutants caught" {
+    let sp = verify.spec<FmModel, FmState, FmAct>(FmModel { bug: .None })
+    let explored = sp.try_explore(.{ name: "gw_ledger_formal", deadlock: false })
+    explored.verdict.assert_proved()
+    assert explored.space.is_exhausted()
+    assert explored.space.states_len() > 20u64
+    assert explored.space.generated_edges() > 100u64
+
+    // 7 distinct protocol mutants — EVERY ONE must be caught with its pinned FailureId!
+    let m1 = verify.spec<FmModel, FmState, FmAct>(FmModel { bug: .MissingSavepointRollback })
+        .try_explore(.{ name: "m1_savepoint" }).verdict
+    let m2 = verify.spec<FmModel, FmState, FmAct>(FmModel { bug: .AllowDoubleSettle })
+        .try_explore(.{ name: "m2_double_settle" }).verdict
+    let m3 = verify.spec<FmModel, FmState, FmAct>(FmModel { bug: .SweepLiveOwnerOnClockJump })
+        .try_explore(.{ name: "m3_sweep_live" }).verdict
+    let m4 = verify.spec<FmModel, FmState, FmAct>(FmModel { bug: .ReleaseUnsettledUnderHardCapOnCrash })
+        .try_explore(.{ name: "m4_release_crash" }).verdict
+    let m5 = verify.spec<FmModel, FmState, FmAct>(FmModel { bug: .SkipHotAccountSecondItemCapGuard })
+        .try_explore(.{ name: "m5_hot_cap" }).verdict
+    let m6 = verify.spec<FmModel, FmState, FmAct>(FmModel { bug: .AckBeforeCommit })
+        .try_explore(.{ name: "m6_ack_before_commit" }).verdict
+    let m7 = verify.spec<FmModel, FmState, FmAct>(FmModel { bug: .AllowPostDispatchRelease })
+        .try_explore(.{ name: "m7_post_dispatch_release" }).verdict
+
+    verify.assert_all_break([
+        verify.breaks(
+            "missing_savepoint_rollback",
+            m1,
+            op: .Some("ledger"),
+            kind: .Some(verify.FailureKind.Custom("reserved_conservation")),
+        ),
+        verify.breaks(
+            "allow_double_settle",
+            m2,
+            op: .Some("ledger"),
+            kind: .Some(verify.FailureKind.Custom("spent_conservation")),
+        ),
+        verify.breaks(
+            "sweep_live_owner_on_clock_jump",
+            m3,
+            op: .Some("sweeper"),
+            kind: .Some(verify.FailureKind.Custom("live_owner_not_swept")),
+        ),
+        verify.breaks(
+            "release_unsettled_under_hard_cap_on_crash",
+            m4,
+            op: .Some("billing"),
+            kind: .Some(verify.FailureKind.Custom("no_unbilled_post_dispatch_release")),
+        ),
+        verify.breaks(
+            "skip_hot_account_second_item_cap_guard",
+            m5,
+            op: .Some("ledger"),
+            kind: .Some(verify.FailureKind.Custom("cap_bounds")),
+        ),
+        verify.breaks(
+            "ack_before_commit",
+            m6,
+            op: .Some("sweeper"),
+            kind: .Some(verify.FailureKind.Custom("ack_requires_committed")),
+        ),
+        verify.breaks(
+            "allow_post_dispatch_release",
+            m7,
+            op: .Some("billing"),
+            kind: .Some(verify.FailureKind.Custom("no_unbilled_post_dispatch_release")),
+        ),
+    ])
+}
+
+@timeout(ms: 180000)
+test "formal verification: try_conform proves real SQLite WAL FULL gw.ledger matches spec + detects SUT mutant" {
+    let sp = verify.spec<FmModel, FmState, FmAct>(FmModel { bug: .None })
+    let space = sp.explore(.{ name: "gw_ledger_conform_spec", deadlock: false })
+
+    // 1. Positive conformance against real SQLite WAL synchronous=FULL (via StateSqliteGuard on SimDisk)!
+    let pos_sut = sut_new(false)
+    let conform_proof = sp.try_conform(space, mut pos_sut, .{ name: "gw_ledger_sqlite_conform" })
+    conform_proof.assert_proved()
+
+    // 2. Negative SUT-level mutant control: bypassing post-dispatch release guard on real SQLite
+    //    MUST be caught by try_conform with ConformAccepted!
+    let neg_sut = sut_new(true)
+    let bad_proof = sp.try_conform(space, mut neg_sut, .{ name: "gw_ledger_sqlite_mutant" })
+    verify.assert_all_break([
+        verify.breaks(
+            "sqlite_sut_post_dispatch_release_bypass",
+            bad_proof,
+            kind: .Some(verify.FailureKind.ConformAccepted),
+        ),
+    ])
+}

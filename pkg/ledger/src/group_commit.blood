@@ -1,0 +1,939 @@
+/// Shared-transaction group-commit batcher with per-reservation `SAVEPOINT` isolation.
+///
+/// Batches concurrent `Reserve`, `Settle`, and `Release` operations into ONE shared
+/// `gw.store.execute_budget_strict_batch` write transaction (`BEGIN IMMEDIATE` + `synchronous = FULL`
+/// on SQLite, `READ COMMITTED` + canonical `FOR UPDATE` row-lock pre-ordering on PostgreSQL 16):
+/// - Each item runs inside its own `SAVEPOINT sp_<i>`: cap failures (`BudgetExceeded`), mode
+///   mismatches, or conflicts roll back ONLY item `i` while every other valid item commits!
+/// - Multiple reservations targeting the same hot org account execute sequentially inside the
+///   same transaction so each conditional `UPDATE` observes prior items' `reserved_nano` and
+///   never over-admits the hard cap while sharing ONE `fsync`/commit.
+/// - CRITICAL DURABILITY INVARIANT: callers are acknowledged ONLY AFTER `tx.commit()` returns
+///   `.Ok`; if `tx.commit()` fails, ZERO callers receive an admitted `ActiveReservation`.
+namespace gw.ledger
+
+priv const NS_PER_MS: u64 = 1_000_000u64
+
+/// Configuration bounds for `GroupCommitBatcher`.
+@derive(Copy, Eq, Show)
+pub struct GroupCommitConfig {
+    pub max_batch_size: u64 = 64u64
+    pub max_linger_ms: u64 = 2u64
+    pub queue_capacity: u64 = 1_024u64
+}
+
+/// Validates `GroupCommitConfig` bounds (`max_batch_size >= 1`, `queue_capacity >= 1`).
+pub fn GroupCommitConfig.validate(config: GroupCommitConfig) fails { LedgerError } {
+    if config.max_batch_size == 0u64 {
+        fail LedgerError.PolicyViolation {
+            field: "max_batch_size",
+            message: "max_batch_size must be >= 1",
+        }
+    }
+    if config.queue_capacity == 0u64 {
+        fail LedgerError.PolicyViolation {
+            field: "queue_capacity",
+            message: "queue_capacity must be >= 1",
+        }
+    }
+}
+
+/// Point-in-time observability counters for `GroupCommitBatcher`.
+@derive(Copy, Eq, Show)
+pub struct GroupCommitStats {
+    pub batches_committed: u64
+    pub batches_failed: u64
+    pub items_submitted: u64
+    pub items_succeeded: u64
+    pub items_failed_isolated: u64
+}
+
+/// Summary returned by a single synchronous `GroupCommitBatcher.flush_next_batch` execution.
+@derive(Copy, Eq, Show)
+pub struct BatchFlushReport {
+    pub batch_size: u64
+    pub succeeded: u64
+    pub failed_isolated: u64
+    pub committed: bool
+}
+
+/// Committed per-item outcome delivered over a caller's oneshot reply channel STRICTLY AFTER
+/// `tx.commit()` returns `.Ok`.
+@derive(Eq, Show)
+priv enum BatchCommitOutcome {
+    Reserved { reservation: gw.store.StoredBudgetReservation }
+    Settled { settlement: gw.store.StoredBudgetSettlement }
+    Released { reservation: gw.store.StoredBudgetReservation }
+}
+
+@derive(Eq, Show)
+priv enum BatchCommitReply {
+    Ok { outcome: BatchCommitOutcome }
+    Err { error: LedgerError }
+}
+
+@derive(Copy, Eq)
+priv enum PendingOpKind {
+    Reserve
+    Settle
+    Release
+}
+
+priv linear struct PendingBatchEntry {
+    priv kind: PendingOpKind
+    priv reservation_id: gw.core.ReservationId
+    priv store_op: gw.store.StrictBatchOp
+    priv reply: std.sync.Sink<BatchCommitReply>
+}
+
+/// Pending ticket for an enqueued group-commit reservation.
+/// Consuming via `wait(move ticket)` blocks until the shared batch transaction commits and
+/// returns a sealed linear `ActiveReservation` ONLY AFTER `tx.commit()` succeeded.
+pub struct PendingReserveTicket {
+    priv ch: std.sync.Channel<BatchCommitReply>
+}
+
+/// Awaits the committed group-commit reservation result, returning a sealed `ActiveReservation`
+/// strictly after `tx.commit()` succeeded or failing closed with `LedgerError`.
+pub fn PendingReserveTicket.wait(
+    move ticket: PendingReserveTicket,
+) -> ActiveReservation fails { LedgerError } {
+    let PendingReserveTicket { ch } = move ticket
+    defer std.sync.Channel.release<BatchCommitReply>(move ch)
+    match move (try std.sync.Channel.recv<BatchCommitReply>(ch)) {
+        .Ok(.Ok { outcome: .Reserved { reservation } }) => active_reservation_from_stored(reservation)
+        .Ok(.Err { error }) => fail error
+        .Ok(_) => fail LedgerError.BudgetConflict {
+            message: "unexpected batch reply variant for reservation ticket",
+        }
+        .Err(_) => fail LedgerError.WorkerClosed
+    }
+}
+
+/// Pending ticket for an enqueued group-commit settlement.
+pub struct PendingSettleTicket {
+    priv ch: std.sync.Channel<BatchCommitReply>
+}
+
+/// Awaits the committed group-commit settlement result.
+pub fn PendingSettleTicket.wait(
+    move ticket: PendingSettleTicket,
+) -> gw.store.StoredBudgetSettlement fails { LedgerError } {
+    let PendingSettleTicket { ch } = move ticket
+    defer std.sync.Channel.release<BatchCommitReply>(move ch)
+    match move (try std.sync.Channel.recv<BatchCommitReply>(ch)) {
+        .Ok(.Ok { outcome: .Settled { settlement } }) => settlement
+        .Ok(.Err { error }) => fail error
+        .Ok(_) => fail LedgerError.BudgetConflict {
+            message: "unexpected batch reply variant for settlement ticket",
+        }
+        .Err(_) => fail LedgerError.WorkerClosed
+    }
+}
+
+/// Pending ticket for an enqueued group-commit pre-dispatch release.
+pub struct PendingReleaseTicket {
+    priv ch: std.sync.Channel<BatchCommitReply>
+}
+
+/// Awaits the committed group-commit pre-dispatch release result.
+pub fn PendingReleaseTicket.wait(
+    move ticket: PendingReleaseTicket,
+) -> gw.store.StoredBudgetReservation fails { LedgerError } {
+    let PendingReleaseTicket { ch } = move ticket
+    defer std.sync.Channel.release<BatchCommitReply>(move ch)
+    match move (try std.sync.Channel.recv<BatchCommitReply>(ch)) {
+        .Ok(.Ok { outcome: .Released { reservation } }) => reservation
+        .Ok(.Err { error }) => fail error
+        .Ok(_) => fail LedgerError.BudgetConflict {
+            message: "unexpected batch reply variant for release ticket",
+        }
+        .Err(_) => fail LedgerError.WorkerClosed
+    }
+}
+
+/// Pending ticket for an enqueued outcome-driven settlement or release.
+pub struct PendingDispositionTicket {
+    priv ch: std.sync.Channel<BatchCommitReply>
+}
+
+/// Awaits the committed outcome-driven `SettlementDisposition` (`Released` or `Settled`).
+pub fn PendingDispositionTicket.wait(
+    move ticket: PendingDispositionTicket,
+) -> SettlementDisposition fails { LedgerError } {
+    let PendingDispositionTicket { ch } = move ticket
+    defer std.sync.Channel.release<BatchCommitReply>(move ch)
+    match move (try std.sync.Channel.recv<BatchCommitReply>(ch)) {
+        .Ok(.Ok { outcome: .Released { reservation } }) => SettlementDisposition.Released { reservation }
+        .Ok(.Ok { outcome: .Settled { settlement } }) => SettlementDisposition.Settled { settlement }
+        .Ok(.Err { error }) => fail error
+        .Ok(_) => fail LedgerError.BudgetConflict {
+            message: "unexpected batch reply variant for disposition ticket",
+        }
+        .Err(_) => fail LedgerError.WorkerClosed
+    }
+}
+
+/// Multi-caller / multi-fiber group-commit coordinator executing concurrent reservations,
+/// settlements, and pre-dispatch releases inside shared write transactions with per-item
+/// `SAVEPOINT` isolation.
+///
+/// Supports both:
+/// - Background worker execution (`run_worker()` + blocking `reserve` / `settle_*` / `release_*`),
+/// - Deterministic explicit flushing (`enqueue_*` + `flush_next_batch()`) for unit tests and
+///   reproducible throughput benchmarking.
+///
+/// Implicitly linear through its internal `std.sync.Channel`: finalize cleanly with
+/// `shutdown_and_flush(move batcher)` or `close_and_discard(move batcher)`.
+pub struct GroupCommitBatcher {
+    priv ledger: StrictLedger
+    priv batch_config: GroupCommitConfig
+    priv pending: std.sync.Channel<PendingBatchEntry>
+    priv closed: std.sync.Atomic<u8>
+    priv batches_committed: std.sync.Atomic<u64>
+    priv batches_failed: std.sync.Atomic<u64>
+    priv items_submitted: std.sync.Atomic<u64>
+    priv items_succeeded: std.sync.Atomic<u64>
+    priv items_failed_isolated: std.sync.Atomic<u64>
+}
+
+/// Creates a new `GroupCommitBatcher` wrapping a validated `StrictLedgerConfig` and `GroupCommitConfig`.
+pub fn GroupCommitBatcher.new(
+    ledger_config: StrictLedgerConfig,
+    batch_config: GroupCommitConfig = GroupCommitConfig {},
+) -> GroupCommitBatcher fails { LedgerError } {
+    batch_config.validate()?
+    let ledger = StrictLedger.new(ledger_config)?
+    GroupCommitBatcher {
+        ledger,
+        batch_config,
+        pending: std.sync.Channel.new<PendingBatchEntry>(batch_config.queue_capacity),
+        closed: std.sync.Atomic.new<u8>(0u8),
+        batches_committed: std.sync.Atomic.new<u64>(0u64),
+        batches_failed: std.sync.Atomic.new<u64>(0u64),
+        items_submitted: std.sync.Atomic.new<u64>(0u64),
+        items_succeeded: std.sync.Atomic.new<u64>(0u64),
+        items_failed_isolated: std.sync.Atomic.new<u64>(0u64),
+    }
+}
+
+/// Borrows the underlying `StrictLedger` (and its `owner_instance_id` / `LiveReservationRegistry`).
+pub fn GroupCommitBatcher.ledger(batcher: GroupCommitBatcher) -> view StrictLedger {
+    batcher.ledger
+}
+
+/// Borrows the process-local `LiveReservationRegistry` shared with the crash-recovery sweeper.
+pub fn GroupCommitBatcher.live_registry(batcher: GroupCommitBatcher) -> view LiveReservationRegistry {
+    batcher.ledger.live_registry()
+}
+
+/// Returns the current atomic batch and item counters.
+pub fn GroupCommitBatcher.stats(batcher: GroupCommitBatcher) -> GroupCommitStats {
+    GroupCommitStats {
+        batches_committed: std.sync.Atomic.load(batcher.batches_committed, std.sync.Ordering.Acquire),
+        batches_failed: std.sync.Atomic.load(batcher.batches_failed, std.sync.Ordering.Acquire),
+        items_submitted: std.sync.Atomic.load(batcher.items_submitted, std.sync.Ordering.Acquire),
+        items_succeeded: std.sync.Atomic.load(batcher.items_succeeded, std.sync.Ordering.Acquire),
+        items_failed_isolated: std.sync.Atomic.load(batcher.items_failed_isolated, std.sync.Ordering.Acquire),
+    }
+}
+
+/// Marks the batcher closed so `run_worker()` drains any queued items and exits cleanly,
+/// rejecting all subsequent submissions with `LedgerError.WorkerClosed`.
+pub fn GroupCommitBatcher.close(batcher: GroupCommitBatcher) {
+    std.sync.Atomic.store(batcher.closed, 1u8, std.sync.Ordering.Release)
+    std.sync.Channel.close<PendingBatchEntry>(batcher.pending)
+}
+
+priv fn deliver_reply(move sink: std.sync.Sink<BatchCommitReply>, move reply: BatchCommitReply) -> bool {
+    let sent = std.sync.Sink.try_send<BatchCommitReply>(sink, move reply).is_ok()
+    std.sync.Sink.release<BatchCommitReply>(move sink)
+    sent
+}
+
+priv fn sleep_backoff_ns(ns: u64) {
+    let flag = std.sync.WaitFlag.new()
+    let _ = flag.wait_timeout(ns)
+    std.sync.WaitFlag.close(move flag)
+}
+
+priv fn push_pending_entry(
+    batcher: GroupCommitBatcher,
+    kind: PendingOpKind,
+    reservation_id: gw.core.ReservationId,
+    store_op: gw.store.StrictBatchOp,
+) -> std.sync.Channel<BatchCommitReply> fails { LedgerError } {
+    if std.sync.Atomic.load(batcher.closed, std.sync.Ordering.Acquire) != 0u8 {
+        fail LedgerError.WorkerClosed
+    }
+    let reply_ch = std.sync.Channel.new<BatchCommitReply>(1u64)
+    let reply_sink = std.sync.Channel.sink<BatchCommitReply>(reply_ch)
+    let pending_entry = PendingBatchEntry {
+        kind,
+        reservation_id: reservation_id.clone(),
+        store_op: store_op.clone(),
+        reply: move reply_sink,
+    }
+    let deadline_ns = std.perf.now_ns().saturating_add(5_000u64 * NS_PER_MS)
+    loop (cur: PendingBatchEntry = move pending_entry) {
+        match move std.sync.Channel.try_send<PendingBatchEntry>(batcher.pending, move cur) {
+            .Ok(()) => {
+                let _ = std.sync.Atomic.fetch_add(batcher.items_submitted, 1u64, std.sync.Ordering.Relaxed)
+                return move reply_ch
+            }
+            .Err(.Closed { item }) => {
+                let PendingBatchEntry { reply: dropped_sink, .. } = move item
+                std.sync.Sink.release<BatchCommitReply>(move dropped_sink)
+                std.sync.Channel.release<BatchCommitReply>(move reply_ch)
+                fail LedgerError.WorkerClosed
+            }
+            .Err(.Full { item }) => {
+                if std.sync.Atomic.load(batcher.closed, std.sync.Ordering.Acquire) != 0u8
+                    || std.perf.now_ns() >= deadline_ns
+                {
+                    let PendingBatchEntry { reply: dropped_sink, .. } = move item
+                    std.sync.Sink.release<BatchCommitReply>(move dropped_sink)
+                    std.sync.Channel.release<BatchCommitReply>(move reply_ch)
+                    fail LedgerError.BatchCommitFailed {
+                        message: "group-commit batcher queue full",
+                    }
+                }
+                sleep_backoff_ns(250_000u64)
+                continue(move item)
+            }
+        }
+    }
+}
+
+/// Enqueues a priced Write 1 reservation for group-commit execution without blocking on DB I/O.
+pub fn GroupCommitBatcher.enqueue_reserve(
+    batcher: GroupCommitBatcher,
+    input: LedgerReserveInput,
+) -> PendingReserveTicket fails { LedgerError } {
+    let prepared = prepare_reserve_from_pricing(batcher.ledger.config(), input)?
+    let res_id = prepared.req.reservation_id.clone()
+    let ch = push_pending_entry(
+        batcher,
+        .Reserve,
+        res_id,
+        gw.store.StrictBatchOp.Reserve {
+            req: prepared.req,
+            ensure_accounts: prepared.ensure_accounts,
+        },
+    )?
+    PendingReserveTicket { ch: move ch }
+}
+
+/// Enqueues a Write 1 reservation with a precomputed ceiling amount for group-commit execution.
+pub fn GroupCommitBatcher.enqueue_reserve_amount(
+    batcher: GroupCommitBatcher,
+    input: LedgerReserveAmountInput,
+) -> PendingReserveTicket fails { LedgerError } {
+    let prepared = prepare_reserve_with_amount(batcher.ledger.config(), input)?
+    let res_id = prepared.req.reservation_id.clone()
+    let ch = push_pending_entry(
+        batcher,
+        .Reserve,
+        res_id,
+        gw.store.StrictBatchOp.Reserve {
+            req: prepared.req,
+            ensure_accounts: prepared.ensure_accounts,
+        },
+    )?
+    PendingReserveTicket { ch: move ch }
+}
+
+/// Enqueues a Write 2 actual settlement for group-commit execution, keeping `reservation_id`
+/// protected in `live_registry` until the batch transaction finishes.
+pub fn GroupCommitBatcher.enqueue_settle_actual(
+    batcher: GroupCommitBatcher,
+    move res: ActiveReservation,
+    settlement_id: gw.core.SettlementId,
+    actual: gw.core.NanoUsd,
+    settled_at_ms: i64,
+) -> PendingSettleTicket fails { LedgerError } {
+    let snap = active_reservation_into_snapshot(move res)
+    if actual.amount < 0i64 {
+        let _ = batcher.ledger.live_registry().unregister(snap.reservation_id)
+        fail LedgerError.NegativeAmount { amount: actual.amount }
+    }
+    let ch = push_pending_entry(
+        batcher,
+        .Settle,
+        snap.reservation_id.clone(),
+        gw.store.StrictBatchOp.Settle {
+            req: gw.store.StrictSettleRequest {
+                settlement_id: settlement_id.clone(),
+                reservation_id: snap.reservation_id.clone(),
+                actual,
+                conservative_charge: false,
+                settled_at_ms,
+            },
+        },
+    ) catch {
+        err => {
+            let _ = batcher.ledger.live_registry().unregister(snap.reservation_id)
+            fail err
+        }
+    }
+    PendingSettleTicket { ch: move ch }
+}
+
+/// Enqueues a Write 2 conservative charge settlement for group-commit execution.
+pub fn GroupCommitBatcher.enqueue_settle_conservative(
+    batcher: GroupCommitBatcher,
+    move res: ActiveReservation,
+    settlement_id: gw.core.SettlementId,
+    settled_at_ms: i64,
+) -> PendingSettleTicket fails { LedgerError } {
+    let snap = active_reservation_into_snapshot(move res)
+    let ch = push_pending_entry(
+        batcher,
+        .Settle,
+        snap.reservation_id.clone(),
+        gw.store.StrictBatchOp.Settle {
+            req: gw.store.StrictSettleRequest {
+                settlement_id: settlement_id.clone(),
+                reservation_id: snap.reservation_id.clone(),
+                actual: snap.reserved,
+                conservative_charge: true,
+                settled_at_ms,
+            },
+        },
+    ) catch {
+        err => {
+            let _ = batcher.ledger.live_registry().unregister(snap.reservation_id)
+            fail err
+        }
+    }
+    PendingSettleTicket { ch: move ch }
+}
+
+/// Enqueues a Write 2 pre-dispatch release for group-commit execution.
+/// Rejects dispatched reservations with `LedgerError.PostDispatchReleaseForbidden`.
+pub fn GroupCommitBatcher.enqueue_release_pre_dispatch(
+    batcher: GroupCommitBatcher,
+    move res: ActiveReservation,
+    released_at_ms: i64,
+) -> PendingReleaseTicket fails { LedgerError } {
+    let snap = active_reservation_into_snapshot(move res)
+    if snap.dispatched {
+        let _ = batcher.ledger.live_registry().unregister(snap.reservation_id)
+        fail LedgerError.PostDispatchReleaseForbidden {
+            reservation_id: snap.reservation_id.value().to_owned(),
+        }
+    }
+    let ch = push_pending_entry(
+        batcher,
+        .Release,
+        snap.reservation_id.clone(),
+        gw.store.StrictBatchOp.Release {
+            reservation_id: snap.reservation_id.clone(),
+            released_at_ms,
+        },
+    ) catch {
+        err => {
+            let _ = batcher.ledger.live_registry().unregister(snap.reservation_id)
+            fail err
+        }
+    }
+    PendingReleaseTicket { ch: move ch }
+}
+
+/// Enqueues an outcome-driven Write 2 settlement or pre-dispatch release for group-commit execution.
+pub fn GroupCommitBatcher.enqueue_settle_outcome(
+    batcher: GroupCommitBatcher,
+    move res: ActiveReservation,
+    settlement_id: gw.core.SettlementId,
+    outcome: gw.core.UpstreamOutcomeClass,
+    pricing: Option<gw.core.PricingSnapshot>,
+    settled_at_ms: i64,
+) -> PendingDispositionTicket fails { LedgerError } {
+    let snap = active_reservation_into_snapshot(move res)
+    let action = resolve_ledger_settlement_action(
+        outcome,
+        snap.reserved,
+        pricing,
+        snap.dispatched,
+        snap.reservation_id.value().to_owned(),
+    ) catch {
+        err => {
+            let _ = batcher.ledger.live_registry().unregister(snap.reservation_id)
+            fail err
+        }
+    }
+    let (kind, store_op) = match action {
+        .ReleaseHold => (
+            PendingOpKind.Release,
+            gw.store.StrictBatchOp.Release {
+                reservation_id: snap.reservation_id.clone(),
+                released_at_ms: settled_at_ms,
+            },
+        )
+        .Settle { amount, conservative_charge } => (
+            PendingOpKind.Settle,
+            gw.store.StrictBatchOp.Settle {
+                req: gw.store.StrictSettleRequest {
+                    settlement_id: settlement_id.clone(),
+                    reservation_id: snap.reservation_id.clone(),
+                    actual: amount,
+                    conservative_charge,
+                    settled_at_ms,
+                },
+            },
+        )
+    }
+    let ch = push_pending_entry(batcher, kind, snap.reservation_id.clone(), store_op) catch {
+        err => {
+            let _ = batcher.ledger.live_registry().unregister(snap.reservation_id)
+            fail err
+        }
+    }
+    PendingDispositionTicket { ch: move ch }
+}
+
+/// Blocking convenience wrapper submitting a priced reservation and awaiting its committed handle.
+pub fn GroupCommitBatcher.reserve(
+    batcher: GroupCommitBatcher,
+    input: LedgerReserveInput,
+) -> ActiveReservation fails { LedgerError } {
+    let ticket = batcher.enqueue_reserve(input)?
+    ticket.wait()?
+}
+
+/// Blocking convenience wrapper submitting a precomputed-amount reservation and awaiting its handle.
+pub fn GroupCommitBatcher.reserve_amount(
+    batcher: GroupCommitBatcher,
+    input: LedgerReserveAmountInput,
+) -> ActiveReservation fails { LedgerError } {
+    let ticket = batcher.enqueue_reserve_amount(input)?
+    ticket.wait()?
+}
+
+/// Blocking convenience wrapper submitting an actual settlement and awaiting commit confirmation.
+pub fn GroupCommitBatcher.settle_actual(
+    batcher: GroupCommitBatcher,
+    move res: ActiveReservation,
+    settlement_id: gw.core.SettlementId,
+    actual: gw.core.NanoUsd,
+    settled_at_ms: i64,
+) -> gw.store.StoredBudgetSettlement fails { LedgerError } {
+    let ticket = batcher.enqueue_settle_actual(move res, settlement_id, actual, settled_at_ms)?
+    ticket.wait()?
+}
+
+/// Blocking convenience wrapper submitting a conservative charge and awaiting commit confirmation.
+pub fn GroupCommitBatcher.settle_conservative(
+    batcher: GroupCommitBatcher,
+    move res: ActiveReservation,
+    settlement_id: gw.core.SettlementId,
+    settled_at_ms: i64,
+) -> gw.store.StoredBudgetSettlement fails { LedgerError } {
+    let ticket = batcher.enqueue_settle_conservative(move res, settlement_id, settled_at_ms)?
+    ticket.wait()?
+}
+
+/// Blocking convenience wrapper submitting a pre-dispatch release and awaiting commit confirmation.
+pub fn GroupCommitBatcher.release_pre_dispatch(
+    batcher: GroupCommitBatcher,
+    move res: ActiveReservation,
+    released_at_ms: i64,
+) -> gw.store.StoredBudgetReservation fails { LedgerError } {
+    let ticket = batcher.enqueue_release_pre_dispatch(move res, released_at_ms)?
+    ticket.wait()?
+}
+
+/// Blocking convenience wrapper submitting an outcome-driven Write 2 disposition and awaiting commit.
+pub fn GroupCommitBatcher.settle_outcome(
+    batcher: GroupCommitBatcher,
+    move res: ActiveReservation,
+    settlement_id: gw.core.SettlementId,
+    outcome: gw.core.UpstreamOutcomeClass,
+    pricing: Option<gw.core.PricingSnapshot>,
+    settled_at_ms: i64,
+) -> SettlementDisposition fails { LedgerError } {
+    let ticket = batcher.enqueue_settle_outcome(move res, settlement_id, outcome, pricing, settled_at_ms)?
+    ticket.wait()?
+}
+
+/// Executes a collected batch inside ONE shared `execute_budget_strict_batch` transaction and
+/// delivers caller replies STRICTLY AFTER `tx.commit()` returns `.Ok`.
+priv fn commit_and_ack_entries(
+    registry: LiveReservationRegistry,
+    batches_committed: std.sync.Atomic<u64>,
+    batches_failed: std.sync.Atomic<u64>,
+    items_succeeded: std.sync.Atomic<u64>,
+    items_failed_isolated: std.sync.Atomic<u64>,
+    move entries: Vec<PendingBatchEntry>,
+) -> BatchFlushReport needs { sql.Db } fails { LedgerError } {
+    let n = entries.len_linear()
+    let ops: Vec<gw.store.StrictBatchOp> = Vec.with_capacity<gw.store.StrictBatchOp>(n)
+    let kinds: Vec<PendingOpKind> = Vec.with_capacity<PendingOpKind>(n)
+    let res_ids: Vec<gw.core.ReservationId> = Vec.with_capacity<gw.core.ReservationId>(n)
+    let newly_registered: Vec<bool> = Vec.with_capacity<bool>(n)
+    let sinks: Vec<std.sync.Sink<BatchCommitReply>> = Vec.new_linear<std.sync.Sink<BatchCommitReply>>()
+
+    // Drain linear `entries` in exact FIFO order (consumes `entries` even when empty).
+    for entry in move entries {
+        let PendingBatchEntry { kind, reservation_id, store_op, reply } = move entry
+        kinds.push(kind)
+        res_ids.push(reservation_id.clone())
+        ops.push(store_op)
+        if kind is .Reserve {
+            // Pre-register before tx.commit() so a concurrent sweeper can never race a
+            // newly committed reservation in the window between COMMIT and caller wakeup.
+            newly_registered.push(registry.register(reservation_id))
+        } else {
+            newly_registered.push(false)
+        }
+        sinks.push_linear(move reply)
+    }
+
+    if n == 0u64 {
+        for sk in move sinks {
+            std.sync.Sink.release<BatchCommitReply>(move sk)
+        }
+        return BatchFlushReport {
+            batch_size: 0u64,
+            succeeded: 0u64,
+            failed_isolated: 0u64,
+            committed: true,
+        }
+    }
+
+    // Execute all N operations in ONE shared write transaction with per-item SAVEPOINTs.
+    let batch_res = try gw.store.execute_budget_strict_batch(ops.view_of())
+    match batch_res {
+        .Err(store_err) => {
+            // CRITICAL DURABILITY INVARIANT: tx.commit() (or tx begin/savepoint) FAILED!
+            // Unregister all pre-registered reserves & pending settles/releases, and fail EVERY
+            // caller in the batch so ZERO requests can dispatch without a committed hold.
+            let _ = std.sync.Atomic.fetch_add(batches_failed, 1u64, std.sync.Ordering.Relaxed)
+            for i in 0u64..n {
+                if kinds[i] is .Reserve {
+                    if newly_registered[i] {
+                        let _ = registry.unregister(res_ids[i])
+                    }
+                } else {
+                    let _ = registry.unregister(res_ids[i])
+                }
+            }
+            let batch_err = LedgerError.BatchCommitFailed {
+                message: "group-commit transaction failed before ack: $store_err",
+            }
+            for sk in move sinks {
+                let _ = deliver_reply(
+                    move sk,
+                    BatchCommitReply.Err { error: batch_err.clone() },
+                )
+            }
+            fail batch_err
+        }
+        .Ok(results) => {
+            // COMMIT SUCCEEDED! Now construct replies in exact FIFO order and deliver them.
+            let _ = std.sync.Atomic.fetch_add(batches_committed, 1u64, std.sync.Ordering.Relaxed)
+            let replies: Vec<BatchCommitReply> = Vec.with_capacity<BatchCommitReply>(n)
+            let ok_count: u64 = 0u64
+            let fail_count: u64 = 0u64
+
+            for i in 0u64..n {
+                match results[i] {
+                    .Reserved { reservation } => {
+                        match reservation.state {
+                            .Reserved => {
+                                ok_count += 1u64
+                                replies.push(BatchCommitReply.Ok {
+                                    outcome: BatchCommitOutcome.Reserved {
+                                        reservation: reservation.clone(),
+                                    },
+                                })
+                            }
+                            .Settled => {
+                                if newly_registered[i] {
+                                    let _ = registry.unregister(res_ids[i])
+                                }
+                                fail_count += 1u64
+                                replies.push(BatchCommitReply.Err {
+                                    error: LedgerError.AlreadySettled {
+                                        reservation_id: reservation.reservation_id.value().to_owned(),
+                                    },
+                                })
+                            }
+                            other => {
+                                if newly_registered[i] {
+                                    let _ = registry.unregister(res_ids[i])
+                                }
+                                fail_count += 1u64
+                                replies.push(BatchCommitReply.Err {
+                                    error: LedgerError.BudgetConflict {
+                                        message: "reservation '${reservation.reservation_id.value()}' already closed in state '$other'",
+                                    },
+                                })
+                            }
+                        }
+                    }
+                    .Settled { settlement } => {
+                        let _ = registry.unregister(res_ids[i])
+                        ok_count += 1u64
+                        replies.push(BatchCommitReply.Ok {
+                            outcome: BatchCommitOutcome.Settled {
+                                settlement: settlement.clone(),
+                            },
+                        })
+                    }
+                    .Released { reservation } => {
+                        let _ = registry.unregister(res_ids[i])
+                        ok_count += 1u64
+                        replies.push(BatchCommitReply.Ok {
+                            outcome: BatchCommitOutcome.Released {
+                                reservation: reservation.clone(),
+                            },
+                        })
+                    }
+                    .AccountEnsured { .. } => {
+                        fail_count += 1u64
+                        replies.push(BatchCommitReply.Err {
+                            error: LedgerError.BudgetConflict {
+                                message: "unexpected AccountEnsured in group-commit batch",
+                            },
+                        })
+                    }
+                    .Failed { error } => {
+                        if kinds[i] is .Reserve {
+                            if newly_registered[i] {
+                                let _ = registry.unregister(res_ids[i])
+                            }
+                        } else {
+                            let _ = registry.unregister(res_ids[i])
+                        }
+                        fail_count += 1u64
+                        replies.push(BatchCommitReply.Err {
+                            error: map_store_error(error),
+                        })
+                    }
+                }
+            }
+
+            let idx: u64 = 0u64
+            for sk in move sinks {
+                let delivered = deliver_reply(move sk, replies[idx].clone())
+                // If a caller dropped/closed its reply channel before receiving a committed
+                // reservation, unregister from live_registry so the sweeper recovers it.
+                if !delivered && (kinds[idx] is .Reserve) && newly_registered[idx] {
+                    let _ = registry.unregister(res_ids[idx])
+                }
+                idx += 1u64
+            }
+
+            let _ = std.sync.Atomic.fetch_add(items_succeeded, ok_count, std.sync.Ordering.Relaxed)
+            let _ = std.sync.Atomic.fetch_add(items_failed_isolated, fail_count, std.sync.Ordering.Relaxed)
+
+            BatchFlushReport {
+                batch_size: n,
+                succeeded: ok_count,
+                failed_isolated: fail_count,
+                committed: true,
+            }
+        }
+    }
+}
+
+/// Non-blockingly drains up to `max_batch_size` currently queued operations, executes them in
+/// ONE shared write transaction with per-item `SAVEPOINT` isolation, and acknowledges callers
+/// strictly after `tx.commit()` succeeds.
+pub fn GroupCommitBatcher.flush_next_batch(
+    batcher: GroupCommitBatcher,
+) -> BatchFlushReport needs { sql.Db } fails { LedgerError } {
+    let entries: Vec<PendingBatchEntry> = Vec.new_linear<PendingBatchEntry>()
+    while entries.len_linear() < batcher.batch_config.max_batch_size {
+        match move std.sync.Channel.try_recv<PendingBatchEntry>(batcher.pending) {
+            .Ok(entry) => entries.push_linear(move entry)
+            .Err(_) => break
+        }
+    }
+    commit_and_ack_entries(
+        batcher.ledger.live_registry(),
+        batcher.batches_committed,
+        batcher.batches_failed,
+        batcher.items_succeeded,
+        batcher.items_failed_isolated,
+        move entries,
+    )?
+}
+
+/// Runs the background group-commit coordinator loop until `batcher.close()` is called and all
+/// queued items have been drained.
+///
+/// Collects the first pending item via blocking `recv()`, then coalesces up to `max_batch_size`
+/// additional items arriving within `max_linger_ms` via `recv_timeout`, committing each batch
+/// atomically in one write transaction before acknowledging callers.
+pub fn GroupCommitBatcher.run_worker(
+    batcher: GroupCommitBatcher,
+) -> GroupCommitStats needs { sql.Db } {
+    let max_batch = batcher.batch_config.max_batch_size
+    let linger_ns = batcher.batch_config.max_linger_ms.saturating_mul(NS_PER_MS)
+    loop {
+        let first = match move (try std.sync.Channel.recv<PendingBatchEntry>(batcher.pending)) {
+            .Ok(entry) => move entry
+            .Err(_) => break
+        }
+        let entries: Vec<PendingBatchEntry> = Vec.new_linear<PendingBatchEntry>()
+        entries.push_linear(move first)
+
+        let deadline_ns = if linger_ns > 0u64 {
+            std.perf.now_ns().saturating_add(linger_ns)
+        } else {
+            0u64
+        }
+
+        while entries.len_linear() < max_batch {
+            match move std.sync.Channel.try_recv<PendingBatchEntry>(batcher.pending) {
+                .Ok(next_entry) => {
+                    entries.push_linear(move next_entry)
+                    continue
+                }
+                .Err(.Closed) => break
+                .Err(.Empty) => ()
+            }
+            if linger_ns == 0u64 {
+                break
+            }
+            let now_ns = std.perf.now_ns()
+            if now_ns >= deadline_ns {
+                break
+            }
+            let remaining = deadline_ns - now_ns
+            match move std.sync.Channel.recv_timeout<PendingBatchEntry>(batcher.pending, remaining) {
+                .Ok(next_entry) => entries.push_linear(move next_entry)
+                .Err(_) => break
+            }
+        }
+
+        // Batch commit errors already fail every entry in `entries` cleanly; continue serving
+        // subsequent batches until shutdown.
+        let _ = (try commit_and_ack_entries(
+            batcher.ledger.live_registry(),
+            batcher.batches_committed,
+            batcher.batches_failed,
+            batcher.items_succeeded,
+            batcher.items_failed_isolated,
+            move entries,
+        )).ok()
+    }
+    batcher.stats()
+}
+
+/// Closes the batcher, flushes every remaining queued item in `max_batch_size` shared
+/// transactions, and returns final `GroupCommitStats`.
+pub fn GroupCommitBatcher.shutdown_and_flush(
+    move batcher: GroupCommitBatcher,
+) -> GroupCommitStats needs { sql.Db } fails { LedgerError } {
+    let GroupCommitBatcher {
+        ledger,
+        batch_config,
+        pending,
+        closed,
+        batches_committed,
+        batches_failed,
+        items_submitted,
+        items_succeeded,
+        items_failed_isolated,
+    } = move batcher
+    defer StrictLedger.close(move ledger)
+    std.sync.Atomic.store(closed, 1u8, std.sync.Ordering.Release)
+    let remaining: Vec<PendingBatchEntry> = std.sync.Channel.into_vec<PendingBatchEntry>(move pending)
+    let chunk: Vec<PendingBatchEntry> = Vec.new_linear<PendingBatchEntry>()
+    let first_err: Option<LedgerError> = .None
+    for entry in move remaining {
+        chunk.push_linear(move entry)
+        if chunk.len_linear() >= batch_config.max_batch_size {
+            let batch_now = std.mem.replace<Vec<PendingBatchEntry>>(
+                mut chunk,
+                Vec.new_linear<PendingBatchEntry>(),
+            )
+            if (try commit_and_ack_entries(
+                ledger.live_registry(),
+                batches_committed,
+                batches_failed,
+                items_succeeded,
+                items_failed_isolated,
+                move batch_now,
+            )) is .Err(err) {
+                if first_err is .None {
+                    first_err = .Some(err)
+                }
+            }
+        }
+    }
+    // Always consume `chunk` cleanly (no-op when empty).
+    if (try commit_and_ack_entries(
+        ledger.live_registry(),
+        batches_committed,
+        batches_failed,
+        items_succeeded,
+        items_failed_isolated,
+        move chunk,
+    )) is .Err(err) {
+        if first_err is .None {
+            first_err = .Some(err)
+        }
+    }
+    if first_err is .Some(err) {
+        fail err
+    }
+    GroupCommitStats {
+        batches_committed: std.sync.Atomic.load(batches_committed, std.sync.Ordering.Acquire),
+        batches_failed: std.sync.Atomic.load(batches_failed, std.sync.Ordering.Acquire),
+        items_submitted: std.sync.Atomic.load(items_submitted, std.sync.Ordering.Acquire),
+        items_succeeded: std.sync.Atomic.load(items_succeeded, std.sync.Ordering.Acquire),
+        items_failed_isolated: std.sync.Atomic.load(items_failed_isolated, std.sync.Ordering.Acquire),
+    }
+}
+
+/// Closes the batcher and fails any un-flushed queued entries with `LedgerError.WorkerClosed`
+/// (ensuring no blocked caller hangs and no live-registry entry leaks).
+pub fn GroupCommitBatcher.close_and_discard(
+    move batcher: GroupCommitBatcher,
+) -> GroupCommitStats {
+    let GroupCommitBatcher {
+        ledger,
+        pending,
+        closed,
+        batches_committed,
+        batches_failed,
+        items_submitted,
+        items_succeeded,
+        items_failed_isolated,
+        ..
+    } = move batcher
+    defer StrictLedger.close(move ledger)
+    std.sync.Atomic.store(closed, 1u8, std.sync.Ordering.Release)
+    let discarded: Vec<PendingBatchEntry> = std.sync.Channel.into_vec<PendingBatchEntry>(move pending)
+    for entry in move discarded {
+        let PendingBatchEntry { kind, reservation_id, reply, .. } = move entry
+        if !(kind is .Reserve) {
+            let _ = ledger.live_registry().unregister(reservation_id)
+        }
+        let _ = deliver_reply(
+            move reply,
+            BatchCommitReply.Err { error: LedgerError.WorkerClosed },
+        )
+    }
+    GroupCommitStats {
+        batches_committed: std.sync.Atomic.load(batches_committed, std.sync.Ordering.Acquire),
+        batches_failed: std.sync.Atomic.load(batches_failed, std.sync.Ordering.Acquire),
+        items_submitted: std.sync.Atomic.load(items_submitted, std.sync.Ordering.Acquire),
+        items_succeeded: std.sync.Atomic.load(items_succeeded, std.sync.Ordering.Acquire),
+        items_failed_isolated: std.sync.Atomic.load(items_failed_isolated, std.sync.Ordering.Acquire),
+    }
+}
+
+/// Executes a low-level slice of `gw.store.StrictBatchOp` inside ONE shared transaction with
+/// per-item `SAVEPOINT` isolation directly (useful for bulk setup or deterministic batch checks).
+pub fn execute_strict_batch_raw(
+    ops: [gw.store.StrictBatchOp],
+) -> Vec<gw.store.StrictBatchItemResult> needs { sql.Db } fails { LedgerError } {
+    gw.store.execute_budget_strict_batch(ops) catch {
+        err => fail map_store_error(err)
+    }
+}
