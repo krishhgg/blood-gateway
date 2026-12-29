@@ -6,6 +6,33 @@ namespace gw.store
 
 // --- Helpers for legacy pre-v5 row seeding ---
 
+priv fn v5_insert_legacy_pricing_revision_row(
+    revision_id: str,
+    provider: str,
+    model: str,
+    effective_from_ms: i64,
+    input_nano: i64,
+    output_nano: i64,
+    cached_input_nano: i64,
+    audio_in_nano: i64,
+    created_at_ms: i64,
+) needs { sql.Db } fails { Error } {
+    let _ = sql"""
+        INSERT INTO pricing_revisions (
+            revision_id, provider, model, effective_from_ms,
+            input_per_million_nano, output_per_million_nano, cached_input_per_million_nano,
+            reasoning_per_million_nano, image_per_unit_nano, audio_in_per_million_nano,
+            audio_out_per_million_nano, embedding_per_million_nano, created_at_ms
+        ) VALUES (
+            $revision_id, $provider, $model, $effective_from_ms,
+            $input_nano, $output_nano, $cached_input_nano,
+            0, 0, $audio_in_nano, 0, 0, $created_at_ms
+        )
+        """.exec() catch {
+        err => fail map_sql_error(err, "v5_insert_legacy_pricing_revision_row")
+    }
+}
+
 priv fn v5_insert_legacy_ps1_row(
     snap: gw.core.PricingSnapshot,
     created_at_ms: i64,
@@ -441,8 +468,40 @@ priv fn run_shared_v5_budget_mode_and_uniqueness_suite(tag: str) needs { sql.Db 
     )
     assert back_blocked_zero_lease is .Err(Error.BudgetConflict { .. })
 
-    // Close/reconcile the $0 lease -> now ShardedLease -> StrictTx MUST succeed!
+    // Close/reconcile the $0 lease -> still test F2 ($0 EXPIRED lease with reserved_nano == 0)!
     let _ = reconcile_lease(sw_lease_zero, 2u64, gw.core.NanoUsd.zero(), true, 3_350i64)?
+
+    // 3e (F2): Expired $0 lease (state == 'expired', reserved_nano == 0) STILL blocks ShardedLease -> StrictTx!
+    let sw_lease_zero_exp = gw.core.LeaseId.from_str("lease-sw0-exp-${tag}") catch { err => fail map_id_error(err) }
+    let _ = acquire_lease(LeaseAcquireRequest {
+        lease_id: sw_lease_zero_exp.clone(),
+        scope: org_scope.clone(),
+        period_key: period_switch.clone(),
+        owner_shard: "shard-sw",
+        generation: 3u64,
+        allocated: gw.core.NanoUsd.zero(),
+        expires_at_ms: 3_370i64,
+        now_ms: 3_360i64,
+    })?
+    let _ = expire_lease_conservative(sw_lease_zero_exp, 3_380i64)?
+    let .Some(sw_acct_zero_exp) = get_budget_account(org_scope, period_switch)? else { assert false }
+    assert sw_acct_zero_exp.account.reserved == gw.core.NanoUsd.zero()
+    let .Some(sw_lease_exp_row) = get_budget_lease(sw_lease_zero_exp)? else { assert false }
+    assert sw_lease_exp_row.state == .Expired
+
+    let back_blocked_zero_expired = try upsert_budget_account(
+        gw.core.BudgetAccount {
+            scope: org_scope.clone(),
+            window: .Daily,
+            mode: .StrictTx,
+            period_key: period_switch.clone(),
+            hard_limit: gw.core.NanoUsd.from_nanos(60_000i64),
+        },
+        3_385i64,
+    )
+    assert back_blocked_zero_expired is .Err(Error.BudgetConflict { .. })
+
+    let _ = settle_expired_lease_conservatively(sw_lease_zero_exp, 3_390i64)?
     let switched_back = upsert_budget_account(
         gw.core.BudgetAccount {
             scope: org_scope.clone(),
@@ -473,7 +532,7 @@ priv fn run_shared_v5_budget_mode_and_uniqueness_suite(tag: str) needs { sql.Db 
         scope: org_scope.clone(),
         period_key: period_switch.clone(),
         owner_shard: "shard-sw",
-        generation: 3u64,
+        generation: 4u64,
         allocated: gw.core.NanoUsd.from_nanos(100i64),
         expires_at_ms: 6_000i64,
         now_ms: 3_470i64,
@@ -698,6 +757,73 @@ priv fn run_shared_v5_budget_mode_and_uniqueness_suite(tag: str) needs { sql.Db 
     let .Some(set_acct_after_race) = get_budget_account(org_scope, period_settle)? else { assert false }
     assert set_acct_after_race.account.spent.amount == 800i64
     assert set_acct_after_race.account.reserved.amount == 1_200i64
+
+    // 6 (B2): pricing_revisions round-trips price_variant, cache_write_short, cache_write_long,
+    //         and cached_audio_in (both non-zero and explicit $0), normalizes variant casing,
+    //         and isolates variants cleanly in get_effective_pricing and list_pricing_revisions.
+    let prov_b2 = "anthropic-b2-${tag}"
+    let batch_rev = gw.core.PricingRevision {
+        revision_id: "rev-b2-batch-${tag}",
+        provider: prov_b2.clone(),
+        model: "claude-3-7-sonnet",
+        effective_from_ms: 10_000i64,
+        price_variant: "Batch",
+        input_per_million: gw.core.NanoUsd.from_nanos(3_000i64),
+        output_per_million: gw.core.NanoUsd.from_nanos(15_000i64),
+        cached_input_per_million: gw.core.NanoUsd.from_nanos(300i64),
+        cache_write_short_per_million: gw.core.NanoUsd.from_nanos(3_750i64),
+        cache_write_long_per_million: gw.core.NanoUsd.from_nanos(6_000i64),
+        audio_in_per_million: gw.core.NanoUsd.from_nanos(4_000i64),
+        cached_audio_in_per_million: gw.core.NanoUsd.from_nanos(400i64),
+    }
+    let expected_batch_rev = gw.core.PricingRevision {
+        price_variant: "batch",
+        ..batch_rev.clone()
+    }
+    insert_pricing_revision(batch_rev, 10_000i64)?
+    let .Some(loaded_batch_rev) = get_pricing_revision("rev-b2-batch-${tag}")? else { assert false }
+    assert loaded_batch_rev == expected_batch_rev
+
+    // Variant isolation on get_effective_pricing: "standard" MUST NOT return "batch"!
+    assert get_effective_pricing(prov_b2, "claude-3-7-sonnet", 20_000i64)? is .None
+    assert get_effective_pricing(prov_b2, "claude-3-7-sonnet", 20_000i64, "standard")? is .None
+    let .Some(eff_batch) = get_effective_pricing(prov_b2, "claude-3-7-sonnet", 20_000i64, " BATCH ")? else {
+        assert false
+        return
+    }
+    assert eff_batch == expected_batch_rev
+
+    // Explicit $0 cache-write and cached-audio rates persist and decode verbatim as $0 on a fresh v5 DB.
+    let zero_sub_rev = gw.core.PricingRevision {
+        revision_id: "rev-b2-zero-${tag}",
+        provider: prov_b2.clone(),
+        model: "claude-3-7-sonnet",
+        effective_from_ms: 10_000i64,
+        price_variant: "standard",
+        input_per_million: gw.core.NanoUsd.from_nanos(3_000i64),
+        output_per_million: gw.core.NanoUsd.from_nanos(15_000i64),
+        cached_input_per_million: gw.core.NanoUsd.zero(),
+        cache_write_short_per_million: gw.core.NanoUsd.zero(),
+        cache_write_long_per_million: gw.core.NanoUsd.zero(),
+        audio_in_per_million: gw.core.NanoUsd.from_nanos(4_000i64),
+        cached_audio_in_per_million: gw.core.NanoUsd.zero(),
+    }
+    insert_pricing_revision(zero_sub_rev, 10_000i64)?
+    let .Some(loaded_zero_rev) = get_pricing_revision("rev-b2-zero-${tag}")? else { assert false }
+    assert loaded_zero_rev == zero_sub_rev
+    assert loaded_zero_rev.cache_write_short_per_million.is_zero()
+    assert loaded_zero_rev.cache_write_long_per_million.is_zero()
+    assert loaded_zero_rev.cached_audio_in_per_million.is_zero()
+
+    let .Some(eff_std) = get_effective_pricing(prov_b2, "claude-3-7-sonnet", 20_000i64)? else { assert false }
+    assert eff_std == zero_sub_rev
+
+    let all_b2 = list_pricing_revisions(.Some(prov_b2.clone()), .Some("claude-3-7-sonnet"), .None)?
+    assert all_b2.len() == 2u64
+    let only_batch = list_pricing_revisions(.Some(prov_b2.clone()), .Some("claude-3-7-sonnet"), .Some("BATCH"))?
+    assert only_batch == [expected_batch_rev]
+    let only_std = list_pricing_revisions(.Some(prov_b2), .Some("claude-3-7-sonnet"), .Some("standard"))?
+    assert only_std == [zero_sub_rev]
 }
 
 // --- Two-file bsqlite v5 fresh + upgrade (v1->v3+v5, v1+v3->v5) + full budget mode matrix ---
@@ -719,6 +845,7 @@ test "two-file bsqlite fresh v5+v4, v1+v3->v5 ps1 coexistence, and full budget m
             provide { StateSqliteGuard(fresh_cfg.clone(), SqliteOpenPolicy {}) } {
                 assert list_applied_migration_versions()? == [1i64, 3i64, 5i64]
                 assert migrate_state()? == 0u64
+                assert sql"SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_pricing_revisions_variant_lookup'".scalar<i64>()? == 1i64
                 assert sql"SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_pricing_snapshots_variant_lookup'".scalar<i64>()? == 1i64
                 assert sql"SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_budget_reservations_attempt_id'".scalar<i64>()? == 1i64
                 assert sql"SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_budget_settlements_reservation_unique'".scalar<i64>()? == 1i64
@@ -758,6 +885,17 @@ test "two-file bsqlite fresh v5+v4, v1+v3->v5 ps1 coexistence, and full budget m
                 assert sql"SELECT COUNT(*) FROM sqlite_master WHERE name = 'idx_budget_reservations_attempt_id'".scalar<i64>()? == 0i64
 
                 v5_insert_legacy_ps1_row(legacy_ps1, 5_000i64)?
+                v5_insert_legacy_pricing_revision_row(
+                    "rev-sq-v3-leg",
+                    "openai-sq-leg",
+                    "gpt-4o",
+                    5_000i64,
+                    2_500_000_000i64,
+                    10_000_000_000i64,
+                    1_250_000_000i64,
+                    40_000_000_000i64,
+                    5_000i64,
+                )?
                 let _ = upsert_budget_account(
                     gw.core.BudgetAccount {
                         scope: legacy_scope.clone(),
@@ -787,6 +925,13 @@ test "two-file bsqlite fresh v5+v4, v1+v3->v5 ps1 coexistence, and full budget m
                 assert migrate_state()? == 0u64
 
                 v5_assert_ps1_ps2_coexistence(legacy_ps1, "squpg")?
+
+                // Pre-v5 legacy pricing_revisions row was backfilled cleanly by v5.
+                let .Some(leg_pr) = get_pricing_revision("rev-sq-v3-leg")? else { assert false }
+                assert leg_pr.price_variant == "standard"
+                assert leg_pr.cache_write_short_per_million.amount == 2_500_000_000i64
+                assert leg_pr.cache_write_long_per_million.amount == 2_500_000_000i64
+                assert leg_pr.cached_audio_in_per_million.amount == 40_000_000_000i64
 
                 // Pre-v5 reservation decodes cleanly with attempt_id = None, owner_instance_id = "",
                 // blocks mode switch until settled, and then allows switching!
@@ -910,6 +1055,7 @@ test "postgres 16 v5 fresh, all upgrade paths with ps1 coexistence, and full bud
 
                     provide { PostgresStateDb(store) } {
                         assert list_applied_migration_versions()? == [1i64, 2i64, 3i64, 4i64, 5i64]
+                        assert ps_pg_index_exists("idx_pricing_revisions_variant_lookup")?
                         assert ps_pg_index_exists("idx_pricing_snapshots_variant_lookup")?
                         assert ps_pg_index_exists("idx_budget_reservations_attempt_id")?
                         assert ps_pg_index_exists("idx_budget_settlements_reservation_unique")?
@@ -933,6 +1079,17 @@ test "postgres 16 v5 fresh, all upgrade paths with ps1 coexistence, and full bud
                         assert list_applied_migration_versions()? == [1i64, 2i64, 3i64, 4i64]
                         assert !ps_pg_index_exists("idx_budget_reservations_attempt_id")?
                         v5_insert_legacy_ps1_row(legacy_ps1, 5_000i64)?
+                        v5_insert_legacy_pricing_revision_row(
+                            "rev-pgsh4-leg",
+                            "openai-pgsh4-leg",
+                            "gpt-4o",
+                            5_000i64,
+                            2_500_000_000i64,
+                            10_000_000_000i64,
+                            1_250_000_000i64,
+                            40_000_000_000i64,
+                            5_000i64,
+                        )?
                         let _ = upsert_budget_account(
                             gw.core.BudgetAccount {
                                 scope: leg_scope.clone(),
@@ -959,10 +1116,16 @@ test "postgres 16 v5 fresh, all upgrade paths with ps1 coexistence, and full bud
 
                     provide { PostgresStateDb(store) } {
                         assert list_applied_migration_versions()? == [1i64, 2i64, 3i64, 4i64, 5i64]
+                        assert ps_pg_index_exists("idx_pricing_revisions_variant_lookup")?
                         assert ps_pg_index_exists("idx_pricing_snapshots_variant_lookup")?
                         assert ps_pg_index_exists("idx_budget_reservations_attempt_id")?
                         assert ps_pg_index_exists("idx_budget_settlements_reservation_unique")?
                         v5_assert_ps1_ps2_coexistence(legacy_ps1, "pgsh4")?
+                        let .Some(leg_pr) = get_pricing_revision("rev-pgsh4-leg")? else { assert false }
+                        assert leg_pr.price_variant == "standard"
+                        assert leg_pr.cache_write_short_per_million.amount == 2_500_000_000i64
+                        assert leg_pr.cache_write_long_per_million.amount == 2_500_000_000i64
+                        assert leg_pr.cached_audio_in_per_million.amount == 40_000_000_000i64
                         let .Some(leg_res) = get_budget_reservation(leg_res_id)? else { assert false }
                         assert leg_res.attempt_id is .None
                         assert leg_res.owner_instance_id == ""
