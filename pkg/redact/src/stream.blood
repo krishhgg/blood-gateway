@@ -489,6 +489,33 @@ priv fn set_min_start(mut min_starts: Vec<(u64, u64)>, slot: u64, min_start: u64
     }
 }
 
+/// Advances per-custom-rule minimum start offsets past every completed custom hit in `hits`,
+/// preventing completed symmetric custom matches (e.g. `'ls'` or `'a' 'b' 'c'`) from ever
+/// reopening on their own closing delimiter.
+priv fn advance_min_starts_from_hits(
+    mut min_starts: Vec<(u64, u64)>,
+    hits: view Vec<SpanHit>,
+    buf_len: u64,
+    policy: CompiledRedactionPolicy,
+    only_strictly_before_end: bool,
+) {
+    for i in 0..hits.len() {
+        let h = hits[i]
+        if h.rule_slot < CUSTOM_SLOT_BASE {
+            continue
+        }
+        let rule = policy.custom_rules[h.rule_slot - CUSTOM_SLOT_BASE]
+        let finished = if only_strictly_before_end {
+            h.hi < buf_len
+        } else {
+            h.hi < buf_len || (h.hi == buf_len && !rule.has_word_boundary && !rule.has_end_anchor)
+        }
+        if finished {
+            set_min_start(mut min_starts, h.rule_slot, h.hi)
+        }
+    }
+}
+
 priv fn shift_min_starts(mut min_starts: Vec<(u64, u64)>, dropped_left: u64) {
     if dropped_left == 0u64 || min_starts.is_empty() {
         return
@@ -1831,7 +1858,7 @@ priv fn make_active_overlong_custom(
         custom_truncated,
         custom_dropped_bytes,
         custom_dropped_dec_bytes,
-    ) = seed_custom_overlong_windows(rule, sub, max_holdback)
+    ) = seed_custom_overlong_windows(rule, sub, max_holdback, is_pending_block)
     ActiveOverlong {
         kind: OVERLONG_CUSTOM,
         slot,
@@ -2111,10 +2138,10 @@ priv fn scan_overlong_block_rules(
     json_escape_repl: bool,
     is_final: bool,
     custom_min_starts: view Vec<(u64, u64)>,
-) fails { RedactionError } {
+) -> Vec<SpanHit> fails { RedactionError } {
     let n = text.len()
     if n == 0u64 || !policy_has_any_block_rule(policy) {
-        return
+        return []
     }
     let hits = collect_dual_raw_hits_from(
         policy,
@@ -2190,6 +2217,7 @@ priv fn scan_overlong_block_rules(
             }
         }
     }
+    hits
 }
 
 /// Aligns a tail-trim cut `keep_lo_in` to both a valid UTF-8 boundary and a valid JSON escape
@@ -2333,7 +2361,7 @@ priv fn scan_overlong_rolling(
         ov.rolling_unscanned = 0u64
         return
     }
-    if policy_has_any_block_rule(policy) {
+    let roll_hits: Vec<SpanHit> = if policy_has_any_block_rule(policy) {
         scan_overlong_block_rules(
             policy,
             stage,
@@ -2345,9 +2373,52 @@ priv fn scan_overlong_rolling(
             false,
             ov.rolling_min_starts,
         )?
+    } else if !policy.custom_rules.is_empty() {
+        collect_dual_raw_hits_from(
+            policy,
+            stage,
+            ov.rolling,
+            ov.rolling_prev_byte,
+            ov.rolling_prev2_byte,
+            ov.rolling_prev_byte,
+            ov.rolling_prev2_byte,
+            ov.rolling_prev_byte,
+            ov.rolling_prev2_byte,
+            .None,
+            .None,
+            .None,
+            .None,
+            .None,
+            .None,
+            json_escape_repl,
+            false,
+            false,
+            false,
+            ov.rolling_min_starts,
+        )?
+    } else {
+        []
     }
 
     let rlen = ov.rolling.len()
+    // Advance `ov.rolling_min_starts` past every completed non-overlapping custom hit inside
+    // `ov.rolling` for inactive custom slots (closes R10-B2: closed quotes `'a' 'b' 'c'` inside
+    // another rule's overlong span can never reopen on their closing delimiter across exit!).
+    if !policy.custom_rules.is_empty() {
+        for hi in 0..roll_hits.len() {
+            let h = roll_hits[hi]
+            if h.rule_slot < CUSTOM_SLOT_BASE {
+                continue
+            }
+            if active_has_slot(ov.active, OVERLONG_CUSTOM, h.rule_slot) {
+                continue
+            }
+            let rule = policy.custom_rules[h.rule_slot - CUSTOM_SLOT_BASE]
+            if h.hi < rlen || (h.hi == rlen && !rule.has_word_boundary && !rule.has_end_anchor) {
+                set_min_start(mut ov.rolling_min_starts, h.rule_slot, h.hi)
+            }
+        }
+    }
     // 1. Discover late-arriving built-ins (PEM, JWT, long Bearer, API key, email).
     if policy.builtins.api_keys_enabled || (policy.builtins.email is .Some(_)) {
         let (live_list, _) = collect_all_proven_live_builtins_dual(
@@ -2517,12 +2588,15 @@ priv fn step_pending_block_custom(
         return false
     }
 
-    // 3. Keep bounded escape-aligned tail and accumulate exact dropped byte counts once middle
-    //    bytes scroll out.
+    // 3. Keep the FULL untruncated candidate up to `max_holdback` bytes so variable-length
+    //    alternations (`(?:tok|token):...{300,}`) and multi-byte UTF-8 classes (`[é]{200,}`) are
+    //    judged by the exact original `rule.matcher`! Once `probe` exceeds `max_holdback`, trim
+    //    `combined_tail` to a bounded escape-aligned tail and accumulate exact dropped byte counts.
     let half = if max_holdback >= 2u64 { max_holdback / 2u64 } else { 32u64 }
     let tail_cap = std.num.min<u64>(half, CUSTOM_OVERLONG_WINDOW_CAP)
     let clen = combined_tail.len()
-    let keep_lo = if clen > tail_cap {
+    let should_trim = clen > tail_cap && (ent.custom_truncated || (ent.custom_prefix.len() + clen > max_holdback))
+    let keep_lo = if should_trim {
         ent.custom_truncated = true
         align_tail_trim_escape_boundary(combined_tail, clen - tail_cap)
     } else {
@@ -2663,10 +2737,12 @@ priv fn seed_custom_overlong_windows(
     rule: CompiledCustomRule,
     raw_buf: str,
     max_holdback: u64,
+    is_pending_block: bool,
 ) -> (str, str, bool, u64, u64) {
     let n = raw_buf.len()
     let half = if max_holdback >= 2u64 { max_holdback / 2u64 } else { 32u64 }
     let cap = std.num.min<u64>(half, CUSTOM_OVERLONG_WINDOW_CAP)
+    let keep_full_pending = is_pending_block && n <= max_holdback
     let p_end = std.num.min<u64>(n, cap)
     for gi in 0..rule.overlong_gate_literals.len() {
         let glit = rule.overlong_gate_literals[gi]
@@ -2684,7 +2760,7 @@ priv fn seed_custom_overlong_windows(
         let truncated = false
         let dropped_raw: u64 = 0u64
         let tail = if n > p_end {
-            let t_lo = if n - p_end > cap {
+            let t_lo = if !keep_full_pending && n - p_end > cap {
                 truncated = true
                 n - cap
             } else {
@@ -2694,7 +2770,8 @@ priv fn seed_custom_overlong_windows(
             if t_lo > p_end {
                 truncated = true
             }
-            if !prefix.is_empty()
+            if !keep_full_pending
+                && !prefix.is_empty()
                 && prefix.byte(prefix.len() - 1u64) == ' '
                 && t_lo < n
                 && raw_buf.byte(t_lo) == ' '
@@ -2723,7 +2800,7 @@ priv fn seed_custom_overlong_windows(
     let dropped_raw: u64 = 0u64
     let dropped_dec: u64 = 0u64
     let tail = if n > p_end {
-        let t_lo = if n - p_end > cap {
+        let t_lo = if !keep_full_pending && n - p_end > cap {
             truncated = true
             n - cap
         } else {
@@ -2743,7 +2820,8 @@ priv fn seed_custom_overlong_windows(
         if t_lo > p_end {
             truncated = true
         }
-        if !prefix.is_empty()
+        if !keep_full_pending
+            && !prefix.is_empty()
             && prefix.byte(prefix.len() - 1u64) == ' '
             && t_lo < n
             && raw_buf.byte(t_lo) == ' '
@@ -2939,8 +3017,10 @@ priv fn custom_overlong_find_end(
 
     // Do NOT stop early at a JSON escape `\` (e.g. `\/` in base64 or `\u0026` in a URL) when a
     // deeper decoded layer continues strictly past that escape (or holds an incomplete escape there).
+    let raw_orig_end = raw_eff
+    let dec1_orig_end = dec1_end_raw
     if raw_eff is .Some(re) && re < pn && probe.byte(re) == '\\' {
-        let m1_cont = decoded_layer_extends_past(dec1_end_raw, dec1_dead, re)
+        let m1_cont = decoded_layer_extends_past(dec1_orig_end, dec1_dead, re)
         let m2_cont = has_m2 && decoded_layer_extends_past(dec2_end_raw, dec2_dead, re)
         if m1_cont || m2_cont {
             raw_eff = .None
@@ -2949,6 +3029,27 @@ priv fn custom_overlong_find_end(
     if dec1_end_raw is .Some(r1) && r1 < pn && probe.byte(r1) == '\\' {
         if has_m2 && decoded_layer_extends_past(dec2_end_raw, dec2_dead, r1) {
             dec1_end_raw = .None
+        }
+    }
+    // Conversely, do NOT let a speculative 2-layer decode (`m2`, e.g. turning `\\research` -> `\r`
+    // CR in a JSON Windows path) terminate suppression early when `m1` (the actual 1-layer JSON
+    // string value) continues strictly past `r2`!
+    if dec2_end_raw is .Some(r2) && decoded_layer_extends_past(dec1_orig_end, dec1_dead, r2) {
+        dec2_end_raw = .None
+    }
+    // On non-JSON plain-text channels (`.Text`/`.Reasoning`), also do not let speculative escape
+    // decoding (e.g. `\r` in `C:\...\research\...`) cut short a raw match that continues past it.
+    if !preserve_json_escapes {
+        let raw_dead = if raw_orig_end is .None {
+            custom_overlong_is_dead_text(rule, probe, use_relaxed)
+        } else {
+            false
+        }
+        if dec1_end_raw is .Some(r1) && decoded_layer_extends_past(raw_orig_end, raw_dead, r1) {
+            dec1_end_raw = .None
+        }
+        if dec2_end_raw is .Some(r2) && decoded_layer_extends_past(raw_orig_end, raw_dead, r2) {
+            dec2_end_raw = .None
         }
     }
 
@@ -3590,7 +3691,7 @@ priv fn build_overlong_state_from_buf(
     // 1. Check confirmed `.Block` hits inside `buf` (`is_final = false` so right-edge partial words
     //    like `...pass` before `word` or `123456789` before `0` never falsely block!).
     let empty_ms: Vec<(u64, u64)> = []
-    if policy_has_any_block_rule(policy) {
+    let init_hits: Vec<SpanHit> = if policy_has_any_block_rule(policy) {
         scan_overlong_block_rules(
             policy,
             stage,
@@ -3602,6 +3703,31 @@ priv fn build_overlong_state_from_buf(
             false,
             empty_ms,
         )?
+    } else if !policy.custom_rules.is_empty() {
+        collect_dual_raw_hits_from(
+            policy,
+            stage,
+            buf,
+            raw_prev_byte,
+            raw_prev2_byte,
+            dec_prev_byte,
+            raw_prev2_byte,
+            dec1_prev_byte,
+            raw_prev2_byte,
+            .None,
+            .None,
+            .None,
+            .None,
+            .None,
+            .None,
+            json_escape_repl,
+            false,
+            at_start,
+            false,
+            empty_ms,
+        )?
+    } else {
+        []
     }
 
     let active: Vec<ActiveOverlong> = []
@@ -3656,13 +3782,20 @@ priv fn build_overlong_state_from_buf(
         }
     }
 
-    // 4. Collect ALL proven live custom rules at ANY offset inside `buf` (closes R7-B3 & R8-B3!).
+    // 4. Seed per-custom-rule completed-hit floors from `buf` BEFORE scanning live custom rules
+    //    (closes R10-B1: a completed `'ls'`/`'a'` inside `buf` can never reopen on its closing quote!).
+    let init_ms: Vec<(u64, u64)> = []
+    if !policy.custom_rules.is_empty() {
+        advance_min_starts_from_hits(mut init_ms, init_hits, blen, policy, true)
+    }
+
+    // Collect ALL proven live custom rules at ANY offset inside `buf` (closes R7-B3 & R8-B3!).
     let live_customs = collect_all_proven_live_customs_dual(
         policy.custom_rules,
         buf,
         raw_prev_byte,
         at_start,
-        empty_ms,
+        init_ms,
     )
     for i in 0..live_customs.len() {
         let (cpos, cslot) = live_customs[i]
@@ -3694,7 +3827,7 @@ priv fn build_overlong_state_from_buf(
     let rolling_prev2_byte: Option<u8> = raw_prev2_byte
     if rolling_cap > 0u64 {
         if blen > rolling_cap {
-            let keep_lo = snap_utf8_boundary_left(buf, blen - rolling_cap)
+            let keep_lo = align_tail_trim_escape_boundary(buf, blen - rolling_cap)
             if keep_lo > 0u64 {
                 rolling_prev2_byte = if keep_lo >= 2u64 {
                     .Some(buf.byte(keep_lo - 2u64))
@@ -3702,11 +3835,14 @@ priv fn build_overlong_state_from_buf(
                     raw_prev_byte
                 }
                 rolling_prev_byte = .Some(buf.byte(keep_lo - 1u64))
+                shift_min_starts(mut init_ms, keep_lo)
             }
-            rolling = buf[keep_lo..blen].clone()
+            rolling = if keep_lo < blen { buf[keep_lo..blen].clone() } else { "" }
         } else {
             rolling = buf.clone()
         }
+    } else {
+        init_ms = []
     }
 
     OverlongState {
@@ -3716,7 +3852,7 @@ priv fn build_overlong_state_from_buf(
         rolling_prev_byte,
         rolling_prev2_byte,
         rolling_unscanned: 0u64,
-        rolling_min_starts: [],
+        rolling_min_starts: init_ms,
         pending_ctx_tail: "",
     }
 }
@@ -3965,7 +4101,7 @@ priv fn drain_seam_prefix_step(
     // PROVEN live built-in or custom secret starting at `< p_len` is still running to `c_len`
     // (e.g. `https?://\S+` followed by `Bearer <600B>` or `\u0020`-escaped 1,600B PEM!).
     if policy_has_any_block_rule(redactor.policy) {
-        scan_overlong_block_rules(
+        let _ = scan_overlong_block_rules(
             redactor.policy,
             config.stage,
             combined,
@@ -4447,13 +4583,17 @@ priv fn channel_drain_holdback(
                         cover_end = std.num.min<u64>(cover_end, buf_len)
                     }
 
-                    let empty_fb_ms: Vec<(u64, u64)> = []
+                    // Seed per-custom-rule completed-hit floors from `probe_hits` so a completed
+                    // symmetric match (e.g. `'ls'`) inside `ch.raw_buf` can never reopen on its
+                    // closing delimiter (closes R10-B1!).
+                    let fb_ms: Vec<(u64, u64)> = []
+                    advance_min_starts_from_hits(mut fb_ms, probe_hits, buf_len, redactor.policy, true)
                     let live_customs = collect_all_proven_live_customs_dual(
                         redactor.policy.custom_rules,
                         ch.raw_buf,
                         ch.raw_prev_byte,
                         ch.at_stream_start,
-                        empty_fb_ms,
+                        fb_ms,
                     )
 
                     // 1. Enforce immediate `.Block` precedence for any confirmed/overlong rule
@@ -4552,7 +4692,8 @@ priv fn channel_drain_holdback(
                             false,
                         )?
                         if policy_has_any_block_rule(redactor.policy) {
-                            scan_overlong_block_rules(
+                            let empty_blk_ms: Vec<(u64, u64)> = []
+                            let _ = scan_overlong_block_rules(
                                 redactor.policy,
                                 config.stage,
                                 head,
@@ -4561,7 +4702,7 @@ priv fn channel_drain_holdback(
                                 config.max_holdback_bytes,
                                 json_escape_repl,
                                 false,
-                                empty_fb_ms,
+                                empty_blk_ms,
                             )?
                         }
                         let live_covered = for hi in 0..head_hits.len() {
@@ -5071,7 +5212,7 @@ priv fn channel_finish_state(
     let json_escape_repl_fin = (ch.key.kind is .ToolCallArguments) || (ch.key.kind is .RawWireBytes)
     if std.mem.take(mut ch.overlong) is .Some(ov) {
         if policy_has_any_block_rule(redactor.policy) {
-            scan_overlong_block_rules(
+            let _ = scan_overlong_block_rules(
                 redactor.policy,
                 config.stage,
                 ov.rolling,
