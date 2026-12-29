@@ -7,8 +7,18 @@ pub const DEFAULT_MAX_HOLDBACK_BYTES: u64 = 512u64
 /// are never prematurely truncated.
 pub const MIN_MAX_HOLDBACK_BYTES: u64 = 64u64
 
+/// Maximum permitted `max_holdback_bytes` ceiling (1 MiB) preventing pathological memory configs.
+pub const MAX_MAX_HOLDBACK_BYTES: u64 = 1_048_576u64
+
 /// Rolling footer-detection tail size kept in `OverlongState.Pem` (strictly O(1) memory).
 priv const PEM_OVERLONG_TAIL_BYTES: u64 = 64u64
+
+/// Cap on the saved prefix/tail windows for NFA-guided `OVERLONG_CUSTOM` suppression.
+priv const CUSTOM_OVERLONG_WINDOW_CAP: u64 = 128u64
+
+priv const ESC_CONTINUE: u8 = 0u8
+priv const ESC_CONSUMED: u8 = 1u8
+priv const ESC_EXIT: u8 = 2u8
 
 /// Logical stream content channel kind within a streaming response or SSE wire feed.
 @derive(Copy, Eq, Hash, Show)
@@ -155,8 +165,17 @@ pub fn StreamFinishResult.into_summary(move res: StreamFinishResult) -> Option<R
     }
 }
 
+priv struct BlockedChannelInfo {
+    pub stage: RedactionStage
+    pub rule: str
+    pub finding_count: u64
+}
+
 priv struct OverlongState {
     pub kind: u8
+    pub custom_slot: u64
+    pub custom_prefix: str
+    pub custom_tail: str
     pub pem_tail: str
     pub esc_tail: str
 }
@@ -165,14 +184,23 @@ priv struct ChannelState {
     pub key: StreamChannelKey
     pub raw_buf: str
     pub utf8_tail: Vec<u8>
-    pub prev_byte: Option<u8>
-    pub prev2_byte: Option<u8>
+    /// Previous two raw wire bytes committed before `raw_buf[0]`.
+    pub raw_prev_byte: Option<u8>
+    pub raw_prev2_byte: Option<u8>
+    /// Previous two decoded bytes committed before `raw_buf[0]` (tracks actual `\n`, `\t`, `>`, etc.
+    /// after JSON escapes so secrets immediately following `\n` / `\u003e` / `\\n` are never missed).
+    pub dec_prev_byte: Option<u8>
+    pub dec_prev2_byte: Option<u8>
+    /// Minimal RFC 8259 JSON string lexer state for `.ToolCallArguments` bare-number quoting.
+    pub json_in_string: bool
+    pub json_escaped: bool
     pub overlong: Option<OverlongState>
     pub peak_holdback: u64
     pub modified: bool
     pub finding_count: u64
     pub matched_rules: Vec<str>
     pub seen_rules: Map<str, bool>
+    pub blocked: Option<BlockedChannelInfo>
     pub finished: bool
 }
 
@@ -181,14 +209,19 @@ priv fn new_channel_state(key: StreamChannelKey) -> ChannelState {
         key,
         raw_buf: "",
         utf8_tail: [],
-        prev_byte: .None,
-        prev2_byte: .None,
+        raw_prev_byte: .None,
+        raw_prev2_byte: .None,
+        dec_prev_byte: .None,
+        dec_prev2_byte: .None,
+        json_in_string: false,
+        json_escaped: false,
         overlong: .None,
         peak_holdback: 0u64,
         modified: false,
         finding_count: 0u64,
         matched_rules: [],
         seen_rules: Map.new(),
+        blocked: .None,
         finished: false,
     }
 }
@@ -197,6 +230,11 @@ priv fn validate_stream_config(config: StreamRedactorConfig) fails { RedactionEr
     if config.max_holdback_bytes < MIN_MAX_HOLDBACK_BYTES {
         fail RedactionError.InvalidStreamConfig {
             message: "max_holdback_bytes must be at least $MIN_MAX_HOLDBACK_BYTES bytes",
+        }
+    }
+    if config.max_holdback_bytes > MAX_MAX_HOLDBACK_BYTES {
+        fail RedactionError.InvalidStreamConfig {
+            message: "max_holdback_bytes must not exceed $MAX_MAX_HOLDBACK_BYTES bytes",
         }
     }
 }
@@ -211,7 +249,7 @@ priv fn snap_utf8_boundary_left(text: str, pos: u64) -> u64 {
 
 priv fn channel_current_holdback(ch: ChannelState) -> u64 {
     let ov_bytes: u64 = match ch.overlong {
-        .Some(ov) => ov.pem_tail.len() + ov.esc_tail.len()
+        .Some(ov) => ov.pem_tail.len() + ov.esc_tail.len() + ov.custom_prefix.len() + ov.custom_tail.len()
         .None => 0u64
     }
     ch.raw_buf.len() + ch.utf8_tail.len() + ov_bytes
@@ -224,14 +262,75 @@ priv fn record_channel_peak(mut ch: ChannelState) {
     }
 }
 
-priv fn update_prev_bytes_from_str(mut ch: ChannelState, committed: view str) {
+/// Updates both raw wire and decoded previous-byte context (and JSON string lexer state) from a
+/// newly committed raw prefix.
+priv fn update_channel_context_from_raw(mut ch: ChannelState, committed: view str) {
     let n = committed.len()
+    if n == 0u64 {
+        return
+    }
     if n >= 2u64 {
-        ch.prev2_byte = .Some(committed.byte(n - 2u64))
-        ch.prev_byte = .Some(committed.byte(n - 1u64))
-    } else if n == 1u64 {
-        ch.prev2_byte = ch.prev_byte
-        ch.prev_byte = .Some(committed.byte(0u64))
+        ch.raw_prev2_byte = .Some(committed.byte(n - 2u64))
+        ch.raw_prev_byte = .Some(committed.byte(n - 1u64))
+    } else {
+        ch.raw_prev2_byte = ch.raw_prev_byte
+        ch.raw_prev_byte = .Some(committed.byte(0u64))
+    }
+
+    let owned = committed.to_owned()
+    if std.text.find_byte_in(owned, 0u64, owned.len(), '\\') < owned.len() {
+        let dec = decode_stream_escapes_mapped(owned).decoded
+        let dn = dec.len()
+        if dn >= 2u64 {
+            ch.dec_prev2_byte = .Some(dec.byte(dn - 2u64))
+            ch.dec_prev_byte = .Some(dec.byte(dn - 1u64))
+        } else if dn == 1u64 {
+            ch.dec_prev2_byte = ch.dec_prev_byte
+            ch.dec_prev_byte = .Some(dec.byte(0u64))
+        }
+    } else if n >= 2u64 {
+        ch.dec_prev2_byte = .Some(committed.byte(n - 2u64))
+        ch.dec_prev_byte = .Some(committed.byte(n - 1u64))
+    } else {
+        ch.dec_prev2_byte = ch.dec_prev_byte
+        ch.dec_prev_byte = .Some(committed.byte(0u64))
+    }
+
+    if ch.key.kind is .ToolCallArguments {
+        let in_s = ch.json_in_string
+        let esc = ch.json_escaped
+        advance_json_string_state(owned, 0u64, owned.len(), mut in_s, mut esc)
+        ch.json_in_string = in_s
+        ch.json_escaped = esc
+    }
+}
+
+/// Permanently seals a channel after returning `RedactionError.Blocked` so subsequent calls can
+/// never emit raw or buffered bytes even if a caller ignores the error.
+priv fn lock_channel_blocked(
+    mut ch: ChannelState,
+    stage: RedactionStage,
+    rule: str,
+    finding_count: u64,
+) {
+    ch.raw_buf = ""
+    ch.utf8_tail = []
+    ch.overlong = .None
+    ch.finished = true
+    ch.blocked = .Some(BlockedChannelInfo {
+        stage,
+        rule: rule.clone(),
+        finding_count,
+    })
+}
+
+priv fn check_channel_not_blocked(ch: ChannelState) fails { RedactionError } {
+    if ch.blocked is .Some(info) {
+        fail RedactionError.Blocked {
+            stage: info.stage,
+            rule: info.rule.clone(),
+            finding_count: info.finding_count,
+        }
     }
 }
 
@@ -240,8 +339,15 @@ priv fn earliest_candidate_all_rules(
     buf: str,
     prev_byte: Option<u8>,
     prev2_byte: Option<u8>,
+    max_holdback: u64,
 ) -> u64 {
-    let best = builtin_earliest_candidate_start(policy.builtins, buf, prev_byte, prev2_byte)
+    let best = builtin_earliest_candidate_start(
+        policy.builtins,
+        buf,
+        prev_byte,
+        prev2_byte,
+        max_holdback,
+    )
     for i in 0..policy.custom_rules.len() {
         let c = custom_rule_earliest_candidate_start(policy.custom_rules[i], buf)
         if c < best {
@@ -269,26 +375,93 @@ priv fn pullback_across_straddling_hits(safe_end_in: u64, hits: Vec<SpanHit>) ->
     safe_end
 }
 
-/// Collects raw-space hits over `raw_slice` combining BOTH raw-byte matches and JSON-escape-decoded
-/// matches (mapped back to exact raw byte offsets in `raw_slice`), enforcing `.Block` precedence.
+priv fn sorted_offsets_contain(offsets: view Vec<u64>, target: u64) -> bool {
+    let lo: u64 = 0u64
+    let hi = offsets.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let v = offsets[mid]
+        if v == target {
+            return true
+        }
+        if v < target {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    false
+}
+
+priv fn is_valid_raw_escape_boundary(dmap: DecodedOffsetMap, pos: u64) -> bool {
+    if dmap.incomplete_escape_raw is .Some(inc) && pos >= inc {
+        return true
+    }
+    sorted_offsets_contain(dmap.raw_offsets, pos)
+}
+
+/// Collects raw-space hits over `raw_slice` combining BOTH raw-byte matches (with `raw_prev`) and
+/// JSON-escape-decoded matches (with `dec_prev`, mapped back to exact raw byte offsets in
+/// `raw_slice`), enforcing `.Block` precedence across both layers and never splitting a valid
+/// JSON escape sequence (e.g. `\n`, `\t`, `\uXXXX`) mid-escape.
 priv fn collect_dual_raw_hits(
     policy: CompiledRedactionPolicy,
     stage: RedactionStage,
     raw_slice: str,
-    prev_byte: Option<u8>,
-    prev2_byte: Option<u8>,
+    raw_prev_byte: Option<u8>,
+    raw_prev2_byte: Option<u8>,
+    dec_prev_byte: Option<u8>,
+    dec_prev2_byte: Option<u8>,
+    raw_next_byte: Option<u8> = .None,
+    dec_next_byte: Option<u8> = .None,
 ) -> Vec<SpanHit> fails { RedactionError } {
-    let raw_hits = collect_all_hits(policy, stage, raw_slice, prev_byte, prev2_byte)?
-    if std.text.find_byte_in(raw_slice, 0u64, raw_slice.len(), '\\') >= raw_slice.len() {
-        return raw_hits
+    let raw_hits_all = collect_all_hits(policy, stage, raw_slice, raw_prev_byte, raw_prev2_byte, raw_next_byte)?
+    let has_bs = std.text.find_byte_in(raw_slice, 0u64, raw_slice.len(), '\\') < raw_slice.len()
+    let ctx_differs = dec_prev_byte != raw_prev_byte
+        || dec_prev2_byte != raw_prev2_byte
+        || dec_next_byte != raw_next_byte
+
+    if !has_bs && !ctx_differs {
+        return raw_hits_all
+    }
+
+    if !has_bs {
+        // No escapes inside `raw_slice`, but surrounding decoded boundary differed from raw wire.
+        let dec_hits = collect_all_hits(policy, stage, raw_slice, dec_prev_byte, dec_prev2_byte, dec_next_byte)?
+        for i in 0..dec_hits.len() {
+            let dh = dec_hits[i]
+            let dup = for j in 0..raw_hits_all.len() {
+                let rh = raw_hits_all[j]
+                if rh.rule_slot == dh.rule_slot && rh.lo <= dh.lo && rh.hi >= dh.hi {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !dup {
+                raw_hits_all.push(dh)
+            }
+        }
+        return raw_hits_all
     }
 
     let dmap = decode_stream_escapes_mapped(raw_slice)
-    if dmap.decoded == raw_slice {
-        return raw_hits
+    if dmap.decoded == raw_slice && !ctx_differs {
+        return raw_hits_all
     }
 
-    let dec_hits = collect_all_hits(policy, stage, dmap.decoded, prev_byte, prev2_byte)?
+    // Discard any raw-pass hit whose start or end cuts strictly inside a decoded JSON escape
+    // (such as starting at the `n` of `\n` in `hi\nalice@example.com`, which would leave an
+    // orphan `\` before `[REDACTED:email]` and corrupt valid JSON).
+    let raw_hits: Vec<SpanHit> = Vec.with_capacity(raw_hits_all.len())
+    for i in 0..raw_hits_all.len() {
+        let rh = raw_hits_all[i]
+        if is_valid_raw_escape_boundary(dmap, rh.lo) && is_valid_raw_escape_boundary(dmap, rh.hi) {
+            raw_hits.push(rh)
+        }
+    }
+
+    let dec_hits = collect_all_hits(policy, stage, dmap.decoded, dec_prev_byte, dec_prev2_byte, dec_next_byte)?
     if dec_hits.is_empty() {
         return raw_hits
     }
@@ -329,8 +502,11 @@ priv fn compute_safe_raw_end(
     policy: CompiledRedactionPolicy,
     stage: RedactionStage,
     raw_buf: str,
-    prev_byte: Option<u8>,
-    prev2_byte: Option<u8>,
+    raw_prev_byte: Option<u8>,
+    raw_prev2_byte: Option<u8>,
+    dec_prev_byte: Option<u8>,
+    dec_prev2_byte: Option<u8>,
+    max_holdback: u64,
 ) -> u64 fails { RedactionError } {
     let n = raw_buf.len()
     if n == 0u64 {
@@ -338,11 +514,18 @@ priv fn compute_safe_raw_end(
     }
 
     let has_bs = std.text.find_byte_in(raw_buf, 0u64, n, '\\') < n
-    let cand = earliest_candidate_all_rules(policy, raw_buf, prev_byte, prev2_byte)
+    let prev_differs = dec_prev_byte != raw_prev_byte || dec_prev2_byte != raw_prev2_byte
+    let cand = earliest_candidate_all_rules(policy, raw_buf, raw_prev_byte, raw_prev2_byte, max_holdback)
 
     if has_bs {
         let dmap = decode_stream_escapes_mapped(raw_buf)
-        let dec_cand = earliest_candidate_all_rules(policy, dmap.decoded, prev_byte, prev2_byte)
+        let dec_cand = earliest_candidate_all_rules(
+            policy,
+            dmap.decoded,
+            dec_prev_byte,
+            dec_prev2_byte,
+            max_holdback,
+        )
         let dec_cand_raw = if dec_cand < dmap.raw_offsets.len() {
             dmap.raw_offsets[dec_cand]
         } else {
@@ -371,24 +554,49 @@ priv fn compute_safe_raw_end(
                 }
             }
         }
+    } else if prev_differs {
+        let dec_cand = earliest_candidate_all_rules(
+            policy,
+            raw_buf,
+            dec_prev_byte,
+            dec_prev2_byte,
+            max_holdback,
+        )
+        if dec_cand < cand {
+            cand = dec_cand
+        }
     }
 
     // Pull back across any complete match straddling `cand` so overlapping rules merge atomically.
     if cand > 0u64 && cand < n {
-        let probe_hits = collect_dual_raw_hits(policy, stage, raw_buf, prev_byte, prev2_byte)?
+        let probe_hits = collect_dual_raw_hits(
+            policy,
+            stage,
+            raw_buf,
+            raw_prev_byte,
+            raw_prev2_byte,
+            dec_prev_byte,
+            dec_prev2_byte,
+        )?
         cand = pullback_across_straddling_hits(cand, probe_hits)
     }
 
     snap_utf8_boundary_left(raw_buf, cand)
 }
 
-/// Identifies the owning rule slot and overlong suppression kind for a candidate starting at 0
-/// that has exceeded `max_holdback_bytes`. Prefers any active `.Block` rule so `.Block` always wins.
+/// Identifies the owning rule slot and overlong suppression kind for a PROVEN active candidate
+/// starting at byte 0 that has exceeded `max_holdback_bytes`.
+///
+/// Returns `.None` when no rule has a proven active match or genuine prefix at byte 0 (preventing
+/// unproven fallback holdbacks over clean prose from ever falsely redacting or blocking).
+/// Prefers any proven `.Block` rule so `.Block` always wins over `.Mask`/`.Hash`.
 priv fn classify_overlong_candidate(
     policy: CompiledRedactionPolicy,
     raw_buf: str,
-    prev_byte: Option<u8>,
-) -> (u64, u8) {
+    raw_prev_byte: Option<u8>,
+    dec_prev_byte: Option<u8>,
+    max_holdback: u64,
+) -> Option<(u64, u8)> {
     let has_bs = std.text.find_byte_in(raw_buf, 0u64, raw_buf.len(), '\\') < raw_buf.len()
     let dec_buf = if has_bs {
         decode_stream_escapes_mapped(raw_buf).decoded
@@ -396,44 +604,39 @@ priv fn classify_overlong_candidate(
         raw_buf.clone()
     }
 
-    // Check custom `.Block` rules first so custom `.Block` always wins over built-in `.Mask`/`.Hash`.
+    // 1. Check proven custom `.Block` rules first so custom `.Block` always wins over `.Mask`/`.Hash`.
     for i in 0..policy.custom_rules.len() {
         let rule = policy.custom_rules[i]
         if rule.mode is .Block {
-            if custom_rule_earliest_candidate_start(rule, raw_buf) == 0u64
-                || (has_bs && custom_rule_earliest_candidate_start(rule, dec_buf) == 0u64)
+            if custom_rule_proven_candidate_at_zero(rule, raw_buf)
+                || (has_bs && custom_rule_proven_candidate_at_zero(rule, dec_buf))
             {
-                return (CUSTOM_SLOT_BASE + i, OVERLONG_CUSTOM)
+                return .Some((CUSTOM_SLOT_BASE + i, OVERLONG_CUSTOM))
             }
         }
     }
 
-    if classify_overlong_builtin(policy.builtins, raw_buf, prev_byte) is .Some((slot, kind)) {
-        return (slot, kind)
+    // 2. Check proven built-in overlong candidates (PEM, JWT, Bearer, API keys, `@`-bearing email).
+    if classify_overlong_builtin(policy.builtins, raw_buf, raw_prev_byte, max_holdback) is .Some((slot, kind)) {
+        return .Some((slot, kind))
     }
-    if has_bs {
-        if classify_overlong_builtin(policy.builtins, dec_buf, prev_byte) is .Some((slot, kind)) {
-            return (slot, kind)
+    if has_bs || dec_prev_byte != raw_prev_byte {
+        if classify_overlong_builtin(policy.builtins, dec_buf, dec_prev_byte, max_holdback) is .Some((slot, kind)) {
+            return .Some((slot, kind))
         }
     }
 
+    // 3. Check proven custom `.Mask`/`.Hash`/`.Drop` rules.
     for i in 0..policy.custom_rules.len() {
         let rule = policy.custom_rules[i]
-        if custom_rule_earliest_candidate_start(rule, raw_buf) == 0u64
-            || (has_bs && custom_rule_earliest_candidate_start(rule, dec_buf) == 0u64)
+        if custom_rule_proven_candidate_at_zero(rule, raw_buf)
+            || (has_bs && custom_rule_proven_candidate_at_zero(rule, dec_buf))
         {
-            return (CUSTOM_SLOT_BASE + i, OVERLONG_CUSTOM)
+            return .Some((CUSTOM_SLOT_BASE + i, OVERLONG_CUSTOM))
         }
     }
 
-    // Defensive fail-closed fallback: classify as `api_keys` if enabled, else first custom rule or email.
-    if policy.builtins.api_keys_enabled {
-        (SLOT_API_KEYS, OVERLONG_API_KEY)
-    } else if !policy.custom_rules.is_empty() {
-        (CUSTOM_SLOT_BASE, OVERLONG_CUSTOM)
-    } else {
-        (SLOT_EMAIL, OVERLONG_EMAIL)
-    }
+    .None
 }
 
 priv fn overlong_token_continues(kind: u8, b: u8) -> bool {
@@ -446,27 +649,11 @@ priv fn overlong_token_continues(kind: u8, b: u8) -> bool {
     } else if kind == OVERLONG_EMAIL {
         is_email_local_byte(b) || b == '@'
     } else {
-        // OVERLONG_CUSTOM: consume until standard whitespace/JSON/structural delimiter.
-        b != ' '
-            && b != '\t'
-            && b != '\r'
-            && b != '\n'
-            && b != '"'
-            && b != '\''
-            && b != ','
-            && b != '}'
-            && b != ']'
-            && b != ')'
-            && b != ';'
-            && b != '>'
-            && b != '<'
+        false
     }
 }
 
 priv fn seed_pem_overlong_tail(raw_buf: str) -> str {
-    // Advance past the opening `-----BEGIN ... PRIVATE KEY-----` header so it cannot confuse
-    // footer matching, then keep at most `PEM_OVERLONG_TAIL_BYTES` trailing bytes so a footer
-    // split directly across the holdback trigger boundary is still detected.
     let n = raw_buf.len()
     let beg_pfx = pem_begin_prefix()
     let body_start: u64 = 0u64
@@ -492,6 +679,70 @@ priv fn seed_pem_overlong_tail(raw_buf: str) -> str {
     }
 }
 
+priv fn seed_custom_overlong_windows(raw_buf: str, max_holdback: u64) -> (str, str) {
+    let n = raw_buf.len()
+    let half = if max_holdback >= 2u64 { max_holdback / 2u64 } else { 32u64 }
+    let cap = std.num.min<u64>(half, CUSTOM_OVERLONG_WINDOW_CAP)
+    let p_end = snap_utf8_boundary_left(raw_buf, std.num.min<u64>(n, cap))
+    let prefix = if p_end > 0u64 { raw_buf[0..p_end].clone() } else { "" }
+
+    let tail = if n > p_end {
+        let t_lo = if n - p_end > cap { n - cap } else { p_end }
+        t_lo = snap_utf8_boundary_left(raw_buf, t_lo)
+        if !prefix.is_empty()
+            && prefix.byte(prefix.len() - 1u64) == ' '
+            && t_lo < n
+            && raw_buf.byte(t_lo) == ' '
+        {
+            t_lo += 1u64
+        }
+        if t_lo < n { raw_buf[t_lo..n].clone() } else { "" }
+    } else {
+        ""
+    }
+    (prefix, tail)
+}
+
+/// Extracts any incomplete trailing single- or double-escaped sequence (`\`, `\\`, `\u[0-9a-f]{0,3}`,
+/// `\\u[0-9a-f]{0,3}`) from the end of `raw_buf` so entering token overlong suppression at an
+/// exact holdback boundary never drops a leading backslash from `\"`, `\/`, `\\/`, or `\\uXXXX`.
+priv fn seed_token_overlong_esc_tail(raw_buf: str) -> str {
+    let n = raw_buf.len()
+    if n == 0u64 {
+        return ""
+    }
+    let min_lo = if n > 6u64 { n - 6u64 } else { 0u64 }
+    let i = n
+    while i > min_lo {
+        i -= 1u64
+        if raw_buf.byte(i) == '\\' {
+            // Walk back to the start of the contiguous backslash run.
+            let bs_start = i
+            while bs_start > 0u64 && raw_buf.byte(bs_start - 1u64) == '\\' {
+                bs_start -= 1u64
+            }
+            let bs_count = i - bs_start + 1u64
+            let rem = n - i
+            // Case 1: trailing `\` or `\\` at end of buffer.
+            if rem == 1u64 {
+                if bs_count >= 2u64 && (bs_count & 1u64) == 0u64 {
+                    return "\\\\"
+                }
+                return "\\"
+            }
+            // Case 2: trailing `\u<0..3 hex>` or `\\u<0..3 hex>`.
+            if raw_buf.byte(i + 1u64) == 'u' && rem <= 5u64 && is_partial_hex_prefix(raw_buf, i + 2u64, n) {
+                if bs_count >= 2u64 && (bs_count & 1u64) == 0u64 {
+                    return raw_buf[i - 1u64..n].clone()
+                }
+                return raw_buf[i..n].clone()
+            }
+            break
+        }
+    }
+    ""
+}
+
 priv fn record_channel_rule(mut ch: ChannelState, name: str) {
     if !ch.seen_rules.contains_str(name) {
         ch.seen_rules.insert(name.clone(), true)
@@ -505,10 +756,134 @@ priv fn record_channel_rules(mut ch: ChannelState, rules: view Vec<str>) {
     }
 }
 
+/// Checks whether a custom rule match starting at byte 0 of `probe` has definitively terminated
+/// strictly before `probe.len()` (returning the exact termination byte offset in `probe`), or
+/// `.None` if the custom match is still incomplete or still extending.
+priv fn custom_overlong_find_end_in_text(
+    rule: CompiledCustomRule,
+    probe: str,
+    prefix_len: u64,
+) -> Option<u64> {
+    let n = probe.len()
+    let .Some(sp) = regex.find(rule.matcher, probe) else {
+        return .None
+    }
+    if sp.lo != 0u64 || sp.hi < prefix_len || sp.hi >= n {
+        return .None
+    }
+    match rule.scanner {
+        .Some(sc) => {
+            let bytes = std.bytes.of_str(probe)
+            match regex.end_open(sc, bytes.view_of(), 0u64) {
+                regex.Cut.Pending {} => .None
+                regex.Cut.At { end } => {
+                    if end == sp.hi || end < n {
+                        .Some(sp.hi)
+                    } else {
+                        .None
+                    }
+                }
+            }
+        }
+        .None => .Some(sp.hi)
+    }
+}
+
+priv fn custom_overlong_find_end(
+    rule: CompiledCustomRule,
+    probe: str,
+    prefix_len: u64,
+) -> Option<u64> {
+    if custom_overlong_find_end_in_text(rule, probe, prefix_len) is .Some(end_raw) {
+        return .Some(end_raw)
+    }
+    if std.text.find_byte_in(probe, 0u64, probe.len(), '\\') < probe.len() {
+        let dmap = decode_stream_escapes_mapped(probe)
+        let dec_prefix_len: u64 = 0u64
+        while dec_prefix_len < dmap.raw_offsets.len() && dmap.raw_offsets[dec_prefix_len] < prefix_len {
+            dec_prefix_len += 1u64
+        }
+        if custom_overlong_find_end_in_text(rule, dmap.decoded, dec_prefix_len) is .Some(end_dec) {
+            if end_dec < dmap.raw_offsets.len() {
+                return .Some(dmap.raw_offsets[end_dec])
+            }
+        }
+    }
+    .None
+}
+
+/// Steps one ASCII byte `b` through single-escaped (`\/`, `\uXXXX`) and double-escaped
+/// (`\\/`, `\\uXXXX`) JSON escape buffering inside an overlong token.
+priv fn step_overlong_escape(kind: u8, mut esc_tail: str, b: u8) -> u8 {
+    let byte_str = std.bytes.Bytes.with_capacity(1u64)
+    byte_str.push_byte(b)
+    esc_tail.push(byte_str.to_str() ?? "")
+    let elen = esc_tail.len()
+
+    // Length 2: `\X`
+    if elen == 2u64 {
+        let b1 = esc_tail.byte(1u64)
+        if b1 == 'u' || b1 == '\\' {
+            return ESC_CONTINUE
+        }
+        if b1 == '/' && overlong_token_continues(kind, '/') {
+            esc_tail = ""
+            return ESC_CONSUMED
+        }
+        return ESC_EXIT
+    }
+
+    // Double-escaped branch: `\\...`
+    if esc_tail.byte(1u64) == '\\' {
+        if elen == 3u64 {
+            let b2 = esc_tail.byte(2u64)
+            if b2 == 'u' {
+                return ESC_CONTINUE
+            }
+            if b2 == '/' && overlong_token_continues(kind, '/') {
+                esc_tail = ""
+                return ESC_CONSUMED
+            }
+            return ESC_EXIT
+        }
+        if elen < 7u64 {
+            if hex_nibble(b) is .Some(_) {
+                return ESC_CONTINUE
+            }
+            return ESC_EXIT
+        }
+        // Complete 7-byte `\\uXXXX`.
+        if parse_hex4_u32(esc_tail, 3u64) is .Some(cp) && cp < 128u32 && overlong_token_continues(kind, cp.to_u8()) {
+            esc_tail = ""
+            return ESC_CONSUMED
+        }
+        return ESC_EXIT
+    }
+
+    // Single-escaped `\uXXXX` branch
+    if elen < 6u64 {
+        if hex_nibble(b) is .Some(_) {
+            return ESC_CONTINUE
+        }
+        return ESC_EXIT
+    }
+    if parse_hex4_u32(esc_tail, 2u64) is .Some(cp) && cp < 128u32 && overlong_token_continues(kind, cp.to_u8()) {
+        esc_tail = ""
+        return ESC_CONSUMED
+    }
+    ESC_EXIT
+}
+
 /// Consumes bytes from `slice[pos..]` while `ch.overlong` is active, returning the new `pos`
 /// (`pos == slice.len()` if still suppressing; `pos < slice.len()` if overlong ended and normal
 /// streaming should resume at `slice[pos..]`).
-priv fn consume_overlong_slice(mut ch: ChannelState, slice: str, pos_in: u64) -> u64 {
+priv fn consume_overlong_slice(
+    policy: CompiledRedactionPolicy,
+    max_holdback: u64,
+    mut ch: ChannelState,
+    slice: str,
+    pos_in: u64,
+) -> u64 {
     let .Some(ov) = std.mem.take(mut ch.overlong) else {
         return pos_in
     }
@@ -525,12 +900,13 @@ priv fn consume_overlong_slice(mut ch: ChannelState, slice: str, pos_in: u64) ->
                 } else {
                     0u64
                 }
+                let consumed_end = std.num.min<u64>(pos + consumed_from_slice, n)
+                update_channel_context_from_raw(mut ch, slice[pos..consumed_end])
                 ch.overlong = .None
-                ch.prev2_byte = .Some('-')
-                ch.prev_byte = .Some('-')
-                return pos + consumed_from_slice
+                return consumed_end
             }
             .None => {
+                update_channel_context_from_raw(mut ch, slice[pos..n])
                 let clen = combined.len()
                 let keep_lo = if clen > PEM_OVERLONG_TAIL_BYTES {
                     snap_utf8_boundary_left(combined, clen - PEM_OVERLONG_TAIL_BYTES)
@@ -545,63 +921,79 @@ priv fn consume_overlong_slice(mut ch: ChannelState, slice: str, pos_in: u64) ->
         }
     }
 
-    // Token / JWT / Bearer / API key / Email / Custom overlong suppression (with `\uXXXX` awareness).
+    if ov.kind == OVERLONG_CUSTOM {
+        let rule_idx = ov.custom_slot - CUSTOM_SLOT_BASE
+        let rule = policy.custom_rules[rule_idx]
+        let prev_tail_len = ov.custom_tail.len()
+        let combined_tail = "${ov.custom_tail}${slice[pos..n]}"
+        let probe = "${ov.custom_prefix}${combined_tail}"
+        match custom_overlong_find_end(rule, probe, ov.custom_prefix.len()) {
+            .Some(end_in_probe) => {
+                let base_len = ov.custom_prefix.len() + prev_tail_len
+                let consumed_from_slice = if end_in_probe > base_len {
+                    end_in_probe - base_len
+                } else {
+                    0u64
+                }
+                let consumed_end = std.num.min<u64>(pos + consumed_from_slice, n)
+                update_channel_context_from_raw(mut ch, slice[pos..consumed_end])
+                ch.overlong = .None
+                return consumed_end
+            }
+            .None => {
+                update_channel_context_from_raw(mut ch, slice[pos..n])
+                let half = if max_holdback >= 2u64 { max_holdback / 2u64 } else { 32u64 }
+                let tail_cap = std.num.min<u64>(half, CUSTOM_OVERLONG_WINDOW_CAP)
+                let clen = combined_tail.len()
+                let keep_lo = if clen > tail_cap {
+                    snap_utf8_boundary_left(combined_tail, clen - tail_cap)
+                } else {
+                    0u64
+                }
+                // Avoid synthesizing a fake double-space at the `custom_prefix + custom_tail` seam.
+                if !ov.custom_prefix.is_empty()
+                    && ov.custom_prefix.byte(ov.custom_prefix.len() - 1u64) == ' '
+                    && keep_lo < clen
+                    && combined_tail.byte(keep_lo) == ' '
+                {
+                    keep_lo += 1u64
+                }
+                ov.custom_tail = if keep_lo < clen { combined_tail[keep_lo..clen].clone() } else { "" }
+                ch.overlong = .Some(ov)
+                record_channel_peak(mut ch)
+                return n
+            }
+        }
+    }
+
+    // Token / JWT / Bearer / API key / Email overlong suppression (with single & double JSON escape handling).
     let cur = pos
     while cur < n {
-        // Handle any buffered partial `\u...` escape from the previous chunk.
         if !ov.esc_tail.is_empty() {
-            if slice.byte(cur) >= 128u8 {
+            let b = slice.byte(cur)
+            if b >= 128u8 {
                 let restore = ov.esc_tail.clone()
+                if cur > pos {
+                    update_channel_context_from_raw(mut ch, slice[pos..cur])
+                }
                 ch.overlong = .None
                 ch.raw_buf.push(restore)
                 return cur
             }
-            ov.esc_tail.push(slice[cur..cur + 1u64])
             cur += 1u64
-            let elen = ov.esc_tail.len()
-            if elen == 2u64 {
-                if ov.esc_tail.byte(1u64) == 'u' {
-                    continue
-                }
-                // Non-`\u` escape (e.g. `\"`, `\n`, `\/`).
-                if ov.esc_tail.byte(1u64) == '/' && overlong_token_continues(ov.kind, '/') {
-                    ov.esc_tail = ""
-                    continue
-                }
-                // Escape terminates the overlong token; hand the buffered escape to normal streaming.
-                let restore = ov.esc_tail.clone()
-                ch.overlong = .None
-                ch.raw_buf.push(restore)
-                return cur
+            let step = step_overlong_escape(ov.kind, mut ov.esc_tail, b)
+            if step == ESC_CONTINUE || step == ESC_CONSUMED {
+                continue
             }
-            if elen < 6u64 {
-                if hex_nibble(ov.esc_tail.byte(elen - 1u64)) is .Some(_) {
-                    continue
-                }
-                let restore = ov.esc_tail.clone()
-                ch.overlong = .None
-                ch.raw_buf.push(restore)
-                return cur
+            // Escape terminates the overlong token; hand the buffered escape to normal streaming.
+            let restore = ov.esc_tail.clone()
+            let consumed_before_esc = if cur > pos + restore.len() { cur - restore.len() } else { pos }
+            if consumed_before_esc > pos {
+                update_channel_context_from_raw(mut ch, slice[pos..consumed_before_esc])
             }
-            // Complete 6-byte `\uXXXX`.
-            match parse_hex4_u32(ov.esc_tail, 2u64) {
-                .Some(cp) => {
-                    if cp < 128u32 && overlong_token_continues(ov.kind, cp.to_u8()) {
-                        ov.esc_tail = ""
-                        continue
-                    }
-                    let restore = ov.esc_tail.clone()
-                    ch.overlong = .None
-                    ch.raw_buf.push(restore)
-                    return cur
-                }
-                .None => {
-                    let restore = ov.esc_tail.clone()
-                    ch.overlong = .None
-                    ch.raw_buf.push(restore)
-                    return cur
-                }
-            }
+            ch.overlong = .None
+            ch.raw_buf.push(restore)
+            return cur
         }
 
         let b = slice.byte(cur)
@@ -615,12 +1007,20 @@ priv fn consume_overlong_slice(mut ch: ChannelState, slice: str, pos_in: u64) ->
             continue
         }
         // Natural delimiter reached: exit overlong suppression and resume normal streaming at `cur`.
+        if cur > pos {
+            update_channel_context_from_raw(mut ch, slice[pos..cur])
+        }
         ch.overlong = .None
-        ch.prev2_byte = .None
-        ch.prev_byte = .None
         return cur
     }
 
+    if n > pos {
+        // Track JSON string state for bytes consumed while still inside overlong suppression.
+        let consumed_end = if n >= ov.esc_tail.len() { n - ov.esc_tail.len() } else { pos }
+        if consumed_end > pos {
+            update_channel_context_from_raw(mut ch, slice[pos..consumed_end])
+        }
+    }
     ch.overlong = .Some(ov)
     record_channel_peak(mut ch)
     n
@@ -637,7 +1037,8 @@ priv fn channel_drain_holdback(
     mut step_rules: Vec<str>,
     mut step_seen: Map<str, bool>,
 ) fails { RedactionError } {
-    let json_escape_repl = (ch.key.kind is .ToolCallArguments) || (ch.key.kind is .RawWireBytes)
+    let is_tool_json = ch.key.kind is .ToolCallArguments
+    let json_escape_repl = is_tool_json || (ch.key.kind is .RawWireBytes)
 
     while !ch.raw_buf.is_empty() {
         if is_eof {
@@ -647,17 +1048,22 @@ priv fn channel_drain_holdback(
                 redactor.policy,
                 config.stage,
                 tail,
-                ch.prev_byte,
-                ch.prev2_byte,
+                ch.raw_prev_byte,
+                ch.raw_prev2_byte,
+                ch.dec_prev_byte,
+                ch.dec_prev2_byte,
             )?
-            let res = rewrite_text_with_hits(
+            let res = rewrite_text_with_hits_json(
                 redactor.policy,
                 config.stage,
                 tail,
                 move hits,
                 json_escape_repl,
+                is_tool_json,
+                ch.json_in_string,
+                ch.json_escaped,
             )?
-            update_prev_bytes_from_str(mut ch, tail)
+            update_channel_context_from_raw(mut ch, tail)
             emitted.push_str(res.as_str())
             if res.was_modified() {
                 step_modified = true
@@ -674,8 +1080,11 @@ priv fn channel_drain_holdback(
             redactor.policy,
             config.stage,
             ch.raw_buf,
-            ch.prev_byte,
-            ch.prev2_byte,
+            ch.raw_prev_byte,
+            ch.raw_prev2_byte,
+            ch.dec_prev_byte,
+            ch.dec_prev2_byte,
+            config.max_holdback_bytes,
         )?
 
         if safe_end > 0u64 {
@@ -687,21 +1096,45 @@ priv fn channel_drain_holdback(
             }
             ch.raw_buf = remainder
 
+            let raw_next_byte: Option<u8> = if !remainder.is_empty() {
+                .Some(remainder.byte(0u64))
+            } else {
+                .None
+            }
+            let dec_next_byte: Option<u8> = if !remainder.is_empty() && remainder.byte(0u64) == '\\' {
+                let peek_end = snap_utf8_boundary_left(remainder, std.num.min<u64>(remainder.len(), 12u64))
+                let dec_peek = decode_stream_escapes_mapped(remainder[0..peek_end]).decoded
+                if !dec_peek.is_empty() {
+                    .Some(dec_peek.byte(0u64))
+                } else {
+                    raw_next_byte
+                }
+            } else {
+                raw_next_byte
+            }
+
             let hits = collect_dual_raw_hits(
                 redactor.policy,
                 config.stage,
                 prefix,
-                ch.prev_byte,
-                ch.prev2_byte,
+                ch.raw_prev_byte,
+                ch.raw_prev2_byte,
+                ch.dec_prev_byte,
+                ch.dec_prev2_byte,
+                raw_next_byte,
+                dec_next_byte,
             )?
-            let res = rewrite_text_with_hits(
+            let res = rewrite_text_with_hits_json(
                 redactor.policy,
                 config.stage,
                 prefix,
                 move hits,
                 json_escape_repl,
+                is_tool_json,
+                ch.json_in_string,
+                ch.json_escaped,
             )?
-            update_prev_bytes_from_str(mut ch, prefix)
+            update_channel_context_from_raw(mut ch, prefix)
             emitted.push_str(res.as_str())
             if res.was_modified() {
                 step_modified = true
@@ -714,51 +1147,109 @@ priv fn channel_drain_holdback(
             continue
         }
 
-        // `safe_end == 0`: an active candidate starting at byte 0 spans the entire `raw_buf`.
+        // `safe_end == 0`: hold back while strictly below `max_holdback_bytes`.
         record_channel_peak(mut ch)
         if ch.raw_buf.len() < config.max_holdback_bytes {
             break
         }
 
-        // Overlong candidate exceeded `max_holdback_bytes` without terminating: FAIL CLOSED!
-        let (slot, ov_kind) = classify_overlong_candidate(redactor.policy, ch.raw_buf, ch.prev_byte)
-        let rule_name = rule_slot_name(redactor.policy, slot)
-        if rule_slot_mode(redactor.policy, slot) is .Block {
-            fail RedactionError.Blocked {
-                stage: config.stage,
-                rule: rule_name,
-                finding_count: 1u64,
+        // Buffer reached `max_holdback_bytes`: only enter overlong redaction/Block when a rule
+        // has a PROVEN active match or genuine prefix at byte 0. Never corrupt or block unproven prose.
+        match classify_overlong_candidate(
+            redactor.policy,
+            ch.raw_buf,
+            ch.raw_prev_byte,
+            ch.dec_prev_byte,
+            config.max_holdback_bytes,
+        ) {
+            .None => {
+                // Unproven conservative fallback (e.g. exotic custom regex with no scanner and no
+                // match/lead literal at byte 0): advance past the first UTF-8 scalar safely.
+                let w = std.num.min<u64>(
+                    std.text.scalar_len(ch.raw_buf.byte(0u64)),
+                    ch.raw_buf.len(),
+                )
+                let head = ch.raw_buf[0..w].clone()
+                ch.raw_buf = if w < ch.raw_buf.len() {
+                    ch.raw_buf[w..ch.raw_buf.len()].clone()
+                } else {
+                    ""
+                }
+                update_channel_context_from_raw(mut ch, head)
+                emitted.push_str(head)
+                continue
+            }
+            .Some((slot, ov_kind)) => {
+                let rule_name = rule_slot_name(redactor.policy, slot)
+                let slot_mode = rule_slot_mode(redactor.policy, slot)
+                if slot_mode is .Block {
+                    fail RedactionError.Blocked {
+                        stage: config.stage,
+                        rule: rule_name,
+                        finding_count: 1u64,
+                    }
+                }
+
+                let hash_input = "overlong:${ch.raw_buf}"
+                let repl = format_replacement_for_slot(redactor.policy, slot, hash_input)
+                if is_tool_json && !ch.json_in_string {
+                    if slot_mode is .Drop {
+                        emitted.push_str("null")
+                    } else {
+                        emitted.push_byte('"')
+                        emitted.push_str(encode_json_string_inner(repl))
+                        emitted.push_byte('"')
+                    }
+                } else if json_escape_repl && needs_json_escape(repl) {
+                    emitted.push_str(encode_json_string_inner(repl))
+                } else {
+                    emitted.push_str(repl)
+                }
+
+                step_modified = true
+                ch.modified = true
+                step_findings += 1u64
+                ch.finding_count += 1u64
+                push_unique_rule(mut step_rules, mut step_seen, rule_name)
+                record_channel_rule(mut ch, rule_name)
+
+                let pem_tail = if ov_kind == OVERLONG_PEM {
+                    seed_pem_overlong_tail(ch.raw_buf)
+                } else {
+                    ""
+                }
+                let (custom_prefix, custom_tail) = if ov_kind == OVERLONG_CUSTOM {
+                    seed_custom_overlong_windows(ch.raw_buf, config.max_holdback_bytes)
+                } else {
+                    ("", "")
+                }
+                let esc_tail = if ov_kind != OVERLONG_PEM && ov_kind != OVERLONG_CUSTOM {
+                    seed_token_overlong_esc_tail(ch.raw_buf)
+                } else {
+                    ""
+                }
+                let old_buf = ch.raw_buf.clone()
+                ch.raw_buf = ""
+                let ctx_len = if old_buf.len() >= esc_tail.len() {
+                    old_buf.len() - esc_tail.len()
+                } else {
+                    0u64
+                }
+                if ctx_len > 0u64 {
+                    update_channel_context_from_raw(mut ch, old_buf[0..ctx_len])
+                }
+                ch.overlong = .Some(OverlongState {
+                    kind: ov_kind,
+                    custom_slot: slot,
+                    custom_prefix,
+                    custom_tail,
+                    pem_tail,
+                    esc_tail,
+                })
+                record_channel_peak(mut ch)
+                break
             }
         }
-
-        let hash_input = "overlong:${ch.raw_buf}"
-        let repl = format_replacement_for_slot(redactor.policy, slot, hash_input)
-        if json_escape_repl && needs_json_escape(repl) {
-            emitted.push_str(encode_json_string_inner(repl))
-        } else {
-            emitted.push_str(repl)
-        }
-
-        step_modified = true
-        ch.modified = true
-        step_findings += 1u64
-        ch.finding_count += 1u64
-        push_unique_rule(mut step_rules, mut step_seen, rule_name)
-        record_channel_rule(mut ch, rule_name)
-
-        let pem_tail = if ov_kind == OVERLONG_PEM {
-            seed_pem_overlong_tail(ch.raw_buf).clone()
-        } else {
-            ""
-        }
-        ch.raw_buf = ""
-        ch.overlong = .Some(OverlongState {
-            kind: ov_kind,
-            pem_tail,
-            esc_tail: "",
-        })
-        record_channel_peak(mut ch)
-        break
     }
 }
 
@@ -775,6 +1266,7 @@ priv fn channel_push_str(
             policy_version: redactor.policy_version(),
         }
     }
+    check_channel_not_blocked(ch)?
     if ch.finished {
         fail RedactionError.StreamAlreadyFinished { channel: ch.key }
     }
@@ -799,7 +1291,6 @@ priv fn channel_push_str(
         let slice_end = if target_end < n {
             let snapped = snap_utf8_boundary_left(chunk, target_end)
             if snapped <= offset {
-                // Single UTF-8 scalar wider than slice step; advance by 1 full scalar.
                 let w = std.text.scalar_len(chunk.byte(offset))
                 std.num.min<u64>(offset + w, n)
             } else {
@@ -815,8 +1306,13 @@ priv fn channel_push_str(
         let pos: u64 = 0u64
         while pos < slice.len() {
             if ch.overlong is .Some(_) {
-                pos = consume_overlong_slice(mut ch, slice, pos)
-                // If overlong exited and restored an escape sequence into `ch.raw_buf`, drain it.
+                pos = consume_overlong_slice(
+                    redactor.policy,
+                    config.max_holdback_bytes,
+                    mut ch,
+                    slice,
+                    pos,
+                )
                 if ch.overlong is .None && !ch.raw_buf.is_empty() && pos == slice.len() {
                     channel_drain_holdback(
                         redactor,
@@ -828,7 +1324,13 @@ priv fn channel_push_str(
                         mut step_modified,
                         mut step_rules,
                         mut step_seen,
-                    )?
+                    ) catch {
+                        RedactionError.Blocked { stage, rule, finding_count } => {
+                            lock_channel_blocked(mut ch, stage, rule, finding_count)
+                            fail RedactionError.Blocked { stage, rule, finding_count }
+                        }
+                        err => fail err
+                    }
                 }
             } else {
                 ch.raw_buf.push(slice[pos..slice.len()])
@@ -843,7 +1345,13 @@ priv fn channel_push_str(
                     mut step_modified,
                     mut step_rules,
                     mut step_seen,
-                )?
+                ) catch {
+                    RedactionError.Blocked { stage, rule, finding_count } => {
+                        lock_channel_blocked(mut ch, stage, rule, finding_count)
+                        fail RedactionError.Blocked { stage, rule, finding_count }
+                    }
+                    err => fail err
+                }
             }
         }
     }
@@ -883,7 +1391,6 @@ priv fn trailing_incomplete_utf8_len(buf: [u8]) -> u64 {
             }
             let expected = std.text.scalar_len(lead)
             if expected > back && expected <= 4u64 {
-                // Confirm bytes after lead are continuation bytes (`10xxxxxx`).
                 let ok = for k in start + 1u64..n {
                     if (buf[k] & 0xC0u8) != 0x80u8 {
                         break false
@@ -915,6 +1422,7 @@ priv fn channel_push_raw_bytes(
             policy_version: redactor.policy_version(),
         }
     }
+    check_channel_not_blocked(ch)?
     if ch.finished {
         fail RedactionError.StreamAlreadyFinished { channel: ch.key }
     }
@@ -956,6 +1464,7 @@ priv fn channel_finish_state(
             policy_version: redactor.policy_version(),
         }
     }
+    check_channel_not_blocked(ch)?
 
     if ch.finished {
         let empty = make_sealed_payload(
@@ -980,8 +1489,6 @@ priv fn channel_finish_state(
     let step_rules: Vec<str> = []
     let step_seen: Map<str, bool> = Map.new()
 
-    // If any trailing incomplete UTF-8 bytes remained at EOF, flush them lossily (unless inside
-    // active overlong suppression, where EOF silently ends the suppressed candidate).
     if !ch.utf8_tail.is_empty() {
         if ch.overlong is .None {
             let tail_bytes = std.bytes.Bytes.with_capacity(ch.utf8_tail.len())
@@ -1008,7 +1515,13 @@ priv fn channel_finish_state(
             mut step_modified,
             mut step_rules,
             mut step_seen,
-        )?
+        ) catch {
+            RedactionError.Blocked { stage, rule, finding_count } => {
+                lock_channel_blocked(mut ch, stage, rule, finding_count)
+                fail RedactionError.Blocked { stage, rule, finding_count }
+            }
+            err => fail err
+        }
     }
 
     ch.finished = true
@@ -1030,6 +1543,11 @@ priv fn channel_finish_state(
 }
 
 /// Isolated single-channel minimal-holdback streaming redactor.
+///
+/// Once a PEM private-key header (`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----`) appears without a
+/// matching `-----END ... PRIVATE KEY-----` footer, suppression fails closed through EOF.
+/// Once `RedactionError.Blocked` is returned, the channel is permanently locked and subsequent
+/// calls fail with the same `Blocked` error without emitting any bytes.
 pub struct ChannelStreamRedactor {
     priv config: StreamRedactorConfig
     priv bound_policy_version: Option<u64>
@@ -1037,7 +1555,8 @@ pub struct ChannelStreamRedactor {
 }
 
 /// Constructs a standalone `ChannelStreamRedactor` for `channel`.
-/// Fails closed with `RedactionError.InvalidStreamConfig` if `config.max_holdback_bytes < 64`.
+/// Fails closed with `RedactionError.InvalidStreamConfig` if `config.max_holdback_bytes` is
+/// outside `[MIN_MAX_HOLDBACK_BYTES, MAX_MAX_HOLDBACK_BYTES]`.
 pub fn ChannelStreamRedactor.new(
     channel: StreamChannelKey,
     config: StreamRedactorConfig = StreamRedactorConfig {},
@@ -1121,6 +1640,11 @@ pub fn ChannelStreamRedactor.in_overlong_match(ch: ChannelStreamRedactor) -> boo
     ch.state.overlong is .Some(_)
 }
 
+/// Returns true when this channel has been permanently locked by a `.Block` match.
+pub fn ChannelStreamRedactor.is_blocked(ch: ChannelStreamRedactor) -> bool {
+    ch.state.blocked is .Some(_)
+}
+
 /// Returns true when any chunk on this channel was modified by redaction.
 pub fn ChannelStreamRedactor.was_modified(ch: ChannelStreamRedactor) -> bool {
     ch.state.modified
@@ -1137,8 +1661,12 @@ pub fn ChannelStreamRedactor.matched_rules(ch: ChannelStreamRedactor) -> view Ve
 }
 
 /// Per-channel minimal-holdback streaming redactor managing independent `(choice_index, block_index,
-/// StreamChannelKind)` channels with zero cross-channel contamination and fail-closed overlong
-/// candidate suppression.
+/// StreamChannelKind)` channels with zero cross-channel contamination, fail-closed overlong
+/// candidate suppression, and permanent channel lock on `.Block`.
+///
+/// When `api_keys` is enabled and a PEM private-key header (`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----`)
+/// appears without a matching `-----END ... PRIVATE KEY-----` footer, that channel fails closed
+/// through EOF.
 pub struct StreamRedactor {
     priv config: StreamRedactorConfig
     priv bound_policy_version: Option<u64>
@@ -1147,7 +1675,8 @@ pub struct StreamRedactor {
 }
 
 /// Constructs a multi-channel `StreamRedactor`.
-/// Fails closed with `RedactionError.InvalidStreamConfig` if `config.max_holdback_bytes < 64`.
+/// Fails closed with `RedactionError.InvalidStreamConfig` if `config.max_holdback_bytes` is
+/// outside `[MIN_MAX_HOLDBACK_BYTES, MAX_MAX_HOLDBACK_BYTES]`.
 pub fn StreamRedactor.new(
     config: StreamRedactorConfig = StreamRedactorConfig {},
 ) -> StreamRedactor fails { RedactionError } {
@@ -1250,6 +1779,8 @@ pub fn StreamRedactor.finish_channel(
 /// Flushes and redacts all unfinished channels in deterministic creation order and returns both
 /// per-channel final tail emissions and a sealed aggregate `RedactedPayload` summarizing stream
 /// modification, finding counts, and matched rules.
+///
+/// Fails closed if any channel was previously blocked.
 pub fn StreamRedactor.finish_all(
     mut sr: StreamRedactor,
     redactor: Redactor,
@@ -1261,6 +1792,10 @@ pub fn StreamRedactor.finish_all(
             stage: sr.config.stage,
             policy_version: redactor.policy_version(),
         }
+    }
+
+    for idx in 0..sr.channels.len() {
+        check_channel_not_blocked(sr.channels[idx])?
     }
 
     let emissions: Vec<StreamChunkEmission> = []
@@ -1329,6 +1864,14 @@ pub fn StreamRedactor.peak_holdback_bytes(sr: StreamRedactor, key: StreamChannel
 pub fn StreamRedactor.in_overlong_match(sr: StreamRedactor, key: StreamChannelKey) -> bool {
     match (try sr.channel_index.get(key)).ok() {
         .Some(idx) => sr.channels[idx].overlong is .Some(_)
+        .None => false
+    }
+}
+
+/// Returns true when channel `key` has been permanently locked by a `.Block` match.
+pub fn StreamRedactor.is_channel_blocked(sr: StreamRedactor, key: StreamChannelKey) -> bool {
+    match (try sr.channel_index.get(key)).ok() {
+        .Some(idx) => sr.channels[idx].blocked is .Some(_)
         .None => false
     }
 }

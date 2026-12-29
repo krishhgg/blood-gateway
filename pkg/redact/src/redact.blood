@@ -169,6 +169,9 @@ priv struct CompiledCustomRule {
     pub start_ascii_hi: u64
     pub can_start_wide: bool
     pub can_match_newline: bool
+    pub has_word_boundary: bool
+    pub has_start_anchor: bool
+    pub has_end_anchor: bool
     pub replacement: str
     pub mode: gw.config.RedactionMode
 }
@@ -345,11 +348,24 @@ priv fn compile_policy_internal(
         }
 
         // Attempt to build an exact Mealy streaming prefix scanner `(?:<pattern>)|[\s\S]`.
-        // Complex patterns (e.g. anchors, `\b`, or >256 subsets) cleanly fall back to `.None`.
+        // If zero-width anchors (`\b`, `\B`, `^`, `$`, `\A`, `\z`) cause `pattern_unicode` to
+        // refuse the raw pattern, retry with zero-width anchors stripped so streaming still gets
+        // an exact sound prefix oracle while `matcher` enforces the full anchored regex.
         let split_pat = "(?:${rule.pattern})|[\\s\\S]"
         let scanner: Option<regex.Scanner> = match (try regex.pattern_unicode(split_pat)).ok() {
             .Some(compiled) => .Some(regex.scanner(compiled))
-            .None => .None
+            .None => {
+                let stripped = strip_zero_width_anchors(rule.pattern)
+                if stripped != rule.pattern && !stripped.trim().is_empty() {
+                    let stripped_split = "(?:${stripped})|[\\s\\S]"
+                    match (try regex.pattern_unicode(stripped_split)).ok() {
+                        .Some(compiled2) => .Some(regex.scanner(compiled2))
+                        .None => .None
+                    }
+                } else {
+                    .None
+                }
+            }
         }
 
         let valid_leads: Vec<str> = []
@@ -368,6 +384,7 @@ priv fn compile_policy_internal(
         }
 
         let (start_ascii_lo, start_ascii_hi, can_start_wide) = compute_pattern_start_bytes(rule.pattern)
+        let (has_word_boundary, has_start_anchor, has_end_anchor) = analyze_pattern_anchors(rule.pattern)
 
         let mode = rule.mode ?? config.mode
         let replacement = match rule.replacement {
@@ -383,6 +400,9 @@ priv fn compile_policy_internal(
             start_ascii_hi,
             can_start_wide,
             can_match_newline: info.can_match_newline,
+            has_word_boundary,
+            has_start_anchor,
+            has_end_anchor,
             replacement,
             mode,
         })
@@ -400,14 +420,14 @@ priv fn compile_policy_internal(
 
 /// Compiles `config` into an immutable, NFA-only `CompiledRedactionPolicy`.
 ///
-/// For `RedactionMode.Hash`, callers SHOULD prefer `CompiledRedactionPolicy.compile_with_salt`
-/// with a secret per-deployment salt so low-entropy PII (SSNs, phone numbers) cannot be
-/// brute-forced from unsalted digests.
+/// Fails closed with `RedactionError.InvalidHashSalt` when `RedactionMode.Hash` is active (either
+/// as `config.mode` or on any custom rule); use `CompiledRedactionPolicy.compile_with_salt` with
+/// a non-empty per-deployment salt whenever `RedactionMode.Hash` is enabled.
 pub fn CompiledRedactionPolicy.compile(
     config: gw.config.RedactionConfig,
     policy_version: u64 = 1u64,
 ) -> CompiledRedactionPolicy fails { RedactionError } {
-    compile_policy_internal(config, policy_version, "", false)?
+    compile_policy_internal(config, policy_version, "", true)?
 }
 
 /// Compiles `config` into an immutable, NFA-only `CompiledRedactionPolicy` with an explicit
@@ -462,6 +482,12 @@ pub fn CompiledRedactionPolicy.stage_enabled(
 }
 
 /// Deterministic redactor engine producing sealed `RedactedPayload` values.
+///
+/// **PEM Private-Key Fail-Closed Policy:** When `api_keys` is enabled and a PEM private-key header
+/// (`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----`) appears without a matching `-----END ... PRIVATE KEY-----`
+/// footer in the remaining text or stream, `gw.redact` fails closed by redacting from the header
+/// through the end of the text/stream so truncated, indented, space-flattened, or encrypted PEM
+/// key material can never leak (public certificates such as `-----BEGIN CERTIFICATE-----` are unaffected).
 pub struct Redactor {
     priv policy: CompiledRedactionPolicy
 }
@@ -473,8 +499,8 @@ pub fn Redactor.from_policy(move policy: CompiledRedactionPolicy) -> Redactor {
 
 /// Compiles `config` and constructs a ready-to-use `Redactor`.
 ///
-/// For `RedactionMode.Hash`, callers SHOULD prefer `Redactor.compile_with_salt` with a secret
-/// per-deployment salt.
+/// Fails closed with `RedactionError.InvalidHashSalt` when `RedactionMode.Hash` is active; use
+/// `Redactor.compile_with_salt` with a non-empty secret salt whenever `RedactionMode.Hash` is used.
 pub fn Redactor.compile(
     config: gw.config.RedactionConfig,
     policy_version: u64 = 1u64,
@@ -675,6 +701,7 @@ priv fn collect_all_hits(
     text: str,
     prev_byte: Option<u8>,
     prev2_byte: Option<u8>,
+    next_byte: Option<u8> = .None,
 ) -> Vec<SpanHit> fails { RedactionError } {
     let hits: Vec<SpanHit> = []
 
@@ -686,17 +713,47 @@ priv fn collect_all_hits(
     let custom_count = policy.custom_rules.len()
     for rule_idx in 0..custom_count {
         let rule = policy.custom_rules[rule_idx]
-        let spans = regex.find_all(rule.matcher, text)
+        let pad_left = rule.has_word_boundary && !rule.has_start_anchor && (prev_byte is .Some(_))
+        let pad_right = rule.has_word_boundary && !rule.has_end_anchor && (next_byte is .Some(_))
         let non_empty_count: u64 = 0u64
-        for s_idx in 0..spans.len() {
-            let sp = spans.get(s_idx)
-            if sp.hi > sp.lo && sp.hi <= text.len() {
-                non_empty_count += 1u64
-                hits.push(SpanHit {
-                    lo: sp.lo,
-                    hi: sp.hi,
-                    rule_slot: CUSTOM_SLOT_BASE + rule_idx,
-                })
+
+        if !pad_left && !pad_right {
+            let spans = regex.find_all(rule.matcher, text)
+            for s_idx in 0..spans.len() {
+                let sp = spans.get(s_idx)
+                if sp.hi > sp.lo && sp.hi <= text.len() {
+                    non_empty_count += 1u64
+                    hits.push(SpanHit {
+                        lo: sp.lo,
+                        hi: sp.hi,
+                        rule_slot: CUSTOM_SLOT_BASE + rule_idx,
+                    })
+                }
+            }
+        } else {
+            let probe = std.bytes.Bytes.with_capacity(text.len() + 2u64)
+            let left_shift: u64 = 0u64
+            if pad_left && prev_byte is .Some(pb) {
+                probe.push_byte(if is_word_byte(pb) { 'a' } else { ' ' })
+                left_shift = 1u64
+            }
+            probe.push_str(text)
+            if pad_right && next_byte is .Some(nb) {
+                probe.push_byte(if is_word_byte(nb) { 'a' } else { ' ' })
+            }
+            let probe_str = probe.to_str() ?? text.clone()
+            let spans = regex.find_all(rule.matcher, probe_str)
+            let max_hi = left_shift + text.len()
+            for s_idx in 0..spans.len() {
+                let sp = spans.get(s_idx)
+                if sp.lo >= left_shift && sp.hi > sp.lo && sp.hi <= max_hi {
+                    non_empty_count += 1u64
+                    hits.push(SpanHit {
+                        lo: sp.lo - left_shift,
+                        hi: sp.hi - left_shift,
+                        rule_slot: CUSTOM_SLOT_BASE + rule_idx,
+                    })
+                }
             }
         }
         if non_empty_count > 0u64 && (rule.mode is .Block) {
@@ -727,14 +784,49 @@ priv fn collect_all_hits(
     hits
 }
 
+/// Advances a minimal RFC 8259 JSON string lexer `(in_str, escaped)` across `text[from..to]`.
+priv fn advance_json_string_state(
+    text: str,
+    from: u64,
+    to: u64,
+    mut in_str: bool,
+    mut escaped: bool,
+) {
+    let stop = std.num.min<u64>(to, text.len())
+    let i = from
+    while i < stop {
+        let b = text.byte(i)
+        if in_str {
+            if escaped {
+                escaped = false
+            } else if b == '\\' {
+                escaped = true
+            } else if b == '"' {
+                in_str = false
+            }
+        } else if b == '"' {
+            in_str = true
+            escaped = false
+        }
+        i += 1u64
+    }
+}
+
 /// Applies pre-collected raw byte spans `hits` onto `text` (merging overlapping spans so zero
 /// partial secret bytes leak between overlapping detectors) and builds a sealed `RedactedPayload`.
-priv fn rewrite_text_with_hits(
+///
+/// When `quote_unquoted_json` is true, any match starting outside a JSON string literal (e.g. a
+/// bare JSON number value such as `{"ssn": 123456789}`) is replaced with a valid JSON string
+/// (`"[REDACTED:...]"`) or `null` (in `.Drop` mode) so valid JSON remains parseable.
+priv fn rewrite_text_with_hits_json(
     policy: CompiledRedactionPolicy,
     stage: RedactionStage,
     text: str,
     move hits: Vec<SpanHit>,
     escape_replacement_for_json: bool,
+    quote_unquoted_json: bool,
+    json_in_str_init: bool,
+    json_escaped_init: bool,
 ) -> RedactedPayload fails { RedactionError } {
     if hits.is_empty() {
         return RedactedPayload {
@@ -756,6 +848,8 @@ priv fn rewrite_text_with_hits(
     let cursor: u64 = 0u64
     let idx: u64 = 0u64
     let total_hits = sorted.len()
+    let in_str = json_in_str_init
+    let esc = json_escaped_init
 
     while idx < total_hits {
         let first = sorted[idx]
@@ -782,10 +876,14 @@ priv fn rewrite_text_with_hits(
         }
 
         if span_lo > cursor {
+            if quote_unquoted_json {
+                advance_json_string_state(text, cursor, span_lo, mut in_str, mut esc)
+            }
             out.push_str(text[cursor..span_lo])
         }
 
-        if rule_slot_mode(policy, primary_slot) is .Block {
+        let primary_mode = rule_slot_mode(policy, primary_slot)
+        if primary_mode is .Block {
             fail RedactionError.Blocked {
                 stage,
                 rule: primary_name,
@@ -795,12 +893,24 @@ priv fn rewrite_text_with_hits(
 
         let matched_slice: view str = text[span_lo..span_hi]
         let repl = format_replacement_for_slot(policy, primary_slot, matched_slice)
-        if escape_replacement_for_json && needs_json_escape(repl) {
+        if quote_unquoted_json && !in_str {
+            // Bare JSON value outside quotes (e.g., JSON number): emit valid JSON replacement.
+            if primary_mode is .Drop {
+                out.push_str("null")
+            } else {
+                out.push_byte('"')
+                out.push_str(encode_json_string_inner(repl))
+                out.push_byte('"')
+            }
+        } else if escape_replacement_for_json && needs_json_escape(repl) {
             out.push_str(encode_json_string_inner(repl))
         } else {
             out.push_str(repl)
         }
 
+        if quote_unquoted_json {
+            advance_json_string_state(text, span_lo, span_hi, mut in_str, mut esc)
+        }
         cursor = span_hi
     }
 
@@ -817,6 +927,25 @@ priv fn rewrite_text_with_hits(
         matched_rules,
         policy_version: policy.policy_version,
     }
+}
+
+priv fn rewrite_text_with_hits(
+    policy: CompiledRedactionPolicy,
+    stage: RedactionStage,
+    text: str,
+    move hits: Vec<SpanHit>,
+    escape_replacement_for_json: bool,
+) -> RedactedPayload fails { RedactionError } {
+    rewrite_text_with_hits_json(
+        policy,
+        stage,
+        text,
+        move hits,
+        escape_replacement_for_json,
+        false,
+        false,
+        false,
+    )?
 }
 
 priv fn apply_redaction_with_prev(

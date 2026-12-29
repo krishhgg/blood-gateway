@@ -655,3 +655,622 @@ test "StreamRedactor enforces stage-disabled seal, min holdback floor, post-fini
     assert raw_ch.was_modified()
     assert (raw_out.to_str() ?? "") == "hi 😀 [REDACTED:email] ok!"
 }
+
+priv fn stream_in_lcg_chunks(
+    redactor: Redactor,
+    kind: StreamChannelKind,
+    input: str,
+    seed: u64,
+    max_step: u64,
+    max_holdback: u64,
+) -> (str, bool, u64) fails { RedactionError } {
+    let ch = ChannelStreamRedactor.new(
+        StreamChannelKey.new(0u32, 0u32, kind),
+        StreamRedactorConfig { max_holdback_bytes: max_holdback },
+    )?
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    let n = input.len()
+    let pos: u64 = 0u64
+    let rng = seed
+    while pos < n {
+        rng = rng.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+        let step = 1u64 + ((rng >> 33u64) % max_step)
+        let hi = std.num.min<u64>(pos + step, n)
+        // Advance hi to a valid UTF-8 boundary when pushing str chunks.
+        while hi < n && (input.byte(hi) & 0xC0u8) == 0x80u8 {
+            hi += 1u64
+        }
+        let em = ch.push_chunk(redactor, input[pos..hi])?
+        out.push_str(em.emitted_str())
+        pos = hi
+    }
+    let fin = ch.finish(redactor)?
+    out.push_str(fin.emitted_str())
+    assert ch.pending_holdback_bytes() == 0u64
+    (out.to_str() ?? "", ch.was_modified(), ch.peak_holdback_bytes())
+}
+
+test "B1: Secrets after JSON escapes (\\n, \\t, \\u003e, \\u201c, \\\\n) redact and block across chunk boundaries" {
+    let mask_r = Redactor.compile(gw.config.RedactionConfig { mode: .Mask }, 50u64)?
+    let block_r = Redactor.compile(gw.config.RedactionConfig { mode: .Block }, 51u64)?
+
+    // Exact Round 1 repro on both .ToolCallArguments and .RawWireBytes
+    for ki in 0..2 {
+        let kind: StreamChannelKind = if ki == 0 { .ToolCallArguments } else { .RawWireBytes }
+
+        // Mask mode: split right after `\n`
+        let ch_m = ChannelStreamRedactor.new(StreamChannelKey.new(0u32, 0u32, kind))?
+        let e1 = ch_m.push_chunk(mask_r, "{\"note\":\"card on file:\\n")?
+        let e2 = ch_m.push_chunk(mask_r, "4111 1111 1111 1111")?
+        let e3 = ch_m.push_chunk(mask_r, " exp 01/30\"}")?
+        let ef = ch_m.finish(mask_r)?
+        let combined = "${e1.emitted_str()}${e2.emitted_str()}${e3.emitted_str()}${ef.emitted_str()}"
+        assert ch_m.was_modified()
+        assert !combined.contains("4111")
+        assert combined == "{\"note\":\"card on file:\\n[REDACTED:credit_card_luhn] exp 01/30\"}"
+        let doc = std.json.Doc.parse(combined)?
+        assert doc.root().get("note") is .Some(nv) && nv.as_str() == .Some("card on file:\n[REDACTED:credit_card_luhn] exp 01/30")
+
+        // Block mode: split right after `\n` MUST return Blocked
+        let ch_b = ChannelStreamRedactor.new(StreamChannelKey.new(0u32, 0u32, kind))?
+        let _ = ch_b.push_chunk(block_r, "{\"note\":\"card on file:\\n")?
+        let b2 = try ch_b.push_chunk(block_r, "4111 1111 1111 1111")
+        let blocked = if b2.is_err() {
+            b2.err()
+        } else {
+            let b3 = try ch_b.push_chunk(block_r, " exp 01/30\"}")
+            if b3.is_err() { b3.err() } else { (try ch_b.finish(block_r)).err() }
+        }
+        assert blocked == .Some(RedactionError.Blocked {
+            stage: .Streaming,
+            rule: "credit_card_luhn",
+            finding_count: 1u64,
+        })
+    }
+
+    // Full escaped-separator x detector x split matrix in BOTH .Mask and .Block modes
+    let escapes: Vec<str> = ["\\n", "\\t", "\\u003e", "\\u201c", "\\\\n"]
+    let cases: Vec<(str, str, str)> = [
+        ("4111 1111 1111 1111", "[REDACTED:credit_card_luhn]", "credit_card_luhn"),
+        ("123 45 6789", "[REDACTED:ssn]", "ssn"),
+        ("+44 20 7946 0958", "[REDACTED:phone]", "phone"),
+        (synth_jwt_short(), "[REDACTED:api_keys]", "api_keys"),
+        ("Bearer Ab9Xy2Zq7Mn4Kp8Rs1Tu3Vw5", "[REDACTED:api_keys]", "api_keys"),
+        (synth_openai_proj(), "[REDACTED:api_keys]", "api_keys"),
+        (synth_github_pat(), "[REDACTED:api_keys]", "api_keys"),
+        ("alice@example.com", "[REDACTED:email]", "email"),
+    ]
+
+    for ei in 0..escapes.len() {
+        let esc = escapes[ei]
+        for ci in 0..cases.len() {
+            let (secret, marker, rule_name) = cases[ci]
+            let pfx = "{\"v\":\"hdr${esc}"
+            let sfx = " end\"}"
+            let full = "${pfx}${secret}${sfx}"
+            let expected = "${pfx}${marker}${sfx}"
+
+            // 1. Split RIGHT after the escape sequence (exact B1 trigger!)
+            let ch_split = ChannelStreamRedactor.new(StreamChannelKey.new(0u32, 0u32, .ToolCallArguments))?
+            let s1 = ch_split.push_chunk(mask_r, pfx)?
+            let s2 = ch_split.push_chunk(mask_r, "${secret}${sfx}")?
+            let sf = ch_split.finish(mask_r)?
+            let out_split = "${s1.emitted_str()}${s2.emitted_str()}${sf.emitted_str()}"
+            assert ch_split.was_modified()
+            assert out_split == expected
+            let _ = std.json.Doc.parse(out_split)?
+
+            // 2. 1-byte chunks
+            let (out1, mod1, _) = stream_in_fixed_chunks(mask_r, .ToolCallArguments, full, 1u64, DEFAULT_MAX_HOLDBACK_BYTES)?
+            assert mod1
+            assert out1 == expected
+            let _ = std.json.Doc.parse(out1)?
+
+            // 3. Single-push chunk
+            let (out_all, mod_all, _) = stream_in_fixed_chunks(mask_r, .ToolCallArguments, full, full.len(), DEFAULT_MAX_HOLDBACK_BYTES)?
+            assert mod_all
+            assert out_all == expected
+
+            // 4. Block mode split right after escape sequence
+            let ch_blk = ChannelStreamRedactor.new(StreamChannelKey.new(0u32, 0u32, .ToolCallArguments))?
+            let _ = ch_blk.push_chunk(block_r, pfx)?
+            let blk_err: Option<RedactionError> = match try ch_blk.push_chunk(block_r, "${secret}${sfx}") {
+                .Err(e) => .Some(e)
+                .Ok(_) => (try ch_blk.finish(block_r)).err()
+            }
+            assert blk_err == .Some(RedactionError.Blocked {
+                stage: .Streaming,
+                rule: rule_name.clone(),
+                finding_count: 1u64,
+            })
+        }
+    }
+}
+
+test "B2: Overlong custom rules suppress full match through natural terminator and agree with non-streaming" {
+    let cfg = gw.config.RedactionConfig {
+        mode: .Mask,
+        detectors: disabled_builtin_detectors(),
+        custom_regex_rules: [
+            gw.config.CustomRegexRule {
+                name: "cert",
+                pattern: "BEGIN_BLOB[\\s\\S]*?END_BLOB",
+            },
+            gw.config.CustomRegexRule {
+                name: "seed",
+                pattern: "seed phrase: [a-z ]+",
+            },
+        ],
+    }
+    let redactor = Redactor.compile(cfg, 52u64)?
+
+    // 1. Overlong `BEGIN_BLOB[\s\S]*?END_BLOB` (~1 KB body with spaces & newlines) at 512-byte cap
+    let body = std.bytes.Bytes.with_capacity(1100u64)
+    for _i in 0..25 {
+        body.push_str("SECRET_BLOB_WORD_12345 another secret line\n")
+    }
+    let blob_input = "pre BEGIN_BLOB\n${body.to_str() ?? ""}END_BLOB SAFE_AFTER_BLOB!"
+    let non_stream_blob = redactor.redact_text(blob_input)?.into_str()
+    assert non_stream_blob == "pre [REDACTED:cert] SAFE_AFTER_BLOB!"
+
+    let steps: Vec<u64> = [blob_input.len(), 64u64, 37u64, 7u64, 1u64]
+    for si in 0..steps.len() {
+        let (out, modified, peak) = stream_in_fixed_chunks(redactor, .Text, blob_input, steps[si], 512u64)?
+        assert modified
+        assert peak <= 640u64
+        assert !out.contains("SECRET_BLOB_WORD")
+        assert !out.contains("another secret line")
+        assert out == non_stream_blob
+    }
+
+    // 2. Short `BEGIN_BLOB[\s\S]*?END_BLOB` followed by 600 bytes of prose MUST NOT eat trailing prose!
+    let prose = std.bytes.Bytes.with_capacity(700u64)
+    for _i in 0..20 {
+        prose.push_str("harmless trailing prose sentence. ")
+    }
+    let short_blob_in = "x BEGIN_BLOB tiny END_BLOB ${prose.to_str() ?? ""}"
+    let expected_short = redactor.redact_text(short_blob_in)?.into_str()
+    let (short_out, short_mod, _) = stream_in_fixed_chunks(redactor, .Text, short_blob_in, 29u64, 512u64)?
+    assert short_mod
+    assert short_out == expected_short
+
+    // 3. Unterminated `BEGIN_BLOB` fails closed through EOF with zero leaked body bytes
+    let unterm_blob = "pre BEGIN_BLOB\n${body.to_str() ?? ""}"
+    let (unterm_out, unterm_mod, _) = stream_in_fixed_chunks(redactor, .Text, unterm_blob, 41u64, 512u64)?
+    assert unterm_mod
+    assert !unterm_out.contains("SECRET_BLOB_WORD")
+    assert unterm_out == "pre [REDACTED:cert]"
+
+    // 4. Overlong `seed phrase: [a-z ]+` (~700 chars with spaces) MUST NOT leak after first space
+    let words = std.bytes.Bytes.with_capacity(800u64)
+    for _i in 0..25 {
+        words.push_str("alpha bravo charlie delta echo ")
+    }
+    let seed_input = "wallet: seed phrase: ${words.to_str() ?? ""}! SAFE_TAIL_AFTER_SEED"
+    let non_stream_seed = redactor.redact_text(seed_input)?.into_str()
+    assert non_stream_seed == "wallet: [REDACTED:seed]! SAFE_TAIL_AFTER_SEED"
+
+    for si in 0..steps.len() {
+        let step = std.num.min<u64>(steps[si], seed_input.len())
+        let (out, modified, peak) = stream_in_fixed_chunks(redactor, .Text, seed_input, step, 512u64)?
+        assert modified
+        assert peak <= 640u64
+        assert !out.contains("alpha")
+        assert !out.contains("charlie")
+        assert !out.contains("echo")
+        assert out == non_stream_seed
+    }
+
+    // 5. Block mode on overlong `BEGIN_BLOB[\s\S]*?END_BLOB` fails closed with Blocked
+    let block_cfg = gw.config.RedactionConfig {
+        mode: .Block,
+        detectors: disabled_builtin_detectors(),
+        custom_regex_rules: [
+            gw.config.CustomRegexRule {
+                name: "cert",
+                pattern: "BEGIN_BLOB[\\s\\S]*?END_BLOB",
+            },
+        ],
+    }
+    let blocker = Redactor.compile(block_cfg, 53u64)?
+    let b_res = try stream_in_fixed_chunks(blocker, .Text, blob_input, 48u64, 512u64)
+    assert b_res.err() == .Some(RedactionError.Blocked {
+        stage: .Streaming,
+        rule: "cert",
+        finding_count: 1u64,
+    })
+}
+
+test "B3: Doubly escaped characters (\\\\/, \\\\u002d) inside overlong tokens never end suppression early" {
+    let redactor = Redactor.compile(gw.config.RedactionConfig {}, 54u64)?
+
+    let seg800 = std.bytes.Bytes.with_capacity(820u64)
+    for _i in 0..40 {
+        seg800.push_str("AbCdEf0123456789XyZw")
+    }
+    let seg320 = std.bytes.Bytes.with_capacity(340u64)
+    for _i in 0..16 {
+        seg320.push_str("LeakedTail99887766Zz")
+    }
+    let s800 = seg800.to_str() ?? ""
+    let s320 = seg320.to_str() ?? ""
+
+    // 1. Exact Opus repro #1: `Bearer <800 chars>\\/<320 chars>` in nested JSON arguments
+    let bearer_wire = "{\"arguments\":\"{\\\"a\\\":\\\"Bearer ${s800}\\\\/${s320}\\\"}\"}"
+    let chunk_sizes: Vec<u64> = [bearer_wire.len(), 64u64, 32u64, 7u64, 1u64]
+    for ci in 0..chunk_sizes.len() {
+        let (out, modified, peak) = stream_in_fixed_chunks(redactor, .RawWireBytes, bearer_wire, chunk_sizes[ci], 512u64)?
+        assert modified
+        assert peak <= 640u64
+        assert !out.contains("LeakedTail")
+        assert !out.contains("AbCdEf0123")
+        assert out == "{\"arguments\":\"{\\\"a\\\":\\\"[REDACTED:api_keys]\\\"}\"}"
+        let outer = std.json.Doc.parse(out)?
+        assert outer.root().get("arguments") is .Some(av) && av.as_str() == .Some("{\"a\":\"[REDACTED:api_keys]\"}")
+    }
+
+    // 2. Exact Opus repro #2: `sk-proj-<800 chars>\\u002d<320 chars>` in nested JSON arguments
+    let sk_pfx = join2("sk-", "proj-")
+    let oai_wire = "{\"arguments\":\"{\\\"k\\\":\\\"${sk_pfx}${s800}\\\\u002d${s320}\\\"}\"}"
+    for ci in 0..chunk_sizes.len() {
+        let step = std.num.min<u64>(chunk_sizes[ci], oai_wire.len())
+        let (out, modified, peak) = stream_in_fixed_chunks(redactor, .RawWireBytes, oai_wire, step, 512u64)?
+        assert modified
+        assert peak <= 640u64
+        assert !out.contains("LeakedTail")
+        assert !out.contains("AbCdEf0123")
+        assert out == "{\"arguments\":\"{\\\"k\\\":\\\"[REDACTED:api_keys]\\\"}\"}"
+        let outer = std.json.Doc.parse(out)?
+        assert outer.root().get("arguments") is .Some(av) && av.as_str() == .Some("{\"k\":\"[REDACTED:api_keys]\"}")
+    }
+
+    // 3. Closing `\"` straddling the exact `max_holdback_bytes` boundary keeps JSON valid
+    let pad504 = std.bytes.Bytes.with_capacity(510u64)
+    for _i in 0..504 {
+        pad504.push_byte('A')
+    }
+    let seam_wire = "{\"arguments\":\"{\\\"a\\\":\\\"Bearer ${pad504.to_str() ?? ""}\\\"}\"}"
+    let (seam_out, seam_mod, _) = stream_in_fixed_chunks(redactor, .RawWireBytes, seam_wire, 512u64, 512u64)?
+    assert seam_mod
+    assert !seam_out.contains("AAAA")
+    let seam_doc = std.json.Doc.parse(seam_out)?
+    assert seam_doc.root().get("arguments") is .Some(av) && av.as_str() == .Some("{\"a\":\"[REDACTED:api_keys]\"}")
+}
+
+test "B4: POSIX bracket classes redact in streaming and \\b / fallback rules never corrupt or falsely block clean prose" {
+    // 1. POSIX classes `[[:digit:]]` and `[[:upper:]]`
+    let posix_cfg = gw.config.RedactionConfig {
+        mode: .Mask,
+        detectors: disabled_builtin_detectors(),
+        custom_regex_rules: [
+            gw.config.CustomRegexRule {
+                name: "pos_num",
+                pattern: "[[:digit:]]{4}-[[:digit:]]{6}",
+            },
+            gw.config.CustomRegexRule {
+                name: "pos_up",
+                pattern: "[[:upper:]]{4}-[0-9]{4}",
+            },
+        ],
+    }
+    let posix_r = Redactor.compile(posix_cfg, 55u64)?
+    assert_all_byte_splits_redact(
+        posix_r,
+        .Text,
+        "id=",
+        "1234-778899",
+        " ok!",
+        "[REDACTED:pos_num]",
+        ["1234-778899", "778899"],
+    )?
+    assert_all_byte_splits_redact(
+        posix_r,
+        .Text,
+        "code=",
+        "ABCD-1234",
+        " ok!",
+        "[REDACTED:pos_up]",
+        ["ABCD-1234"],
+    )?
+
+    // 2. `\b[A-Z]{4}-[0-9]{6}\b` on 1 KB harmless prose (both Mask and Block) + actual match
+    let wb_mask_cfg = gw.config.RedactionConfig {
+        mode: .Mask,
+        detectors: disabled_builtin_detectors(),
+        custom_regex_rules: [
+            gw.config.CustomRegexRule {
+                name: "emp",
+                pattern: "\\b[A-Z]{4}-[0-9]{6}\\b",
+            },
+        ],
+    }
+    let wb_block_cfg = gw.config.RedactionConfig {
+        mode: .Block,
+        detectors: disabled_builtin_detectors(),
+        custom_regex_rules: [
+            gw.config.CustomRegexRule {
+                name: "emp",
+                pattern: "\\b[A-Z]{4}-[0-9]{6}\\b",
+            },
+        ],
+    }
+    let wb_mask_r = Redactor.compile(wb_mask_cfg, 56u64)?
+    let wb_block_r = Redactor.compile(wb_block_cfg, 57u64)?
+
+    let long_prose = std.bytes.Bytes.with_capacity(1100u64)
+    for _i in 0..25 {
+        long_prose.push_str("The quick brown fox jumps over the lazy dog ")
+    }
+    let prose_str = long_prose.to_str() ?? ""
+    assert prose_str.len() > 1000u64
+
+    // Harmless prose MUST NOT be corrupted in Mask mode or blocked in Block mode
+    let (pm_out, pm_mod, _) = stream_in_fixed_chunks(wb_mask_r, .Text, prose_str, 31u64, 512u64)?
+    assert !pm_mod
+    assert pm_out == prose_str
+
+    let (pb_out, pb_mod, _) = stream_in_fixed_chunks(wb_block_r, .Text, prose_str, 31u64, 512u64)?
+    assert !pb_mod
+    assert pb_out == prose_str
+
+    // Actual `\bABCD-123456\b` match catches across splits, while embedded `XABCD-123456Y` does not
+    assert_all_byte_splits_redact(
+        wb_mask_r,
+        .Text,
+        "emp: ",
+        "ABCD-123456",
+        " done",
+        "[REDACTED:emp]",
+        ["ABCD-123456"],
+    )?
+    let (emb_out, emb_mod, _) = stream_in_fixed_chunks(wb_mask_r, .Text, "emp: XABCD-123456Y done", 3u64, 512u64)?
+    assert !emb_mod
+    assert emb_out == "emp: XABCD-123456Y done"
+
+    let blk_hit = try stream_in_fixed_chunks(wb_block_r, .Text, "emp: ABCD-123456 done", 5u64, 512u64)
+    assert blk_hit.err() == .Some(RedactionError.Blocked {
+        stage: .Streaming,
+        rule: "emp",
+        finding_count: 1u64,
+    })
+
+    // 3. Lazy class-led custom regex with no scanner (`[A-Z]+.*?END_SENTINEL`) MUST NOT corrupt or falsely block clean prose
+    let lazy_block_cfg = gw.config.RedactionConfig {
+        mode: .Block,
+        detectors: disabled_builtin_detectors(),
+        custom_regex_rules: [
+            gw.config.CustomRegexRule {
+                name: "lazy_no_scanner",
+                pattern: "[A-Z]+.*?END_SENTINEL",
+            },
+        ],
+    }
+    let lazy_blocker = Redactor.compile(lazy_block_cfg, 58u64)?
+    let (lb_out, lb_mod, _) = stream_in_fixed_chunks(lazy_blocker, .Text, prose_str, 64u64, 128u64)?
+    assert !lb_mod
+    assert lb_out == prose_str
+}
+
+test "B5 & B6 streaming: Truncated PEMs fail closed in all 4 formats and ToolCallArguments bare JSON numbers stay valid JSON" {
+    let mask_r = Redactor.compile(gw.config.RedactionConfig { mode: .Mask }, 59u64)?
+    let hash_r = Redactor.compile_with_salt(gw.config.RedactionConfig { mode: .Hash }, 60u64, "stream-b6-salt")?
+    let drop_r = Redactor.compile(gw.config.RedactionConfig { mode: .Drop }, 61u64)?
+
+    // B5 streaming: all 4 truncated PEM formats leak zero bytes at 1-byte and 17-byte chunks
+    let pem_cases: Vec<(str, str)> = [
+        ("yaml:\n  ${synth_pem_header("RSA")}\n  MIIEpAIBAAKCAQEA7VJT\n  lineTwoSecret", "yaml:\n  [REDACTED:api_keys]"),
+        ("flat: ${synth_pem_header("EC")} MHcCAQEEIP5x2yZ9k1mN3oP4qR5sT", "flat: [REDACTED:api_keys]"),
+        ("enc:\n${synth_pem_header("RSA")}\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,AABB\n\nMIIEpAIBAA", "enc:\n[REDACTED:api_keys]"),
+        ("${synth_pem_header("")}\nMIIEvQIBADAN\n indentedSecondLineXYZ", "[REDACTED:api_keys]"),
+    ]
+    for i in 0..pem_cases.len() {
+        let (inp, exp) = pem_cases[i]
+        let (out1, mod1, _) = stream_in_fixed_chunks(mask_r, .Text, inp, 1u64, 128u64)?
+        assert mod1
+        assert out1 == exp
+        let (out17, mod17, _) = stream_in_fixed_chunks(mask_r, .Text, inp, 17u64, 128u64)?
+        assert mod17
+        assert out17 == exp
+    }
+
+    // B6 streaming: `.ToolCallArguments` unquoted JSON numbers produce valid JSON in Mask, Hash, and Drop modes
+    let json_nums: Vec<str> = [
+        "{\"ssn\": 123456789}",
+        "{\"model\":\"m\",\"seed\":123456789}",
+        "{\"card\": 4111111111111111}",
+    ]
+    for i in 0..json_nums.len() {
+        let inp = json_nums[i]
+        let non_stream = mask_r.redact_json_for_stage(.Request, inp)?.into_payload()
+        let .Some(ns_p) = non_stream else { assert false; return }
+
+        for si in 0..3 {
+            let step: u64 = if si == 0 { 1u64 } else if si == 1 { 3u64 } else { inp.len() }
+            let (out_m, mod_m, _) = stream_in_fixed_chunks(mask_r, .ToolCallArguments, inp, step, DEFAULT_MAX_HOLDBACK_BYTES)?
+            assert mod_m
+            assert out_m == ns_p.as_str()
+            let _ = std.json.Doc.parse(out_m)?
+
+            let (out_h, mod_h, _) = stream_in_fixed_chunks(hash_r, .ToolCallArguments, inp, step, DEFAULT_MAX_HOLDBACK_BYTES)?
+            assert mod_h
+            let _ = std.json.Doc.parse(out_h)?
+
+            let (out_d, mod_d, _) = stream_in_fixed_chunks(drop_r, .ToolCallArguments, inp, step, DEFAULT_MAX_HOLDBACK_BYTES)?
+            assert mod_d
+            let _ = std.json.Doc.parse(out_d)?
+        }
+    }
+}
+
+test "N1, N2, N3, N7, N9 streaming: Trailing email/phone suffixes, expanded tokens, 64-byte hex safety, upper holdback bound, and permanent Block lock" {
+    let redactor = Redactor.compile(gw.config.RedactionConfig {}, 62u64)?
+
+    // N1, N2, N3 streaming parity at 1-byte and 3-byte chunks
+    let cases: Vec<(str, str)> = [
+        ("alice@example.com- thanks", "[REDACTED:email]- thanks"),
+        ("alice@example.com-2026", "[REDACTED:email]-2026"),
+        ("alice@example.com.1", "[REDACTED:email].1"),
+        ("+44 20 7946 0958 - 24/7 support", "[REDACTED:phone] - 24/7 support"),
+        ("+44 20 7946 0958 2026 12 29", "[REDACTED:phone] 2026 12 29"),
+        ("s=${synth_slack_session()} ok", "s=[REDACTED:api_keys] ok"),
+        ("c=${synth_slack_config()} ok", "c=[REDACTED:api_keys] ok"),
+        ("task-${synth_openai_proj()} ok", "task-[REDACTED:api_keys] ok"),
+        ("x_${synth_github_pat()} ok", "x_[REDACTED:api_keys] ok"),
+        ("Bearer qwertyuiopasdfghjklzxcvb ok", "[REDACTED:api_keys] ok"),
+        ("Bearer opaque_lowercase_token ok", "[REDACTED:api_keys] ok"),
+        ("4111-1111 1111-1111 ok", "[REDACTED:credit_card_luhn] ok"),
+    ]
+    for i in 0..cases.len() {
+        let (inp, exp) = cases[i]
+        let (o1, m1, _) = stream_in_fixed_chunks(redactor, .Text, inp, 1u64, DEFAULT_MAX_HOLDBACK_BYTES)?
+        assert m1
+        assert o1 == exp
+        let (o3, m3, _) = stream_in_fixed_chunks(redactor, .Text, inp, 3u64, DEFAULT_MAX_HOLDBACK_BYTES)?
+        assert m3
+        assert o3 == exp
+    }
+
+    // N7: 64-char SHA-256 hex digest at `max_holdback_bytes = 64` MUST NOT mask as email
+    let hex64 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    assert hex64.len() == 64u64
+    for si in 0..3 {
+        let step: u64 = if si == 0 { 1u64 } else if si == 1 { 7u64 } else { 64u64 }
+        let (hx_out, hx_mod, _) = stream_in_fixed_chunks(redactor, .Text, "sha256=${hex64} ok", step, 64u64)?
+        assert !hx_mod
+        assert hx_out == "sha256=${hex64} ok"
+    }
+
+    // N7: Pathological `max_holdback_bytes > MAX_MAX_HOLDBACK_BYTES` fails closed
+    assert (try StreamRedactor.new(StreamRedactorConfig { max_holdback_bytes: MAX_MAX_HOLDBACK_BYTES + 1u64 })).err()
+        is .Some(RedactionError.InvalidStreamConfig { .. })
+    assert (try ChannelStreamRedactor.new(
+        StreamChannelKey.new(0u32, 0u32, .Text),
+        StreamRedactorConfig { max_holdback_bytes: MAX_MAX_HOLDBACK_BYTES + 1u64 },
+    )).err() is .Some(RedactionError.InvalidStreamConfig { .. })
+
+    // N9: Permanent channel lock after `.Block` prevents any subsequent push/finish from emitting bytes
+    let block_r = Redactor.compile(gw.config.RedactionConfig { mode: .Block }, 63u64)?
+    let key = StreamChannelKey.new(0u32, 0u32, .Text)
+    let ch = block_r.new_channel_stream_redactor(key)?
+    assert !ch.is_blocked()
+    let b_err = (try ch.push_chunk(block_r, "leak alice@example.com tail")).err()
+    assert b_err == .Some(RedactionError.Blocked {
+        stage: .Streaming,
+        rule: "email",
+        finding_count: 1u64,
+    })
+    assert ch.is_blocked()
+    assert ch.pending_holdback_bytes() == 0u64
+    // Every subsequent call MUST fail with Blocked and emit zero bytes
+    assert (try ch.push_chunk(block_r, "harmless follow-up")).err() == b_err
+    let follow_bytes = std.bytes.of_str("more harmless bytes")
+    assert (try ch.push_bytes(block_r, follow_bytes.view_of())).err() == b_err
+    assert (try ch.finish(block_r)).err() == b_err
+
+    // Multi-channel StreamRedactor also locks the blocked channel across push_chunk, finish_channel, finish_all
+    let sr = block_r.new_stream_redactor()?
+    let k_ok = StreamChannelKey.new(0u32, 0u32, .Text)
+    let k_blk = StreamChannelKey.new(1u32, 0u32, .Text)
+    let _ = sr.push_chunk(block_r, k_ok, "clean text ")?
+    let sr_err = (try sr.push_chunk(block_r, k_blk, "ssn 123-45-6789")).err()
+    assert sr_err is .Some(RedactionError.Blocked { rule: "ssn", .. })
+    assert sr.is_channel_blocked(k_blk)
+    assert !sr.is_channel_blocked(k_ok)
+    assert (try sr.push_chunk(block_r, k_blk, "after block")).err() == sr_err
+    assert (try sr.finish_channel(block_r, k_blk)).err() == sr_err
+    assert (try sr.finish_all(block_r)).err() == sr_err
+}
+
+test "Differential & Stress: Streaming == non-streaming across LCG random chunks, 16 KB JWT/PEM stress, and mid-codepoint UTF-8 splits" {
+    let redactor = Redactor.compile(gw.config.RedactionConfig {}, 64u64)?
+
+    // 1. Differential equivalence: streaming output == non-streaming output across diverse
+    //    separators & deterministic LCG pseudo-random chunk sizes
+    let diff_doc = "Header\nEmail: alice@example.com- thanks\tPhone: +44 20 7946 0958 - 24/7\n"
+    diff_doc.push("Card: 4111-1111 1111-1111; SSN: 123 45 6789; Key: task-")
+    diff_doc.push(synth_openai_proj())
+    diff_doc.push(" and x_")
+    diff_doc.push(synth_github_pat())
+    diff_doc.push("\nAuth: Bearer opaque_lowercase_token, JWT: ")
+    diff_doc.push(synth_jwt_short())
+    diff_doc.push("\nClean: 2026-12-29 v0.0.23 @handle 1234567890123456\n")
+
+    let expected_diff = redactor.redact_text(diff_doc)?.into_str()
+    let diff_steps: Vec<u64> = [1u64, 3u64, 7u64, 17u64, 64u64]
+    for si in 0..diff_steps.len() {
+        let (out, modified, _) = stream_in_fixed_chunks(redactor, .Text, diff_doc, diff_steps[si], DEFAULT_MAX_HOLDBACK_BYTES)?
+        assert modified
+        assert out == expected_diff
+    }
+    let seeds: Vec<u64> = [1u64, 42u64, 1337u64, 99999u64]
+    for si in 0..seeds.len() {
+        let (out, modified, _) = stream_in_lcg_chunks(redactor, .Text, diff_doc, seeds[si], 19u64, DEFAULT_MAX_HOLDBACK_BYTES)?
+        assert modified
+        assert out == expected_diff
+    }
+
+    // 2. 16 KB JWT stress test with 128-byte max_holdback_bytes
+    let jwt_16k_body = std.bytes.Bytes.with_capacity(16500u64)
+    for _i in 0..820 {
+        jwt_16k_body.push_str("PayloadSegment012345")
+    }
+    let jwt_16k = "eyJhbGciOiJSUzI1NiJ9.eyJkYXRhIjoi${jwt_16k_body.to_str() ?? ""}.SigEnd9876543210XyZ"
+    assert jwt_16k.len() > 16000u64
+    let jwt_16k_in = "start ${jwt_16k} SAFE_AFTER_16K_JWT!"
+    let (j16_out, j16_mod, j16_peak) = stream_in_lcg_chunks(redactor, .Text, jwt_16k_in, 777u64, 43u64, 128u64)?
+    assert j16_mod
+    assert j16_peak <= 256u64
+    assert j16_out == "start [REDACTED:api_keys] SAFE_AFTER_16K_JWT!"
+    assert !j16_out.contains("PayloadSegment")
+    assert !j16_out.contains("SigEnd")
+
+    // 3. 16 KB PEM stress test with 128-byte max_holdback_bytes
+    let pem_16k_body = std.bytes.Bytes.with_capacity(16500u64)
+    for _i in 0..256 {
+        pem_16k_body.push_str("MIIEpAIBAAKCAQEA7VJTUt9Us8cKjMzEfYyjiWA4R4/M2bS1+fWIcPm15A123456\n")
+    }
+    let pem_16k = "${synth_pem_header("RSA")}\n${pem_16k_body.to_str() ?? ""}-----E"
+    pem_16k.push("ND RSA PRIV")
+    pem_16k.push("ATE KEY-----")
+    assert pem_16k.len() > 16000u64
+    let pem_16k_in = "before\n${pem_16k}\nSAFE_AFTER_16K_PEM!"
+    let (p16_out, p16_mod, p16_peak) = stream_in_lcg_chunks(redactor, .Text, pem_16k_in, 888u64, 53u64, 128u64)?
+    assert p16_mod
+    assert p16_peak <= 256u64
+    assert p16_out == "before\n[REDACTED:api_keys]\nSAFE_AFTER_16K_PEM!"
+    assert !p16_out.contains("MIIEpAIB")
+
+    // 4. Mid-codepoint UTF-8 splits (2-byte `é`, 3-byte `€` / `“`, 4-byte `😀`) adjacent to secrets
+    //    across interleaved channels via `push_bytes` 1 byte at a time
+    let sr = redactor.new_stream_redactor()?
+    let k0 = StreamChannelKey.new(0u32, 0u32, .Text)
+    let k1 = StreamChannelKey.new(0u32, 1u32, .ToolCallArguments)
+    let msg0 = "café €“4111 1111 1111 1111” 😀 end"
+    let msg1 = "{\"v\":\"café “${synth_openai_proj()}” 😀\"}"
+    let b0 = std.bytes.of_str(msg0)
+    let b1 = std.bytes.of_str(msg1)
+    let v0 = b0.view_of()
+    let v1 = b1.view_of()
+    let max_len = std.num.max<u64>(v0.len(), v1.len())
+    let o0 = std.bytes.Bytes.new()
+    let o1 = std.bytes.Bytes.new()
+    for i in 0..max_len {
+        if i < v0.len() {
+            let s0 = std.bytes.Bytes.with_capacity(1u64)
+            s0.push_byte(v0[i])
+            o0.push_str(sr.push_bytes(redactor, k0, s0.view_of())?.emitted_str())
+        }
+        if i < v1.len() {
+            let s1 = std.bytes.Bytes.with_capacity(1u64)
+            s1.push_byte(v1[i])
+            o1.push_str(sr.push_bytes(redactor, k1, s1.view_of())?.emitted_str())
+        }
+    }
+    o0.push_str(sr.finish_channel(redactor, k0)?.emitted_str())
+    o1.push_str(sr.finish_channel(redactor, k1)?.emitted_str())
+    assert (o0.to_str() ?? "") == "café €“[REDACTED:credit_card_luhn]” 😀 end"
+    let s1_out = o1.to_str() ?? ""
+    assert s1_out == "{\"v\":\"café “[REDACTED:api_keys]” 😀\"}"
+    let d1 = std.json.Doc.parse(s1_out)?
+    assert d1.root().get("v") is .Some(vv) && vv.as_str() == .Some("café “[REDACTED:api_keys]” 😀")
+}
