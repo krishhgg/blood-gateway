@@ -136,7 +136,7 @@ pub fn map_store_error(err: gw.store.Error) -> Error {
 /// conservatively once `expires_at_ms <= now_ms`.
 pub struct LiveReservationRegistry {
     priv owner_instance_id: str
-    priv live: std.sync.Mutex<Set<gw.core.ReservationId>>
+    priv live: std.sync.Shared<std.sync.Mutex<Set<gw.core.ReservationId>>>
 }
 
 /// Creates a fresh empty `LiveReservationRegistry` bound to `owner_instance_id`.
@@ -151,7 +151,19 @@ pub fn LiveReservationRegistry.new(
     }
     LiveReservationRegistry {
         owner_instance_id: owner_instance_id.clone(),
-        live: std.sync.Mutex.new<Set<gw.core.ReservationId>>(Set.new()),
+        live: std.sync.Shared.new<std.sync.Mutex<Set<gw.core.ReservationId>>>(
+            std.sync.Mutex.new<Set<gw.core.ReservationId>>(Set.new()),
+        ),
+    }
+}
+
+/// Returns a new handle sharing the EXACT SAME underlying process-local live-reservation set
+/// so `StrictLedger`, `GroupCommitBatcher`, and `ReservationSweeper` for the same
+/// `owner_instance_id` always observe one unified live registry by construction.
+pub fn LiveReservationRegistry.share(reg: LiveReservationRegistry) -> LiveReservationRegistry {
+    LiveReservationRegistry {
+        owner_instance_id: reg.owner_instance_id.clone(),
+        live: std.sync.Shared.share<std.sync.Mutex<Set<gw.core.ReservationId>>>(reg.live),
     }
 }
 
@@ -166,8 +178,10 @@ pub fn LiveReservationRegistry.register(
     reg: LiveReservationRegistry,
     reservation_id: gw.core.ReservationId,
 ) -> bool {
-    std.sync.Mutex.with<Set<gw.core.ReservationId>, bool>(reg.live) { mut s =>
-        s.insert(reservation_id.clone())
+    std.sync.Shared.with<std.sync.Mutex<Set<gw.core.ReservationId>>, bool>(reg.live) { m =>
+        std.sync.Mutex.with<Set<gw.core.ReservationId>, bool>(m) { mut s =>
+            s.insert(reservation_id.clone())
+        }
     }
 }
 
@@ -177,8 +191,10 @@ pub fn LiveReservationRegistry.unregister(
     reg: LiveReservationRegistry,
     reservation_id: gw.core.ReservationId,
 ) -> bool {
-    std.sync.Mutex.with<Set<gw.core.ReservationId>, bool>(reg.live) { mut s =>
-        s.remove(reservation_id)
+    std.sync.Shared.with<std.sync.Mutex<Set<gw.core.ReservationId>>, bool>(reg.live) { m =>
+        std.sync.Mutex.with<Set<gw.core.ReservationId>, bool>(m) { mut s =>
+            s.remove(reservation_id)
+        }
     }
 }
 
@@ -187,26 +203,32 @@ pub fn LiveReservationRegistry.contains(
     reg: LiveReservationRegistry,
     reservation_id: gw.core.ReservationId,
 ) -> bool {
-    std.sync.Mutex.with<Set<gw.core.ReservationId>, bool>(reg.live) { s =>
-        s.contains(reservation_id)
+    std.sync.Shared.with<std.sync.Mutex<Set<gw.core.ReservationId>>, bool>(reg.live) { m =>
+        std.sync.Mutex.with<Set<gw.core.ReservationId>, bool>(m) { s =>
+            s.contains(reservation_id)
+        }
     }
 }
 
 /// Returns the current number of live in-process reservations owned by this instance.
 pub fn LiveReservationRegistry.len(reg: LiveReservationRegistry) -> u64 {
-    std.sync.Mutex.with<Set<gw.core.ReservationId>, u64>(reg.live) { s => s.len() }
+    std.sync.Shared.with<std.sync.Mutex<Set<gw.core.ReservationId>>, u64>(reg.live) { m =>
+        std.sync.Mutex.with<Set<gw.core.ReservationId>, u64>(m) { s => s.len() }
+    }
 }
 
 /// Clears all entries in this process-local registry (used to simulate process death / restart
 /// in crash-recovery tests while preserving the persisted database rows).
 pub fn LiveReservationRegistry.clear(reg: LiveReservationRegistry) {
-    std.sync.Mutex.with<Set<gw.core.ReservationId>, ()>(reg.live) { mut s => s.clear() }
+    std.sync.Shared.with<std.sync.Mutex<Set<gw.core.ReservationId>>, ()>(reg.live) { m =>
+        std.sync.Mutex.with<Set<gw.core.ReservationId>, ()>(m) { mut s => s.clear() }
+    }
 }
 
-/// Explicitly consumes and releases this `LiveReservationRegistry`'s underlying mutex.
+/// Explicitly consumes and releases this `LiveReservationRegistry` handle's shared reference.
 pub fn LiveReservationRegistry.close(move reg: LiveReservationRegistry) {
     let LiveReservationRegistry { live, .. } = move reg
-    let _ = std.sync.Mutex.into_inner<Set<gw.core.ReservationId>>(move live)
+    std.sync.Shared.release_mutex<Set<gw.core.ReservationId>>(move live)
 }
 
 /// Read-only value snapshot of an `ActiveReservation`'s metadata (for logging/diagnostics without
@@ -233,8 +255,7 @@ pub struct ActiveReservationSnapshot {
 ///   drop an `ActiveReservation`.
 /// - Every `ActiveReservation` MUST be explicitly consumed via `StrictLedger.settle_outcome`,
 ///   `StrictLedger.settle_actual`, `StrictLedger.settle_conservative`,
-///   `StrictLedger.release_pre_dispatch`, a `GroupCommitBatcher` settlement/release call, or
-///   `StrictLedger.abandon_for_simulated_crash` (in crash tests).
+///   `StrictLedger.release_pre_dispatch`, or a `GroupCommitBatcher` settlement/release call.
 /// - Once `mark_dispatched` / `on_dispatched` is called, pre-dispatch release is permanently
 ///   forbidden so wire bytes sent to an upstream can never escape unbilled.
 pub linear struct ActiveReservation {
@@ -567,13 +588,37 @@ pub struct StrictLedger {
     priv registry: LiveReservationRegistry
 }
 
-/// Constructs and validates a `StrictLedger`.
+/// Constructs and validates a `StrictLedger` with a fresh process-local `LiveReservationRegistry`.
 pub fn StrictLedger.new(config: StrictLedgerConfig) -> StrictLedger fails { Error } {
     config.validate()?
     let registry = LiveReservationRegistry.new(config.owner_instance_id)?
     StrictLedger {
         config: config.clone(),
-        registry,
+        registry: move registry,
+    }
+}
+
+/// Constructs and validates a `StrictLedger` bound to an existing shared `LiveReservationRegistry`
+/// for the same `owner_instance_id`.
+pub fn StrictLedger.new_with_registry(
+    config: StrictLedgerConfig,
+    move registry: LiveReservationRegistry,
+) -> StrictLedger fails { Error } {
+    if (try config.validate()) is .Err(err) {
+        LiveReservationRegistry.close(move registry)
+        fail err
+    }
+    if registry.owner_instance_id() != config.owner_instance_id {
+        let reg_owner = registry.owner_instance_id().to_owned()
+        LiveReservationRegistry.close(move registry)
+        fail Error.PolicyViolation {
+            field: "owner_instance_id",
+            message: "ledger owner_instance_id '${config.owner_instance_id}' does not match registry owner_instance_id '$reg_owner'",
+        }
+    }
+    StrictLedger {
+        config: config.clone(),
+        registry: move registry,
     }
 }
 
@@ -590,6 +635,12 @@ pub fn StrictLedger.owner_instance_id(ledger: StrictLedger) -> view str {
 /// Borrows the process-local `LiveReservationRegistry` shared with the crash-recovery sweeper.
 pub fn StrictLedger.live_registry(ledger: StrictLedger) -> view LiveReservationRegistry {
     ledger.registry
+}
+
+/// Returns a shared handle to this ledger's `LiveReservationRegistry` so sibling components
+/// (`GroupCommitBatcher`, `ReservationSweeper`) track the exact same live-reservation set.
+pub fn StrictLedger.share_registry(ledger: StrictLedger) -> LiveReservationRegistry {
+    ledger.registry.share()
 }
 
 /// Explicitly consumes and closes `StrictLedger` and its internal `LiveReservationRegistry`.
@@ -738,9 +789,7 @@ pub fn StrictLedger.ensure_period_accounts(
         let acct = policies[i].account_for_time(now_ms)
         ops.push(gw.store.StrictBatchOp.EnsureAccount { account: acct, now_ms })
     }
-    let results = gw.store.execute_budget_strict_batch(ops.view_of()) catch {
-        err => fail map_store_error(err)
-    }
+    let results = execute_strict_batch_raw(ops.view_of())?
     let out: Vec<gw.store.StoredBudgetAccount> = Vec.with_capacity<gw.store.StoredBudgetAccount>(results.len())
     for i in 0u64..results.len() {
         match results[i] {
@@ -755,27 +804,15 @@ pub fn StrictLedger.ensure_period_accounts(
 }
 
 priv fn finalize_committed_reservation(
-    registry: LiveReservationRegistry,
     stored: gw.store.StoredBudgetReservation,
-    newly_registered: bool,
 ) -> ActiveReservation fails { Error } {
     match stored.state {
         .Reserved => active_reservation_from_stored(stored)
-        .Settled => {
-            if newly_registered {
-                let _ = registry.unregister(stored.reservation_id)
-            }
-            fail Error.AlreadySettled {
-                reservation_id: stored.reservation_id.value().to_owned(),
-            }
+        .Settled => fail Error.AlreadySettled {
+            reservation_id: stored.reservation_id.value().to_owned(),
         }
-        other => {
-            if newly_registered {
-                let _ = registry.unregister(stored.reservation_id)
-            }
-            fail Error.BudgetConflict {
-                message: "reservation '${stored.reservation_id.value()}' already closed in state '$other'",
-            }
+        other => fail Error.BudgetConflict {
+            message: "reservation '${stored.reservation_id.value()}' already closed in state '$other'",
         }
     }
 }
@@ -784,18 +821,23 @@ priv fn finalize_committed_reservation(
 ///
 /// Atomically ensures any rollover accounts, reserves `amount` across all `Org -> Project -> User`
 /// scopes in deterministic lock order, stamps `owner_instance_id` and unique `attempt_id`,
-/// registers the reservation in `live_registry` before commit (rolling back registration on any
-/// error), and returns a sealed linear `ActiveReservation` ONLY AFTER commit succeeds.
+/// rejects duplicate live acquisition if `reservation_id` is already active in `live_registry`
+/// (while preserving lost-ack recovery when absent from `live_registry`), rolls back registration
+/// on any error, and returns a sealed linear `ActiveReservation` ONLY AFTER commit succeeds.
 pub fn StrictLedger.reserve_with_amount(
     ledger: StrictLedger,
     input: ReserveAmountInput,
 ) -> ActiveReservation needs { sql.Db } fails { Error } {
     let prepared = prepare_reserve_with_amount(ledger.config, input)?
     let res_id = prepared.req.reservation_id.clone()
-    let newly_registered = ledger.registry.register(res_id)
+    if !ledger.registry.register(res_id) {
+        fail Error.BudgetConflict {
+            message: "reservation '${res_id.value()}' is already active in this process",
+        }
+    }
     let commit_ok: bool = false
     defer {
-        if !commit_ok && newly_registered {
+        if !commit_ok {
             let _ = ledger.registry.unregister(res_id)
         }
     }
@@ -805,14 +847,12 @@ pub fn StrictLedger.reserve_with_amount(
             err => fail map_store_error(err)
         }
     } else {
-        let batch_results = gw.store.execute_budget_strict_batch([
+        let batch_results = execute_strict_batch_raw([
             gw.store.StrictBatchOp.Reserve {
                 req: prepared.req,
                 ensure_accounts: prepared.ensure_accounts,
             },
-        ]) catch {
-            err => fail map_store_error(err)
-        }
+        ])?
         match batch_results[0u64] {
             .Reserved { reservation } => reservation.clone()
             .Failed { error } => fail map_store_error(error)
@@ -822,7 +862,7 @@ pub fn StrictLedger.reserve_with_amount(
         }
     }
 
-    let active = finalize_committed_reservation(ledger.registry, stored, newly_registered)?
+    let active = finalize_committed_reservation(stored)?
     commit_ok = true
     move active
 }
@@ -836,10 +876,14 @@ pub fn StrictLedger.reserve(
 ) -> ActiveReservation needs { sql.Db } fails { Error } {
     let prepared = prepare_reserve_from_pricing(ledger.config, input)?
     let res_id = prepared.req.reservation_id.clone()
-    let newly_registered = ledger.registry.register(res_id)
+    if !ledger.registry.register(res_id) {
+        fail Error.BudgetConflict {
+            message: "reservation '${res_id.value()}' is already active in this process",
+        }
+    }
     let commit_ok: bool = false
     defer {
-        if !commit_ok && newly_registered {
+        if !commit_ok {
             let _ = ledger.registry.unregister(res_id)
         }
     }
@@ -849,14 +893,12 @@ pub fn StrictLedger.reserve(
             err => fail map_store_error(err)
         }
     } else {
-        let batch_results = gw.store.execute_budget_strict_batch([
+        let batch_results = execute_strict_batch_raw([
             gw.store.StrictBatchOp.Reserve {
                 req: prepared.req,
                 ensure_accounts: prepared.ensure_accounts,
             },
-        ]) catch {
-            err => fail map_store_error(err)
-        }
+        ])?
         match batch_results[0u64] {
             .Reserved { reservation } => reservation.clone()
             .Failed { error } => fail map_store_error(error)
@@ -866,7 +908,7 @@ pub fn StrictLedger.reserve(
         }
     }
 
-    let active = finalize_committed_reservation(ledger.registry, stored, newly_registered)?
+    let active = finalize_committed_reservation(stored)?
     commit_ok = true
     move active
 }
@@ -944,52 +986,6 @@ pub fn StrictLedger.settle_conservative(
     }) catch {
         err => fail map_store_error(err)
     }
-}
-
-/// Pure overflow-safe hard-cap admission guard matching the authoritative SQL `UPDATE` predicate:
-/// returns `.Some(reserved + amount)` when `spent <= hard_cap`, `reserved <= hard_cap - spent`,
-/// and `(hard_cap - spent) - reserved >= amount`, or `.None` when the hard cap would be exceeded.
-pub fn apply_strict_reserve_check(
-    spent: gw.core.NanoUsd,
-    reserved: gw.core.NanoUsd,
-    hard_cap: gw.core.NanoUsd,
-    amount: gw.core.NanoUsd,
-) -> Option<gw.core.NanoUsd> {
-    if spent.amount < 0i64 || reserved.amount < 0i64 || hard_cap.amount < 0i64 || amount.amount < 0i64 {
-        return .None
-    }
-    if spent.amount > hard_cap.amount {
-        return .None
-    }
-    let rem_after_spent = hard_cap.amount - spent.amount
-    if reserved.amount > rem_after_spent {
-        return .None
-    }
-    if rem_after_spent - reserved.amount < amount.amount {
-        return .None
-    }
-    .Some(gw.core.NanoUsd.from_nanos(reserved.amount + amount.amount))
-}
-
-/// Pure settlement balance update matching the authoritative SQL `UPDATE` predicate:
-/// releases `hold` from `reserved` and adds `actual` to `spent` with checked `i64` arithmetic,
-/// returning `.Some((new_spent, new_reserved))` or `.None` on underflow/overflow/negative inputs.
-pub fn apply_strict_settle_accounting(
-    spent: gw.core.NanoUsd,
-    reserved: gw.core.NanoUsd,
-    hold: gw.core.NanoUsd,
-    actual: gw.core.NanoUsd,
-) -> Option<(gw.core.NanoUsd, gw.core.NanoUsd)> {
-    if spent.amount < 0i64 || reserved.amount < 0i64 || hold.amount < 0i64 || actual.amount < 0i64 {
-        return .None
-    }
-    if reserved.amount < hold.amount {
-        return .None
-    }
-    let .Ok(new_spent) = (try std.i64.checked_add(spent.amount, actual.amount)) else {
-        return .None
-    }
-    .Some((gw.core.NanoUsd.from_nanos(new_spent), gw.core.NanoUsd.from_nanos(reserved.amount - hold.amount)))
 }
 
 /// Resolves the frozen `gw.core.SettlementAction` for an upstream attempt outcome using
@@ -1105,10 +1101,9 @@ pub fn StrictLedger.retry_settle_idempotent(
     }
 }
 
-/// Consumes an `ActiveReservation` without touching the database and unregisters it from
-/// `live_registry` — modeling abrupt process death mid-dispatch so crash-recovery tests can
-/// verify that the sweeper conservatively charges the persisted `'reserved'` row upon TTL expiry.
-pub fn StrictLedger.abandon_for_simulated_crash(
+/// Package-private test helper: consumes an `ActiveReservation` without touching the database
+/// and unregisters it from `live_registry` to model abrupt process death mid-dispatch.
+priv fn StrictLedger.abandon_for_simulated_crash(
     ledger: StrictLedger,
     move res: ActiveReservation,
 ) -> ActiveReservationSnapshot {

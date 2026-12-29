@@ -205,7 +205,7 @@ pub fn GroupCommitBatcher.new(
     batch_config.validate()?
     let ledger = StrictLedger.new(ledger_config)?
     GroupCommitBatcher {
-        ledger,
+        ledger: move ledger,
         batch_config,
         pending: std.sync.Channel.new<PendingBatchEntry>(batch_config.queue_capacity),
         closed: std.sync.Atomic.new<u8>(0u8),
@@ -217,6 +217,45 @@ pub fn GroupCommitBatcher.new(
     }
 }
 
+/// Creates a new `GroupCommitBatcher` bound to an existing shared `LiveReservationRegistry`
+/// so `StrictLedger`, `GroupCommitBatcher`, and `ReservationSweeper` for the same
+/// `owner_instance_id` share ONE live registry by construction.
+pub fn GroupCommitBatcher.new_with_registry(
+    ledger_config: StrictLedgerConfig,
+    move registry: LiveReservationRegistry,
+    batch_config: GroupCommitConfig = GroupCommitConfig {},
+) -> GroupCommitBatcher fails { Error } {
+    if (try batch_config.validate()) is .Err(err) {
+        LiveReservationRegistry.close(move registry)
+        fail err
+    }
+    let ledger = StrictLedger.new_with_registry(ledger_config, move registry)?
+    GroupCommitBatcher {
+        ledger: move ledger,
+        batch_config,
+        pending: std.sync.Channel.new<PendingBatchEntry>(batch_config.queue_capacity),
+        closed: std.sync.Atomic.new<u8>(0u8),
+        batches_committed: std.sync.Atomic.new<u64>(0u64),
+        batches_failed: std.sync.Atomic.new<u64>(0u64),
+        items_submitted: std.sync.Atomic.new<u64>(0u64),
+        items_succeeded: std.sync.Atomic.new<u64>(0u64),
+        items_failed_isolated: std.sync.Atomic.new<u64>(0u64),
+    }
+}
+
+/// Creates a `GroupCommitBatcher` aligned with `ledger`'s `StrictLedgerConfig` and sharing
+/// `ledger`'s underlying `LiveReservationRegistry`.
+pub fn GroupCommitBatcher.for_ledger(
+    ledger: StrictLedger,
+    batch_config: GroupCommitConfig = GroupCommitConfig {},
+) -> GroupCommitBatcher fails { Error } {
+    GroupCommitBatcher.new_with_registry(
+        ledger.config(),
+        ledger.share_registry(),
+        batch_config,
+    )?
+}
+
 /// Borrows the underlying `StrictLedger` (and its `owner_instance_id` / `LiveReservationRegistry`).
 pub fn GroupCommitBatcher.ledger(batcher: GroupCommitBatcher) -> view StrictLedger {
     batcher.ledger
@@ -225,6 +264,11 @@ pub fn GroupCommitBatcher.ledger(batcher: GroupCommitBatcher) -> view StrictLedg
 /// Borrows the process-local `LiveReservationRegistry` shared with the crash-recovery sweeper.
 pub fn GroupCommitBatcher.live_registry(batcher: GroupCommitBatcher) -> view LiveReservationRegistry {
     batcher.ledger.live_registry()
+}
+
+/// Returns a shared handle to this batcher's `LiveReservationRegistry`.
+pub fn GroupCommitBatcher.share_registry(batcher: GroupCommitBatcher) -> LiveReservationRegistry {
+    batcher.ledger.share_registry()
 }
 
 /// Returns the current atomic batch and item counters.
@@ -312,6 +356,11 @@ pub fn GroupCommitBatcher.enqueue_reserve(
 ) -> PendingReserveTicket fails { Error } {
     let prepared = prepare_reserve_from_pricing(batcher.ledger.config(), input)?
     let res_id = prepared.req.reservation_id.clone()
+    if batcher.ledger.live_registry().contains(res_id) {
+        fail Error.BudgetConflict {
+            message: "reservation '${res_id.value()}' is already active in this process",
+        }
+    }
     let ch = push_pending_entry(
         batcher,
         .Reserve,
@@ -331,6 +380,11 @@ pub fn GroupCommitBatcher.enqueue_reserve_amount(
 ) -> PendingReserveTicket fails { Error } {
     let prepared = prepare_reserve_with_amount(batcher.ledger.config(), input)?
     let res_id = prepared.req.reservation_id.clone()
+    if batcher.ledger.live_registry().contains(res_id) {
+        fail Error.BudgetConflict {
+            message: "reservation '${res_id.value()}' is already active in this process",
+        }
+    }
     let ch = push_pending_entry(
         batcher,
         .Reserve,
@@ -558,6 +612,11 @@ pub fn GroupCommitBatcher.settle_outcome(
 
 /// Executes a collected batch inside ONE shared `execute_budget_strict_batch` transaction and
 /// delivers caller replies STRICTLY AFTER `tx.commit()` returns `.Ok`.
+///
+/// Enforces single-handle liveness: any `.Reserve` whose `reservation_id` is already active in
+/// `registry` OR duplicated (by `reservation_id` or `attempt_id`) within the same batch is
+/// pre-rejected with `Error.BudgetConflict` without touching the database or issuing a second
+/// linear `ActiveReservation` handle.
 priv fn commit_and_ack_entries(
     registry: LiveReservationRegistry,
     batches_committed: std.sync.Atomic<u64>,
@@ -567,10 +626,13 @@ priv fn commit_and_ack_entries(
     move entries: Vec<PendingBatchEntry>,
 ) -> BatchFlushReport needs { sql.Db } fails { Error } {
     let n = entries.len_linear()
-    let ops: Vec<gw.store.StrictBatchOp> = Vec.with_capacity<gw.store.StrictBatchOp>(n)
+    let db_ops: Vec<gw.store.StrictBatchOp> = Vec.with_capacity<gw.store.StrictBatchOp>(n)
+    let entry_to_db_idx: Vec<Option<u64>> = Vec.with_capacity<Option<u64>>(n)
+    let pre_rejected: Vec<Option<Error>> = Vec.with_capacity<Option<Error>>(n)
     let kinds: Vec<PendingOpKind> = Vec.with_capacity<PendingOpKind>(n)
     let res_ids: Vec<gw.core.ReservationId> = Vec.with_capacity<gw.core.ReservationId>(n)
-    let newly_registered: Vec<bool> = Vec.with_capacity<bool>(n)
+    let registered_by_batch: Vec<bool> = Vec.with_capacity<bool>(n)
+    let seen_attempts: Set<gw.core.AttemptId> = Set.new()
     let sinks: Vec<std.sync.Sink<BatchCommitReply>> = Vec.new_linear<std.sync.Sink<BatchCommitReply>>()
 
     // Drain linear `entries` in exact FIFO order (consumes `entries` even when empty).
@@ -578,13 +640,52 @@ priv fn commit_and_ack_entries(
         let PendingBatchEntry { kind, reservation_id, store_op, reply } = move entry
         kinds.push(kind)
         res_ids.push(reservation_id.clone())
-        ops.push(store_op)
         if kind is .Reserve {
-            // Pre-register before tx.commit() so a concurrent sweeper can never race a
-            // newly committed reservation in the window between COMMIT and caller wakeup.
-            newly_registered.push(registry.register(reservation_id))
+            // Pre-register before tx.commit() so a concurrent sweeper can never race a newly
+            // committed reservation, AND reject duplicate live `reservation_id` / `attempt_id`
+            // acquisitions before touching the database.
+            if !registry.register(reservation_id) {
+                registered_by_batch.push(false)
+                pre_rejected.push(.Some(Error.BudgetConflict {
+                    message: "reservation '${reservation_id.value()}' is already active in this process",
+                }))
+                entry_to_db_idx.push(.None)
+            } else {
+                let dup_attempt: Option<str> = match store_op {
+                    .Reserve { req, .. } => match req.attempt_id {
+                        .Some(att) => {
+                            if !seen_attempts.insert(att.clone()) {
+                                .Some(att.value().to_owned())
+                            } else {
+                                .None
+                            }
+                        }
+                        .None => .None
+                    }
+                    _ => .None
+                }
+                match dup_attempt {
+                    .Some(att_str) => {
+                        let _ = registry.unregister(reservation_id)
+                        registered_by_batch.push(false)
+                        pre_rejected.push(.Some(Error.BudgetConflict {
+                            message: "attempt_id '$att_str' is duplicated within the same batch",
+                        }))
+                        entry_to_db_idx.push(.None)
+                    }
+                    .None => {
+                        registered_by_batch.push(true)
+                        pre_rejected.push(.None)
+                        entry_to_db_idx.push(.Some(db_ops.len()))
+                        db_ops.push(store_op)
+                    }
+                }
+            }
         } else {
-            newly_registered.push(false)
+            registered_by_batch.push(false)
+            pre_rejected.push(.None)
+            entry_to_db_idx.push(.Some(db_ops.len()))
+            db_ops.push(store_op)
         }
         sinks.push_linear(move reply)
     }
@@ -601,31 +702,61 @@ priv fn commit_and_ack_entries(
         }
     }
 
-    // Execute all N operations in ONE shared write transaction with per-item SAVEPOINTs.
-    let batch_res = try gw.store.execute_budget_strict_batch(ops.view_of())
+    // If every entry in this batch was pre-rejected (e.g. duplicate live reservation), deliver
+    // isolated conflict replies cleanly without opening an empty DB transaction.
+    if db_ops.is_empty() {
+        let idx: u64 = 0u64
+        for sk in move sinks {
+            let err = match pre_rejected[idx] {
+                .Some(e) => e.clone()
+                .None => Error.BudgetConflict {
+                    message: "reservation rejected before batch execution",
+                }
+            }
+            let _ = deliver_reply(move sk, BatchCommitReply.Err { error: err })
+            idx += 1u64
+        }
+        let _ = std.sync.Atomic.fetch_add(items_failed_isolated, n, std.sync.Ordering.Relaxed)
+        return BatchFlushReport {
+            batch_size: n,
+            succeeded: 0u64,
+            failed_isolated: n,
+            committed: true,
+        }
+    }
+
+    // Execute all admitted operations in ONE shared write transaction with per-item SAVEPOINTs.
+    let batch_res = try gw.store.execute_budget_strict_batch(db_ops.view_of())
     match batch_res {
         .Err(store_err) => {
-            // CRITICAL DURABILITY INVARIANT: tx.commit() (or tx begin/savepoint) FAILED!
-            // Unregister all pre-registered reserves & pending settles/releases, and fail EVERY
-            // caller in the batch so ZERO requests can dispatch without a committed hold.
+            // CRITICAL DURABILITY INVARIANT: tx.commit() (or tx begin/savepoint/transport) FAILED!
+            // Unregister ONLY holds registered by this batch and pending settles/releases, NEVER
+            // touching pre-existing live holds whose duplicate request was pre-rejected, and fail
+            // EVERY caller in the batch so ZERO requests dispatch without a committed hold.
             let _ = std.sync.Atomic.fetch_add(batches_failed, 1u64, std.sync.Ordering.Relaxed)
             for i in 0u64..n {
                 if kinds[i] is .Reserve {
-                    if newly_registered[i] {
+                    if registered_by_batch[i] {
                         let _ = registry.unregister(res_ids[i])
                     }
-                } else {
+                } else if pre_rejected[i].is_none() {
                     let _ = registry.unregister(res_ids[i])
                 }
             }
             let batch_err = Error.BatchCommitFailed {
                 message: "group-commit transaction failed before ack: $store_err",
             }
+            let idx: u64 = 0u64
             for sk in move sinks {
+                let err_for_caller = match pre_rejected[idx] {
+                    .Some(pre_err) => pre_err.clone()
+                    .None => batch_err.clone()
+                }
                 let _ = deliver_reply(
                     move sk,
-                    BatchCommitReply.Err { error: batch_err.clone() },
+                    BatchCommitReply.Err { error: err_for_caller },
                 )
+                idx += 1u64
             }
             fail batch_err
         }
@@ -637,7 +768,21 @@ priv fn commit_and_ack_entries(
             let fail_count: u64 = 0u64
 
             for i in 0u64..n {
-                match results[i] {
+                if pre_rejected[i] is .Some(pre_err) {
+                    fail_count += 1u64
+                    replies.push(BatchCommitReply.Err { error: pre_err.clone() })
+                    continue
+                }
+                let .Some(db_idx) = entry_to_db_idx[i] else {
+                    fail_count += 1u64
+                    replies.push(BatchCommitReply.Err {
+                        error: Error.BudgetConflict {
+                            message: "missing batch result index",
+                        },
+                    })
+                    continue
+                }
+                match results[db_idx] {
                     .Reserved { reservation } => {
                         match reservation.state {
                             .Reserved => {
@@ -649,7 +794,7 @@ priv fn commit_and_ack_entries(
                                 })
                             }
                             .Settled => {
-                                if newly_registered[i] {
+                                if registered_by_batch[i] {
                                     let _ = registry.unregister(res_ids[i])
                                 }
                                 fail_count += 1u64
@@ -660,7 +805,7 @@ priv fn commit_and_ack_entries(
                                 })
                             }
                             other => {
-                                if newly_registered[i] {
+                                if registered_by_batch[i] {
                                     let _ = registry.unregister(res_ids[i])
                                 }
                                 fail_count += 1u64
@@ -700,7 +845,7 @@ priv fn commit_and_ack_entries(
                     }
                     .Failed { error } => {
                         if kinds[i] is .Reserve {
-                            if newly_registered[i] {
+                            if registered_by_batch[i] {
                                 let _ = registry.unregister(res_ids[i])
                             }
                         } else {
@@ -719,7 +864,7 @@ priv fn commit_and_ack_entries(
                 let delivered = deliver_reply(move sk, replies[idx].clone())
                 // If a caller dropped/closed its reply channel before receiving a committed
                 // reservation, unregister from live_registry so the sweeper recovers it.
-                if !delivered && (kinds[idx] is .Reserve) && newly_registered[idx] {
+                if !delivered && (kinds[idx] is .Reserve) && registered_by_batch[idx] {
                     let _ = registry.unregister(res_ids[idx])
                 }
                 idx += 1u64
@@ -928,9 +1073,10 @@ pub fn GroupCommitBatcher.close_and_discard(
     }
 }
 
-/// Executes a low-level slice of `gw.store.StrictBatchOp` inside ONE shared transaction with
-/// per-item `SAVEPOINT` isolation directly (useful for bulk setup or deterministic batch checks).
-pub fn execute_strict_batch_raw(
+/// Package-private low-level batch helper executing `gw.store.StrictBatchOp` inside ONE shared
+/// transaction with per-item `SAVEPOINT` isolation (sealed from external callers so dispatch
+/// guards on `ActiveReservation` cannot be bypassed).
+priv fn execute_strict_batch_raw(
     ops: [gw.store.StrictBatchOp],
 ) -> Vec<gw.store.StrictBatchItemResult> needs { sql.Db } fails { Error } {
     gw.store.execute_budget_strict_batch(ops) catch {

@@ -138,18 +138,25 @@ pub fn ReservationSweeper.config(sweeper: ReservationSweeper) -> view SweeperCon
     sweeper.config
 }
 
-/// Executes one bounded sweep pass at `now_ms` against the active state `sql.Db`:
-/// - Lists up to `batch_limit` expired active reservations (`state = 'reserved' AND expires_at_ms <= now_ms`).
-/// - Skips any reservation whose `owner_instance_id == sweeper.owner_instance_id` AND whose
-///   `reservation_id` is currently live in `registry` (clock-jump / NTP-skew safe!).
-/// - Sweeps every eligible expired reservation inside ONE shared `execute_budget_strict_batch`
-///   transaction with per-reservation `SAVEPOINT` isolation so live-settlement races never block
-///   sibling sweeps and never double-charge.
-pub fn ReservationSweeper.sweep_once(
+priv const MAX_SWEEP_SCAN_PAGES: u64 = 1024u64
+
+priv struct SweepCursor {
+    priv expires_at_ms: i64
+    priv reservation_id: gw.core.ReservationId
+}
+
+priv struct SweepPassResult {
+    priv report: SweepReport
+    priv next_cursor: Option<SweepCursor>
+    priv exhausted: bool
+}
+
+priv fn sweep_pass_from_cursor(
     sweeper: ReservationSweeper,
     registry: LiveReservationRegistry,
     now_ms: i64,
-) -> SweepReport needs { sql.Db } fails { Error } {
+    start_cursor: Option<SweepCursor>,
+) -> SweepPassResult needs { sql.Db } fails { Error } {
     sweeper.config.validate()?
     if registry.owner_instance_id() != sweeper.config.owner_instance_id {
         fail Error.PolicyViolation {
@@ -158,72 +165,108 @@ pub fn ReservationSweeper.sweep_once(
         }
     }
 
-    let expired = gw.store.list_expired_budget_reservations(now_ms, sweeper.config.batch_limit) catch {
-        err => fail map_store_error(err)
-    }
-    let scanned = expired.len()
-    if scanned == 0u64 {
-        return SweepReport.empty()
-    }
-
+    let cursor: Option<SweepCursor> = start_cursor.clone()
+    let scanned: u64 = 0u64
     let skipped_live: u64 = 0u64
-    let ops: Vec<gw.store.StrictBatchOp> = Vec.with_capacity<gw.store.StrictBatchOp>(scanned)
+    let ops: Vec<gw.store.StrictBatchOp> = Vec.with_capacity<gw.store.StrictBatchOp>(sweeper.config.batch_limit)
+    let exhausted: bool = false
 
-    for i in 0u64..scanned {
-        let r = expired[i]
-        // CRITICAL CLOCK-JUMP SAFETY INVARIANT:
-        // Never sweep or charge a reservation still live in-process for THIS owner_instance_id!
-        if should_skip_live_sweep(
-            sweeper.config.owner_instance_id,
-            r.owner_instance_id,
-            registry.contains(r.reservation_id),
-        ) {
-            skipped_live += 1u64
-            continue
+    for _page in 0u64..MAX_SWEEP_SCAN_PAGES {
+        let (after_exp, after_rid): (Option<i64>, Option<gw.core.ReservationId>) = match cursor {
+            .Some(c) => (.Some(c.expires_at_ms), .Some(c.reservation_id.clone()))
+            .None => (.None, .None)
         }
-        match sweeper.config.crash_recovery {
-            .ConservativeCharge | .ExpireToSettled => {
-                let sid = deterministic_sweeper_settlement_id(r.reservation_id)?
-                ops.push(gw.store.StrictBatchOp.Settle {
-                    req: gw.store.StrictSettleRequest {
-                        settlement_id: sid,
-                        reservation_id: r.reservation_id.clone(),
-                        actual: r.reserved,
-                        conservative_charge: true,
-                        settled_at_ms: now_ms,
-                    },
-                })
+        let expired = gw.store.list_expired_budget_reservations_after(
+            now_ms,
+            after_exp,
+            after_rid,
+            sweeper.config.batch_limit,
+        ) catch {
+            err => fail map_store_error(err)
+        }
+        let page_len = expired.len()
+        if page_len == 0u64 {
+            exhausted = true
+            break
+        }
+
+        let stopped_mid_page: bool = false
+        for i in 0u64..page_len {
+            let r = expired[i]
+            scanned += 1u64
+            cursor = .Some(SweepCursor {
+                expires_at_ms: r.expires_at_ms,
+                reservation_id: r.reservation_id.clone(),
+            })
+            // CRITICAL CLOCK-JUMP SAFETY INVARIANT:
+            // Never sweep or charge a reservation still live in-process for THIS owner_instance_id!
+            if should_skip_live_sweep(
+                sweeper.config.owner_instance_id,
+                r.owner_instance_id,
+                registry.contains(r.reservation_id),
+            ) {
+                skipped_live += 1u64
+                continue
             }
-            .ReleaseUnsettled => {
-                // Defense-in-depth: forbid releasing unsettled holds whenever hard caps are active.
-                if sweeper.config.has_hard_cap {
-                    fail Error.UnsafeCrashRecovery {
-                        policy: .ReleaseUnsettled,
-                        message: "release_unsettled is forbidden while hard caps are active",
-                    }
+            match sweeper.config.crash_recovery {
+                .ConservativeCharge | .ExpireToSettled => {
+                    let sid = deterministic_sweeper_settlement_id(r.reservation_id)?
+                    ops.push(gw.store.StrictBatchOp.Settle {
+                        req: gw.store.StrictSettleRequest {
+                            settlement_id: sid,
+                            reservation_id: r.reservation_id.clone(),
+                            actual: r.reserved,
+                            conservative_charge: true,
+                            settled_at_ms: now_ms,
+                        },
+                    })
                 }
-                ops.push(gw.store.StrictBatchOp.Release {
-                    reservation_id: r.reservation_id.clone(),
-                    released_at_ms: now_ms,
-                })
+                .ReleaseUnsettled => {
+                    // Defense-in-depth: forbid releasing unsettled holds whenever hard caps are active.
+                    if sweeper.config.has_hard_cap {
+                        fail Error.UnsafeCrashRecovery {
+                            policy: .ReleaseUnsettled,
+                            message: "release_unsettled is forbidden while hard caps are active",
+                        }
+                    }
+                    ops.push(gw.store.StrictBatchOp.Release {
+                        reservation_id: r.reservation_id.clone(),
+                        released_at_ms: now_ms,
+                    })
+                }
             }
+            if ops.len() >= sweeper.config.batch_limit {
+                stopped_mid_page = (i + 1u64) < page_len
+                break
+            }
+        }
+
+        if ops.len() >= sweeper.config.batch_limit {
+            exhausted = !stopped_mid_page && page_len < sweeper.config.batch_limit
+            break
+        }
+        if page_len < sweeper.config.batch_limit {
+            exhausted = true
+            break
         }
     }
 
     if ops.is_empty() {
-        return SweepReport {
-            scanned,
-            skipped_live,
-            conservatively_charged: 0u64,
-            released_unsettled: 0u64,
-            already_closed_race: 0u64,
-            total_charged: gw.core.NanoUsd.zero(),
+        return SweepPassResult {
+            report: SweepReport {
+                scanned,
+                skipped_live,
+                conservatively_charged: 0u64,
+                released_unsettled: 0u64,
+                already_closed_race: 0u64,
+                total_charged: gw.core.NanoUsd.zero(),
+            },
+            next_cursor: cursor,
+            exhausted,
         }
     }
 
-    let results = gw.store.execute_budget_strict_batch(ops.view_of()) catch {
-        err => fail map_store_error(err)
-    }
+    let results = execute_strict_batch_raw(ops.view_of())?
 
     let conservatively_charged: u64 = 0u64
     let released_unsettled: u64 = 0u64
@@ -261,18 +304,40 @@ pub fn ReservationSweeper.sweep_once(
         }
     }
 
-    SweepReport {
-        scanned,
-        skipped_live,
-        conservatively_charged,
-        released_unsettled,
-        already_closed_race,
-        total_charged,
+    SweepPassResult {
+        report: SweepReport {
+            scanned,
+            skipped_live,
+            conservatively_charged,
+            released_unsettled,
+            already_closed_race,
+            total_charged,
+        },
+        next_cursor: cursor,
+        exhausted,
     }
 }
 
-/// Repeatedly runs `sweep_once` until no additional expired reservations are swept or
-/// `max_rounds` is reached, accumulating the combined `SweepReport`.
+/// Executes one bounded sweep pass at `now_ms` against the active state `sql.Db`:
+/// - Keyset-paginates over expired active reservations (`state = 'reserved' AND expires_at_ms <= now_ms`)
+///   ordered by `(expires_at_ms ASC, reservation_id ASC)` so skipped live holds NEVER starve
+///   eligible expired holds behind them.
+/// - Skips any reservation whose `owner_instance_id == sweeper.owner_instance_id` AND whose
+///   `reservation_id` is currently live in `registry` (clock-jump / NTP-skew safe!).
+/// - Sweeps up to `batch_limit` eligible expired reservations inside ONE shared
+///   `execute_budget_strict_batch` transaction with per-reservation `SAVEPOINT` isolation so
+///   live-settlement races never block sibling sweeps and never double-charge.
+pub fn ReservationSweeper.sweep_once(
+    sweeper: ReservationSweeper,
+    registry: LiveReservationRegistry,
+    now_ms: i64,
+) -> SweepReport needs { sql.Db } fails { Error } {
+    sweep_pass_from_cursor(sweeper, registry, now_ms, .None)?.report
+}
+
+/// Repeatedly keyset-paginates across all expired reservations at `now_ms` until exhausted or
+/// `max_rounds` is reached, accumulating the combined `SweepReport` without re-scanning already
+/// skipped live holds.
 pub fn ReservationSweeper.sweep_all(
     sweeper: ReservationSweeper,
     registry: LiveReservationRegistry,
@@ -285,11 +350,13 @@ pub fn ReservationSweeper.sweep_all(
     let total_released: u64 = 0u64
     let total_race: u64 = 0u64
     let total_charged = gw.core.NanoUsd.zero()
+    let cursor: Option<SweepCursor> = .None
 
     for _round in 0u64..max_rounds {
-        let rep = sweeper.sweep_once(registry, now_ms)?
+        let pass = sweep_pass_from_cursor(sweeper, registry, now_ms, cursor)?
+        let rep = pass.report
         total_scanned += rep.scanned
-        total_skipped_live = rep.skipped_live
+        total_skipped_live += rep.skipped_live
         total_charged_count += rep.conservatively_charged
         total_released += rep.released_unsettled
         total_race += rep.already_closed_race
@@ -298,8 +365,8 @@ pub fn ReservationSweeper.sweep_all(
                 operation: "sweep_all total_charged",
             }
         }
-        let processed = rep.conservatively_charged + rep.released_unsettled + rep.already_closed_race
-        if processed == 0u64 || rep.scanned < sweeper.config.batch_limit {
+        cursor = pass.next_cursor
+        if pass.exhausted {
             break
         }
     }

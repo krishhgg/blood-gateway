@@ -2276,18 +2276,10 @@ pub enum StrictBatchItemResult {
     Failed { error: Error }
 }
 
-priv fn ensure_budget_account_if_absent_body(
+priv fn insert_budget_account_if_absent_no_reload(
     account: gw.core.BudgetAccount,
     now_ms: i64,
-) -> StoredBudgetAccount needs { sql.Db } fails { Error } {
-    account.validate() catch {
-        gw.core.InvalidPolicyError { field, message } => {
-            fail Error.InvalidData { field, message }
-        }
-        gw.core.NegativeAmount { amount } => {
-            fail Error.InvalidAmount { amount, message: "amount must be non-negative" }
-        }
-    }
+) needs { sql.Db } fails { Error } {
     let scope_key = account.scope.canonical_key()
     let scope_kind = account.scope.kind_name()
     let (org_id, project_id, user_id) = scope_parts(account.scope)
@@ -2316,6 +2308,23 @@ priv fn ensure_budget_account_if_absent_body(
         """.exec() catch {
         err => fail map_sql_error(err, "ensure_budget_account_if_absent insert")
     }
+}
+
+priv fn ensure_budget_account_if_absent_body(
+    account: gw.core.BudgetAccount,
+    now_ms: i64,
+) -> StoredBudgetAccount needs { sql.Db } fails { Error } {
+    account.validate() catch {
+        gw.core.InvalidPolicyError { field, message } => {
+            fail Error.InvalidData { field, message }
+        }
+        gw.core.NegativeAmount { amount } => {
+            fail Error.InvalidAmount { amount, message: "amount must be non-negative" }
+        }
+    }
+    insert_budget_account_if_absent_no_reload(account, now_ms)?
+    let scope_key = account.scope.canonical_key()
+    let period_key = account.period_key.clone()
 
     let row = sql"""
         SELECT
@@ -2346,28 +2355,162 @@ pub fn ensure_budget_account_if_absent(
     out
 }
 
+priv fn scope_key_hierarchy_rank(scope_key: str) -> u8 {
+    if std.text.starts_with(scope_key, "org/") {
+        1u8
+    } else if std.text.starts_with(scope_key, "project/") {
+        2u8
+    } else {
+        3u8
+    }
+}
+
+priv struct PendingEnsureAccount {
+    priv target: NormalizedScopeTarget
+    priv account: gw.core.BudgetAccount
+    priv now_ms: i64
+}
+
+/// Acquires PostgreSQL row locks in a single global total order across ALL operations in `ops`
+/// so concurrent batches and standalone calls never invert lock order (`40P01` deadlock):
+/// 1. Level 1 (`budget_reservations`): lock all `Settle`/`Release` reservation rows in ascending
+///    `reservation_id` order and load their immutable linked `budget_reservation_scopes`.
+/// 2. Level 2 (`budget_accounts`): union all account keys touched by `Reserve`, `Settle`,
+///    `Release`, `EnsureAccount`, and valid rollover `ensure_accounts`; sort canonically by
+///    `target_comes_before` (`Org -> Project -> User`, `scope_key`, `period_key`); and in ONE
+///    sorted pass create any missing rollover rows (`ON CONFLICT DO NOTHING`) and lock each row
+///    `FOR UPDATE`.
 priv fn prelock_batch_targets_postgres(
     ops: [StrictBatchOp],
 ) needs { sql.Db } fails { Error } {
     if !(sql.Db.dialect() is .Postgres) {
         return
     }
-    let targets: Vec<NormalizedScopeTarget> = []
+
+    // Level 1: collect and sort all reservation IDs referenced by Settle / Release operations.
+    let res_ids: Vec<str> = []
     for i in 0u64..ops.len() {
-        if ops[i] is .Reserve { req, .. } {
-            for j in 0u64..req.targets.len() {
-                let t = req.targets[j]
-                if !t.period_key.is_empty() {
-                    targets.push(NormalizedScopeTarget {
-                        rank: scope_hierarchy_rank(t.scope),
-                        scope_key: t.scope.canonical_key(),
-                        period_key: t.period_key.clone(),
-                        org_id: t.scope.org_id().value().to_owned(),
+        match ops[i] {
+            .Settle { req } => res_ids.push(req.reservation_id.value().to_owned())
+            .Release { reservation_id, .. } => res_ids.push(reservation_id.value().to_owned())
+            _ => ()
+        }
+    }
+    let rn = res_ids.len()
+    for i in 1u64..rn {
+        let j = i
+        while j > 0u64 && res_ids[j] < res_ids[j - 1u64] {
+            let tmp = res_ids[j].clone()
+            res_ids[j] = res_ids[j - 1u64].clone()
+            res_ids[j - 1u64] = tmp
+            j -= 1u64
+        }
+    }
+
+    let targets: Vec<NormalizedScopeTarget> = []
+    for i in 0u64..rn {
+        if i > 0u64 && res_ids[i] == res_ids[i - 1u64] {
+            continue
+        }
+        let rid = res_ids[i].clone()
+        let _ = sql"""
+            SELECT 1
+            FROM budget_reservations
+            WHERE reservation_id = $rid
+            FOR UPDATE
+            """.scalar_opt<i64>() catch {
+            err => fail map_sql_error(err, "execute_budget_strict_batch pg prelock reservation")
+        }
+        let rscopes = sql"""
+            SELECT scope_key, period_key
+            FROM budget_reservation_scopes
+            WHERE reservation_id = $rid
+            ORDER BY sort_order ASC
+            """.query_as<ReservationScopeRow>() catch {
+            err => fail map_sql_error(err, "execute_budget_strict_batch pg prelock reservation scopes")
+        }
+        for k in 0u64..rscopes.len() {
+            let sk = rscopes[k].scope_key.clone()
+            let pk = rscopes[k].period_key.clone()
+            targets.push(NormalizedScopeTarget {
+                rank: scope_key_hierarchy_rank(sk),
+                scope_key: sk,
+                period_key: pk,
+                org_id: "",
+            })
+        }
+    }
+
+    // Level 2: collect all account targets and valid rollover ensure-accounts across all ops.
+    let ensures: Vec<PendingEnsureAccount> = []
+    for i in 0u64..ops.len() {
+        match ops[i] {
+            .Reserve { req, ensure_accounts } => {
+                for j in 0u64..req.targets.len() {
+                    let t = req.targets[j]
+                    if !t.period_key.is_empty() {
+                        targets.push(NormalizedScopeTarget {
+                            rank: scope_hierarchy_rank(t.scope),
+                            scope_key: t.scope.canonical_key(),
+                            period_key: t.period_key.clone(),
+                            org_id: "",
+                        })
+                    }
+                }
+                let req_structurally_ok = req.amount.amount >= 0i64
+                    && req.expires_at_ms >= req.created_at_ms
+                    && (try normalize_and_sort_targets(req.targets)).is_ok()
+                if req_structurally_ok {
+                    for j in 0u64..ensure_accounts.len() {
+                        let acct = ensure_accounts[j]
+                        if (try acct.validate()).is_ok() {
+                            let nt = NormalizedScopeTarget {
+                                rank: scope_hierarchy_rank(acct.scope),
+                                scope_key: acct.scope.canonical_key(),
+                                period_key: acct.period_key.clone(),
+                                org_id: "",
+                            }
+                            targets.push(nt.clone())
+                            ensures.push(PendingEnsureAccount {
+                                target: nt,
+                                account: acct.clone(),
+                                now_ms: req.created_at_ms,
+                            })
+                        }
+                    }
+                }
+            }
+            .EnsureAccount { account, now_ms } => {
+                if (try account.validate()).is_ok() {
+                    let nt = NormalizedScopeTarget {
+                        rank: scope_hierarchy_rank(account.scope),
+                        scope_key: account.scope.canonical_key(),
+                        period_key: account.period_key.clone(),
+                        org_id: "",
+                    }
+                    targets.push(nt.clone())
+                    ensures.push(PendingEnsureAccount {
+                        target: nt,
+                        account: account.clone(),
+                        now_ms,
                     })
                 }
             }
+            _ => ()
         }
     }
+
+    let en = ensures.len()
+    for i in 1u64..en {
+        let j = i
+        while j > 0u64 && target_comes_before(ensures[j].target, ensures[j - 1u64].target) {
+            let tmp = ensures[j].clone()
+            ensures[j] = ensures[j - 1u64].clone()
+            ensures[j - 1u64] = tmp
+            j -= 1u64
+        }
+    }
+
     let n = targets.len()
     if n == 0u64 {
         return
@@ -2381,6 +2524,8 @@ priv fn prelock_batch_targets_postgres(
             j -= 1u64
         }
     }
+
+    let ei: u64 = 0u64
     for i in 0u64..n {
         if i > 0u64
             && targets[i].scope_key == targets[i - 1u64].scope_key
@@ -2390,13 +2535,28 @@ priv fn prelock_batch_targets_postgres(
         }
         let sk = targets[i].scope_key.clone()
         let pk = targets[i].period_key.clone()
+        while ei < en && target_comes_before(ensures[ei].target, targets[i]) {
+            ei += 1u64
+        }
+        if ei < en
+            && ensures[ei].target.scope_key == sk
+            && ensures[ei].target.period_key == pk
+        {
+            insert_budget_account_if_absent_no_reload(ensures[ei].account, ensures[ei].now_ms)?
+            while ei < en
+                && ensures[ei].target.scope_key == sk
+                && ensures[ei].target.period_key == pk
+            {
+                ei += 1u64
+            }
+        }
         let _ = sql"""
             SELECT 1
             FROM budget_accounts
             WHERE scope_key = $sk AND period_key = $pk
             FOR UPDATE
             """.scalar_opt<i64>() catch {
-            err => fail map_sql_error(err, "execute_budget_strict_batch pg prelock")
+            err => fail map_sql_error(err, "execute_budget_strict_batch pg prelock account")
         }
     }
 }
@@ -2541,6 +2701,19 @@ priv fn recover_batch_item_after_rollback(
     }
 }
 
+priv const STRICT_BATCH_MAX_BUSY_RETRIES: u64 = 12u64
+priv const STRICT_BATCH_BACKOFF_BASE_NS: u64 = 2_000_000u64
+priv const STRICT_BATCH_BACKOFF_MAX_NS: u64 = 50_000_000u64
+
+priv fn batch_busy_backoff(attempt: u64) {
+    let shift = if attempt > 5u64 { 5u64 } else { attempt }
+    let raw = STRICT_BATCH_BACKOFF_BASE_NS << shift
+    let ns = if raw > STRICT_BATCH_BACKOFF_MAX_NS { STRICT_BATCH_BACKOFF_MAX_NS } else { raw }
+    let flag = std.sync.WaitFlag.new()
+    let _ = flag.wait_timeout(ns)
+    std.sync.WaitFlag.close(move flag)
+}
+
 priv fn run_strict_batch_in_tx(
     ops: [StrictBatchOp],
 ) -> Vec<StrictBatchItemResult> needs { sql.Db } fails { Error } {
@@ -2558,13 +2731,25 @@ priv fn run_strict_batch_in_tx(
                 results.push(item_res)
             }
             .Err(item_err) => {
-                // Always roll back the failed item's savepoint first so partial updates undo
-                // cleanly on SQLite and PostgreSQL exits TxStatus.Failed before any recovery query.
+                // Transaction-wide failures (transport disconnect, poisoned tx, deadlock/busy,
+                // timeout, internal driver fault) MUST abort the entire batch rather than being
+                // disguised as an isolated per-item domain failure.
+                let is_fatal_tx = item_err is Error.Sql {
+                    error: sql.Error.Connection
+                        | sql.Error.Transaction
+                        | sql.Error.Busy
+                        | sql.Error.Timeout
+                        | sql.Error.Internal,
+                    ..
+                }
+                if is_fatal_tx {
+                    let _ = (try sql.Db.rollback(sp_id)).ok()
+                    fail item_err.clone()
+                }
+                // Roll back the failed item's savepoint first so partial updates undo cleanly on
+                // SQLite and PostgreSQL exits TxStatus.Failed before any recovery query.
                 sql.Db.rollback(sp_id) catch {
                     err => fail map_sql_error(err, "execute_budget_strict_batch savepoint rollback")
-                }
-                if item_err is Error.Sql { error: sql.Error.Connection | sql.Error.Transaction, .. } {
-                    fail item_err.clone()
                 }
                 let recovered = recover_batch_item_after_rollback(ops[i], item_err)?
                 results.push(recovered)
@@ -2574,21 +2759,9 @@ priv fn run_strict_batch_in_tx(
     results
 }
 
-/// Executes a batch of strict budget operations inside ONE shared write transaction
-/// (`BEGIN IMMEDIATE` + `synchronous = FULL` on SQLite, `READ COMMITTED` + canonical row-lock
-/// pre-ordering on PostgreSQL 16) using a per-item `SAVEPOINT`.
-///
-/// - Each valid item releases its savepoint and participates in the single shared commit.
-/// - Each failing item (`BudgetExceeded`, `BudgetModeMismatch`, `BudgetConflict`, etc.) rolls
-///   back ONLY its own savepoint without disturbing sibling valid items.
-/// - Returns results ONLY AFTER `tx.commit()` succeeds; if commit fails, the entire batch fails
-///   and zero items are acknowledged.
-pub fn execute_budget_strict_batch(
+priv fn execute_budget_strict_batch_once(
     ops: [StrictBatchOp],
 ) -> Vec<StrictBatchItemResult> needs { sql.Db } fails { Error } {
-    if ops.len() == 0u64 {
-        return []
-    }
     let tx = begin_state_write_tx("execute_budget_strict_batch")?
     defer WriteTx.finish(move tx)
     let out = provide { sql.InTx(tx.id()) } {
@@ -2598,10 +2771,48 @@ pub fn execute_budget_strict_batch(
     out
 }
 
+/// Executes a batch of strict budget operations inside ONE shared write transaction
+/// (`BEGIN IMMEDIATE` + `synchronous = FULL` on SQLite, `READ COMMITTED` + unified canonical
+/// lock ordering on PostgreSQL 16) using a per-item `SAVEPOINT`.
+///
+/// - Each valid item releases its savepoint and participates in the single shared commit.
+/// - Each failing domain item (`BudgetExceeded`, `BudgetModeMismatch`, `BudgetConflict`, etc.)
+///   rolls back ONLY its own savepoint without disturbing sibling valid items.
+/// - Transient transaction-wide contention (`sql.Error.Busy`, including PostgreSQL `40P01` /
+///   `40001` or SQLite `SQLITE_BUSY`) aborts and retries the entire batch with bounded backoff.
+/// - Transport / driver failures (`Connection`, `Transaction`, `Timeout`, `Internal`) fail the
+///   entire batch cleanly with zero partial commits.
+/// - Returns results ONLY AFTER `tx.commit()` succeeds; if commit fails, the entire batch fails
+///   and zero items are acknowledged.
+pub fn execute_budget_strict_batch(
+    ops: [StrictBatchOp],
+) -> Vec<StrictBatchItemResult> needs { sql.Db } fails { Error } {
+    if ops.len() == 0u64 {
+        return []
+    }
+    let attempt: u64 = 0u64
+    loop {
+        match (try execute_budget_strict_batch_once(ops)) {
+            .Ok(out) => return out
+            .Err(Error.Sql { error: sql.Error.Busy, context }) => {
+                if attempt >= STRICT_BATCH_MAX_BUSY_RETRIES {
+                    fail Error.Sql { error: sql.Error.Busy, context }
+                }
+                batch_busy_backoff(attempt)
+                attempt += 1u64
+            }
+            .Err(err) => fail err
+        }
+    }
+}
+
 /// Lists expired active budget reservations (`state = 'reserved' AND expires_at_ms <= now_ms`)
+/// strictly AFTER the keyset cursor `(after_expires_at_ms, after_reservation_id)` when provided,
 /// ordered deterministically by `(expires_at_ms ASC, reservation_id ASC)` up to `limit` rows.
-pub fn list_expired_budget_reservations(
+pub fn list_expired_budget_reservations_after(
     now_ms: i64,
+    after_expires_at_ms: Option<i64> = .None,
+    after_reservation_id: Option<gw.core.ReservationId> = .None,
     limit: u64 = 100u64,
 ) -> Vec<StoredBudgetReservation> needs { sql.Db } fails { Error } {
     if limit == 0u64 {
@@ -2612,23 +2823,62 @@ pub fn list_expired_budget_reservations(
     } else {
         limit.to_i64()
     }
-    let rows = sql"""
-        SELECT
-            reservation_id, request_id, org_id, scope_keys, period_key,
-            reserved_nano, state, created_at_ms, expires_at_ms, settled_at_ms,
-            attempt_id, owner_instance_id
-        FROM budget_reservations
-        WHERE state = 'reserved' AND expires_at_ms <= $now_ms
-        ORDER BY expires_at_ms ASC, reservation_id ASC
-        LIMIT $clamped_limit
-        """.query_as<BudgetReservationRow>() catch {
-        err => fail map_sql_error(err, "list_expired_budget_reservations")
+    let rows: Vec<BudgetReservationRow> = match (after_expires_at_ms, after_reservation_id) {
+        (.Some(after_exp), .Some(after_rid)) => {
+            let after_rid_str = after_rid.value().to_owned()
+            sql"""
+                SELECT
+                    reservation_id, request_id, org_id, scope_keys, period_key,
+                    reserved_nano, state, created_at_ms, expires_at_ms, settled_at_ms,
+                    attempt_id, owner_instance_id
+                FROM budget_reservations
+                WHERE state = 'reserved'
+                  AND expires_at_ms <= $now_ms
+                  AND (
+                      expires_at_ms > $after_exp
+                      OR (expires_at_ms = $after_exp AND reservation_id > $after_rid_str)
+                  )
+                ORDER BY expires_at_ms ASC, reservation_id ASC
+                LIMIT $clamped_limit
+                """.query_as<BudgetReservationRow>() catch {
+                err => fail map_sql_error(err, "list_expired_budget_reservations_after")
+            }
+        }
+        (.None, .None) => {
+            sql"""
+                SELECT
+                    reservation_id, request_id, org_id, scope_keys, period_key,
+                    reserved_nano, state, created_at_ms, expires_at_ms, settled_at_ms,
+                    attempt_id, owner_instance_id
+                FROM budget_reservations
+                WHERE state = 'reserved' AND expires_at_ms <= $now_ms
+                ORDER BY expires_at_ms ASC, reservation_id ASC
+                LIMIT $clamped_limit
+                """.query_as<BudgetReservationRow>() catch {
+                err => fail map_sql_error(err, "list_expired_budget_reservations_after")
+            }
+        }
+        _ => {
+            fail Error.InvalidData {
+                field: "cursor",
+                message: "after_expires_at_ms and after_reservation_id must both be Some or both None",
+            }
+        }
     }
     let out: Vec<StoredBudgetReservation> = Vec.with_capacity<StoredBudgetReservation>(rows.len())
     for row in rows {
         out.push(decode_reservation_row(row)?)
     }
     out
+}
+
+/// Lists expired active budget reservations (`state = 'reserved' AND expires_at_ms <= now_ms`)
+/// ordered deterministically by `(expires_at_ms ASC, reservation_id ASC)` up to `limit` rows.
+pub fn list_expired_budget_reservations(
+    now_ms: i64,
+    limit: u64 = 100u64,
+) -> Vec<StoredBudgetReservation> needs { sql.Db } fails { Error } {
+    list_expired_budget_reservations_after(now_ms, .None, .None, limit)?
 }
 
 /// Lists all currently active (`state = 'reserved'`) budget reservations, optionally filtered
