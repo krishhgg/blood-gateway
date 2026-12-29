@@ -1,0 +1,293 @@
+/// Role-based access control (RBAC) and hierarchical tenant boundary enforcement for `gw.auth`.
+///
+/// Enforces Blood Gateway's four-tier `gw.core.Role` hierarchy (`Viewer < Developer < ProjectAdmin < OrgAdmin`)
+/// together with strict organization, project, and user isolation boundaries:
+/// - No role (including `OrgAdmin`) may cross organization boundaries.
+/// - Keys pinned to a `project_id` cannot escape that project regardless of role.
+/// - Non-admin keys (`Viewer`, `Developer`) pinned to a `user_id` cannot read or mutate another
+///   user's or broader org/project-wide telemetry or eval resources.
+/// - Administrative mutations (`ManageKeys`, `ManageBudgets`, `ManageProviders`, `ManageRoutes`,
+///   `AdminConfig`) require `AuthMode.VirtualKey` and reject `Passthrough` / `LocalOpen`.
+namespace gw.auth
+
+/// Gateway operation subject to RBAC and tenant-scope authorization.
+@derive(Copy, Eq, Hash, Show)
+pub enum GatewayAction {
+    InvokeModel
+    ReadTelemetry
+    ManageKeys
+    ManageBudgets
+    ManageProviders
+    ManageRoutes
+    ManageEvals
+    AdminConfig
+}
+
+/// Tenant ownership boundary of a target resource being accessed or mutated.
+@derive(Eq, Show)
+pub struct ResourceScope {
+    pub org_id: Option<gw.core.OrgId> = .None
+    pub project_id: Option<gw.core.ProjectId> = .None
+    pub user_id: Option<gw.core.UserId> = .None
+}
+
+/// Constructs a gateway-global resource scope (only valid for org-level `ManageProviders` / `AdminConfig`).
+pub fn ResourceScope.global() -> ResourceScope {
+    ResourceScope {}
+}
+
+/// Constructs an organization-wide resource scope.
+pub fn ResourceScope.for_org(org_id: gw.core.OrgId) -> ResourceScope {
+    ResourceScope {
+        org_id: .Some(org_id.clone()),
+        project_id: .None,
+        user_id: .None,
+    }
+}
+
+/// Constructs a project-scoped resource scope within `org_id`.
+pub fn ResourceScope.for_project(
+    org_id: gw.core.OrgId,
+    project_id: gw.core.ProjectId,
+) -> ResourceScope {
+    ResourceScope {
+        org_id: .Some(org_id.clone()),
+        project_id: .Some(project_id.clone()),
+        user_id: .None,
+    }
+}
+
+/// Constructs a user-scoped resource scope within `org_id` (and optional `project_id`).
+pub fn ResourceScope.for_user(
+    org_id: gw.core.OrgId,
+    project_id: Option<gw.core.ProjectId>,
+    user_id: gw.core.UserId,
+) -> ResourceScope {
+    ResourceScope {
+        org_id: .Some(org_id.clone()),
+        project_id: project_id.clone(),
+        user_id: .Some(user_id.clone()),
+    }
+}
+
+/// Returns true when `action` is an administrative mutation restricted to `AuthMode.VirtualKey`.
+pub fn GatewayAction.is_admin_mutation(action: GatewayAction) -> bool {
+    action is .ManageKeys | .ManageBudgets | .ManageProviders | .ManageRoutes | .AdminConfig
+}
+
+priv fn check_context_liveness(
+    ctx: gw.core.AuthContext,
+    now_ms: i64,
+) fails { gw.core.GatewayError } {
+    if ctx.key_revoked {
+        fail gw.core.GatewayError.AuthFailed {
+            message: "virtual key has been revoked",
+        }
+    }
+    if ctx.expires_at_ms is .Some(exp) && now_ms >= exp {
+        fail gw.core.GatewayError.AuthFailed {
+            message: "credential has expired",
+        }
+    }
+}
+
+priv fn enforce_org_boundary(
+    ctx: gw.core.AuthContext,
+    action: GatewayAction,
+    target: ResourceScope,
+) fails { gw.core.GatewayError } {
+    let .Some(caller_org) = ctx.tenant.org_id else {
+        fail gw.core.GatewayError.Forbidden {
+            message: "credential is missing an organization tenant scope",
+        }
+    }
+    match target.org_id {
+        .Some(target_org) => {
+            if caller_org != target_org {
+                fail gw.core.GatewayError.Forbidden {
+                    message: "cross-organization access is forbidden",
+                }
+            }
+        }
+        .None => {
+            // Only org-level OrgAdmin actions for gateway providers/config may target a global scope.
+            let global_allowed = action is .ManageProviders | .AdminConfig
+            if !global_allowed {
+                fail gw.core.GatewayError.Forbidden {
+                    message: "action requires an explicit organization resource scope",
+                }
+            }
+            if target.project_id is .Some(_) || target.user_id is .Some(_) {
+                fail gw.core.GatewayError.Forbidden {
+                    message: "project or user target scope requires an organization identifier",
+                }
+            }
+        }
+    }
+}
+
+priv fn enforce_project_boundary(
+    ctx: gw.core.AuthContext,
+    target: ResourceScope,
+) fails { gw.core.GatewayError } {
+    if ctx.tenant.project_id is .Some(caller_proj) {
+        match target.project_id {
+            .Some(target_proj) => {
+                if caller_proj != target_proj {
+                    fail gw.core.GatewayError.Forbidden {
+                        message: "cross-project access is forbidden for project-scoped credentials",
+                    }
+                }
+            }
+            .None => {
+                fail gw.core.GatewayError.Forbidden {
+                    message: "project-scoped credentials cannot access organization-wide resources",
+                }
+            }
+        }
+    }
+}
+
+priv fn enforce_non_admin_user_boundary(
+    ctx: gw.core.AuthContext,
+    action: GatewayAction,
+    target: ResourceScope,
+) fails { gw.core.GatewayError } {
+    if ctx.role.can_manage_project() {
+        return
+    }
+    if ctx.tenant.user_id is .Some(caller_user) {
+        match target.user_id {
+            .Some(target_user) => {
+                if caller_user != target_user {
+                    fail gw.core.GatewayError.Forbidden {
+                        message: "cross-user access is forbidden for user-scoped credentials",
+                    }
+                }
+            }
+            .None => {
+                // User-scoped non-admin keys cannot read org/project-wide telemetry or manage shared evals.
+                if !(action is .InvokeModel) {
+                    fail gw.core.GatewayError.Forbidden {
+                        message: "user-scoped credentials cannot access broader tenant resources",
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Enforces credential liveness, role privileges, auth-mode restrictions, and strict
+/// org/project/user tenant boundary isolation for `action` on `target`.
+pub fn authorize_action(
+    ctx: gw.core.AuthContext,
+    action: GatewayAction,
+    target: ResourceScope,
+    now_ms: i64,
+) fails { gw.core.GatewayError } {
+    check_context_liveness(ctx, now_ms)?
+
+    if action.is_admin_mutation() && !(ctx.tenant.auth_mode is .VirtualKey) {
+        fail gw.core.GatewayError.Forbidden {
+            message: "administrative actions require virtual key authentication",
+        }
+    }
+
+    match action {
+        .ReadTelemetry => {
+            if !ctx.role.satisfies(.Viewer) {
+                fail gw.core.GatewayError.Forbidden {
+                    message: "role does not have permission to read telemetry",
+                }
+            }
+            enforce_org_boundary(ctx, action, target)?
+            enforce_project_boundary(ctx, target)?
+            enforce_non_admin_user_boundary(ctx, action, target)?
+        }
+        .InvokeModel => {
+            if !ctx.role.can_invoke_models() {
+                fail gw.core.GatewayError.Forbidden {
+                    message: "role does not have permission to invoke models",
+                }
+            }
+            enforce_org_boundary(ctx, action, target)?
+            enforce_project_boundary(ctx, target)?
+            enforce_non_admin_user_boundary(ctx, action, target)?
+        }
+        .ManageEvals => {
+            if !ctx.role.can_invoke_models() {
+                fail gw.core.GatewayError.Forbidden {
+                    message: "role does not have permission to manage evaluations",
+                }
+            }
+            enforce_org_boundary(ctx, action, target)?
+            enforce_project_boundary(ctx, target)?
+            enforce_non_admin_user_boundary(ctx, action, target)?
+        }
+        .ManageKeys | .ManageBudgets | .ManageRoutes => {
+            enforce_org_boundary(ctx, action, target)?
+            enforce_project_boundary(ctx, target)?
+            match target.project_id {
+                .Some(_) => {
+                    if !ctx.role.can_manage_project() {
+                        fail gw.core.GatewayError.Forbidden {
+                            message: "role does not have permission to manage project resources",
+                        }
+                    }
+                }
+                .None => {
+                    if !ctx.role.can_manage_org() {
+                        fail gw.core.GatewayError.Forbidden {
+                            message: "organization-wide management requires OrgAdmin role",
+                        }
+                    }
+                }
+            }
+        }
+        .ManageProviders | .AdminConfig => {
+            if !ctx.role.can_manage_org() {
+                fail gw.core.GatewayError.Forbidden {
+                    message: "action requires OrgAdmin role",
+                }
+            }
+            if ctx.tenant.project_id is .Some(_) {
+                fail gw.core.GatewayError.Forbidden {
+                    message: "project-scoped credentials cannot administer providers or gateway config",
+                }
+            }
+            enforce_org_boundary(ctx, action, target)?
+        }
+    }
+}
+
+/// Authorizes a model invocation by delegating to `gw.core.AuthContext.authorize_request`
+/// (enforcing key revocation/expiry, `role.can_invoke_models()`, and provider/model/route allowlists).
+pub fn authorize_model_invocation(
+    ctx: gw.core.AuthContext,
+    provider_id: gw.core.ProviderId,
+    model: str,
+    route_id: gw.core.RouteId,
+    now_ms: i64,
+) fails { gw.core.GatewayError } {
+    ctx.authorize_request(provider_id, model, route_id, now_ms)?
+    if model.trim().is_empty() {
+        fail gw.core.GatewayError.InvalidRequest {
+            message: "model name must not be empty",
+            param: .Some("model"),
+        }
+    }
+}
+
+/// Enforces both tenant-boundary RBAC (`GatewayAction.InvokeModel` on `target`) and
+/// provider/model/route scope allowlists (`AuthContext.authorize_request`).
+pub fn authorize_scoped_model_invocation(
+    ctx: gw.core.AuthContext,
+    target: ResourceScope,
+    provider_id: gw.core.ProviderId,
+    model: str,
+    route_id: gw.core.RouteId,
+    now_ms: i64,
+) fails { gw.core.GatewayError } {
+    authorize_action(ctx, .InvokeModel, target, now_ms)?
+    ctx.authorize_request(provider_id, model, route_id, now_ms)?
+}
