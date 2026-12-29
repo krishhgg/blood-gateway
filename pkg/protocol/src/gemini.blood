@@ -94,14 +94,159 @@ priv fn finish_reason_to_gemini(reason: gw.core.FinishReason) -> str fails { gw.
     }
 }
 
+priv fn gemini_modality_audio_tokens(node: std.json.DocNode, key: str) -> Option<u64> {
+    let .Some(arr) = node.get(key) else { return .None }
+    if !arr.is_array() || arr.len() == 0u64 {
+        return .None
+    }
+    let audio_sum: u64 = 0u64
+    let saw_entry: bool = false
+    let it = arr.elems()
+    while true {
+        let .Some(item) = it.next(arr) else { break }
+        if !item.is_object() {
+            continue
+        }
+        if item.get("modality") is .Some(mv) && mv.as_str() is .Some(mstr) {
+            if usage_counter(item, "tokenCount") is .Some(cnt) {
+                saw_entry = true
+                if ascii_lower(mstr) == "audio" {
+                    audio_sum = audio_sum.saturating_add(cnt)
+                }
+            }
+        }
+    }
+    if saw_entry { .Some(audio_sum) } else { .None }
+}
+
 priv fn gemini_usage_fields(node: std.json.DocNode) -> WireUsage {
+    let cached_audio_in: Option<u64> = match gemini_modality_audio_tokens(node, "cacheTokensDetails") {
+        .Some(v) => .Some(v)
+        .None => gemini_modality_audio_tokens(node, "cachedContentTokensDetails")
+    }
     WireUsage {
         input: usage_counter(node, "promptTokenCount"),
         tool_prompt: usage_counter(node, "toolUsePromptTokenCount"),
         output: usage_counter(node, "candidatesTokenCount"),
         cached: usage_counter(node, "cachedContentTokenCount"),
         reasoning: usage_counter(node, "thoughtsTokenCount"),
+        audio_in: gemini_modality_audio_tokens(node, "promptTokensDetails"),
+        cached_audio_in,
+        audio_out: gemini_modality_audio_tokens(node, "candidatesTokensDetails"),
     }
+}
+
+/// Normalizes Gemini `usageMetadata`, separating `AUDIO` modality tokens from text
+/// `prompt_tokens`, `cached_prompt_tokens`, and `completion_tokens` with safe clamping.
+priv fn normalize_gemini_usage(raw: WireUsage) -> Option<gw.core.TokenUsage> {
+    if raw == (WireUsage {}) { return .None }
+    let total_prompt_incl = (raw.input ?? (raw.audio_in ?? 0u64)).saturating_add(raw.tool_prompt ?? 0u64)
+    let audio_in = bounded_tokens(raw.audio_in ?? 0u64, total_prompt_incl)
+    let prompt_tokens = total_prompt_incl - audio_in
+
+    let total_cached = raw.cached ?? (raw.cached_audio_in ?? 0u64)
+    let max_cached_audio = if audio_in < total_cached { audio_in } else { total_cached }
+    let cached_audio = bounded_tokens(raw.cached_audio_in ?? 0u64, max_cached_audio)
+    let cached_prompt = bounded_tokens(total_cached - cached_audio, prompt_tokens)
+
+    let total_candidates = raw.output ?? (raw.audio_out ?? 0u64)
+    let audio_out = bounded_tokens(raw.audio_out ?? 0u64, total_candidates)
+    let completion_tokens = total_candidates - audio_out
+
+    .Some(gw.core.TokenUsage {
+        prompt_tokens,
+        completion_tokens,
+        cached_prompt_tokens: cached_prompt,
+        reasoning_tokens: raw.reasoning ?? 0u64,
+        audio_input_tokens: audio_in,
+        cached_audio_input_tokens: cached_audio,
+        audio_output_tokens: audio_out,
+    })
+}
+
+/// Extracts normalized `TokenUsage` (including audio & cached-audio modality breakdown) from
+/// a raw Gemini JSON response or SSE frame payload on the passthrough path.
+pub fn extract_gemini_usage(
+    body: [u8],
+) -> Option<gw.core.TokenUsage> fails { gw.core.GatewayError } {
+    let doc = parse_upstream_doc("gemini", body)?
+    let root = doc.root()
+    if !root.is_object() {
+        return .None
+    }
+    match root.get("usageMetadata") {
+        .Some(u) if u.is_object() => normalize_gemini_usage(gemini_usage_fields(u))
+        _ => .None
+    }
+}
+
+/// Lightweight stateful passthrough scanner accumulating Gemini `TokenUsage` (including
+/// audio input, cached audio input, and audio output modality breakdowns) across SSE chunks.
+pub struct GeminiSseUsageScanner {
+    priv framer: SseFramer
+    priv usage: WireUsage
+    priv done: bool
+}
+
+/// Creates a new `GeminiSseUsageScanner`.
+pub fn GeminiSseUsageScanner.new() -> GeminiSseUsageScanner {
+    GeminiSseUsageScanner {
+        framer: SseFramer.new(),
+        usage: WireUsage {},
+        done: false,
+    }
+}
+
+/// Feeds an arbitrary slice of raw Gemini SSE bytes and updates accumulated usage.
+pub fn GeminiSseUsageScanner.feed(
+    mut s: GeminiSseUsageScanner,
+    chunk: [u8],
+) -> u64 fails { gw.core.GatewayError } {
+    if s.done {
+        return 0u64
+    }
+    s.framer.push_bytes(chunk)
+    let frames: u64 = 0u64
+    while !s.done {
+        let .Some(frame) = s.framer.next_event() catch {
+            err => fail err.to_gateway_error("gemini")
+        } else {
+            break
+        }
+        let trimmed = frame.data.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        if trimmed == "[DONE]" {
+            s.done = true
+            s.framer.clear_buffer()
+            break
+        }
+        let doc = parse_upstream_doc("gemini", trimmed)?
+        let root = doc.root()
+        if root.is_object() && root.get("usageMetadata") is .Some(u) && u.is_object() {
+            let _ = merge_usage_fields(mut s.usage, gemini_usage_fields(u))
+        }
+        frames += 1u64
+    }
+    frames
+}
+
+/// Returns the latest normalized `TokenUsage` accumulated by this passthrough scanner.
+pub fn GeminiSseUsageScanner.usage(s: GeminiSseUsageScanner) -> Option<gw.core.TokenUsage> {
+    normalize_gemini_usage(s.usage)
+}
+
+/// Flushes EOF on the Gemini SSE passthrough stream and returns the final accumulated usage.
+pub fn GeminiSseUsageScanner.finish(
+    mut s: GeminiSseUsageScanner,
+) -> Option<gw.core.TokenUsage> fails { gw.core.GatewayError } {
+    if !s.done {
+        s.framer.finish() catch {
+            err => fail err.to_gateway_error("gemini")
+        }
+    }
+    normalize_gemini_usage(s.usage)
 }
 
 priv fn write_gemini_tool_call_part(
@@ -1436,7 +1581,7 @@ pub fn decode_gemini_response(
         .None => default_model.clone()
     }
     let usage = match root.get("usageMetadata") {
-        .Some(u) => normalize_additive_usage(gemini_usage_fields(u)) ?? gw.core.TokenUsage {}
+        .Some(u) => normalize_gemini_usage(gemini_usage_fields(u)) ?? gw.core.TokenUsage {}
         .None => gw.core.TokenUsage {}
     }
 
@@ -1531,10 +1676,11 @@ pub fn encode_gemini_response(
     w.begin_object()
     let prompt = resp.usage.prompt_tokens.saturating_add(resp.usage.audio_input_tokens)
     let candidates = resp.usage.completion_tokens.saturating_add(resp.usage.audio_output_tokens)
+    let cached_total = resp.usage.cached_prompt_tokens.saturating_add(resp.usage.cached_audio_input_tokens)
     w.field_u64("promptTokenCount", prompt)
     w.field_u64("candidatesTokenCount", candidates)
-    if resp.usage.cached_prompt_tokens > 0u64 {
-        w.field_u64("cachedContentTokenCount", resp.usage.cached_prompt_tokens)
+    if cached_total > 0u64 {
+        w.field_u64("cachedContentTokenCount", cached_total)
     }
     if resp.usage.reasoning_tokens > 0u64 {
         w.field_u64("thoughtsTokenCount", resp.usage.reasoning_tokens)
@@ -1543,6 +1689,51 @@ pub fn encode_gemini_response(
         "totalTokenCount",
         prompt.saturating_add(candidates).saturating_add(resp.usage.reasoning_tokens),
     )
+    if resp.usage.audio_input_tokens > 0u64 {
+        w.key("promptTokensDetails")
+        w.begin_array()
+        if resp.usage.prompt_tokens > 0u64 {
+            w.begin_object()
+            w.field_str("modality", "TEXT")
+            w.field_u64("tokenCount", resp.usage.prompt_tokens)
+            w.end_object()
+        }
+        w.begin_object()
+        w.field_str("modality", "AUDIO")
+        w.field_u64("tokenCount", resp.usage.audio_input_tokens)
+        w.end_object()
+        w.end_array()
+    }
+    if resp.usage.cached_audio_input_tokens > 0u64 {
+        w.key("cacheTokensDetails")
+        w.begin_array()
+        if resp.usage.cached_prompt_tokens > 0u64 {
+            w.begin_object()
+            w.field_str("modality", "TEXT")
+            w.field_u64("tokenCount", resp.usage.cached_prompt_tokens)
+            w.end_object()
+        }
+        w.begin_object()
+        w.field_str("modality", "AUDIO")
+        w.field_u64("tokenCount", resp.usage.cached_audio_input_tokens)
+        w.end_object()
+        w.end_array()
+    }
+    if resp.usage.audio_output_tokens > 0u64 {
+        w.key("candidatesTokensDetails")
+        w.begin_array()
+        if resp.usage.completion_tokens > 0u64 {
+            w.begin_object()
+            w.field_str("modality", "TEXT")
+            w.field_u64("tokenCount", resp.usage.completion_tokens)
+            w.end_object()
+        }
+        w.begin_object()
+        w.field_str("modality", "AUDIO")
+        w.field_u64("tokenCount", resp.usage.audio_output_tokens)
+        w.end_object()
+        w.end_array()
+    }
     w.end_object()
     w.end_object()
     w.finish()
@@ -1744,7 +1935,7 @@ priv fn gemini_emit_frame_usage(
     mut out: Vec<gw.core.StreamEvent>,
 ) {
     if root.get("usageMetadata") is .Some(u) && merge_usage_fields(mut dec.usage, gemini_usage_fields(u))
-        && normalize_additive_usage(dec.usage) is .Some(usage) {
+        && normalize_gemini_usage(dec.usage) is .Some(usage) {
         out.push(.UsageUpdate { usage })
     }
 }
@@ -1817,7 +2008,7 @@ priv fn compute_delta_text(cumulative: bool, mut prev: str, incoming: str) -> st
 
 /// Returns the latest accumulated token usage observed by this Gemini stream decoder, if any.
 pub fn GeminiStreamDecoder.last_usage(dec: GeminiStreamDecoder) -> Option<gw.core.TokenUsage> {
-    normalize_additive_usage(dec.usage)
+    normalize_gemini_usage(dec.usage)
 }
 
 /// Feeds an arbitrary chunk of Gemini SSE bytes and emits canonical `StreamEvent`s.
@@ -1904,7 +2095,7 @@ pub fn GeminiStreamDecoder.feed(
             gemini_emit_frame_usage(mut dec, root, mut out)
             dec.pending_finish = .Some(.Error)
             dec.phase = .DrainingUsage
-            out.push(.ResponseDone { finish_reason: .Error, usage: normalize_additive_usage(dec.usage) })
+            out.push(.ResponseDone { finish_reason: .Error, usage: normalize_gemini_usage(dec.usage) })
             continue
         }
 
@@ -2052,7 +2243,7 @@ pub fn GeminiStreamDecoder.feed(
 
         if dec.pending_finish is .Some(.Error) {
             dec.phase = .DrainingUsage
-            out.push(.ResponseDone { finish_reason: .Error, usage: normalize_additive_usage(dec.usage) })
+            out.push(.ResponseDone { finish_reason: .Error, usage: normalize_gemini_usage(dec.usage) })
             continue
         }
     }
@@ -2080,7 +2271,7 @@ pub fn GeminiStreamDecoder.finish(
     }
     if dec.pending_finish is .Some(fr) {
         dec.phase = .Done
-        return [.ResponseDone { finish_reason: fr, usage: normalize_additive_usage(dec.usage) }]
+        return [.ResponseDone { finish_reason: fr, usage: normalize_gemini_usage(dec.usage) }]
     }
     fail gw.core.GatewayError.UpstreamError {
         provider: "gemini",

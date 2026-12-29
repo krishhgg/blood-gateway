@@ -1,0 +1,1075 @@
+/// Dual-backend integration, bad-row trace-group isolation, sparse mergeable histogram,
+/// SQLite sidecar rejection, and v1+v2+v3 -> v4 forward upgrade test suite.
+namespace gw.store
+
+// --- Pure logarithmic histogram binning & percentile estimation tests ---
+
+test "histogram latency_ns_to_bin and bin_upper_bound_ns are monotonic, bounded, and accurate" {
+    // Exact bins for 0..=31 ns
+    for ns in 0u64..32u64 {
+        let b = latency_ns_to_bin(ns)
+        assert b == ns.to_i64()
+        assert bin_upper_bound_ns(b) == ns
+    }
+
+    assert bin_upper_bound_ns(-5i64) == 0u64
+    assert bin_upper_bound_ns(0i64) == 0u64
+    assert latency_ns_to_bin(std.u64.MAX) == MAX_HISTOGRAM_BIN
+    assert bin_upper_bound_ns(MAX_HISTOGRAM_BIN) == std.u64.MAX
+    assert bin_upper_bound_ns(MAX_HISTOGRAM_BIN + 50i64) == std.u64.MAX
+
+    let samples: Vec<u64> = [
+        0u64,
+        1u64,
+        15u64,
+        16u64,
+        31u64,
+        32u64,
+        33u64,
+        34u64,
+        100u64,
+        1_000u64,
+        50_000u64,
+        1_000_000u64,
+        10_000_000u64,
+        125_000_000u64,
+        500_000_000u64,
+        2_500_000_000u64,
+        60_000_000_000u64,
+        1_000_000_000_000u64,
+        1u64 << 62u64,
+        1u64 << 63u64,
+        std.u64.MAX - 1u64,
+        std.u64.MAX,
+    ]
+    let prev_bin: i64 = -1i64
+    for i in 0u64..samples.len() {
+        let ns = samples[i]
+        let bin = latency_ns_to_bin(ns)
+        assert bin >= 0i64 && bin <= MAX_HISTOGRAM_BIN
+        assert bin >= prev_bin
+        prev_bin = bin
+        let upper = bin_upper_bound_ns(bin)
+        assert upper >= ns
+        if ns >= 16u64 {
+            // Sub-octave width <= ns / 16 (<= 6.25% upper-bound relative error).
+            assert upper - ns <= ns / 16u64
+        }
+    }
+}
+
+test "estimate_histogram_percentile merges sparse multi-bucket rows and rejects invalid quantiles" {
+    let empty: Vec<UsageRollupHistogramRecord> = []
+    assert estimate_histogram_percentile(empty.view_of(), 0.50) is .None
+
+    // 100 samples spanning 10ms..=1000ms split across two hourly buckets and two models.
+    let bins: Vec<UsageRollupHistogramRecord> = []
+    for i in 1u64..101u64 {
+        let ns = i * 10_000_000u64
+        let bucket = if i % 2u64 == 0u64 { MS_PER_HOUR } else { 2i64 * MS_PER_HOUR }
+        let model = if i % 3u64 == 0u64 { "gpt-4o" } else { "claude-sonnet-4" }
+        bins.push(UsageRollupHistogramRecord {
+            bucket_start_ms: bucket,
+            granularity: "hourly",
+            org_id: "org-hist",
+            project_id: "",
+            provider_id: "openai",
+            model,
+            metric: "latency_ns",
+            bin: latency_ns_to_bin(ns),
+            sample_count: 1u64,
+            updated_at_ms: bucket,
+        })
+    }
+
+    assert estimate_histogram_percentile(bins.view_of(), -0.01) is .None
+    assert estimate_histogram_percentile(bins.view_of(), 1.01) is .None
+    assert estimate_histogram_percentile(bins.view_of(), std.f64.NAN) is .None
+    assert estimate_histogram_percentile(bins.view_of(), std.f64.INFINITY) is .None
+
+    let .Some(p50) = estimate_histogram_percentile(bins.view_of(), 0.50) else { assert false }
+    let .Some(p95) = estimate_histogram_percentile(bins.view_of(), 0.95) else { assert false }
+    let .Some(p99) = estimate_histogram_percentile(bins.view_of(), 0.99) else { assert false }
+    let .Some(p0) = estimate_histogram_percentile(bins.view_of(), 0.0) else { assert false }
+    let .Some(p100) = estimate_histogram_percentile(bins.view_of(), 1.0) else { assert false }
+
+    assert p0 == bin_upper_bound_ns(latency_ns_to_bin(10_000_000u64))
+    assert p50 == bin_upper_bound_ns(latency_ns_to_bin(500_000_000u64))
+    assert p95 == bin_upper_bound_ns(latency_ns_to_bin(950_000_000u64))
+    assert p99 == bin_upper_bound_ns(latency_ns_to_bin(990_000_000u64))
+    assert p100 == bin_upper_bound_ns(latency_ns_to_bin(1_000_000_000u64))
+    assert p0 <= p50 && p50 <= p95 && p95 <= p99 && p99 <= p100
+}
+
+// --- SQLite sidecar path rejection regression tests (-wal, -shm, -journal) ---
+
+test "sqlite validation rejects -wal, -shm, and -journal sidecar suffixes directly, via ./, symlinks, and hard links" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("gw-store-sidecars")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.sys.Fs.resolve(std.r#test.TempDir.path(tmp))?
+
+        let state_db = "$root/gateway-state.db"
+        let tel_db = "$root/gateway-telemetry.db"
+
+        // 1. Direct & case-variant suffix checks in SqliteStoreConfig.validate() and validate_files().
+        for suffix in ["-wal", "-shm", "-journal", "-WAL", "-SHM", "-JOURNAL"] {
+            assert has_sqlite_sidecar_suffix("${state_db}${suffix}")
+
+            let bad_tel = SqliteStoreConfig {
+                state_path: state_db.clone(),
+                telemetry_path: "${state_db}${suffix}",
+            }
+            assert (try bad_tel.validate()) is .Err(Error.InvalidConfig { field: "telemetry_path", .. })
+            assert (try bad_tel.validate_files()) is .Err(Error.InvalidConfig { field: "telemetry_path", .. })
+
+            let bad_tel_dot = SqliteStoreConfig {
+                state_path: state_db.clone(),
+                telemetry_path: "$root/./gateway-state.db${suffix}",
+            }
+            assert (try bad_tel_dot.validate()) is .Err(Error.InvalidConfig { field: "telemetry_path", .. })
+            assert (try bad_tel_dot.validate_files()) is .Err(Error.InvalidConfig { field: "telemetry_path", .. })
+
+            let bad_state = SqliteStoreConfig {
+                state_path: "${tel_db}${suffix}",
+                telemetry_path: tel_db.clone(),
+            }
+            assert (try bad_state.validate()) is .Err(Error.InvalidConfig { field: "state_path", .. })
+            assert (try bad_state.validate_files()) is .Err(Error.InvalidConfig { field: "state_path", .. })
+
+            let bad_unrelated_sidecar = SqliteStoreConfig {
+                state_path: "$root/other.db${suffix}",
+                telemetry_path: tel_db.clone(),
+            }
+            assert (try bad_unrelated_sidecar.validate()) is .Err(Error.InvalidConfig { field: "state_path", .. })
+        }
+
+        // 2. Symlink hiding sidecar suffix: alias.db -> gateway-state.db-{wal,shm,journal}.
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let link_path = "$root/alias_to${suffix}.db"
+            std.sys.Fs.symlink("gateway-state.db${suffix}", link_path)?
+            let cfg_sym = SqliteStoreConfig {
+                state_path: state_db.clone(),
+                telemetry_path: link_path.clone(),
+            }
+            // Pure string validate() passes because link name has no sidecar suffix,
+            // but canonical resolution in validate_files() MUST reject it!
+            cfg_sym.validate()?
+            assert (try cfg_sym.validate_files()) is .Err(Error.InvalidConfig { .. })
+
+            let cfg_sym_rev = SqliteStoreConfig {
+                state_path: link_path.clone(),
+                telemetry_path: tel_db.clone(),
+            }
+            cfg_sym_rev.validate()?
+            assert (try cfg_sym_rev.validate_files()) is .Err(Error.InvalidConfig { .. })
+        }
+
+        // 3. Reverse symlink: gateway-state.db-{wal,shm,journal} -> gateway-telemetry.db.
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let dir_rev = "$root/rev${suffix}"
+            std.sys.Fs.make_dir_all(dir_rev)?
+            let st_path = "$dir_rev/state.db"
+            let tl_path = "$dir_rev/telemetry.db"
+            std.sys.Fs.symlink("telemetry.db", "${st_path}${suffix}")?
+            let cfg_rev = SqliteStoreConfig {
+                state_path: st_path,
+                telemetry_path: tl_path,
+            }
+            cfg_rev.validate()?
+            assert (try cfg_rev.validate_files()) is .Err(Error.InvalidConfig { .. })
+        }
+
+        // 4. Hard link to a live SQLite `-wal` sidecar MUST be rejected by validate_files()!
+        let live_dir = "$root/live_hl"
+        std.sys.Fs.make_dir_all(live_dir)?
+        let live_state = "$live_dir/state.db"
+        let live_tel = "$live_dir/telemetry.db"
+        let hardlink_wal = "$live_dir/disguised.db"
+        let live_cfg = SqliteStoreConfig {
+            state_path: live_state.clone(),
+            telemetry_path: live_tel.clone(),
+            telemetry_readers: 1u64,
+        }
+        provide { TrackSqliteFile(live_state), SqliteFileFs, sql.sqlite.Open(live_state, live_cfg.state_open_options()) } {
+            provide { StateSqliteGuard(live_cfg.clone(), SqliteOpenPolicy {}) } {
+                // Force WAL creation with a write inside the open WAL session.
+                upsert_org(OrgRecord {
+                    org_id: gw.core.OrgId.from_str("org-hl-wal")?,
+                    name: "Wal Hardlink Test",
+                    created_at_ms: 1_000i64,
+                    updated_at_ms: 1_000i64,
+                })?
+                let wal_path = "${live_state}-wal"
+                assert std.sys.Fs.exists(wal_path)?
+                std.sys.Fs.link_os(
+                    std.path.OsPath.from_str(wal_path),
+                    std.path.OsPath.from_str(hardlink_wal),
+                )?
+                let sneaky_cfg = SqliteStoreConfig {
+                    state_path: live_state.clone(),
+                    telemetry_path: hardlink_wal.clone(),
+                }
+                sneaky_cfg.validate()?
+                assert (try sneaky_cfg.validate_files()) is .Err(Error.InvalidConfig { .. })
+            }
+        }
+    }
+}
+
+// --- Shared Dual-DB Phase 2.0b Telemetry v4 Behavioral Suite ---
+
+priv fn v4_make_trace(
+    trace_id: str,
+    request_id: str,
+    org_id: str,
+    model: str,
+    created_at_ms: i64,
+    latency_ns: u64,
+    ttft_ns: u64,
+    ttft_downstream_ns: u64,
+) -> TraceInsert fails { Error } {
+    let tid = gw.core.TraceId.from_str(trace_id) catch { err => fail map_id_error(err) }
+    let rid = gw.core.RequestId.from_str(request_id) catch { err => fail map_id_error(err) }
+    let oid = gw.core.OrgId.from_str(org_id) catch { err => fail map_id_error(err) }
+    let pid = gw.core.ProjectId.from_str("proj-v4") catch { err => fail map_id_error(err) }
+    let prov = gw.core.ProviderId.from_str("anthropic") catch { err => fail map_id_error(err) }
+    TraceInsert {
+        trace: gw.core.TraceRecord {
+            trace_id: tid,
+            request_id: rid,
+            tenant: gw.core.TenantContext.passthrough(.Some(oid), .Some(pid), .None, .Some("sess-v4")),
+            provider_id: .Some(prov),
+            model: model.clone(),
+            started_at_ms: created_at_ms,
+            finished_at_ms: .Some(created_at_ms + 50i64),
+            ttft_ns: .Some(ttft_ns),
+            ttft_downstream_ns: .Some(ttft_downstream_ns),
+            latency_ns: .Some(latency_ns),
+            outcome: .Succeeded,
+            http_status: 200u16,
+            usage: gw.core.TokenUsage {
+                prompt_tokens: 1_000u64,
+                completion_tokens: 200u64,
+                cached_prompt_tokens: 100u64,
+                cache_write_short_input_tokens: 300u64,
+                cache_write_long_input_tokens: 150u64,
+                reasoning_tokens: 40u64,
+                audio_input_tokens: 500u64,
+                cached_audio_input_tokens: 120u64,
+                audio_output_tokens: 80u64,
+                image_units: 2u64,
+                embedding_tokens: 0u64,
+                source: .Reported,
+            },
+            cost: gw.core.NanoUsd.from_nanos(12_345_000i64),
+            retention_class: .HotTelemetry,
+        },
+        request_payload: .Some("{\"prompt\":\"secret-v4\"}"),
+        response_payload: .Some("{\"answer\":\"response-v4\"}"),
+        created_at_ms,
+    }
+}
+
+priv fn run_shared_telemetry_v4_suite(tag: str) needs { sql.Db } fails { Error } {
+    let now_ms = 1_766_500_000_000i64
+    let org_s = "org-v4-${tag}"
+    let org_id = gw.core.OrgId.from_str(org_s) catch { err => fail map_id_error(err) }
+
+    // 1. Extended traces, attempts (with snapshot/reservation/usage/cost/wall/downstream TTFT),
+    //    and usage_rollups round-trip.
+    let tr_main = v4_make_trace(
+        "tr-v4-main-${tag}",
+        "req-v4-main-${tag}",
+        org_s,
+        "claude-sonnet-4",
+        now_ms - 1_000i64,
+        420_000_000u64,
+        110_000_000u64,
+        135_000_000u64,
+    )?
+    let att0 = AttemptInsert {
+        trace_id: tr_main.trace.trace_id.clone(),
+        org_id: .Some(org_id.clone()),
+        attempt: gw.core.AttemptRecord {
+            attempt_id: gw.core.AttemptId.from_str("att-v4-0-${tag}") catch { err => fail map_id_error(err) },
+            request_id: tr_main.trace.request_id.clone(),
+            attempt_index: 0u32,
+            provider_id: gw.core.ProviderId.from_str("openai") catch { err => fail map_id_error(err) },
+            deployment_id: "dep-primary",
+            model: "gpt-4o",
+            pricing_snapshot_id: .Some("ps1_primary"),
+            reservation_id: .Some(gw.core.ReservationId.from_str("res-v4-${tag}") catch { err => fail map_id_error(err) }),
+            usage: .None,
+            cost: .None,
+            started_ns: 10_000u64,
+            started_wall_ms: now_ms - 1_000i64,
+            ttft_ns: .None,
+            ttft_downstream_ns: .None,
+            finished_ns: .Some(15_000u64),
+            finished_wall_ms: .Some(now_ms - 995i64),
+            http_status: .Some(429u16),
+            commit_state: .PreCommit,
+            outcome: .Some(.ProviderError),
+            ambiguous_billing: false,
+        },
+        created_at_ms: now_ms - 1_000i64,
+    }
+    let att1 = AttemptInsert {
+        trace_id: tr_main.trace.trace_id.clone(),
+        org_id: .Some(org_id.clone()),
+        attempt: gw.core.AttemptRecord {
+            attempt_id: gw.core.AttemptId.from_str("att-v4-1-${tag}") catch { err => fail map_id_error(err) },
+            request_id: tr_main.trace.request_id.clone(),
+            attempt_index: 1u32,
+            provider_id: gw.core.ProviderId.from_str("anthropic") catch { err => fail map_id_error(err) },
+            deployment_id: "dep-fallback",
+            model: "claude-sonnet-4",
+            pricing_snapshot_id: .Some("ps1_fallback"),
+            reservation_id: .Some(gw.core.ReservationId.from_str("res-v4-${tag}") catch { err => fail map_id_error(err) }),
+            usage: .Some(tr_main.trace.usage.clone()),
+            cost: .Some(gw.core.NanoUsd.from_nanos(12_345_000i64)),
+            started_ns: 16_000u64,
+            started_wall_ms: now_ms - 994i64,
+            ttft_ns: .Some(126_000_000u64),
+            ttft_downstream_ns: .Some(151_000_000u64),
+            finished_ns: .Some(436_000_000u64),
+            finished_wall_ms: .Some(now_ms - 574i64),
+            http_status: .Some(200u16),
+            commit_state: .BodyCommitted,
+            outcome: .Some(.Succeeded),
+            ambiguous_billing: false,
+        },
+        created_at_ms: now_ms - 1_000i64,
+    }
+
+    let written_main = insert_telemetry_batch([tr_main.clone()], [], [att0.clone(), att1.clone()], [])?
+    assert written_main == 3u64
+
+    let .Some(wf_main) = get_trace_waterfall(tr_main.trace.trace_id)? else { assert false }
+    assert wf_main.trace.trace.usage.cache_write_short_input_tokens == 300u64
+    assert wf_main.trace.trace.usage.cache_write_long_input_tokens == 150u64
+    assert wf_main.trace.trace.usage.cached_audio_input_tokens == 120u64
+    assert wf_main.trace.trace.ttft_ns == .Some(110_000_000u64)
+    assert wf_main.trace.trace.ttft_downstream_ns == .Some(135_000_000u64)
+    assert wf_main.attempts.len() == 2u64
+    assert wf_main.attempts[0u64] == att0.attempt
+    assert wf_main.attempts[1u64] == att1.attempt
+
+    let searched = search_traces(TraceFilter {
+        org_id: .Some(org_id.clone()),
+        model: .Some("claude-sonnet-4"),
+    })?
+    assert searched.len() == 1u64
+    assert searched[0u64].trace.usage.cache_write_long_input_tokens == 150u64
+    assert searched[0u64].trace.ttft_downstream_ns == .Some(135_000_000u64)
+
+    let rollups_main = query_usage_rollups(org_id, "daily", 0i64, now_ms + MS_PER_DAY)?
+    assert rollups_main.len() == 1u64
+    assert rollups_main[0u64].cache_write_short_input_tokens == 300u64
+    assert rollups_main[0u64].cache_write_long_input_tokens == 150u64
+    assert rollups_main[0u64].audio_input_tokens == 500u64
+    assert rollups_main[0u64].cached_audio_input_tokens == 120u64
+    assert rollups_main[0u64].audio_output_tokens == 80u64
+
+    // 2. Sparse mergeable histograms survive BOTH payload scrubbing AND trace TTL pruning!
+    let hist_org_s = "org-v4-hist-${tag}"
+    let hist_org = gw.core.OrgId.from_str(hist_org_s) catch { err => fail map_id_error(err) }
+    let hist_traces: Vec<TraceInsert> = []
+    for i in 1u64..21u64 {
+        // First 10 traces are 40 days old (will be TTL-deleted); next 10 are 10 days old (payload-scrubbed).
+        let ts = if i <= 10u64 {
+            now_ms - 40i64 * MS_PER_DAY + i.to_i64() * 1_000i64
+        } else {
+            now_ms - 10i64 * MS_PER_DAY + i.to_i64() * 1_000i64
+        }
+        let lat = i * 50_000_000u64
+        let ttft = i * 10_000_000u64
+        let ttft_down = i * 12_000_000u64
+        hist_traces.push(v4_make_trace(
+            "tr-v4-hist-${tag}-${i}",
+            "req-v4-hist-${tag}-${i}",
+            hist_org_s,
+            "gemini-2.5-pro",
+            ts,
+            lat,
+            ttft,
+            ttft_down,
+        )?)
+    }
+    assert insert_telemetry_batch(hist_traces.view_of(), [], [], [])? == 20u64
+
+    // Unknown histogram metric must fail closed.
+    assert (try query_usage_rollup_histograms(hist_org, "daily", "bogus_metric", 0i64, now_ms + MS_PER_DAY))
+        is .Err(Error.InvalidData { field: "metric", .. })
+
+    let (bins_lat_before, bins_ttft_before, bins_down_before) = provide { sql.ReadOnly } {
+        let bl = query_usage_rollup_histograms(
+            hist_org,
+            "daily",
+            "latency_ns",
+            0i64,
+            now_ms + MS_PER_DAY,
+            .Some("gemini-2.5-pro"),
+        )?
+        let bt = query_usage_rollup_histograms(
+            hist_org,
+            "daily",
+            "ttft_ns",
+            0i64,
+            now_ms + MS_PER_DAY,
+        )?
+        let bd = query_usage_rollup_histograms(
+            hist_org,
+            "daily",
+            "ttft_downstream_ns",
+            0i64,
+            now_ms + MS_PER_DAY,
+        )?
+        (bl, bt, bd)
+    }
+
+    let p50_before = estimate_histogram_percentile(bins_lat_before.view_of(), 0.50)
+    let p95_before = estimate_histogram_percentile(bins_lat_before.view_of(), 0.95)
+    let p99_before = estimate_histogram_percentile(bins_lat_before.view_of(), 0.99)
+    let ttft_p95_before = estimate_histogram_percentile(bins_ttft_before.view_of(), 0.95)
+    let down_p95_before = estimate_histogram_percentile(bins_down_before.view_of(), 0.95)
+    assert p50_before == .Some(bin_upper_bound_ns(latency_ns_to_bin(500_000_000u64)))
+    assert p95_before == .Some(bin_upper_bound_ns(latency_ns_to_bin(950_000_000u64)))
+    assert p99_before == .Some(bin_upper_bound_ns(latency_ns_to_bin(1_000_000_000u64)))
+    assert ttft_p95_before == .Some(bin_upper_bound_ns(latency_ns_to_bin(190_000_000u64)))
+    assert down_p95_before == .Some(bin_upper_bound_ns(latency_ns_to_bin(228_000_000u64)))
+
+    // Prune: deletes the 10 expired traces (40d) and scrubs payloads on the 10 older traces (10d).
+    let prune_rep = prune_telemetry(
+        now_ms,
+        RetentionPolicy {
+            telemetry_ttl_days: 30u64,
+            payload_ttl_days: 7u64,
+            max_telemetry_mb: 0u64,
+        },
+    )?
+    assert prune_rep.traces_deleted_ttl >= 10u64
+    assert prune_rep.payloads_scrubbed_traces >= 10u64
+    assert get_trace(hist_traces[0u64].trace.trace_id.clone())? is .None
+    let .Some(scrubbed_h) = get_trace(hist_traces[15u64].trace.trace_id.clone())? else { assert false }
+    assert scrubbed_h.payload_scrubbed
+
+    // Histograms and percentiles MUST survive completely intact after pruning & scrubbing!
+    let bins_lat_after = query_usage_rollup_histograms(
+        hist_org,
+        "daily",
+        "latency_ns",
+        0i64,
+        now_ms + MS_PER_DAY,
+        .Some("gemini-2.5-pro"),
+    )?
+    let bins_ttft_after = query_usage_rollup_histograms(
+        hist_org,
+        "daily",
+        "ttft_ns",
+        0i64,
+        now_ms + MS_PER_DAY,
+    )?
+    let bins_down_after = query_usage_rollup_histograms(
+        hist_org,
+        "daily",
+        "ttft_downstream_ns",
+        0i64,
+        now_ms + MS_PER_DAY,
+    )?
+    assert bins_lat_after == bins_lat_before
+    assert estimate_histogram_percentile(bins_lat_after.view_of(), 0.50) == p50_before
+    assert estimate_histogram_percentile(bins_lat_after.view_of(), 0.95) == p95_before
+    assert estimate_histogram_percentile(bins_lat_after.view_of(), 0.99) == p99_before
+    assert estimate_histogram_percentile(bins_ttft_after.view_of(), 0.95) == ttft_p95_before
+    assert estimate_histogram_percentile(bins_down_after.view_of(), 0.95) == down_p95_before
+
+    // 3. Bad-row trace-group isolation in TelemetryWriter.flush_batch & shutdown_and_drain ONLY
+    //    (while insert_telemetry_batch stays strictly atomic!).
+    let iso_org_s = "org-v4-iso-${tag}"
+    let iso_org = gw.core.OrgId.from_str(iso_org_s) catch { err => fail map_id_error(err) }
+    let evil_org = gw.core.OrgId.from_str("org-v4-evil-${tag}") catch { err => fail map_id_error(err) }
+
+    // 3a. Confirm insert_telemetry_batch is STILL strictly atomic (sibling rolls back on error).
+    let atomic_good = v4_make_trace(
+        "tr-v4-atomic-good-${tag}",
+        "req-v4-atomic-good-${tag}",
+        iso_org_s,
+        "gpt-4o",
+        now_ms - 500i64,
+        10_000_000u64,
+        2_000_000u64,
+        3_000_000u64,
+    )?
+    let atomic_bad_span = gw.core.SpanRecord {
+        span_id: gw.core.SpanId.from_str("sp-v4-atomic-bad-${tag}") catch { err => fail map_id_error(err) },
+        trace_id: tr_main.trace.trace_id.clone(),
+        tenant: gw.core.TenantContext.passthrough(.Some(evil_org.clone()), .None, .None, .None),
+        name: "bad.cross.tenant",
+        started_at_ms: now_ms - 500i64,
+        retention_class: .HotTelemetry,
+    }
+    assert (try insert_telemetry_batch([atomic_good.clone()], [(atomic_bad_span, now_ms - 500i64)], [], []))
+        is .Err(Error.TenantConflict { .. })
+    assert get_trace(atomic_good.trace.trace_id)? is .None
+
+    // 3b. TelemetryWriter.flush_batch isolates 1 bad trace group (2 items: trace B + bad span B)
+    //     while committing sibling Trace A (3 items) and Trace C (2 items)!
+    let tr_a = v4_make_trace(
+        "tr-v4-iso-a-${tag}",
+        "req-v4-iso-a-${tag}",
+        iso_org_s,
+        "gpt-4o",
+        now_ms - 400i64,
+        20_000_000u64,
+        5_000_000u64,
+        6_000_000u64,
+    )?
+    let sp_a = gw.core.SpanRecord {
+        span_id: gw.core.SpanId.from_str("sp-v4-iso-a-${tag}") catch { err => fail map_id_error(err) },
+        trace_id: tr_a.trace.trace_id.clone(),
+        tenant: tr_a.trace.tenant.clone(),
+        name: "upstream.a",
+        started_at_ms: now_ms - 400i64,
+        retention_class: .HotTelemetry,
+    }
+    let att_a = AttemptInsert {
+        trace_id: tr_a.trace.trace_id.clone(),
+        org_id: .Some(iso_org.clone()),
+        attempt: gw.core.AttemptRecord {
+            attempt_id: gw.core.AttemptId.from_str("att-v4-iso-a-${tag}") catch { err => fail map_id_error(err) },
+            request_id: tr_a.trace.request_id.clone(),
+            attempt_index: 0u32,
+            provider_id: gw.core.ProviderId.from_str("openai") catch { err => fail map_id_error(err) },
+            deployment_id: "dep-a",
+            model: "gpt-4o",
+            started_ns: 1_000u64,
+            started_wall_ms: now_ms - 400i64,
+            finished_ns: .Some(2_000u64),
+            finished_wall_ms: .Some(now_ms - 399i64),
+            http_status: .Some(200u16),
+            commit_state: .BodyCommitted,
+            outcome: .Some(.Succeeded),
+        },
+        created_at_ms: now_ms - 400i64,
+    }
+
+    let tr_b_bad = v4_make_trace(
+        "tr-v4-iso-b-bad-${tag}",
+        "req-v4-iso-b-bad-${tag}",
+        iso_org_s,
+        "gpt-4o",
+        now_ms - 300i64,
+        25_000_000u64,
+        5_000_000u64,
+        6_000_000u64,
+    )?
+    let sp_b_bad = gw.core.SpanRecord {
+        span_id: gw.core.SpanId.from_str("sp-v4-iso-b-bad-${tag}") catch { err => fail map_id_error(err) },
+        trace_id: tr_b_bad.trace.trace_id.clone(),
+        tenant: gw.core.TenantContext.passthrough(.Some(evil_org), .None, .None, .None),
+        name: "bad.span.in.group.b",
+        started_at_ms: now_ms - 300i64,
+        retention_class: .HotTelemetry,
+    }
+
+    let tr_c = v4_make_trace(
+        "tr-v4-iso-c-${tag}",
+        "req-v4-iso-c-${tag}",
+        iso_org_s,
+        "claude-sonnet-4",
+        now_ms - 200i64,
+        30_000_000u64,
+        7_000_000u64,
+        8_000_000u64,
+    )?
+    let att_c = AttemptInsert {
+        trace_id: tr_c.trace.trace_id.clone(),
+        org_id: .Some(iso_org.clone()),
+        attempt: gw.core.AttemptRecord {
+            attempt_id: gw.core.AttemptId.from_str("att-v4-iso-c-${tag}") catch { err => fail map_id_error(err) },
+            request_id: tr_c.trace.request_id.clone(),
+            attempt_index: 0u32,
+            provider_id: gw.core.ProviderId.from_str("anthropic") catch { err => fail map_id_error(err) },
+            deployment_id: "dep-c",
+            model: "claude-sonnet-4",
+            started_ns: 1_000u64,
+            started_wall_ms: now_ms - 200i64,
+            finished_ns: .Some(3_000u64),
+            finished_wall_ms: .Some(now_ms - 198i64),
+            http_status: .Some(200u16),
+            commit_state: .BodyCommitted,
+            outcome: .Some(.Succeeded),
+        },
+        created_at_ms: now_ms - 200i64,
+    }
+
+    let iso_writer = TelemetryWriter.new(TelemetryWriterConfig {
+        capacity: 16u64,
+        max_batch_size: 16u64,
+    })?
+    assert iso_writer.enqueue(.Trace { item: tr_a.clone() })
+    assert iso_writer.enqueue(.Span { span: sp_a, created_at_ms: now_ms - 400i64 })
+    assert iso_writer.enqueue(.Attempt { item: att_a })
+    assert iso_writer.enqueue(.Trace { item: tr_b_bad.clone() })
+    assert iso_writer.enqueue(.Span { span: sp_b_bad, created_at_ms: now_ms - 300i64 })
+    assert iso_writer.enqueue(.Trace { item: tr_c.clone() })
+    assert iso_writer.enqueue(.Attempt { item: att_c })
+
+    let flushed_iso = match (try iso_writer.flush_batch()) {
+        .Ok(n) => n
+        .Err(err) => {
+            let _ = TelemetryWriter.close_and_discard(move iso_writer)
+            fail err
+        }
+    }
+    let iso_stats = TelemetryWriter.close_and_discard(move iso_writer)
+    assert flushed_iso == 5u64
+    assert iso_stats.flushed == 5u64
+    assert iso_stats.flush_errors == 1u64
+    assert iso_stats.lost_items == 2u64
+
+    // Trace A (with span & attempt) and Trace C (with attempt) committed; Trace B rolled back cleanly!
+    let .Some(wf_a) = get_trace_waterfall(tr_a.trace.trace_id)? else { assert false }
+    assert wf_a.spans.len() == 1u64 && wf_a.attempts.len() == 1u64
+    assert get_trace(tr_b_bad.trace.trace_id)? is .None
+    let .Some(wf_c) = get_trace_waterfall(tr_c.trace.trace_id)? else { assert false }
+    assert wf_c.attempts.len() == 1u64
+
+    // 3c. TelemetryWriter.shutdown_and_drain isolates a bad trace group across multiple chunks
+    //     and drains every valid trace group cleanly!
+    let tr_d = v4_make_trace(
+        "tr-v4-drain-d-${tag}",
+        "req-v4-drain-d-${tag}",
+        iso_org_s,
+        "gpt-4o",
+        now_ms - 150i64,
+        15_000_000u64,
+        3_000_000u64,
+        4_000_000u64,
+    )?
+    let tr_f = v4_make_trace(
+        "tr-v4-drain-f-${tag}",
+        "req-v4-drain-f-${tag}",
+        iso_org_s,
+        "gpt-4o",
+        now_ms - 120i64,
+        18_000_000u64,
+        4_000_000u64,
+        5_000_000u64,
+    )?
+    let att_f = AttemptInsert {
+        trace_id: tr_f.trace.trace_id.clone(),
+        org_id: .Some(iso_org),
+        attempt: gw.core.AttemptRecord {
+            attempt_id: gw.core.AttemptId.from_str("att-v4-drain-f-${tag}") catch { err => fail map_id_error(err) },
+            request_id: tr_f.trace.request_id.clone(),
+            attempt_index: 0u32,
+            provider_id: gw.core.ProviderId.from_str("openai") catch { err => fail map_id_error(err) },
+            deployment_id: "dep-f",
+            model: "gpt-4o",
+            started_ns: 1_000u64,
+            started_wall_ms: now_ms - 120i64,
+            finished_ns: .Some(2_000u64),
+            http_status: .Some(200u16),
+            commit_state: .BodyCommitted,
+            outcome: .Some(.Succeeded),
+        },
+        created_at_ms: now_ms - 120i64,
+    }
+    let tr_g = v4_make_trace(
+        "tr-v4-drain-g-${tag}",
+        "req-v4-drain-g-${tag}",
+        iso_org_s,
+        "gemini-2.5-pro",
+        now_ms - 100i64,
+        22_000_000u64,
+        5_000_000u64,
+        6_000_000u64,
+    )?
+
+    let drain_writer = TelemetryWriter.new(TelemetryWriterConfig {
+        capacity: 16u64,
+        max_batch_size: 2u64,
+    })?
+    // Chunk 1: valid tr_d + duplicate tr_main (PK violation!)
+    assert drain_writer.enqueue(.Trace { item: tr_d.clone() })
+    assert drain_writer.enqueue(.Trace { item: tr_main.clone() })
+    // Chunk 2: valid tr_f + att_f
+    assert drain_writer.enqueue(.Trace { item: tr_f.clone() })
+    assert drain_writer.enqueue(.Attempt { item: att_f })
+    // Chunk 3: valid tr_g
+    assert drain_writer.enqueue(.Trace { item: tr_g.clone() })
+
+    let drain_stats = TelemetryWriter.shutdown_and_drain(move drain_writer)?
+    assert drain_stats.enqueued == 5u64
+    assert drain_stats.flushed == 4u64
+    assert drain_stats.flush_errors == 1u64
+    assert drain_stats.lost_items == 1u64
+    assert get_trace(tr_d.trace.trace_id)? is .Some(_)
+    let .Some(wf_f) = get_trace_waterfall(tr_f.trace.trace_id)? else { assert false }
+    assert wf_f.attempts.len() == 1u64
+    assert get_trace(tr_g.trace.trace_id)? is .Some(_)
+}
+
+// --- Legacy v2 row insertion helper (used before applying v4 upgrade) ---
+
+priv fn insert_legacy_v2_telemetry_rows(
+    trace_id: str,
+    request_id: str,
+    org_id: str,
+    attempt_id: str,
+    created_at_ms: i64,
+) needs { sql.Db } fails { Error } {
+    let _ = sql"""
+        INSERT INTO traces (
+            trace_id, request_id, org_id, auth_mode, model, started_at_ms, ttft_ns, latency_ns,
+            outcome, status_code, prompt_tokens, completion_tokens, cached_prompt_tokens,
+            reasoning_tokens, audio_input_tokens, audio_output_tokens, image_units,
+            embedding_tokens, usage_source, cost_nano, retention_class, created_at_ms
+        ) VALUES (
+            $trace_id, $request_id, $org_id, 'virtual_key', 'gpt-4o-legacy', $created_at_ms,
+            5000000, 20000000, 'succeeded', 200, 120, 40, 20,
+            0, 0, 0, 0, 0, 'reported', 500000, 'hot_telemetry', $created_at_ms
+        )
+        """.exec() catch {
+        err => fail map_sql_error(err, "insert_legacy_v2_telemetry_rows trace")
+    }
+    let _ = sql"""
+        INSERT INTO attempts (
+            attempt_id, trace_id, request_id, org_id, attempt_index, provider_id,
+            deployment_id, model, started_ns, ttft_ns, finished_ns, status_code,
+            commit_state, outcome, created_at_ms
+        ) VALUES (
+            $attempt_id, $trace_id, $request_id, $org_id, 0, 'openai',
+            'dep-legacy', 'gpt-4o-legacy', 1000, 5000000, 20000000, 200,
+            'body_committed', 'succeeded', $created_at_ms
+        )
+        """.exec() catch {
+        err => fail map_sql_error(err, "insert_legacy_v2_telemetry_rows attempt")
+    }
+    let day_bucket = floor_bucket_ms(created_at_ms, MS_PER_DAY)
+    let _ = sql"""
+        INSERT INTO usage_rollups (
+            bucket_start_ms, granularity, org_id, project_id, provider_id, model,
+            request_count, error_count, prompt_tokens, completion_tokens,
+            cached_prompt_tokens, reasoning_tokens, total_cost_nano,
+            total_latency_ns, updated_at_ms
+        ) VALUES (
+            $day_bucket, 'daily', $org_id, '', 'openai', 'gpt-4o-legacy',
+            1, 0, 120, 40, 20, 0, 500000, 20000000, $created_at_ms
+        )
+        """.exec() catch {
+        err => fail map_sql_error(err, "insert_legacy_v2_telemetry_rows rollup")
+    }
+}
+
+priv fn assert_legacy_v2_rows_decoded_cleanly(
+    trace_id: str,
+    org_id: str,
+) needs { sql.Db } fails { Error } {
+    let tid = gw.core.TraceId.from_str(trace_id) catch { err => fail map_id_error(err) }
+    let oid = gw.core.OrgId.from_str(org_id) catch { err => fail map_id_error(err) }
+
+    let .Some(wf) = get_trace_waterfall(tid)? else { assert false }
+    assert wf.trace.trace.model == "gpt-4o-legacy"
+    assert wf.trace.trace.usage.prompt_tokens == 120u64
+    assert wf.trace.trace.usage.cache_write_short_input_tokens == 0u64
+    assert wf.trace.trace.usage.cache_write_long_input_tokens == 0u64
+    assert wf.trace.trace.usage.cached_audio_input_tokens == 0u64
+    assert wf.trace.trace.ttft_ns == .Some(5_000_000u64)
+    assert wf.trace.trace.ttft_downstream_ns is .None
+
+    assert wf.attempts.len() == 1u64
+    let a = wf.attempts[0u64]
+    assert a.model == "gpt-4o-legacy"
+    assert a.pricing_snapshot_id is .None
+    assert a.reservation_id is .None
+    assert a.usage is .None
+    assert a.cost is .None
+    assert a.started_wall_ms == 0i64
+    assert a.finished_wall_ms is .None
+    assert a.ttft_ns == .Some(5_000_000u64)
+    assert a.ttft_downstream_ns is .None
+
+    let rollups = query_usage_rollups(oid, "daily", 0i64, 9_999_999_999_999i64)?
+    assert rollups.len() == 1u64
+    assert rollups[0u64].prompt_tokens == 120u64
+    assert rollups[0u64].cache_write_short_input_tokens == 0u64
+    assert rollups[0u64].cache_write_long_input_tokens == 0u64
+    assert rollups[0u64].audio_input_tokens == 0u64
+    assert rollups[0u64].cached_audio_input_tokens == 0u64
+    assert rollups[0u64].audio_output_tokens == 0u64
+}
+
+// --- Two-file bsqlite v1+v2+v3 -> v4 upgrade + full v4 behavioral suite ---
+
+test "two-file bsqlite forward-upgrades v2 telemetry to v4, preserves legacy rows, and passes full v4 suite" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("gw-store-tel-v4")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.r#test.TempDir.path(tmp)
+
+        let cfg = SqliteStoreConfig {
+            state_path: std.path.join(root, "gateway-state.db"),
+            telemetry_path: std.path.join(root, "gateway-telemetry.db"),
+            state_readers: 0u64,
+            telemetry_readers: 2u64,
+        }
+
+        // Phase A: State at [1, 3], telemetry pinned at [2] with legacy v2 rows.
+        provide { TrackSqliteFile(cfg.state_path), SqliteFileFs, sql.sqlite.Open(cfg.state_path, cfg.state_open_options()) } {
+            provide { StateSqliteGuard(cfg.clone(), SqliteOpenPolicy {}) } {
+                assert list_applied_migration_versions()? == [1i64, 3i64]
+            }
+        }
+        provide { TrackSqliteFile(cfg.telemetry_path), SqliteFileFs, sql.sqlite.Open(cfg.telemetry_path, cfg.telemetry_open_options()) } {
+            provide { TelemetrySqliteGuard(cfg.clone(), SqliteOpenPolicy { run_migrations: false }) } {
+                let tmigs = telemetry_migrations(.Sqlite)?
+                let v2_only: Vec<sql.Migration> = [
+                    sql.Migration {
+                        version: tmigs[0u64].version,
+                        name: tmigs[0u64].name.clone(),
+                        up: tmigs[0u64].up.clone(),
+                    },
+                ]
+                assert sql.migrate(v2_only.view_of())? == 1u64
+                assert list_applied_migration_versions()? == [2i64]
+                assert sql"SELECT COUNT(*) FROM sqlite_master WHERE name = 'usage_rollup_histograms'".scalar<i64>()? == 0i64
+                insert_legacy_v2_telemetry_rows(
+                    "tr-sqlite-v2-leg",
+                    "req-sqlite-v2-leg",
+                    "org-sqlite-v2-leg",
+                    "att-sqlite-v2-leg",
+                    1_766_000_000_000i64,
+                )?
+            }
+        }
+
+        // Phase B: Reopen telemetry DB with run_migrations=true -> upgrades [2] -> [2, 4]!
+        provide { TrackSqliteFile(cfg.telemetry_path), SqliteFileFs, sql.sqlite.Open(cfg.telemetry_path, cfg.telemetry_open_options()) } {
+            provide { TelemetrySqliteGuard(cfg.clone(), SqliteOpenPolicy { run_migrations: true }) } {
+                assert list_applied_migration_versions()? == [2i64, 4i64]
+                assert migrate_telemetry()? == 0u64
+                assert sql"SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'usage_rollup_histograms'".scalar<i64>()? == 1i64
+                assert_legacy_v2_rows_decoded_cleanly("tr-sqlite-v2-leg", "org-sqlite-v2-leg")?
+                run_shared_telemetry_v4_suite("sqlite")?
+            }
+        }
+    }
+}
+
+// --- Live PostgreSQL 16 v1+v2+v3 -> v4 upgrade (shared-pool + split-pool) + full v4 suite ---
+
+test "postgres 16 forward-upgrades v1+v2+v3 to v4 on shared-pool and split-pool and passes full v4 suite" {
+    provide { std.sys.Host } {
+        let require_pg = (std.sys.Env.var("BLOOD_GATEWAY_REQUIRE_PG") ?? "") == "1"
+        let maybe_url = std.sys.Env.var("BLOOD_GATEWAY_TEST_PG_URL")
+        match maybe_url {
+            .Some(url) if !url.is_empty() => {
+                let base = ps_make_pg_schema_name()?
+                let shared_schema = "${base}_v4sh"
+                let split_same_schema = "${base}_v4ss"
+                let split_st_schema = "${base}_v4st"
+                let split_tl_schema = "${base}_v4tl"
+
+                let admin_store = PostgresStore.open(PostgresStoreConfig { state_url: url.clone() })?
+                defer PostgresStore.close(move admin_store)
+
+                let (public_before, canary_rows_before) = provide { PostgresStateDb(admin_store) } {
+                    let pub_tables = ps_list_public_pg_tables()?
+                    let canary_opt: Option<Vec<str>> = if ps_has_canary(pub_tables) {
+                        .Some(ps_read_canary_rows()?)
+                    } else {
+                        .None
+                    }
+                    sql.exec_script(
+                        "CREATE SCHEMA \"${shared_schema}\"; CREATE SCHEMA \"${split_same_schema}\"; CREATE SCHEMA \"${split_st_schema}\"; CREATE SCHEMA \"${split_tl_schema}\";",
+                    ) catch {
+                        err => fail map_sql_error(err, "create isolated pg v4 upgrade test schemas")
+                    }
+                    (pub_tables, canary_opt)
+                }
+
+                let schemas_dropped: bool = false
+                defer {
+                    if !schemas_dropped {
+                        ps_drop_pg_schema_quiet(admin_store, shared_schema)
+                        ps_drop_pg_schema_quiet(admin_store, split_same_schema)
+                        ps_drop_pg_schema_quiet(admin_store, split_st_schema)
+                        ps_drop_pg_schema_quiet(admin_store, split_tl_schema)
+                    }
+                }
+
+                let pg_state = state_migrations(.Postgres)?
+                let pg_tel = telemetry_migrations(.Postgres)?
+                let v1_v2_v3: Vec<sql.Migration> = [
+                    sql.Migration {
+                        version: pg_state[0u64].version,
+                        name: pg_state[0u64].name.clone(),
+                        up: pg_state[0u64].up.clone(),
+                    },
+                    sql.Migration {
+                        version: pg_tel[0u64].version,
+                        name: pg_tel[0u64].name.clone(),
+                        up: pg_tel[0u64].up.clone(),
+                    },
+                    sql.Migration {
+                        version: pg_state[1u64].version,
+                        name: pg_state[1u64].name.clone(),
+                        up: pg_state[1u64].up.clone(),
+                    },
+                ]
+                let v2_only: Vec<sql.Migration> = [
+                    sql.Migration {
+                        version: pg_tel[0u64].version,
+                        name: pg_tel[0u64].name.clone(),
+                        up: pg_tel[0u64].up.clone(),
+                    },
+                ]
+
+                // Case 1: Shared-pool PG16 v1+v2+v3 -> v4 upgrade + full v4 behavioral suite.
+                {
+                    let scoped_url = ps_append_pg_search_path(url, shared_schema)
+                    let store = PostgresStore.open(PostgresStoreConfig { state_url: scoped_url })?
+                    defer PostgresStore.close(move store)
+                    assert store.shares_pool()
+
+                    provide { PostgresStateDb(store) } {
+                        assert sql.migrate(v1_v2_v3.view_of())? == 3u64
+                        assert list_applied_migration_versions()? == [1i64, 2i64, 3i64]
+                        assert !ps_pg_table_exists("usage_rollup_histograms")?
+                        let snap = ps_sample_snapshot("v4sh")?
+                        assert put_pricing_snapshot(snap, 10_000i64)?
+                    }
+                    provide { PostgresTelemetryDb(store) } {
+                        insert_legacy_v2_telemetry_rows(
+                            "tr-pg-sh-v2-leg",
+                            "req-pg-sh-v2-leg",
+                            "org-pg-sh-v2-leg",
+                            "att-pg-sh-v2-leg",
+                            1_766_000_000_000i64,
+                        )?
+                    }
+
+                    assert store.migrate()? == 1u64
+                    assert store.migrate()? == 0u64
+
+                    provide { PostgresStateDb(store) } {
+                        assert list_applied_migration_versions()? == [1i64, 2i64, 3i64, 4i64]
+                        assert ps_pg_table_exists("usage_rollup_histograms")?
+                        let snap = ps_sample_snapshot("v4sh")?
+                        assert get_pricing_snapshot(snap.snapshot_id().to_owned())? == .Some(snap)
+                    }
+                    provide { PostgresTelemetryDb(store) } {
+                        assert_legacy_v2_rows_decoded_cleanly("tr-pg-sh-v2-leg", "org-pg-sh-v2-leg")?
+                        run_shared_telemetry_v4_suite("pgsh")?
+                    }
+                }
+
+                // Case 2: Split-pool PG16 aliasing one schema v1+v2+v3 -> v4 upgrade.
+                {
+                    let same_url = ps_append_pg_search_path(url, split_same_schema)
+                    let store = PostgresStore.open(PostgresStoreConfig {
+                        state_url: same_url.clone(),
+                        telemetry_url: .Some(same_url),
+                    })?
+                    defer PostgresStore.close(move store)
+                    assert !store.shares_pool()
+
+                    provide { PostgresStateDb(store) } {
+                        assert sql.migrate(v1_v2_v3.view_of())? == 3u64
+                        assert list_applied_migration_versions()? == [1i64, 2i64, 3i64]
+                        assert !ps_pg_table_exists("usage_rollup_histograms")?
+                    }
+                    provide { PostgresTelemetryDb(store) } {
+                        insert_legacy_v2_telemetry_rows(
+                            "tr-pg-ss-v2-leg",
+                            "req-pg-ss-v2-leg",
+                            "org-pg-ss-v2-leg",
+                            "att-pg-ss-v2-leg",
+                            1_766_000_000_000i64,
+                        )?
+                    }
+
+                    assert store.migrate()? == 1u64
+                    assert store.migrate()? == 0u64
+
+                    provide { PostgresTelemetryDb(store) } {
+                        assert list_applied_migration_versions()? == [1i64, 2i64, 3i64, 4i64]
+                        assert ps_pg_table_exists("usage_rollup_histograms")?
+                        assert_legacy_v2_rows_decoded_cleanly("tr-pg-ss-v2-leg", "org-pg-ss-v2-leg")?
+                    }
+                }
+
+                // Case 3: Split-pool PG16 separate schemas (state [1, 3], telemetry [2] -> [2, 4]) + full v4 suite.
+                {
+                    let st_url = ps_append_pg_search_path(url, split_st_schema)
+                    let tl_url = ps_append_pg_search_path(url, split_tl_schema)
+                    let store = PostgresStore.open(PostgresStoreConfig {
+                        state_url: st_url,
+                        telemetry_url: .Some(tl_url),
+                    })?
+                    defer PostgresStore.close(move store)
+                    assert !store.shares_pool()
+
+                    provide { PostgresStateDb(store) } {
+                        assert migrate_state()? == 2u64
+                        assert list_applied_migration_versions()? == [1i64, 3i64]
+                        let snap = ps_sample_snapshot("v4sp")?
+                        assert put_pricing_snapshot(snap, 10_000i64)?
+                    }
+                    provide { PostgresTelemetryDb(store) } {
+                        assert sql.migrate(v2_only.view_of())? == 1u64
+                        assert list_applied_migration_versions()? == [2i64]
+                        assert !ps_pg_table_exists("usage_rollup_histograms")?
+                        insert_legacy_v2_telemetry_rows(
+                            "tr-pg-sp-v2-leg",
+                            "req-pg-sp-v2-leg",
+                            "org-pg-sp-v2-leg",
+                            "att-pg-sp-v2-leg",
+                            1_766_000_000_000i64,
+                        )?
+                    }
+
+                    assert store.migrate()? == 1u64
+                    assert store.migrate()? == 0u64
+
+                    provide { PostgresStateDb(store) } {
+                        assert list_applied_migration_versions()? == [1i64, 3i64]
+                        assert !ps_pg_table_exists("usage_rollup_histograms")?
+                        let snap = ps_sample_snapshot("v4sp")?
+                        assert get_pricing_snapshot(snap.snapshot_id().to_owned())? == .Some(snap)
+                    }
+                    provide { PostgresTelemetryDb(store) } {
+                        assert list_applied_migration_versions()? == [2i64, 4i64]
+                        assert ps_pg_table_exists("usage_rollup_histograms")?
+                        assert_legacy_v2_rows_decoded_cleanly("tr-pg-sp-v2-leg", "org-pg-sp-v2-leg")?
+                        run_shared_telemetry_v4_suite("pgsp")?
+                    }
+                }
+
+                let canary_status = ps_verify_pg_cleanup(
+                    admin_store,
+                    [
+                        shared_schema.clone(),
+                        split_same_schema.clone(),
+                        split_st_schema.clone(),
+                        split_tl_schema.clone(),
+                    ],
+                    public_before,
+                    canary_rows_before,
+                )?
+                schemas_dropped = true
+
+                std.sys.Stdio.write_out(
+                    "gw.store: verified live PostgreSQL 16 v1+v2+v3->v4 upgrade (shared=${shared_schema}, split_same=${split_same_schema}, split_state=${split_st_schema}, split_tel=${split_tl_schema}, dropped=true, public_untouched=true, canary=${canary_status})\n",
+                )?
+            }
+            _ => {
+                assert !require_pg
+            }
+        }
+    }
+}

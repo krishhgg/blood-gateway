@@ -350,6 +350,7 @@ test "Anthropic SSE <-> canonical <-> OpenAI SSE and canonical -> Anthropic SSE 
         prompt_tokens: 175u64,
         completion_tokens: 42u64,
         cached_prompt_tokens: 50u64,
+        cache_write_short_input_tokens: 25u64,
     })
 
     // Truncated Anthropic stream (no message_stop) fails explicitly without panic
@@ -983,13 +984,13 @@ test "Anthropic message_start usage is emitted and retained before immediate ter
 }
 
 test "Anthropic thinking and output updates never double count at any split" {
-    let updates: Vec<(str, str)> = [
-        (r#"{"input_tokens":100,"output_tokens":30,"thinking_tokens":20}"#, r#"{"output_tokens":50}"#),
-        (r#"{"input_tokens":100,"output_tokens":50}"#, r#"{"thinking_tokens":20}"#),
-        (r#"{"thinking_tokens":20,"cache_creation_input_tokens":10,"cache_read_input_tokens":0}"#, r#"{"input_tokens":90,"output_tokens":50}"#),
+    let updates: Vec<(str, str, u64)> = [
+        (r#"{"input_tokens":100,"output_tokens":30,"thinking_tokens":20}"#, r#"{"output_tokens":50}"#, 0u64),
+        (r#"{"input_tokens":100,"output_tokens":50}"#, r#"{"thinking_tokens":20}"#, 0u64),
+        (r#"{"thinking_tokens":20,"cache_creation_input_tokens":10,"cache_read_input_tokens":0}"#, r#"{"input_tokens":90,"output_tokens":50}"#, 10u64),
     ]
     let formats: Vec<DownstreamStreamFormat> = [.OpenAiChatSse, .OpenAiResponsesSse, .AnthropicSse]
-    for (start, delta) in updates {
+    for (start, delta, expected_cw_short) in updates {
         let wire = std.bytes.of_str("data: {\"type\":\"message_start\",\"message\":{\"usage\":$start}}\n\ndata: {\"type\":\"message_delta\",\"usage\":$delta}\n\ndata: {\"type\":\"message_stop\"}\n\ndata: {bad}\n\n")
         let raw = wire.view_of()
         for split in 0..(raw.len + 1u64) {
@@ -998,7 +999,10 @@ test "Anthropic thinking and output updates never double count at any split" {
             let tail = dec.feed(raw[split..raw.len])?
             for event in move tail { events.push(move event) }
             let expected = gw.core.TokenUsage {
-                prompt_tokens: 100u64, completion_tokens: 30u64, reasoning_tokens: 20u64,
+                prompt_tokens: 100u64,
+                completion_tokens: 30u64,
+                cache_write_short_input_tokens: expected_cw_short,
+                reasoning_tokens: 20u64,
             }
             assert events[events.len() - 1u64] is .ResponseDone { usage, .. } && usage == .Some(expected.clone())
             for format in formats {
@@ -1026,7 +1030,10 @@ test "Anthropic cache-read-only update preserves base input and cache creation" 
         let tail = dec.feed(raw[split..raw.len])
         for event in move tail { events.push(move event) }
         assert events[events.len() - 1u64] is .ResponseDone { usage, .. } && usage == .Some(gw.core.TokenUsage {
-            prompt_tokens: 100u64, cached_prompt_tokens: 20u64, completion_tokens: 50u64,
+            prompt_tokens: 100u64,
+            cached_prompt_tokens: 20u64,
+            cache_write_short_input_tokens: 10u64,
+            completion_tokens: 50u64,
         })
     }
 }
@@ -1197,4 +1204,128 @@ test "Anthropic decodes tool type null as custom tool and preserves late usage a
         assert pdec.last_usage() == .Some(expected.clone())
         assert penc.last_usage() == .Some(expected.clone())
     }
+}
+
+test "Anthropic extracts 5m and 1h cache writes across non-streaming, SSE, passthrough, and re-encoding" {
+    // 1. Nested 5m + 1h matching top-level cache_creation_input_tokens
+    let resp_nested = r#"{
+        "id": "msg_cw_1",
+        "type": "message",
+        "role": "assistant",
+        "model": "claude-sonnet-4",
+        "content": [{"type": "text", "text": "ok"}],
+        "stop_reason": "end_turn",
+        "usage": {
+            "input_tokens": 200,
+            "cache_creation_input_tokens": 500,
+            "cache_creation": {
+                "ephemeral_5m_input_tokens": 300,
+                "ephemeral_1h_input_tokens": 200
+            },
+            "cache_read_input_tokens": 1000,
+            "output_tokens": 50
+        }
+    }"#
+    let decoded = decode_anthropic_response(resp_nested)?
+    let expected = gw.core.TokenUsage {
+        prompt_tokens: 1_700u64,
+        completion_tokens: 50u64,
+        cached_prompt_tokens: 1_000u64,
+        cache_write_short_input_tokens: 300u64,
+        cache_write_long_input_tokens: 200u64,
+    }
+    assert decoded.usage == expected
+    decoded.usage.validate()?
+    assert decoded.usage.total_tokens()? == 1_750u64
+
+    // Non-streaming passthrough usage extractor agrees bit-for-bit
+    assert extract_anthropic_usage(resp_nested)? == .Some(expected.clone())
+
+    // Response re-encoding preserves 5m + 1h breakdown cleanly on round-trip
+    let reencoded = encode_anthropic_response(decoded)?
+    let re_doc = std.json.Doc.parse(reencoded)?
+    assert re_doc.root().get("usage") is .Some(u)
+        && u.get("input_tokens") is .Some(it) && it.as_u64() == .Some(200u64)
+        && u.get("cache_creation_input_tokens") is .Some(cc) && cc.as_u64() == .Some(500u64)
+        && u.get("cache_read_input_tokens") is .Some(cr) && cr.as_u64() == .Some(1_000u64)
+        && u.get("cache_creation") is .Some(obj)
+        && obj.get("ephemeral_5m_input_tokens") is .Some(c5) && c5.as_u64() == .Some(300u64)
+        && obj.get("ephemeral_1h_input_tokens") is .Some(c1) && c1.as_u64() == .Some(200u64)
+    assert decode_anthropic_response(reencoded)?.usage == expected
+
+    // 2. Top-level cache_creation_input_tokens exceeding nested sum assigns remainder to short (5m)
+    let resp_rem = r#"{
+        "id": "msg_cw_2",
+        "type": "message",
+        "role": "assistant",
+        "model": "claude-sonnet-4",
+        "content": [{"type": "text", "text": "ok"}],
+        "stop_reason": "end_turn",
+        "usage": {
+            "input_tokens": 100,
+            "cache_creation_input_tokens": 600,
+            "cache_creation": {
+                "ephemeral_5m_input_tokens": 150,
+                "ephemeral_1h_input_tokens": 250
+            },
+            "cache_read_input_tokens": 50,
+            "output_tokens": 20
+        }
+    }"#
+    let rem_decoded = decode_anthropic_response(resp_rem)?
+    // remainder = 600 - (150 + 250) = 200 -> short = 150 + 200 = 350, long = 250, prompt = 100 + 350 + 250 + 50 = 750
+    assert rem_decoded.usage == gw.core.TokenUsage {
+        prompt_tokens: 750u64,
+        completion_tokens: 20u64,
+        cached_prompt_tokens: 50u64,
+        cache_write_short_input_tokens: 350u64,
+        cache_write_long_input_tokens: 250u64,
+    }
+    rem_decoded.usage.validate()?
+
+    // 3. Top-level only (no nested cache_creation object) maps to cache_write_short_input_tokens
+    let resp_top = r#"{
+        "id": "msg_cw_3",
+        "type": "message",
+        "role": "assistant",
+        "model": "claude-sonnet-4",
+        "content": [{"type": "text", "text": "ok"}],
+        "stop_reason": "end_turn",
+        "usage": {
+            "input_tokens": 100,
+            "cache_creation_input_tokens": 400,
+            "output_tokens": 10
+        }
+    }"#
+    let top_decoded = decode_anthropic_response(resp_top)?
+    assert top_decoded.usage == gw.core.TokenUsage {
+        prompt_tokens: 500u64,
+        completion_tokens: 10u64,
+        cache_write_short_input_tokens: 400u64,
+        cache_write_long_input_tokens: 0u64,
+    }
+    top_decoded.usage.validate()?
+
+    // 4. SSE streaming accumulation across message_start + message_delta AND passthrough scanner
+    let sse = std.bytes.of_str(
+        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_s_cw\",\"model\":\"claude-sonnet-4\",\"usage\":{\"input_tokens\":200,\"cache_creation_input_tokens\":500,\"cache_creation\":{\"ephemeral_5m_input_tokens\":300,\"ephemeral_1h_input_tokens\":200},\"cache_read_input_tokens\":1000,\"output_tokens\":1}}}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\nevent: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":50}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+    )
+    let dec = AnthropicStreamDecoder.new()
+    let evs = dec.feed(sse.view_of())
+    assert dec.finish()?.is_empty()
+    assert evs[evs.len() - 1u64] is .ResponseDone { usage, .. } && usage == .Some(expected.clone())
+
+    let scanner = AnthropicSseUsageScanner.new()
+    let raw = sse.view_of()
+    let mid = raw.len / 2u64
+    let _ = scanner.feed(raw[0..mid])?
+    let _ = scanner.feed(raw[mid..raw.len])?
+    assert scanner.finish()? == .Some(expected.clone())
+
+    // Anthropic SSE encoder -> decoder round-trip preserves 5m + 1h cache writes
+    let anth_out = encode_downstream_sse(.AnthropicSse, evs, 1_700_000_000u64, true)
+    let dec2 = AnthropicStreamDecoder.new()
+    let evs2 = dec2.feed(anth_out)
+    assert dec2.finish()?.is_empty()
+    assert evs2[evs2.len() - 1u64] is .ResponseDone { usage, .. } && usage == .Some(expected)
 }
